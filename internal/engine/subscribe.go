@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"reflect"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
+
+var errQuerySubscriptionClosed = errors.New("query subscription closed")
 
 // QueryChange is a multiset delta: remove one occurrence for every Removed row,
 // then add each Added row. Initial replaces the entire result. There is no row
@@ -32,7 +35,7 @@ type QueryChange struct {
 // cancel the context when done. Errors terminate Changes and are available in Err.
 type QuerySubscription struct {
 	Changes   <-chan QueryChange
-	cancel    context.CancelFunc
+	cancel    context.CancelCauseFunc
 	done      chan struct{}
 	mu        sync.Mutex
 	err       error
@@ -41,8 +44,19 @@ type QuerySubscription struct {
 	sendNanos atomic.Int64
 }
 
-func (s *QuerySubscription) Close()     { s.cancel(); <-s.done }
-func (s *QuerySubscription) Err() error { s.mu.Lock(); defer s.mu.Unlock(); return s.err }
+// Close stops the worker and unregisters the change watcher.
+func (s *QuerySubscription) Close() {
+	s.cancel(errQuerySubscriptionClosed)
+	<-s.done
+}
+
+// Err reports a refresh failure or the parent context's cancellation cause.
+// Explicit Close and database shutdown end the subscription with no error.
+func (s *QuerySubscription) Err() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
 
 // SubscribeSQL delivers result deltas for SELECTs, including views, joins,
 // aggregates, CTEs and set operations. Simple physical-table queries update
@@ -70,7 +84,7 @@ func SubscribeSQLWithOptions(ctx context.Context, db *storage.DB, tenant, query 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := checkCtx(ctx); err != nil {
+	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
 	stmt, err := NewParser(query).ParseStatement()
@@ -85,66 +99,83 @@ func SubscribeSQLWithOptions(ctx context.Context, db *storage.DB, tenant, query 
 	if err != nil {
 		return nil, err
 	}
-	wake, unregister := watch.C, watch.Close
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancelCause(ctx)
 	state := &querySubscriptionState{db: db, tenant: tenant, query: sel, rows: make(map[int]Row), watch: watch, options: opts}
 	initial, err := state.refresh(ctx)
-	if err != nil {
-		unregister()
-		cancel()
+	if err = subscriptionContextError(ctx, err); err != nil {
+		watch.Close()
+		cancel(err)
 		return nil, err
 	}
 	output := make(chan QueryChange, 1)
 	output <- *initial
 	sub := &QuerySubscription{Changes: output, cancel: cancel, done: make(chan struct{}), state: state}
-	go func() {
-		defer close(sub.done)
-		defer close(output)
-		defer unregister()
-		defer cancel()
-		dirty := false
-		for {
-			if !dirty {
-				select {
-				case <-ctx.Done():
-					return
-				case _, open := <-wake:
-					if !open {
-						return
-					}
-				}
-			}
-			dirty = false
-			change, err := state.refresh(ctx)
-			if err != nil {
-				sub.mu.Lock()
-				sub.err = err
-				sub.mu.Unlock()
-				return
-			}
-			if change == nil {
-				continue
-			}
-			sendStart := time.Now()
-		send:
-			for {
-				select {
-				case output <- *change:
-					sub.delivered.Add(1)
-					sub.sendNanos.Add(time.Since(sendStart).Nanoseconds())
-					break send
-				case <-ctx.Done():
-					return
-				case _, open := <-wake:
-					if !open {
-						return
-					}
-					dirty = true
+	go sub.run(ctx, output)
+	return sub, nil
+}
+
+func subscriptionContextError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil && (err == nil || errors.Is(err, ctxErr)) {
+		return context.Cause(ctx)
+	}
+	return err
+}
+
+func (s *QuerySubscription) run(ctx context.Context, output chan<- QueryChange) {
+	defer close(s.done)
+	defer close(output)
+	defer s.state.watch.Close()
+	defer s.cancel(errQuerySubscriptionClosed)
+	defer s.state.discardSnapshot()
+
+	err := subscriptionContextError(ctx, s.publishChanges(ctx, output))
+	if err != nil && !errors.Is(err, errQuerySubscriptionClosed) {
+		s.mu.Lock()
+		s.err = err
+		s.mu.Unlock()
+	}
+}
+
+func (s *QuerySubscription) publishChanges(ctx context.Context, output chan<- QueryChange) error {
+	wake := s.state.watch.C
+	dirty := false
+	for {
+		if !dirty {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case _, open := <-wake:
+				if !open {
+					return nil
 				}
 			}
 		}
-	}()
-	return sub, nil
+		dirty = false
+		change, err := s.state.refresh(ctx)
+		if err != nil {
+			return err
+		}
+		if change == nil {
+			continue
+		}
+		sendStart := time.Now()
+	send:
+		for {
+			select {
+			case output <- *change:
+				s.delivered.Add(1)
+				s.sendNanos.Add(time.Since(sendStart).Nanoseconds())
+				break send
+			case <-ctx.Done():
+				return ctx.Err()
+			case _, open := <-wake:
+				if !open {
+					return nil
+				}
+				dirty = true
+			}
+		}
+	}
 }
 
 func subscriptionIncrementalEligible(sel *Select) bool {
@@ -199,24 +230,34 @@ type querySubscriptionState struct {
 func (s *querySubscriptionState) refresh(ctx context.Context) (result *QueryChange, err error) {
 	start := time.Now()
 	s.refreshes.Add(1)
-	defer func() { s.refreshNanos.Add(time.Since(start).Nanoseconds()) }()
 	defer func() {
-		if err == nil {
-			err = s.checkBudget()
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("internal error refreshing subscription: %v", recovered)
 		}
 		if err != nil {
 			result = nil
-			s.rows = nil
-			s.snapshot = nil
-			s.aggregate = nil
+			s.discardSnapshot()
 		}
+		s.refreshNanos.Add(time.Since(start).Nanoseconds())
 	}()
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			result = nil
-			err = fmt.Errorf("internal error refreshing subscription: %v", recovered)
-		}
-	}()
+	result, err = s.evaluate(ctx)
+	if err == nil {
+		err = s.checkBudget()
+	}
+	return result, err
+}
+
+func (s *querySubscriptionState) discardSnapshot() {
+	s.table = nil
+	s.rows = nil
+	s.snapshot = nil
+	s.aggregate = nil
+}
+
+func (s *querySubscriptionState) evaluate(ctx context.Context) (*QueryChange, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
 	s.db.LockContentForRead()
 	defer s.db.UnlockContentForRead()
 	if err := checkCtx(ctx); err != nil {

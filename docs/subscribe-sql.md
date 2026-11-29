@@ -102,6 +102,8 @@ block writers, and multiple commits can coalesce into one result change. A
 subscription observes committed state, not every intermediate event, and is not
 an audit log. Rollbacks do not publish uncommitted results. Cancel the context,
 call `Close()`, or close the database to stop the worker.
+An explicit `Close()` is a normal end. If the parent context cancels
+first, `Err()` reports its cancellation cause after `Changes` closes.
 
 `sub.Stats()` reports refreshes, full refreshes, delivered changes,
 notifications, coalescing, cumulative refresh time, and delivery wait time.
