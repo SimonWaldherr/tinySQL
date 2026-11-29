@@ -106,10 +106,26 @@ The sparse-range benchmarks use 1,024 stored tiles across 32 columns at zoom
 table with a composite primary key and `WITHOUT ROWID`. Both timings exclude
 fixture creation and reader setup.
 
+Five local runs on an Apple M2 Max with Go 1.27.4 and `GOMAXPROCS=2` gave
+these medians for the range scan and ordered leaf packing changes.
+
+| Reader | Time per scan | Allocated bytes per scan | Allocations per scan |
+| --- | ---: | ---: | ---: |
+| tinySQL before | 21.0 ms | 6,962,353 | 90,062 |
+| tinySQL after | 65.8 µs | 73,267 | 444 |
+| SQLite | 209.0 µs | 135,869 | 283 |
+
 ```sh
 go test -tags sqliteimport ./internal/importer -run '^$' \
   -bench '^BenchmarkSparseTileRange(SQLite)?$' -benchmem -cpu=2
 ```
+
+Ordered imports can leave a nearly full rightmost B-tree leaf intact when
+starting a new one.
+Importing the repository's `cmd/query_files_wasm/demo.mbtiles` (341 PNG tiles,
+479,232 bytes) produced a 583,792-byte artifact, down from 870,512 bytes.
+The tinyTiles CLI benchmark confirmed parity for all 341 tiles and all nine
+metadata entries.
 
 For a read-only `paged_index` database, a prepared point lookup on a complete
 unique key seeks directly to its row in the B-tree. This covers both steps

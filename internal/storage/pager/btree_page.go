@@ -237,9 +237,11 @@ type InternalEntry struct {
 	Key     []byte
 }
 
+const internalRecordHeaderSize = 4 + 2 // child page ID and key length
+
 // marshalInternalRecord creates the wire format for an internal record.
 func marshalInternalRecord(entry InternalEntry) []byte {
-	rec := make([]byte, 4+2+len(entry.Key))
+	rec := make([]byte, internalRecordHeaderSize+len(entry.Key))
 	binary.LittleEndian.PutUint32(rec[0:4], uint32(entry.ChildID))
 	binary.LittleEndian.PutUint16(rec[4:6], uint16(len(entry.Key)))
 	copy(rec[6:], entry.Key)
@@ -247,7 +249,7 @@ func marshalInternalRecord(entry InternalEntry) []byte {
 }
 
 func internalRecordFootprint(entry InternalEntry) int {
-	return len(marshalInternalRecord(entry)) + slotEntrySize
+	return internalRecordHeaderSize + len(entry.Key) + slotEntrySize
 }
 
 // unmarshalInternalRecord parses an internal record.
@@ -319,32 +321,34 @@ type LeafEntry struct {
 	TotalSize      uint32
 }
 
+func leafRecordSize(entry LeafEntry) int {
+	size := 2 + len(entry.Key) + 2 // key length, key, flags
+	if entry.Overflow {
+		return size + 4 + 4 // overflow page ID and total value size
+	}
+	return size + 2 + len(entry.Value) // inline value length and bytes
+}
+
 // marshalLeafRecord creates the wire format for a leaf record.
 func marshalLeafRecord(entry LeafEntry) []byte {
 	kl := len(entry.Key)
+	rec := make([]byte, leafRecordSize(entry))
+	binary.LittleEndian.PutUint16(rec[0:2], uint16(kl))
+	copy(rec[2:2+kl], entry.Key)
+	off := 2 + kl
 	if entry.Overflow {
-		rec := make([]byte, 2+kl+2+4+4)
-		binary.LittleEndian.PutUint16(rec[0:2], uint16(kl))
-		copy(rec[2:2+kl], entry.Key)
-		off := 2 + kl
 		binary.LittleEndian.PutUint16(rec[off:off+2], leafFlagOverflow)
 		binary.LittleEndian.PutUint32(rec[off+2:off+6], uint32(entry.OverflowPageID))
 		binary.LittleEndian.PutUint32(rec[off+6:off+10], entry.TotalSize)
 		return rec
 	}
-	vl := len(entry.Value)
-	rec := make([]byte, 2+kl+2+2+vl)
-	binary.LittleEndian.PutUint16(rec[0:2], uint16(kl))
-	copy(rec[2:2+kl], entry.Key)
-	off := 2 + kl
-	binary.LittleEndian.PutUint16(rec[off:off+2], 0) // no flags
-	binary.LittleEndian.PutUint16(rec[off+2:off+4], uint16(vl))
+	binary.LittleEndian.PutUint16(rec[off+2:off+4], uint16(len(entry.Value)))
 	copy(rec[off+4:], entry.Value)
 	return rec
 }
 
 func leafRecordFootprint(entry LeafEntry) int {
-	return len(marshalLeafRecord(entry)) + slotEntrySize
+	return leafRecordSize(entry) + slotEntrySize
 }
 
 // unmarshalLeafRecord parses a leaf record.
