@@ -152,8 +152,11 @@ func TestAdvancedWALCheckpointPersistsBootstrapWatermarkAcrossReopen(t *testing.
 	if err := wal.Checkpoint(db); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
-	if got, err := ReadCheckpointDataWatermark(path + ".checkpoint"); err != nil || got != uint64(insertLSN) {
-		t.Fatalf("checkpoint data watermark = %d, %v; want operation LSN %d, nil", got, err, insertLSN)
+	// An operation cursor from the earlier commit does not cover the
+	// lower-LSN row committed later. Preserve the re-bootstrap fence across
+	// WAL truncation and restart.
+	if got, err := ReadCheckpointDataWatermark(path + ".checkpoint"); err != nil || got != uint64(commitLSN) {
+		t.Fatalf("checkpoint data watermark = %d, %v; want late commit LSN %d, nil", got, err, commitLSN)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close first: %v", err)
@@ -177,6 +180,9 @@ func TestAdvancedWALCheckpointPersistsBootstrapWatermarkAcrossReopen(t *testing.
 	}
 	if _, _, err := ReadCommittedSince(reopenedWAL, watermark); err != nil {
 		t.Fatalf("fresh bootstrap watermark was rejected after reopen: %v", err)
+	}
+	if _, _, err := ReadCommittedSince(reopenedWAL, uint64(insertLSN)); !errors.Is(err, ErrReplicaTooFarBehind) {
+		t.Fatalf("operation cursor before late commit: %v, want re-bootstrap", err)
 	}
 }
 

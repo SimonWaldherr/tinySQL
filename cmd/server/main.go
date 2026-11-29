@@ -1267,12 +1267,9 @@ func (s *server) Bootstrap(ctx context.Context, req *bootstrapRequest) (*bootstr
 // does not go through jsonCodec), plus the LSN a caller should pass as
 // SinceLSN on its next call (see storage.ReadCommittedSince).
 //
-// storage.ErrReplicaTooFarBehind -- req.SinceLSN already checkpointed and
-// truncated out of the live WAL -- is mapped to codes.OutOfRange rather
-// than the generic codes.Internal every other read failure gets, so a
-// replica (see replica.go's pollChangesSinceOnce) can distinguish "you must
-// re-bootstrap" from an ordinary transient error and react accordingly
-// instead of retrying a now-unserviceable range forever.
+// A cursor outside incremental history gets codes.OutOfRange so the
+// replica can fetch a fresh snapshot. An unreadable durable WAL gets
+// codes.DataLoss so operators can identify a storage failure.
 func (s *server) GetChangesSince(ctx context.Context, req *getChangesSinceRequest) (*getChangesSinceResponse, error) {
 	resp, _, err := s.computeChangesSince(req.SinceLSN)
 	return resp, err
@@ -1301,6 +1298,9 @@ func (s *server) computeChangesSince(sinceLSN uint64) (resp *getChangesSinceResp
 	if err != nil {
 		if errors.Is(err, storage.ErrReplicaTooFarBehind) {
 			return nil, 0, status.Error(codes.OutOfRange, err.Error())
+		}
+		if errors.Is(err, storage.ErrReplicaWALCorrupt) {
+			return nil, 0, status.Error(codes.DataLoss, err.Error())
 		}
 		return nil, 0, status.Errorf(codes.Internal, "read WAL: %v", err)
 	}

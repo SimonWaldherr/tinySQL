@@ -173,11 +173,18 @@ older primaries without heartbeats can make idle streaming replicas unready.
 
 Before bootstrap, while re-bootstrapping, after a feed error, or after freshness
 expires, new SQL requests fail with HTTP 503 / gRPC `Unavailable`. Bootstrap
-retries automatically if the primary is initially unreachable. A checkpoint
-that removes needed WAL records, a schema/catalog checkpoint, or a changed WAL
-epoch triggers a full new snapshot. Existing queries finish against their
-current snapshot before that database is closed. Replicas never execute a
-second job scheduler or replay SQL triggers; they apply committed row changes.
+retries automatically if the primary is initially unreachable. Replicas fetch a
+fresh snapshot when their cursor falls outside incremental WAL history. This can
+happen after a checkpoint removes needed records, a schema/catalog checkpoint,
+a changed WAL epoch, or a transaction commits after other commits have already
+advanced the cursor past one of its row operations. Existing queries finish
+against their current snapshot before that database is closed. Replicas apply
+committed row changes directly and run no job scheduler or SQL triggers.
+
+An unreadable durable WAL returns gRPC `DataLoss` without advancing the replica
+cursor. Check primary storage and the last verified backup if this status
+persists. A primary outage and WAL corruption both withdraw replica readiness
+through the feed error path.
 
 On SIGTERM/SIGINT a node permanently withdraws readiness, ends its open-ended
 replication feeds and starts draining HTTP and gRPC together. Ordinary requests

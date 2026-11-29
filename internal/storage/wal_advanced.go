@@ -149,9 +149,15 @@ type AdvancedWAL struct {
 	// TABLE/VIEW/trigger is not lost merely because no later DML arrives.
 	checkpointRequested bool
 
-	// Last logged row operation per active transaction. Zero means the
+	// Row-operation bounds per active transaction. Zero bounds mean the
 	// transaction has not logged any rows yet.
-	activeTxs map[TxID]LSN
+	activeTxs map[TxID]walRowBounds
+
+	// replicaRebootstrapLSN is the COMMIT marker for the most recent
+	// transaction whose rows were logged before an earlier COMMIT. The
+	// operation-LSN feed cannot deliver that transaction to an existing
+	// cursor without risking skipped or duplicated rows.
+	replicaRebootstrapLSN LSN
 
 	// Committed LSN (for durability guarantees)
 	committedLSN LSN
@@ -160,8 +166,8 @@ type AdvancedWAL struct {
 	flushedLSN LSN
 
 	// committedDataLSN is the largest INSERT/UPDATE/DELETE record belonging
-	// to a transaction that has reached COMMIT, or a retained metadata
-	// checkpoint boundary. Feed consumers resume at operation LSNs, not at the
+	// to a transaction that has reached COMMIT, or a retained re-bootstrap
+	// boundary. Feed consumers resume at operation LSNs, not at the
 	// invisible BEGIN/COMMIT markers, so a checkpoint must retain this
 	// separately from committedLSN (the COMMIT marker's LSN). A metadata marker
 	// becomes a floor until a newer real operation supersedes it; otherwise a
@@ -192,6 +198,8 @@ type AdvancedWAL struct {
 	// snapshot to re-bootstrap rather than silently missing schema state.
 	// SnapshotWithWatermark returns at least this boundary, so a replica
 	// bootstrapped after that checkpoint remains eligible for incremental work.
+	// A late-committing transaction likewise retains its marker here until
+	// a later operation advances the checkpoint's data boundary.
 	//
 	// Persisted alongside checkpointWatermark and restored at open time.
 	// Legacy checkpoints that lack this trailing value conservatively fall back
@@ -402,7 +410,7 @@ func OpenAdvancedWAL(config AdvancedWALConfig) (*AdvancedWAL, error) {
 		checkpointMaxBytes:      normalizeCheckpointMaxBytes(config.CheckpointMaxBytes),
 		syncMode:                config.SyncMode,
 		lastCheckpoint:          time.Now(),
-		activeTxs:               make(map[TxID]LSN),
+		activeTxs:               make(map[TxID]walRowBounds),
 		nextLSN:                 checkpointWatermark + 1,
 		checkpointWatermark:     checkpointWatermark,
 		checkpointDataWatermark: checkpointDataWatermark,
@@ -495,7 +503,7 @@ func (w *AdvancedWAL) LogBegin(txID TxID) (LSN, error) {
 		return 0, err
 	}
 
-	w.activeTxs[txID] = 0
+	w.activeTxs[txID] = walRowBounds{}
 
 	return lsn, nil
 }
@@ -572,9 +580,7 @@ func (w *AdvancedWAL) LogInsert(txID TxID, tenant, table string, rowID int64, da
 		return 0, err
 	}
 
-	if _, active := w.activeTxs[txID]; active {
-		w.activeTxs[txID] = lsn
-	}
+	w.noteTxRow(txID, lsn)
 
 	w.recordsSinceCP++
 	return lsn, nil
@@ -606,9 +612,7 @@ func (w *AdvancedWAL) LogUpdate(txID TxID, tenant, table string, rowID int64, be
 		return 0, err
 	}
 
-	if _, active := w.activeTxs[txID]; active {
-		w.activeTxs[txID] = lsn
-	}
+	w.noteTxRow(txID, lsn)
 
 	w.recordsSinceCP++
 	return lsn, nil
@@ -645,12 +649,35 @@ func (w *AdvancedWAL) LogDelete(txID TxID, tenant, table string, rowID int64, be
 		return 0, err
 	}
 
-	if _, active := w.activeTxs[txID]; active {
-		w.activeTxs[txID] = lsn
-	}
+	w.noteTxRow(txID, lsn)
 
 	w.recordsSinceCP++
 	return lsn, nil
+}
+
+type walRowBounds struct {
+	first, last LSN
+}
+
+// noteTxRow records the physical row LSNs while holding w.mu.
+func (w *AdvancedWAL) noteTxRow(txID TxID, lsn LSN) {
+	if rows, active := w.activeTxs[txID]; active {
+		if rows.first == 0 {
+			rows.first = lsn
+		}
+		rows.last = lsn
+		w.activeTxs[txID] = rows
+	}
+}
+
+func (w *AdvancedWAL) noteReplicaCommit(previousCommit, commit LSN, rows walRowBounds) {
+	// A bootstrap may already have advertised previousCommit as its
+	// watermark. An incremental reader may likewise have advanced past
+	// the oldest row in this transaction while it was still open.
+	if rows.first != 0 && rows.first < previousCommit {
+		w.replicaRebootstrapLSN = max(w.replicaRebootstrapLSN, commit)
+	}
+	w.committedDataLSN = max(w.committedDataLSN, rows.last, w.replicaRebootstrapLSN)
 }
 
 // LogCommit logs a transaction commit.
@@ -678,10 +705,8 @@ func (w *AdvancedWAL) LogCommit(txID TxID) (LSN, error) {
 		return 0, err
 	}
 
-	if dataLSN, active := w.activeTxs[txID]; active {
-		// A feed resumes at a row operation, and transactions can commit
-		// in a different order from their last row operation.
-		w.committedDataLSN = max(w.committedDataLSN, dataLSN)
+	if rows, active := w.activeTxs[txID]; active {
+		w.noteReplicaCommit(w.committedLSN, lsn, rows)
 		delete(w.activeTxs, txID)
 	}
 
@@ -934,7 +959,7 @@ func (w *AdvancedWAL) Recover(db *DB) (int, error) {
 	}
 	defer func() { _ = file.Close() }()
 
-	dec := gob.NewDecoder(file)
+	dec := newWALRecordDecoder(file)
 
 	// Track pending transactions
 	pending := make(map[TxID][]*WALRecord)
@@ -958,15 +983,25 @@ func (w *AdvancedWAL) Recover(db *DB) (int, error) {
 	// already-checkpointed.
 	maxLSN := w.checkpointWatermark
 	maxCommittedLSN := w.committedLSN
-	maxCommittedDataLSN := w.committedDataLSN
 
 	var record WALRecord
+	var fileLSN LSN
 	for {
-		// Gob leaves absent fields intact. Reset them and detach any slices
-		// already retained by a pending operation or recovered table.
-		record = WALRecord{}
-		if err := dec.Decode(&record); err != nil {
-			if errors.Is(err, io.EOF) {
+		start := dec.offset
+		if err := dec.decode(&record); err != nil {
+			if err == io.EOF && dec.offset == start {
+				break
+			}
+			if dec.incompleteTail(start, err) && w.file != nil && w.nextLSN == w.checkpointWatermark+1 {
+				// Recovery runs before this writer has accepted records. Trim
+				// the incomplete frame so the next Gob stream is readable.
+				if err := w.file.Truncate(start); err != nil {
+					return recovered, fmt.Errorf("truncate incomplete WAL tail: %w", err)
+				}
+				w.bytes.n = start
+				if err := w.file.Sync(); err != nil {
+					return recovered, fmt.Errorf("sync repaired WAL: %w", err)
+				}
 				break
 			}
 			// Corruption - stop recovery here
@@ -981,9 +1016,12 @@ func (w *AdvancedWAL) Recover(db *DB) (int, error) {
 			break
 		}
 
-		if record.LSN > maxLSN {
-			maxLSN = record.LSN
+		if record.LSN <= fileLSN {
+			fmt.Printf("WAL record out of order at LSN %d, stopping recovery\n", record.LSN)
+			break
 		}
+		fileLSN = record.LSN
+		maxLSN = max(maxLSN, record.LSN)
 
 		if record.LSN <= w.checkpointWatermark {
 			// Already reflected in the checkpoint snapshot loaded before
@@ -1007,9 +1045,6 @@ func (w *AdvancedWAL) Recover(db *DB) (int, error) {
 
 		case WALOpCommit:
 			completed[record.TxID] = struct{}{}
-			if record.LSN > maxCommittedLSN {
-				maxCommittedLSN = record.LSN
-			}
 			// Apply all operations for this transaction
 			if ops, exists := pending[record.TxID]; exists {
 				for _, op := range ops {
@@ -1020,13 +1055,14 @@ func (w *AdvancedWAL) Recover(db *DB) (int, error) {
 					if table != nil {
 						touchedTables[table] = struct{}{}
 					}
-					if op.LSN > maxCommittedDataLSN {
-						maxCommittedDataLSN = op.LSN
-					}
 					recovered++
+				}
+				if len(ops) != 0 {
+					w.noteReplicaCommit(maxCommittedLSN, record.LSN, walRowBounds{first: ops[0].LSN, last: ops[len(ops)-1].LSN})
 				}
 				delete(pending, record.TxID)
 			}
+			maxCommittedLSN = max(maxCommittedLSN, record.LSN)
 
 		case WALOpAbort:
 			completed[record.TxID] = struct{}{}
@@ -1062,7 +1098,6 @@ func (w *AdvancedWAL) Recover(db *DB) (int, error) {
 	// cause an otherwise idle recovered database to checkpoint prematurely.
 	w.committedLSN = maxCommittedLSN
 	w.flushedLSN = maxCommittedLSN
-	w.committedDataLSN = maxCommittedDataLSN
 	w.recordsSinceCP = uint64(recovered)
 
 	// Update next LSN.

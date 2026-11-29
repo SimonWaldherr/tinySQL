@@ -2,37 +2,25 @@
 // reading committed-only records since some LSN watermark, applying a
 // received record on the subscriber side, and taking a snapshot tagged with
 // the watermark a feed should resume from.
-//
-// This file deliberately does not touch Recover (wal_advanced.go): its
-// BEGIN/COMMIT/ABORT bookkeeping is duplicated here for ReadCommittedSince
-// rather than factored out, so existing crash-recovery behavior and its
-// tests are zero-risk to this addition.
 package storage
 
 import (
-	"encoding/gob"
 	"errors"
 	"fmt"
-	"io"
 	"os"
+	"slices"
 	"sort"
+	"strings"
 )
 
-// ErrReplicaTooFarBehind is returned by ReadCommittedSince when sinceLSN is
-// below the highest LSN a checkpoint has actually captured (see
-// checkpointDataWatermark's doc comment in wal_advanced.go for exactly what
-// that is and why it is not simply wal.checkpointWatermark): the caller is
-// asking for a range that was already checkpointed and truncated out of the
-// live WAL file, so it can no longer be served incrementally without
-// silently skipping every record between sinceLSN and that boundary. That
-// silent gap is exactly what the checkpointWatermark skip inside
-// ReadCommittedSince's decode loop would otherwise produce for any request
-// in this state -- returning this error up front instead makes the
-// condition observable, so a caller (see cmd/server's GetChangesSince
-// handler, which maps this to a distinguishable gRPC status) can react by
-// re-bootstrapping the replica from a fresh snapshot instead of quietly
-// missing data.
-var ErrReplicaTooFarBehind = errors.New("replica requested WAL records already checkpointed away; a full re-bootstrap is required")
+// ErrReplicaTooFarBehind asks a replica to re-bootstrap when its cursor cannot
+// be served safely. This includes checkpointed data and changes whose physical
+// row LSNs are older than an already advertised COMMIT watermark.
+var ErrReplicaTooFarBehind = errors.New("replica WAL cursor is outside retained incremental history; a full re-bootstrap is required")
+
+// ErrReplicaWALCorrupt reports an unreadable, missing, or invalid record in the
+// durable part of the WAL. The feed never acknowledges a partial batch.
+var ErrReplicaWALCorrupt = errors.New("replica feed cannot read the durable WAL")
 
 // ErrReplicaEpochMismatch rejects applying a change batch from a different
 // primary WAL incarnation than the snapshot the receiver bootstrapped from.
@@ -70,6 +58,9 @@ var ErrReplicaWALOrder = errors.New("replica WAL records are not strictly ordere
 // ReadCommittedSince holds wal's lock for the duration of the read, the same
 // as Recover, so it does not observe a WAL file mid-write.
 func ReadCommittedSince(wal *AdvancedWAL, sinceLSN uint64) ([]WALRecord, uint64, error) {
+	if wal == nil {
+		return nil, sinceLSN, errors.New("nil advanced WAL")
+	}
 	wal.mu.Lock()
 	defer wal.mu.Unlock()
 
@@ -83,41 +74,46 @@ func ReadCommittedSince(wal *AdvancedWAL, sinceLSN uint64) ([]WALRecord, uint64,
 	if sinceLSN < uint64(wal.checkpointDataWatermark) {
 		return nil, sinceLSN, ErrReplicaTooFarBehind
 	}
+	if sinceLSN < uint64(wal.replicaRebootstrapLSN) {
+		return nil, sinceLSN, fmt.Errorf("%w: overlapping transaction committed at LSN %d", ErrReplicaTooFarBehind, wal.replicaRebootstrapLSN)
+	}
+	if sinceLSN > uint64(max(wal.flushedLSN, wal.checkpointWatermark, wal.checkpointDataWatermark)) {
+		return nil, sinceLSN, fmt.Errorf("%w: cursor %d is ahead of the source", ErrReplicaTooFarBehind, sinceLSN)
+	}
+	// The descriptor may contain a partial record from a later, uncommitted
+	// transaction. Stop at the last successfully flushed COMMIT instead of
+	// treating that buffered tail as durable when declaring corruption.
+	if wal.flushedLSN <= wal.checkpointWatermark || sinceLSN == uint64(wal.flushedLSN) {
+		return nil, sinceLSN, nil
+	}
 
 	file, err := os.Open(wal.path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, sinceLSN, nil
-		}
-		return nil, sinceLSN, err
+		return nil, sinceLSN, fmt.Errorf("%w: %w", ErrReplicaWALCorrupt, err)
 	}
 	defer func() { _ = file.Close() }()
 
-	dec := gob.NewDecoder(file)
+	dec := newWALRecordDecoder(file)
 
 	// As in Recover, each transaction buffers operations until its COMMIT.
-	pending := make(map[TxID][]*WALRecord)
-	completed := make(map[TxID]struct{})
+	pending := make(map[TxID][]WALRecord)
 
 	var results []WALRecord
 	var record WALRecord
+	var last LSN
 
-	for {
-		// Reset fields omitted by Gob and release the decoder's references
-		// to the row images retained by pending transactions or results.
-		record = WALRecord{}
-		if decErr := dec.Decode(&record); decErr != nil {
-			if errors.Is(decErr, io.EOF) {
-				break
-			}
-			// Corruption: stop reading here, the same tolerant behavior
-			// Recover uses rather than surfacing a hard error.
-			break
+	for last < wal.flushedLSN {
+		if decErr := dec.decode(&record); decErr != nil {
+			return nil, sinceLSN, fmt.Errorf("%w: after LSN %d, expected commit through LSN %d: %w", ErrReplicaWALCorrupt, last, wal.flushedLSN, decErr)
 		}
 
 		if record.Checksum != wal.calculateChecksum(&record) && record.Checksum != wal.legacyChecksum(&record) {
-			break
+			return nil, sinceLSN, fmt.Errorf("%w: checksum mismatch at LSN %d", ErrReplicaWALCorrupt, record.LSN)
 		}
+		if record.LSN <= last || record.LSN > wal.flushedLSN || (record.LSN == wal.flushedLSN && record.OpType != WALOpCommit) {
+			return nil, sinceLSN, fmt.Errorf("%w: unexpected record at LSN %d", ErrReplicaWALCorrupt, record.LSN)
+		}
+		last = record.LSN
 
 		if record.LSN <= wal.checkpointWatermark {
 			continue
@@ -129,29 +125,22 @@ func ReadCommittedSince(wal *AdvancedWAL, sinceLSN uint64) ([]WALRecord, uint64,
 
 		case WALOpInsert, WALOpUpdate, WALOpDelete:
 			if ops, exists := pending[record.TxID]; exists && uint64(record.LSN) > sinceLSN {
-				op := record
-				pending[record.TxID] = append(ops, &op)
+				pending[record.TxID] = append(ops, record)
 			}
 
 		case WALOpCommit:
-			completed[record.TxID] = struct{}{}
 			if ops, exists := pending[record.TxID]; exists {
-				for _, op := range ops {
-					results = append(results, *op)
-				}
+				results = append(results, ops...)
 				delete(pending, record.TxID)
 			}
 
 		case WALOpAbort:
-			completed[record.TxID] = struct{}{}
 			delete(pending, record.TxID)
 
 		case WALOpCheckpoint:
-			for txID := range pending {
-				if _, done := completed[txID]; !done {
-					delete(pending, txID)
-				}
-			}
+			clear(pending)
+		default:
+			return nil, sinceLSN, fmt.Errorf("%w: unknown operation at LSN %d", ErrReplicaWALCorrupt, record.LSN)
 		}
 	}
 
@@ -232,12 +221,9 @@ func ReplicaApplyWatermark(db *DB) (epoch, appliedLSN uint64) {
 // ReadCommittedSince; marker records are rejected rather than silently
 // treating an unexpected transport payload as a no-op.
 //
-// The full statement snapshot is deliberately used only for a non-empty batch
-// of new records. A replication response may touch several tables, and a
-// later bad record or secondary-index rebuild failure must not leave the
-// replica half advanced while its resume LSN stays unchanged. Normal responses
-// are small and the safety property matters more than optimizing that rare
-// failure path.
+// The rollback image covers the tables referenced by new records on an
+// in-memory replica. A later failure restores all of them before releasing
+// the content lock and leaves the resume LSN unchanged.
 func ApplyReplicaWALRecords(db *DB, epoch uint64, records []WALRecord) (int, error) {
 	if db == nil {
 		return 0, errors.New("nil database")
@@ -249,7 +235,7 @@ func ApplyReplicaWALRecords(db *DB, epoch uint64, records []WALRecord) (int, err
 		return 0, ErrReplicaEpochMismatch
 	}
 
-	newRecords := make([]WALRecord, 0, len(records))
+	firstNew := len(records)
 	var previous LSN
 	for i := range records {
 		record := records[i]
@@ -263,28 +249,39 @@ func ApplyReplicaWALRecords(db *DB, epoch uint64, records []WALRecord) (int, err
 			return 0, ErrReplicaWALOrder
 		}
 		previous = record.LSN
-		if record.LSN > LSN(db.replicaAppliedLSN) {
-			newRecords = append(newRecords, record)
+		if firstNew == len(records) && record.LSN > LSN(db.replicaAppliedLSN) {
+			firstNew = i
 		}
 	}
+	newRecords := records[firstNew:]
 	if len(newRecords) == 0 {
 		return 0, nil
 	}
 
-	// Detach every potentially affected streamed table before the rollback
-	// snapshot captures table pointers. applyOperation looks the mapping up
-	// after this point, so it mutates the clone while a direct ResultStream
-	// continues to read its original immutable source. The first detach for a
-	// table swaps the mapping; repeated records then see the unpinned clone and
-	// do no additional copying.
+	// Detach tables held by streams or transactions before capturing the
+	// pointers to restore on failure. Their readers keep the original rows.
+	refs := make(map[TableRef]struct{})
 	for i := range newRecords {
-		db.DetachPinnedTableForWrite(newRecords[i].Tenant, newRecords[i].Table)
+		ref := TableRef{Tenant: strings.ToLower(newRecords[i].Tenant), Table: strings.ToLower(newRecords[i].Table)}
+		if _, found := refs[ref]; !found {
+			db.DetachPinnedTableForWrite(ref.Tenant, ref.Table)
+			refs[ref] = struct{}{}
+		}
 	}
-	snapshot := db.SnapshotForStatement()
-	defer db.ReleaseStatementSnapshot(snapshot)
+	var restore func()
+	if db.backend != nil {
+		// Embedders may use a storage backend whose table lookup and write
+		// paths are broader than the resident directory.
+		snapshot := db.SnapshotForStatement()
+		defer db.ReleaseStatementSnapshot(snapshot)
+		restore = func() { db.RestoreStatementSnapshot(snapshot) }
+	} else {
+		snapshot := captureReplicaTables(db, refs)
+		restore = func() { restoreReplicaTables(db, snapshot) }
+	}
 	touched := make(map[*Table]struct{})
 	rollback := func(err error) (int, error) {
-		db.RestoreStatementSnapshot(snapshot)
+		restore()
 		return 0, err
 	}
 
@@ -303,6 +300,50 @@ func ApplyReplicaWALRecords(db *DB, epoch uint64, records []WALRecord) (int, err
 
 	db.replicaAppliedLSN = uint64(newRecords[len(newRecords)-1].LSN)
 	return len(newRecords), nil
+}
+
+type replicaTableState struct {
+	tableState
+	hadTenant bool
+}
+
+func captureReplicaTables(db *DB, refs map[TableRef]struct{}) map[TableRef]replicaTableState {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	out := make(map[TableRef]replicaTableState, len(refs))
+	for ref := range refs {
+		td := db.tenants[ref.Tenant]
+		state := replicaTableState{hadTenant: td != nil}
+		if td != nil {
+			if table := td.tables[ref.Table]; table != nil {
+				state.table = table
+				// Replay changes row slots or shifts the outer slice. It
+				// never modifies a retained row's cells.
+				state.state = cloneTableWithRows(table, slices.Clone(table.Rows), true)
+			}
+		}
+		out[ref] = state
+	}
+	return out
+}
+
+func restoreReplicaTables(db *DB, snapshot map[TableRef]replicaTableState) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	for ref, saved := range snapshot {
+		if saved.table != nil {
+			restoreStatementTable(saved.tableState)
+			db.getTenant(ref.Tenant).tables[ref.Table] = saved.table
+			continue
+		}
+		if db.tenants[ref.Tenant] != nil {
+			td := db.getTenant(ref.Tenant)
+			delete(td.tables, ref.Table)
+			if !saved.hadTenant && len(td.tables) == 0 {
+				delete(db.tenants, ref.Tenant)
+			}
+		}
+	}
 }
 
 // finalizeReplicaTables rebuilds all derived state exactly once per affected

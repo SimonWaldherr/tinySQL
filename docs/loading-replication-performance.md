@@ -53,6 +53,34 @@ until the final close. Query caches are cleared at that close. HTTP and gRPC
 drain together. Final flush/checkpoint I/O can exceed the request-drain timeout;
 container grace periods must allow that storage work.
 
+## WAL cursors and replica apply
+
+The primary and its read replicas use the WAL epoch and operation LSN as the
+replication cursor. If an overlapping transaction commits rows logged before the
+previous commit marker, an existing cursor may have already passed those rows.
+The primary requires a fresh bootstrap for cursors older than the late commit.
+It reconstructs this boundary by replaying the WAL on startup and carries it
+into the next checkpoint. Existing checkpoint and RPC encodings are unchanged.
+
+The feed reads through the last successfully flushed commit before acknowledging
+a batch. Missing or invalid records in that range produce an error and leave
+the cursor in place. Recovery and the feed can read logs that span multiple
+writer opens. At startup, the writer trims an incomplete final Gob record back
+to the last complete record before appending. Decoding and checksum failures
+that do not indicate a short final write retain the existing recovery behavior.
+
+For snapshot-backed in-memory replicas, an incoming batch saves rollback
+state only for the tables it touches. Existing stream and transaction snapshots
+retain their rows. If apply or index validation fails, the replica restores the
+affected tables and removes tables created by the batch. The applied LSN advances
+only after the entire batch succeeds.
+
+Run the focused regression checks with:
+
+```sh
+go test -race ./internal/storage -run 'Test(AdvancedWALCrash|AdvancedWALRepairsTornTail|ReadCommitted|Replica|ApplyReplica|AdvancedWALCheckpointPersists)'
+```
+
 ## Measurements
 
 Apple M2 Max, Go 1.27.3, darwin/arm64, GOMAXPROCS=12. Medians of three serialized

@@ -206,6 +206,7 @@ func openDB(cfg StorageConfig, compactAppend bool) (*DB, error) {
 		// Recover pending WAL operations
 		recovered, err := wal.Recover(db)
 		if err != nil {
+			_ = wal.Close()
 			return nil, fmt.Errorf("recover advanced wal: %w", err)
 		}
 		db.AttachAdvancedWAL(wal)

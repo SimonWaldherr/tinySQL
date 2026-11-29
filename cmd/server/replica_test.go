@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sync/atomic"
@@ -586,6 +587,35 @@ func TestGetChangesSinceRequiresAdvancedWAL(t *testing.T) {
 	}
 	if got := status.Code(err); got != codes.FailedPrecondition {
 		t.Fatalf("status code = %v, want FailedPrecondition", got)
+	}
+}
+
+func TestGetChangesSinceReportsWALDataLoss(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "replica.wal")
+	wal, err := storage.OpenAdvancedWAL(storage.AdvancedWALConfig{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := storage.NewDB()
+	db.AttachAdvancedWAL(wal)
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := wal.LogBegin(1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wal.LogCommit(1); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, info.Size()-1); err != nil {
+		t.Fatal(err)
+	}
+	srv := newServer(db, "default", "", nil, nil, nil)
+	resp, err := srv.GetChangesSince(t.Context(), &getChangesSinceRequest{Tenant: "default"})
+	if resp != nil || status.Code(err) != codes.DataLoss {
+		t.Fatalf("GetChangesSince returned %v, %v, want DataLoss with no response", resp, err)
 	}
 }
 
