@@ -78,6 +78,15 @@ func TestReadCommittedSinceExcludesAbortedAndFiltersBySinceLSN(t *testing.T) {
 	if records[0].LSN != insLSN1 || records[1].LSN != insLSN3 {
 		t.Fatalf("record LSNs = %d, %d; want %d, %d", records[0].LSN, records[1].LSN, insLSN1, insLSN3)
 	}
+	if row := records[0].AfterImage; len(row) != 1 || row[0] != 1 {
+		t.Fatalf("first row image = %#v, want [1]", row)
+	}
+	if row := records[1].AfterImage; len(row) != 1 || row[0] != 3 {
+		t.Fatalf("second row image = %#v, want [3]", row)
+	}
+	if len(records[0].Columns) != 1 || len(records[1].Columns) != 0 {
+		t.Fatalf("unexpected schemas in feed: %v, %v", records[0].Columns, records[1].Columns)
+	}
 	for _, r := range records {
 		if r.TxID == 2 {
 			t.Fatalf("aborted transaction's record leaked into result: %+v", r)

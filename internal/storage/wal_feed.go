@@ -95,19 +95,17 @@ func ReadCommittedSince(wal *AdvancedWAL, sinceLSN uint64) ([]WALRecord, uint64,
 
 	dec := gob.NewDecoder(file)
 
-	// Same bookkeeping as Recover: operations are buffered per transaction
-	// in pending and only moved into results when that transaction's COMMIT
-	// record is seen. committed/aborted exist only so the WALOpCheckpoint
-	// case below can tell "already resolved, already removed from pending"
-	// apart from "still genuinely in flight" — exactly as in Recover.
+	// As in Recover, each transaction buffers operations until its COMMIT.
 	pending := make(map[TxID][]*WALRecord)
-	committed := make(map[TxID]bool)
-	aborted := make(map[TxID]bool)
+	completed := make(map[TxID]struct{})
 
 	var results []WALRecord
+	var record WALRecord
 
 	for {
-		var record WALRecord
+		// Reset fields omitted by Gob and release the decoder's references
+		// to the row images retained by pending transactions or results.
+		record = WALRecord{}
 		if decErr := dec.Decode(&record); decErr != nil {
 			if errors.Is(decErr, io.EOF) {
 				break
@@ -127,32 +125,30 @@ func ReadCommittedSince(wal *AdvancedWAL, sinceLSN uint64) ([]WALRecord, uint64,
 
 		switch record.OpType {
 		case WALOpBegin:
-			pending[record.TxID] = make([]*WALRecord, 0)
+			pending[record.TxID] = nil
 
 		case WALOpInsert, WALOpUpdate, WALOpDelete:
-			if _, exists := pending[record.TxID]; exists {
-				rec := record
-				pending[record.TxID] = append(pending[record.TxID], &rec)
+			if ops, exists := pending[record.TxID]; exists && uint64(record.LSN) > sinceLSN {
+				op := record
+				pending[record.TxID] = append(ops, &op)
 			}
 
 		case WALOpCommit:
-			committed[record.TxID] = true
+			completed[record.TxID] = struct{}{}
 			if ops, exists := pending[record.TxID]; exists {
 				for _, op := range ops {
-					if uint64(op.LSN) > sinceLSN {
-						results = append(results, *op)
-					}
+					results = append(results, *op)
 				}
 				delete(pending, record.TxID)
 			}
 
 		case WALOpAbort:
-			aborted[record.TxID] = true
+			completed[record.TxID] = struct{}{}
 			delete(pending, record.TxID)
 
 		case WALOpCheckpoint:
 			for txID := range pending {
-				if !committed[txID] && !aborted[txID] {
+				if _, done := completed[txID]; !done {
 					delete(pending, txID)
 				}
 			}

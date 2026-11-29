@@ -938,8 +938,7 @@ func (w *AdvancedWAL) Recover(db *DB) (int, error) {
 
 	// Track pending transactions
 	pending := make(map[TxID][]*WALRecord)
-	committed := make(map[TxID]bool)
-	aborted := make(map[TxID]bool)
+	completed := make(map[TxID]struct{})
 
 	recovered := 0
 	// Tables touched by at least one replayed operation. Rebuilding secondary
@@ -961,8 +960,11 @@ func (w *AdvancedWAL) Recover(db *DB) (int, error) {
 	maxCommittedLSN := w.committedLSN
 	maxCommittedDataLSN := w.committedDataLSN
 
+	var record WALRecord
 	for {
-		var record WALRecord
+		// Gob leaves absent fields intact. Reset them and detach any slices
+		// already retained by a pending operation or recovered table.
+		record = WALRecord{}
 		if err := dec.Decode(&record); err != nil {
 			if errors.Is(err, io.EOF) {
 				break
@@ -995,15 +997,16 @@ func (w *AdvancedWAL) Recover(db *DB) (int, error) {
 
 		switch record.OpType {
 		case WALOpBegin:
-			pending[record.TxID] = make([]*WALRecord, 0)
+			pending[record.TxID] = nil
 
 		case WALOpInsert, WALOpUpdate, WALOpDelete:
-			if _, exists := pending[record.TxID]; exists {
-				pending[record.TxID] = append(pending[record.TxID], &record)
+			if ops, exists := pending[record.TxID]; exists {
+				op := record
+				pending[record.TxID] = append(ops, &op)
 			}
 
 		case WALOpCommit:
-			committed[record.TxID] = true
+			completed[record.TxID] = struct{}{}
 			if record.LSN > maxCommittedLSN {
 				maxCommittedLSN = record.LSN
 			}
@@ -1026,13 +1029,13 @@ func (w *AdvancedWAL) Recover(db *DB) (int, error) {
 			}
 
 		case WALOpAbort:
-			aborted[record.TxID] = true
+			completed[record.TxID] = struct{}{}
 			delete(pending, record.TxID)
 
 		case WALOpCheckpoint:
 			// Checkpoint marker - clear old pending transactions
 			for txID := range pending {
-				if !committed[txID] && !aborted[txID] {
+				if _, done := completed[txID]; !done {
 					delete(pending, txID)
 				}
 			}

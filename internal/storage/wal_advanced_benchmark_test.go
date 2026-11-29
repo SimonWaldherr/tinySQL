@@ -113,6 +113,43 @@ func BenchmarkAdvancedWALLogInsert(b *testing.B) {
 	}
 }
 
+func BenchmarkAdvancedWALReadRecent(b *testing.B) {
+	const transactions = 4000
+	const batchSize = 16
+	wal, err := OpenAdvancedWAL(AdvancedWALConfig{
+		Path:     filepath.Join(b.TempDir(), "feed.wal"),
+		SyncMode: WALSyncNormal,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = wal.Close() })
+	var since, last LSN
+	for i := range transactions {
+		txID := wal.NewAutoTxID()
+		if _, err := wal.LogBegin(txID); err != nil {
+			b.Fatal(err)
+		}
+		last, err = wal.LogInsert(txID, "default", "bench", int64(i), benchWALRow(i), benchWALCols)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := wal.LogCommit(txID); err != nil {
+			b.Fatal(err)
+		}
+		if i == transactions-batchSize-1 {
+			since = last
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		records, resume, err := ReadCommittedSince(wal, uint64(since))
+		if err != nil || len(records) != batchSize || resume != uint64(last) {
+			b.Fatalf("returned %d records through LSN %d: %v", len(records), resume, err)
+		}
+	}
+}
+
 // BenchmarkAdvancedWALRecoverManySmallTx replays a WAL of many small
 // single-row insert transactions against a table that already holds a large
 // number of rows and a secondary index — the scenario where Recover
