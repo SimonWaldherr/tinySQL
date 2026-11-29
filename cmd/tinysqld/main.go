@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -16,6 +17,12 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() (runErr error) {
 	var (
 		dataPath     = flag.String("data", "", "Durable database path or directory")
 		storageMode  = flag.String("storage", "disk", "Storage mode: disk, json, hybrid, index, wal, advanced_wal, paged_index (immutable page store; serves tiles per record without loading the table, pair with -read-only). Not memory: this profile requires durable storage")
@@ -42,7 +49,7 @@ func main() {
 
 	mode, err := tinysql.ParseStorageMode(*storageMode)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	inst, err := tinysql.OpenEnterprise(tinysql.StorageConfig{
@@ -51,11 +58,11 @@ func main() {
 		ReadOnly: *readOnly,
 	}, *tenant)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer func() {
 		if err := inst.Close(); err != nil {
-			log.Printf("close: %v", err)
+			runErr = errors.Join(runErr, fmt.Errorf("close storage: %w", err))
 		}
 	}()
 
@@ -63,9 +70,11 @@ func main() {
 	fmt.Println("job scheduler: enabled")
 
 	if *check {
-		return
+		return nil
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	daemon := newDaemon(inst, daemonConfig{
 		DefaultTenant:  *tenant,
 		AuthToken:      *authToken,
@@ -73,37 +82,43 @@ func main() {
 		Analytics:      *analytics,
 		Tiles:          *tiles,
 	})
-	var httpSrv *http.Server
-	if *httpAddr != "" {
-		httpSrv = &http.Server{
-			Addr:         *httpAddr,
-			Handler:      daemon.routes(),
-			ReadTimeout:  *readTimeout,
-			WriteTimeout: *writeTO,
-		}
-		go func() {
-			log.Printf("tinysqld HTTP listening on %s", *httpAddr)
-			if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				log.Fatalf("http server: %v", err)
-			}
-		}()
-	} else {
+	if *httpAddr == "" {
 		fmt.Println("HTTP listener disabled")
+		<-ctx.Done()
+		return nil
 	}
 
-	fmt.Println("press Ctrl+C to stop")
+	httpSrv := &http.Server{
+		Addr:         *httpAddr,
+		Handler:      daemon.routes(),
+		ReadTimeout:  *readTimeout,
+		WriteTimeout: *writeTO,
+	}
+	return daemon.serveHTTP(ctx, httpSrv, *shutdownTO)
+}
 
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	<-stop
-	fmt.Println("shutdown requested")
-
-	daemon.ready.Store(false)
-	if httpSrv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), *shutdownTO)
-		defer cancel()
-		if err := httpSrv.Shutdown(ctx); err != nil {
-			log.Printf("http shutdown: %v", err)
+func (d *daemon) serveHTTP(ctx context.Context, srv *http.Server, shutdownTimeout time.Duration) error {
+	serveErr := make(chan error, 1)
+	go func() {
+		log.Printf("tinysqld HTTP listening on %s", srv.Addr)
+		err := srv.ListenAndServe()
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
 		}
+		serveErr <- err
+	}()
+
+	select {
+	case err := <-serveErr:
+		d.ready.Store(false)
+		return err
+	case <-ctx.Done():
+		d.ready.Store(false)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return errors.Join(err, srv.Close(), <-serveErr)
+		}
+		return <-serveErr
 	}
 }

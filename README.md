@@ -82,6 +82,7 @@ and the [language bindings guide](docs/language-bindings.md).
 | Import, batch, and analyze data | [File queries](cmd/query_files/README.md), [cached inserts](docs/cached-inserts.md), [analytical snapshots](docs/analytical-snapshots.md) |
 | Build a search or RAG pipeline | [BM25, vector search, and hybrid retrieval](docs/rag-guide.md) |
 | Persist and serve a database | [Storage modes and backups](docs/storage-guide.md), [HTTP/gRPC server](cmd/server/README.md) |
+| Validate scripts and operate a daemon | [SQL checks in CI](docs/cli-guide.md#run-a-script), [Admin flush and Prometheus metrics](cmd/tinysqld/README.md#http-api) |
 | Schedule work or deliver events | [Jobs and transactional event log](docs/async-runtime.md), [delayed inserts](docs/delayed-inserts.md) |
 | Work with maps and routing | [Geospatial formats](docs/geospatial-standards.md), [tile serving](docs/tiles-routing-serving.md), [OSM routing](docs/osm-routing.md) |
 

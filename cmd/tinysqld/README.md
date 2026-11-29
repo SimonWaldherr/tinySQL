@@ -80,12 +80,50 @@ Authenticated when `-auth` is set, via `Authorization: Bearer <token>` or
 `X-tinySQL-Auth: <token>`:
 
 - `GET /api/status` — runtime status, backend stats, DB health.
+- `GET /metrics` — Prometheus text metrics for readiness and backend storage.
+- `POST /api/admin/flush` — flush dirty table files or checkpoint the WAL.
 - `GET /api/analytics/vector` — vector-cache analytics (requires `-analytics`).
 - `POST /api/exec`, `POST /api/query`
 - `GET /api/catalog/tables`
 - `GET /api/catalog/columns` (real table schemas from `sys.columns`)
 - `GET /api/jobs`, `GET /api/job-history`
 - `POST /api/jobs/run`
+
+### Flush storage
+
+Send a POST with no body to persist pending storage changes. Table-file
+backends run `DB.Sync`. The `wal` and `advanced_wal` modes write a checkpoint
+and may compact their logs. On success the response gives `operation`
+(`sync` or `checkpoint`), `storage_mode`, and `elapsed_ms`.
+
+```sh
+curl --fail-with-body -X POST http://127.0.0.1:8088/api/admin/flush \
+  -H "Authorization: Bearer $TINYSQL_TOKEN"
+```
+
+Read-only instances return `403`. A concurrent administrative flush or
+active advanced WAL transactions return `409`. An unready daemon returns
+`503`. Schedule the request with enough time for checkpoint I/O. Once the
+operation starts, a client disconnect does not cancel it.
+
+### Scrape metrics
+
+Configure Prometheus to scrape `/metrics` with the daemon's bearer token
+when `-auth` is configured. `tinysql_ready` tracks readiness, including
+shutdown. Cache budgets, disk use, syncs, table writes, and cache-admission
+rejections come from the database backend. A backend reports zero for
+statistics it does not collect.
+
+```yaml
+scrape_configs:
+  - job_name: tinysqld
+    authorization:
+      credentials_file: /etc/prometheus/secrets/tinysql-token
+    static_configs:
+      - targets: ['tinysqld:8088']
+```
+
+### SQL and jobs
 
 SQL request body; `POST /api/jobs/run` takes `name` instead of `sql`:
 

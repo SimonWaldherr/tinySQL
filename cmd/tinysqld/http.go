@@ -39,6 +39,7 @@ type daemon struct {
 	tiles          bool
 	startedAt      time.Time
 	ready          atomic.Bool
+	flushing       atomic.Bool
 	// tileQueryCache holds parsed/planned ASTs for the tile-serving hot path
 	// (tiles.go), keyed by the exact literal SQL text a tile request builds.
 	// A map viewport re-requests the same handful of z/x/y tiles from many
@@ -121,7 +122,9 @@ func (d *daemon) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", d.handleHealth)
 	mux.HandleFunc("/readyz", d.handleReady)
+	mux.HandleFunc("/metrics", d.requireAuth(d.handleMetrics))
 	mux.HandleFunc("/api/status", d.requireAuth(d.handleStatus))
+	mux.HandleFunc("/api/admin/flush", d.requireAuth(d.handleFlush))
 	mux.HandleFunc("/api/analytics/vector", d.requireAuth(d.handleVectorAnalytics))
 	mux.HandleFunc("/api/exec", d.requireAuth(d.handleExec))
 	mux.HandleFunc("/api/query", d.requireAuth(d.handleQuery))
