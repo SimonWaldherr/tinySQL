@@ -4,21 +4,37 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/SimonWaldherr/tinySQL.svg)](https://pkg.go.dev/github.com/SimonWaldherr/tinySQL)
 [![DOI](https://zenodo.org/badge/1065449861.svg)](https://doi.org/10.5281/zenodo.17216339)
 
-An embedded SQL engine for Go, with persistent storage, vector/full-text search,
-WebAssembly builds, and C, Python, Rust, and Swift bindings.
+tinySQL is an embedded SQL engine with in-memory and persistent storage.
+It supports joins, recursive CTEs, window functions, full-text and vector
+search, and geospatial queries. Use it from Go, C, Python, Rust, or Swift, or
+run it in the browser with WebAssembly.
 
 [Browser playground](https://simonwaldherr.github.io/tinySQL/) ·
 [Documentation](docs/README.md)
 
 ## Get started
 
-Requires Go **1.27.3+**:
+Building or embedding tinySQL requires Go **1.27.3 or newer**.
+
+### Run a query from a checkout
+
+```sh
+go run ./cmd/tinysql -mode csv :memory: "SELECT 'hello' AS message;"
+```
+
+See the [CLI guide](docs/cli-guide.md#run-a-script) for SQL files, output
+formats, and persistent databases.
+
+### Embed in a Go application
+
+From your Go module, add tinySQL.
 
 ```bash
 go get github.com/SimonWaldherr/tinySQL@latest
 ```
 
-Create an in-memory database and query it with a bound parameter:
+This program creates an in-memory database and queries it with a bound
+parameter.
 
 ```go
 package main
@@ -53,29 +69,28 @@ func main() {
 }
 ```
 
-For `database/sql`, transactions, streaming, and the query builder, see
-[Go integration](docs/developer-integration.md); for C, Python, Rust, and Swift,
-see [language bindings](docs/language-bindings.md).
+`ExecScript` applies each statement in order and stops at the first error.
+Use `database/sql` when the statements need to commit or roll back together.
+See the [transaction example](docs/developer-integration.md#transactions-and-savepoints)
+and the [language bindings guide](docs/language-bindings.md).
 
 ## Explore
 
-| Area | Capabilities and guides |
+| Task | Guides |
 | --- | --- |
-| SQL | Joins, recursive CTEs, UNION, windows, views, triggers, and procedures. [Function reference](https://simonwaldherr.github.io/tinySQL/docs/reference/functions.html) ([SQL source](docs/reference/functions.sql)), [SQL examples](demos/sql/showcase.sql). |
-| Retrieval | Exact flat or approximate IVF/HNSW vector search, BM25, hybrid ranking, and retrieval pre-filters. [RAG guide](docs/rag-guide.md). |
-| Storage | In-memory, WAL, JSON, disk, indexed, and SQLite-backed modes; backups and read-only snapshots. [Storage guide](docs/storage-guide.md), [analytical snapshots](docs/analytical-snapshots.md). |
-| Maps and files | Document/tabular/geospatial imports, geometry, tiles, and routing. [Geospatial guide](docs/geospatial-standards.md), [routing](docs/osm-routing.md), [file queries](cmd/query_files/README.md). |
-| Applications | [CLI](docs/cli-guide.md), [HTTP/gRPC server](cmd/server/README.md), [browser workspace](cmd/query_files_wasm/README.md), and [command index](cmd/README.md). |
+| Write and inspect SQL | [SQL examples](demos/sql/showcase.sql), [function reference](https://simonwaldherr.github.io/tinySQL/docs/reference/functions.html), [query analyzer](docs/query-analyzer.md) |
+| Import, batch, and analyze data | [File queries](cmd/query_files/README.md), [cached inserts](docs/cached-inserts.md), [analytical snapshots](docs/analytical-snapshots.md) |
+| Build a search or RAG pipeline | [BM25, vector search, and hybrid retrieval](docs/rag-guide.md) |
+| Persist and serve a database | [Storage modes and backups](docs/storage-guide.md), [HTTP/gRPC server](cmd/server/README.md) |
+| Schedule work or deliver events | [Jobs and transactional event log](docs/async-runtime.md), [delayed inserts](docs/delayed-inserts.md) |
+| Work with maps and routing | [Geospatial formats](docs/geospatial-standards.md), [tile serving](docs/tiles-routing-serving.md), [OSM routing](docs/osm-routing.md) |
 
-The [demo index](demos/README.md) lists runnable examples, from the SQL
-playground to offline RAG and routing.
+Find more runnable examples in the [demo index](demos/README.md) and more
+tools in the [command index](cmd/README.md).
 
 SQLite, GeoPackage, and MBTiles need the `sqliteimport` build tag; Shapefile
 needs `shapefile`. The `tinysql_minimal` tag omits optional features for smaller
 WASM builds; see the [browser build guide](cmd/wasm_browser/README.md).
-
-Workload-specific measurements cover [SQL execution](docs/standard-query-performance.md),
-[CTEs](docs/cte-select-performance.md), and [vector/RAG retrieval](docs/rag-serving-performance.md).
 
 ## Develop
 
@@ -86,9 +101,10 @@ make docs-check
 make test-bindings   # C ABI, Python and Rust
 ```
 
-[Development](docs/development-guide.md) covers builds, tests, and benchmarks;
-[architecture](docs/architecture.md) and [API stability](docs/api-stability.md)
-describe internals and compatibility guarantees.
+[Development](docs/development-guide.md) covers builds and tests. See
+[architecture](docs/architecture.md), [API stability](docs/api-stability.md),
+and the [performance notes](docs/README.md#design-and-performance-notes) for
+internals, compatibility, and workload-specific benchmarks.
 
 ## Limitations
 

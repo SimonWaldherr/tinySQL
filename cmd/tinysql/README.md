@@ -22,8 +22,9 @@ tinysql [FLAGS] [<database>] [SQL...]
 tinysql <subcommand> [subcommand-flags] <database> [args...]
 ```
 
-`<database>` is a file path or `:memory:` (default). A file-backed database is
-created if missing and saved on exit and after each dirty statement.
+`<database>` is a path or `:memory:` (default). For a GOB snapshot, pass
+`-storage memory` and the snapshot path. For a WAL database, pass its storage
+mode and path. See [examples for opening both](../../docs/cli-guide.md#open-a-database).
 Flags must come **before** `<database>` and before trailing SQL: Go's standard
 flag parser stops at the first positional argument. Subcommands are matched on
 the first argument, so they too must precede their flags.
@@ -49,12 +50,15 @@ the first argument, so they too must precede their flags.
 | `-sync-on-mutate` | Flush durable storage after every mutation | `false` |
 | `-compress` | Compress disk-backed tables/checkpoints | `false` |
 
-SQL source precedence: `-cmd`, then trailing positional SQL, then stdin when
-piped. With none of those and no `-batch`, the REPL starts.
+SQL input comes from `-cmd`, trailing SQL, or piped stdin, in that order. An
+interactive invocation without SQL starts the REPL. In batch mode the CLI
+accepts semicolon and standalone `GO` separators, stops on the first error,
+and keeps earlier successful statements. See the [script example](../../docs/cli-guide.md#run-a-script).
 
-`-storage auto` preserves the original single-file snapshot workflow.
-Selecting a concrete storage backend uses the package's `OpenDB` lifecycle;
-callers get its durability and cache settings, and the CLI flushes it on exit.
+The default `-storage auto` keeps the legacy snapshot workflow. Reopening a
+GOB file replays its basic WAL. When saving the reopened database, the CLI
+checkpoints through that WAL. Use `-storage memory` for a standalone snapshot
+saved on close or `-storage wal` for an explicitly WAL-backed database.
 
 `tinysql shell [FLAGS] [DATABASE]` (also `tinysql repl`) starts the integrated
 interactive shell. The separate `cmd/repl` binary remains available for

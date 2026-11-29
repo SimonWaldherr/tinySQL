@@ -1,40 +1,45 @@
 # Cached inserts
 
-Use `INSERT CACHED` to stage rows and `FLUSH INSERTS` to apply them to the
-destination in one atomic batch.
+Use `INSERT CACHED` to collect rows across autocommit calls. `FLUSH INSERTS`
+applies the pending rows as one statement.
+
+## Stage and flush a batch
 
 ```sql
 CREATE TABLE documents (id INT PRIMARY KEY, body TEXT);
 INSERT CACHED INTO documents VALUES (1, 'first'), (2, 'second');
 INSERT CACHED INTO documents VALUES (3, 'third');
-SELECT COUNT(*) FROM documents; -- 0
+SELECT COUNT(*) AS visible_rows FROM documents; -- 0
 FLUSH INSERTS INTO documents;
-SELECT COUNT(*) FROM documents; -- 3
+SELECT COUNT(*) AS visible_rows FROM documents; -- 3
 ```
 
-tinySQL creates an internal staging table with the destination's columns. It
-evaluates `VALUES` expressions and `INSERT ... SELECT` when staging the rows,
-converts values to the destination types and fills defaults for omitted
-columns. An explicit `NULL` stays `NULL`.
+Staging evaluates `VALUES` expressions and `INSERT ... SELECT` immediately,
+converts values to the destination types, and fills defaults for omitted
+columns. An explicit `NULL` stays `NULL`. The destination's constraints,
+triggers, and indexes are applied during the flush.
 
-The flush applies destination constraints, triggers and indexes. A constraint,
-trigger or WAL error while applying the batch rolls back the destination
-changes and preserves the pending rows. A schema change or a destination
-that cannot fit in the configured table cache can also prevent a flush and
-leave the batch pending. As with ordinary inserts, a `database/sql` disk save
-can fail after the batch has already been applied in memory.
+Use `DISCARD INSERTS FROM documents` to drop the pending rows. Both control
+commands return zero when the batch is empty. `INTO` in `FLUSH INSERTS` and
+`FROM` in `DISCARD INSERTS` are optional.
 
-Use `DISCARD INSERTS FROM documents` to clear the staged rows. Both control
-commands return zero when there are no staged rows. `INTO` and `FROM` are
-optional in the corresponding commands.
+## Failures and ownership
 
-Pending rows belong to the database instance, tenant, destination table and
-acting user. Connections in the same tenant using the same identity share the
-batch. Pending rows live in memory and are lost on close or restart. RAM
-usage grows with the staged values. Each `VECTOR` coordinate uses eight
-bytes, plus row and value overhead. An empty destination without triggers or
-`CHECK` constraints can reuse the staged row headers during the flush. For
-durable scheduled delivery, see [Delayed inserts](delayed-inserts.md).
+- A constraint, trigger, or WAL error during the flush rolls back the
+  destination changes and preserves the pending rows. A schema change or a
+  failed cache admission also leaves the pending rows available for discard.
+- A `database/sql` persistence error can occur after tinySQL applied the
+  batch in memory. Check the destination before retrying a write after such
+  an error.
+
+Connections with the same database instance, tenant, destination, and user
+share the batch. Pending rows occupy RAM and are lost on close or restart.
+Vector data uses eight bytes per coordinate, plus slice and row overhead.
+A flush into an empty destination without triggers or `CHECK`
+constraints can reuse the staged row headers. For persisted scheduled work,
+see [delayed inserts](delayed-inserts.md).
+
+## SQL and Go usage
 
 Run cached insert commands outside explicit transactions, procedure and
 trigger bodies, and `EXPLAIN ANALYZE`. `INSERT CACHED` supports named columns,

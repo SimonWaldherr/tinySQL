@@ -55,25 +55,31 @@ for _, row := range rs.Rows {
 }
 ```
 
-`NewDB` creates an in-memory database; `OpenDB` opens a durable one (see the
-[storage guide](storage-guide.md)). `default` is the conventional tenant in
-examples, but applications may use their own tenant names.
+`NewDB` creates an in-memory database. Use `OpenDB` with a
+[`StorageConfig`](storage-guide.md#storage-modes) to select a backend and
+persistence policy. The examples use the tenant `default`. Applications can
+choose their own tenant names.
 
 | Function | Use it for |
 | --- | --- |
 | `ExecSQL(ctx, db, tenant, sql)` | One statement without parameters. |
 | `ExecSQLArgs(ctx, db, tenant, sql, args...)` | One statement with `?`, `$1` or `:1` parameters. Strings, `[]byte`, numbers, booleans, `nil`, `time.Time` and JSON-marshalable values are bound as literals; placeholder characters inside quotes or comments are left alone. |
-| `ExecScript(ctx, db, tenant, script)` | Several statements; returns the last result. Semicolons in literals, comments and `CREATE TRIGGER ... BEGIN ... END` bodies do not split. Stops at the first failing statement ("statement N: ..."). |
+| `ExecScript(ctx, db, tenant, script)` | Execute several statements in order and return the last result. Accepts semicolons and standalone `GO` lines as separators. |
 | `ParseSQL` + `Execute` | Parse once, execute many times without parameters. |
 | `ExecSQLStream` | Large results; close the stream as soon as the consumer stops. |
 | `ExecSQLColumnar` | Column-oriented results for analytics. |
 | `sqlutil.SplitStatements` | Split a script without executing it (editors, migration tools). |
 
-Transaction control (`BEGIN`/`COMMIT`) belongs to the `database/sql` driver
-below; the direct API executes each statement immediately. Integer arithmetic
-and `SUM` over integer columns return `int`; division and `AVG` return
-`float64`. The [API stability guide](api-stability.md) covers stream ownership
-and backpressure.
+`ExecScript` applies each statement as the splitter finds it and stops at the
+first error, keeping earlier successful statements. Parse and execution errors
+include the 1-based statement number. The splitter treats separators in
+literals, comments, and trigger bodies as part of the statement. Use a
+[`database/sql` transaction](#transactions-and-savepoints) for a group that
+needs a shared commit or rollback.
+
+Integer arithmetic and `SUM` over integer columns return `int`. Division and
+`AVG` return `float64`. The [API stability guide](api-stability.md) covers
+stream ownership and backpressure.
 
 `BeautifySQL` and `MinifySQL` format or compact SQL without a database or parser
 round trip. They preserve literals, quoted identifiers, and comments, but do not
@@ -136,21 +142,54 @@ toolCfg := tsqldriver.EmbeddedToolOpenConfig("./tool.db")
 _, _, _ = navCfg, ragCfg, toolCfg
 ```
 
-`OpenWithDB` binds a pool to a caller-supplied `*tinysql.DB`; close the pool
-before the native database. A database opened with a durable `StorageMode`
-persists every acknowledged write, exactly like the equivalent `mode=` DSN. It does not change a process-wide default. Legacy
-empty-DSN callers that intentionally need that behavior must call
-`driver.SetDefaultDB` explicitly.
-
-Transactions use snapshots. If another connection changes the same table before
-`COMMIT`, retry the complete business operation after checking
-`errors.Is(err, driver.ErrTransactionConflict)`. Prepared statements and batch
-writes should normally share that transaction.
+`driver.OpenWithDB` binds a pool to a caller-owned `*tinysql.DB`. Close the
+pool before closing the underlying database. With a persistent storage mode,
+the pool follows that mode's [durability policy](storage-guide.md#durability-and-recovery).
+The legacy `driver.SetDefaultDB` sets the database used for empty DSNs.
 
 Keep extensions on public APIs: register custom table-valued functions with
 `tinysql.RegisterExternalTableFunc`. Use `ImportCSV`, `ImportJSON`, `ImportFile`,
 or `OpenFile` for file ingestion; the import examples in `example_test.go` show
 options for table creation, type inference, and headers.
+
+### Transactions and savepoints
+
+Call `BeginTx` and execute each command on the returned `*sql.Tx`. This
+example inserts a batch into the `users` table from the example above.
+
+```go
+func addUsers(ctx context.Context, db *sql.DB, firstID int, names []string) error {
+    tx, err := db.BeginTx(ctx, nil)
+    if err != nil {
+        return err
+    }
+    defer tx.Rollback()
+
+    for i, name := range names {
+        if _, err := tx.ExecContext(ctx,
+            "INSERT INTO users (id, name) VALUES (?, ?)", firstID+i, name); err != nil {
+            return err
+        }
+    }
+    return tx.Commit()
+}
+```
+
+- For partial rollback, run `SAVEPOINT before_step`, `ROLLBACK TO before_step`,
+  and `RELEASE before_step` in separate `tx.ExecContext` calls. `ROLLBACK TO`
+  keeps the named savepoint and discards its nested savepoints. `RELEASE`
+  removes the savepoint and its descendants. `tx.Commit` commits the transaction.
+- If another connection changes a table this transaction wrote, `Commit`
+  can return `driver.ErrTransactionConflict`. Use `errors.Is` to identify it
+  and retry the complete operation in a new transaction.
+- For explicit batches staged between autocommit calls, use
+  [`INSERT CACHED` and `FLUSH INSERTS`](cached-inserts.md). For queued work
+  that follows the database's persistence policy, see
+  [delayed inserts](delayed-inserts.md).
+
+See [storage and recovery](storage-guide.md#durability-and-recovery) for WAL
+error handling and [savepoint limits](sql-feature-gaps.md#constraints-upserts-and-savepoints)
+for schema changes in `advanced_wal` mode.
 
 ## Browser and WebAssembly
 

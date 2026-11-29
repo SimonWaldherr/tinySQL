@@ -191,7 +191,10 @@ fallbacks and remaining window limitations.
 | --- | --- |
 | `CHECK` constraints | Column-level or table-level, optionally named with `CONSTRAINT name`. Accepted by CREATE TABLE and by ALTER TABLE ... ADD COLUMN, which validates the existing rows first. Enforced on INSERT, UPDATE and upsert with SQL three-valued logic: FALSE fails, while TRUE and NULL pass. Subqueries, aggregates, window functions and parameters are rejected when the table is defined. |
 | `ON CONFLICT (target) DO UPDATE` | The target is a PRIMARY KEY or UNIQUE column, or a unique index whose columns match the target exactly. `excluded.column` is the proposed row. The existing row is read by column name or qualified by the table name. An optional `WHERE` gates the update. `DO NOTHING` also accepts a target. The conflict update fires AFTER UPDATE triggers, with the existing row as `OLD`. |
-| `SAVEPOINT`, `RELEASE`, `ROLLBACK TO` | Accepted by the database/sql driver inside an explicit transaction. Savepoints nest, and `ROLLBACK TO` keeps the savepoint. Outside a transaction they fail. |
+| `SAVEPOINT`, `RELEASE`, `ROLLBACK TO` | Available inside an explicit [`database/sql` transaction](developer-integration.md#transactions-and-savepoints). `ROLLBACK TO` keeps the named savepoint and removes its descendants. |
+
+Run each command below as a separate call on the same `*sql.Conn` when using
+SQL `BEGIN` and `COMMIT`.
 
 ```sql
 CREATE TABLE inventory (
@@ -221,13 +224,13 @@ COMMIT;
 - `DELAY_INSERT` queues only a target-less `ON CONFLICT DO NOTHING`. A conflict
   target or `DO UPDATE` is rejected when the row is queued, because the queued
   form keeps no more than that flag.
-- A savepoint copies the transaction's tables when it is created. A long
-  transaction that opens many savepoints over large tables pays for each copy.
-- On `mode=advancedwal`, `ROLLBACK TO SAVEPOINT` logs compensating row
-  operations, so a restart replays the transaction to the savepoint's state. It
-  cannot undo a CREATE, DROP or ALTER TABLE made after the savepoint: that
-  rollback fails and the transaction continues unchanged. Other modes have no
-  such restriction.
+- Consecutive `SAVEPOINT` calls share a snapshot. The driver takes it before
+  the next statement sent to the engine, including reads. The driver handles
+  `SAVEPOINT`, `ROLLBACK TO`, and `RELEASE` directly.
+- In `advanced_wal` mode, `ROLLBACK TO SAVEPOINT` logs compensating row
+  operations so a restart replays the same result. If the table set or column
+  definitions differ from the savepoint, the driver returns an error before
+  logging the compensation and leaves the transaction active.
 - `RowsAffected` for an INSERT still counts the VALUES rows, so a skipped or
   unchanged conflict is included in the count.
 

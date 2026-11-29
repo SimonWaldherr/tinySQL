@@ -1,11 +1,50 @@
 # Using tinySQL from the Command Line
 
-`cmd/` holds tools and demos built on the same engine as the Go library. Full
-list: [cmd/README.md](../cmd/README.md).
+Use `tinysql` for interactive queries, SQL scripts, and file exports. The
+[command reference](../cmd/tinysql/README.md) lists flags, output modes, and
+shell commands.
+
+## Run a script
+
+From the repository root, build the CLI and pass a script on standard input.
+
+```sh
+make build
+./bin/tinysql -batch -mode csv :memory: <<'SQL'
+CREATE TABLE readings (id INT PRIMARY KEY, value INT);
+INSERT INTO readings VALUES (1, 42), (2, 58)
+GO
+SELECT id, value FROM readings ORDER BY id;
+SQL
+```
+
+Pass a file with `./bin/tinysql -batch :memory: < script.sql`, or run
+`.read script.sql` from the interactive shell. The splitter accepts semicolons
+and standalone `GO` lines. Place flags before the database path.
+
+Script execution stops at the first error and keeps earlier successful
+statements. Use a [`database/sql` transaction](developer-integration.md#transactions-and-savepoints)
+for a group of commands that must commit or roll back together.
+
+## Open a database
+
+Run `./bin/tinysql shell :memory:` for an interactive session. Specify a
+storage mode when working with a file.
+
+```sh
+./bin/tinysql shell -storage memory ./data/readings.gob
+./bin/tinysql shell -storage advanced_wal ./data/readings.wal
+```
+
+The first command loads a GOB snapshot into memory and saves it on close.
+The second uses `readings.wal` for the log and `readings.wal.checkpoint` for
+the checkpoint. Use the same `-storage` option on subsequent opens. See the
+[storage guide](storage-guide.md#which-mode-should-i-use) for the other modes.
+
+## Other commands
 
 | Command | Purpose |
 |---|---|
-| `cmd/tinysql` | SQLite-like CLI, including `tinysql shell` / `tinysql repl` |
 | `cmd/repl` | Legacy standalone interactive SQL REPL |
 | `cmd/server` | HTTP JSON API and gRPC server |
 | `cmd/tinysqld` | Lightweight admin/health daemon |
@@ -17,8 +56,8 @@ list: [cmd/README.md](../cmd/README.md).
 | `cmd/wasm_browser` | Browser WebAssembly build |
 | `cmd/tinysql-mcp-server` | Serves a tinySQL database over MCP for LLM agents |
 
-Build with `make build` (main CLI) or `make build-all` (CLI + common demos);
-see the [Development Guide](./development-guide.md).
+See the [command index](../cmd/README.md) for the full list and the
+[development guide](development-guide.md) for build targets.
 
 Security note: `cmd/server` defaults to authentication off and listens on all
 interfaces. Use `-auth`, bind to localhost, and configure TLS before exposing

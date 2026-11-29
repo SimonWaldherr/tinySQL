@@ -1,12 +1,8 @@
 # Storage & Persistence Guide
 
-tinySQL separates the SQL engine from how data is persisted. All storage modes
-share the same engine and `*DB`/`database/sql` API, so switching modes changes
-only the `StorageConfig`/DSN, never application code.
-
-See also: [Developer Integration Guide](./developer-integration.md) for
-`database/sql` connection pooling, timeouts, and config patterns beyond the
-DSNs below.
+Choose a storage mode based on durability, memory use, and access patterns.
+Configure it with `tinysql.StorageConfig` or a `database/sql` DSN. See
+[developer integration](developer-integration.md) for pooling and transactions.
 
 ## `database/sql` driver
 
@@ -28,41 +24,29 @@ func run(db *sql.DB) error {
 }
 ```
 
-Common DSNs:
-
 | DSN | Use |
 |---|---|
 | `mem://?tenant=default` | In-memory database |
-| `file:/path/to/db.gob?tenant=default&autosave=1` | GOB snapshot file |
+| `file:/path/to/db.gob?tenant=default&mode=memory` | In-memory database with a GOB snapshot on close |
 | `file:/path/to/dbdir?tenant=default&mode=json` | JSON table files |
-| `file:/path/to/dbdir?tenant=default&mode=advanced_wal` | Row-level WAL mode |
-
-In an explicit `advanced_wal` transaction, a statement that fails after
-attempting a row-log write makes the whole transaction rollback-only. Roll
-back and retry the transaction. A subsequent COMMIT discards the pending
-changes and returns an error. A failure before row logging, such as an
-unknown table, leaves the transaction usable.
-
-External projects should import `github.com/SimonWaldherr/tinySQL/driver`, not
-`internal/driver`.
+| `file:/path/to/db.wal?tenant=default&mode=advanced_wal` | Row-level WAL with a separate `db.wal.checkpoint` file |
 
 ### Connection ownership and DSN validation
 
-`tinysql` implements `database/sql/driver.DriverContext`. One call to
-`sql.Open("tinysql", dsn)` creates one lazy Connector and therefore exactly one
-shared tinySQL `storage.DB` for all physical connections in that `*sql.DB`.
-Connection-local state (transactions, prepared statements, cursor state) stays
-separate. A second `sql.Open`, including one with identical `mem://` text,
-deliberately receives a separate in-memory database. Do not rely on a global
-driver cache for sharing; pass one `*sql.DB` to the components that should
-share data.
+`tinysql` implements `database/sql/driver.DriverContext`. For a named DSN,
+`sql.Open("tinysql", dsn)` creates a connector that opens one tinySQL database
+on first use. All physical connections in that pool share the database.
+Transactions, prepared statements, and cursors belong to their connection.
+A second `sql.Open` with the same named DSN opens a separate instance.
+Pass one `*sql.DB` to the components that should share the database.
 
-`SetDefaultDB` and `OpenWithDB` remain available for embedding. They apply only
-to the legacy empty DSN (`OpenWithDB` calls `Open("")`); a named `mem://` or
-`file:` DSN never inherits that default database.
+Use `driver.OpenWithDB` to bind a pool to a database you already opened. The
+caller owns that database and closes it after the pool. `driver.SetDefaultDB`
+sets the legacy process-wide database for empty DSNs only. Named `mem://`
+and `file:` DSNs open their own databases.
 
-DSN query options are URL-decoded, must occur once, and reject unknown or
-malformed values:
+Use each DSN query option at most once. The driver URL-decodes values and
+rejects unknown options and malformed values.
 
 | Option | Accepted value | Meaning |
 |---|---|---|
@@ -74,6 +58,7 @@ malformed values:
 | `max_memory_bytes` | bytes, `KiB`/`MiB`/`GiB`, or decimal `KB`/`MB`/`GB` | Hybrid/Index buffer-pool budget |
 | `read_only` | strict boolean | Reject mutations and persistence actions |
 | `sync_on_mutate`, `compress_files` | strict boolean | Storage behaviour |
+| `persist_debounce_ms` | non-negative integer milliseconds (`0` by default) | Coalesce driver-triggered persistence into a background sync. See [durability and recovery](#durability-and-recovery). |
 | `skip_search_index_persistence` | strict boolean | Keep FTS/vector index images out of table files (`disk`/`json`/`hybrid`/`index`) |
 | `row_block_files` | strict boolean | Write table files as independent CRC-checked row blocks (`disk`/`hybrid`/`index`, unencrypted) |
 | `checkpoint_every` | unsigned integer | WAL checkpoint cadence (transactions in `wal`; row-operation records in `advanced_wal`) |
@@ -81,64 +66,46 @@ malformed values:
 | `checkpoint_max_bytes` | size, or `-1` to disable | WAL size trigger |
 | `wal_sync` | `full` (default) or `normal` | WAL commit flush strength; `normal` is ordinary fsync on every commit, not SQLite `synchronous=NORMAL` |
 
-For a file-backed storage mode, all storage values are forwarded to
-`storage.OpenDB(StorageConfig{...})`; they are not merely driver hints.
+For a read-only open, specify both a backend and `read_only=1`, for example
+`mode=disk&read_only=1`. The SQLite URI spellings `mode=ro`, `mode=rw`, and
+`mode=rwc` are rejected.
+
+## Durability and recovery
+
+`advanced_wal` logs row operations and replays committed transactions from
+the latest checkpoint on reopen. `wal` uses table changes and row deltas.
+Both keep the working dataset in memory and use `wal_sync` to control the
+commit flush. Use a separate [backup](#online-snapshots-and-backups) when you
+need to retain an older state.
+
+In an explicit `advanced_wal` transaction, a statement error after a row-log
+write was attempted leaves the transaction rollback-only. Roll it back and
+retry the complete transaction after resolving the error. A subsequent
+`COMMIT` discards the pending changes and returns an error. An error before
+row logging, such as an unknown table, leaves the transaction usable.
+
+The `database/sql` driver normally waits for its persistence step before
+returning from `Exec` or `Commit`. A positive `persist_debounce_ms` schedules
+snapshot and table-file writes in the background. A crash before that sync
+can lose acknowledged changes in those files. Closing the pool flushes any
+pending sync. WAL commit flushes are governed by `wal_sync`.
 
 ## Storage modes
 
-A "mode" here means exactly one thing: `StorageMode` picks which backend
-manages where table data lives (RAM, disk, or a bounded mix) and how it's
-persisted. Everything else that sounds like a mode — `read_only`, `wal_sync`,
-checkpoint cadence, `compress_files`, encryption — is a separate, orthogonal
-setting layered on top of whichever backend you pick; see
-["Orthogonal settings"](#orthogonal-settings-not-modes) below. There are nine
-`StorageMode` values, which is more than most projects need to know about at
-once — the decision guide below exists so you don't have to read all nine
-doc comments to pick one.
+`StorageMode` selects where table data lives and how it is stored. Configure
+access, commit flushes, checkpoint cadence, and compression through the
+[backend settings](#orthogonal-settings-not-modes).
 
 ### Which mode should I use?
 
-Work through these questions in order; stop at the first one that applies.
-
-1. **Does the whole dataset comfortably fit in RAM, and would losing
-   unsaved changes on a crash be acceptable** (a short-lived process, a test,
-   an analytics job, a cache you can rebuild)? → **`ModeMemory`**. Fastest
-   mode, and the right default unless a later question says otherwise. Add
-   `Path` if you want an explicit snapshot on `Close`/`SaveToFile`, but that's
-   not crash durability — see the next question.
-2. **Same as above, but a crash must never lose a committed write?** →
-   **`ModeAdvancedWAL`** (row-level WAL, full ACID durability, point-in-time
-   recovery — the mode to reach for by default when durability matters).
-   `ModeWAL` (whole-table-diff, periodic checkpoint) still exists for
-   compatibility with older setups, but has no advantage over AdvancedWAL for
-   new work.
-3. **Is the dataset bigger than comfortably fits in RAM?**
-   - Read-mostly, built or rebuilt as a batch (tile serving, a published
-     search index, a nightly export)? → **`ModePagedIndex`**. An exact-match
-     index seek loads only the B+Tree pages it touches instead of decoding a
-     whole table file.
-   - Write-heavy or an unpredictable access pattern, and you want tinySQL to
-     manage a memory budget automatically? → **`ModeHybrid`** (LRU buffer
-     pool; hot tables stay resident, cold ones spill to disk under
-     `max_memory_bytes`).
-   - You mainly want to avoid holding every table's *rows* in RAM at once,
-     and can accept a table being decoded whole on each cold access? →
-     **`ModeIndex`** (schema stays resident, rows load on demand) or
-     **`ModeDisk`** (nothing stays resident; simplest of the disk-backed
-     modes).
-4. **Do the on-disk files need to be human-readable, diffable, or
-   hand-editable** (debugging, version control, a non-Go tool reading them)?
-   → **`ModeJSON`** instead of `ModeDisk` — same lazy-load behavior, JSON
-   instead of GOB, at the cost of larger files and some types (Decimal, UUID)
-   round-tripping as plain strings.
-5. **Does the file need to open in *other* SQLite tools** (the `sqlite3`
-   CLI, DB Browser for SQLite, a BI tool that speaks SQLite natively)? →
-   **`ModeSQLite`** (requires the `sqliteimport` build tag).
-
-Still unsure? Start with `ModeMemory` (or `ModeAdvancedWAL` if a crash must
-not lose data), and only move to `Hybrid`/`Index`/`PagedIndex` once you've
-actually measured that the dataset doesn't fit in memory — most applications
-never need to.
+| Requirement | Starting point |
+| --- | --- |
+| Tests, temporary analytics, or a rebuildable cache | `memory` uses RAM. Persist a snapshot with `SaveToFile` or configure a `Path` to save on close. |
+| A dataset that fits in RAM and needs crash recovery | `advanced_wal` replays committed row operations. Use `wal` to reopen databases written in that format. |
+| Cold tables loaded on demand | `disk` stores one GOB file per table. `json` uses inspectable JSON files. |
+| Keep a working set of tables in a bounded cache | Use `index` or `hybrid`. A cache miss can still decode a whole table. See [cache residency](#bounded-modeindexhybrid-residency). |
+| Publish a read-mostly artifact larger than RAM | `paged_index` uses a page cache. Indexed point reads load the B+Tree pages they touch. |
+| Open the data from SQLite tools | `sqlite` produces a SQLite database and requires the `sqliteimport` build tag. |
 
 ### Pager crash recovery
 
@@ -180,15 +147,15 @@ separate backup destination.
 
 | Mode | String | RAM usage | Crash durability | Best for | Main tradeoff |
 |---|---|---|---|---|---|
-| `ModeMemory` | `memory` | Whole dataset | None, unless snapshotted | Default: analytics, tests, caches, short-lived processes | Fastest, but loses everything since the last snapshot on a crash |
-| `ModeAdvancedWAL` | `advanced_wal` | Whole dataset | Full, row-level, point-in-time recovery | Production writes that must survive a crash | Per-statement WAL write cost (tunable via `wal_sync`) |
-| `ModeWAL` | `wal` | Whole dataset | Whole-table-diff, periodic checkpoint | Legacy; kept for compatibility | Coarser durability granularity than AdvancedWAL |
-| `ModeDisk` | `disk` | ~0 (loaded on demand) | One durable GOB file per table | Minimizing idle RAM, simplicity | Whole table decoded on every cold access |
-| `ModeJSON` | `json` | ~0 (loaded on demand) | One durable JSON file per table | Same as Disk, plus files you need to read/diff/hand-edit | Larger files; some types serialize as plain strings |
-| `ModeIndex` | `index` | Schema only | One durable file per table | Many tables, only a few of them "hot" | Rows still fully decoded per access, like Disk |
+| `ModeMemory` | `memory` | Whole dataset | Latest saved snapshot, if any | Analytics, tests, caches, short-lived processes | A crash loses writes since the last snapshot |
+| `ModeAdvancedWAL` | `advanced_wal` | Whole dataset | Row-level commit log and periodic checkpoints | Crash recovery for a resident dataset | Row-log encoding and a commit flush |
+| `ModeWAL` | `wal` | Whole dataset | Table changes or row deltas with periodic checkpoints | Existing basic WAL databases | Some mutations log a full table image |
+| `ModeDisk` | `disk` | Tables loaded on demand | One durable GOB file per table | Minimizing idle RAM, simplicity | Whole table decoded on every cold access |
+| `ModeJSON` | `json` | Tables loaded on demand | One durable JSON file per table | Inspectable table files | Larger files and string serialization for some types |
+| `ModeIndex` | `index` | Schema and bounded table cache | One durable file per table | Many tables with a small hot subset | A cold access can decode an entire table |
 | `ModeHybrid` | `hybrid` | Bounded (`max_memory_bytes`) | One durable file per table | Mixed/unpredictable workloads bigger than you want fully resident | LRU eviction — a working set that thrashes the budget re-decodes often |
-| `ModePagedIndex` | `paged_index` | Bounded (page cache) | Durable, immutable artifact | Read-mostly data far larger than RAM (tile serving, published datasets) | Built/rebuilt rather than incrementally heavy-written; only equality seeks skip a full decode today |
-| `ModeSQLite` | `sqlite` | ~0 (delegates to SQLite) | Durable `.sqlite` file | Interop with other SQLite tooling | Requires the `sqliteimport` build tag; some tinySQL types serialize as JSON text |
+| `ModePagedIndex` | `paged_index` | Bounded page cache | Durable paged files | Read-mostly data far larger than RAM, including tile artifacts | Indexed equality seeks avoid a full decode |
+| `ModeSQLite` | `sqlite` | Tables loaded on demand | Durable `.sqlite` file | Interop with other SQLite tooling | Requires the `sqliteimport` build tag and stores some types as JSON text |
 
 ### Orthogonal settings (not modes)
 

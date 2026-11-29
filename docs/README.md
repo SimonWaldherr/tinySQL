@@ -1,20 +1,15 @@
 # Documentation map
 
-Use this page to choose one guide for the task at hand. The guides describe
-current behavior and keep performance claims scoped to the workload they measure.
-
 ## Start here
 
-- [Developer integration](developer-integration.md) — embed tinySQL from Go,
-  `database/sql`, or WebAssembly.
-- [Language bindings](language-bindings.md) — embed tinySQL in Rust, Python,
-  Swift, or any C-compatible host through the shared C ABI.
-- [Storage and persistence](storage-guide.md) — select a storage mode, configure
-  a DSN, back up data, and serve read-only artifacts.
-- [CLI guide](cli-guide.md) — find the command-line tools and browser playground.
-- [Go API stability](api-stability.md) — public-surface and streaming guarantees.
-- [SQL function reference](reference/functions.html) — built-ins and runnable
-  examples, generated from the canonical SQL source.
+| What you want to do | Start with |
+| --- | --- |
+| Run SQL from a terminal or load a script | [CLI guide](cli-guide.md), [command reference](../cmd/tinysql/README.md) |
+| Embed tinySQL in an application | [Go and WASM integration](developer-integration.md), [C, Python, Rust, and Swift bindings](language-bindings.md) |
+| Commit or roll back several commands together | [Transactions and savepoints](developer-integration.md#transactions-and-savepoints) |
+| Choose a backend, configure a DSN, or back up data | [Storage and persistence](storage-guide.md) |
+| Look up a SQL function or check dialect behavior | [Function reference](reference/functions.html), [SQL semantics](sql-semantics.md), [feature gaps](sql-feature-gaps.md) |
+| Diagnose a slow query | [Query analyzer](query-analyzer.md), [performance notes](#design-and-performance-notes) |
 
 ## Build and change tinySQL
 
@@ -24,11 +19,8 @@ current behavior and keep performance claims scoped to the workload they measure
   live.
 - [Architecture](architecture.md) and [architecture diagrams](architecture-diagrams.md)
   — layer ownership, statement flow, transactions, and persistence invariants.
-- [SQL feature gaps](sql-feature-gaps.md) — supported additions and known limits.
-- [SQL semantics](sql-semantics.md) — date differences, NULLs, trimming, filtered
-  aggregates, window frames and dialect compatibility.
-- [Query analyzer](query-analyzer.md) — inspect plans and execution timings with
-  `EXPLAIN ANALYZE`.
+- [Go API stability](api-stability.md) — supported public APIs, SQL behavior,
+  and streaming guarantees.
 
 ## Use the runtime
 
@@ -121,7 +113,8 @@ current behavior and keep performance claims scoped to the workload they measure
   write reuses the row array and index lists of the table the last commit
   replaced instead of copying the table.
 - [Transaction snapshots](transaction-snapshot-performance.md) — `BEGIN` shares
-  live tables and copies on first write instead of copying the database.
+  live tables and copies on first write. Includes benchmarks for savepoints
+  and commit change detection.
 - [INSERT and UPDATE](insert-update-performance.md),
   [index and trigger allocation](index-trigger-performance.md), and
   [trigger, range-index, WAL, and CTE follow-up](trigger-index-wal-cte-performance.md).
