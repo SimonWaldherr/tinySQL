@@ -282,10 +282,16 @@ func TestCachedInsertFlushRetainsRowsAfterRejectedAdmission(t *testing.T) {
 	}
 	defer db.Close()
 	execSQL(t, db, `INSERT CACHED INTO docs VALUES (2, 'pending')`)
+	if storage.ResidentTable(db, "default", "docs") != nil {
+		t.Fatal("expected the oversized destination to stay outside the cache")
+	}
+	// The destination is absent, so column resolution must use the staged
+	// schema and its case-insensitive positions.
+	execSQL(t, db, `INSERT CACHED INTO docs (BODY, ID) VALUES ('later', 3)`)
 	if _, err := Execute(t.Context(), db, "default", mustParse(`FLUSH INSERTS docs`)); err == nil || !strings.Contains(err.Error(), "did not fit") {
 		t.Fatalf("flush after rejected admission: %v", err)
 	}
-	if n := execSQL(t, db, `DISCARD INSERTS FROM docs`).Rows[0]["discarded"]; n != 1 {
-		t.Fatalf("discarded %v rows after rejected flush, want 1", n)
+	if n := execSQL(t, db, `DISCARD INSERTS FROM docs`).Rows[0]["discarded"]; n != 2 {
+		t.Fatalf("discarded %v rows after rejected flush, want 2", n)
 	}
 }

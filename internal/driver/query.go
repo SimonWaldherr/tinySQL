@@ -89,6 +89,7 @@ func (c *conn) queryStatement(ctx context.Context, st engine.Statement) (driver.
 // onClose is always consumed by this function: immediately on a start error,
 // or later by rows.Close after the stream producer has stopped.
 func (c *conn) queryStatementWithCleanup(ctx context.Context, st engine.Statement, onClose func()) (driver.Rows, error) {
+	c.freezeSavepoints()
 	if err := c.srv.acquireReader(ctx); err != nil {
 		if onClose != nil {
 			onClose()

@@ -7,6 +7,30 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
+func BenchmarkCachedInsertAndDiscard(b *testing.B) {
+	db := storage.NewDB()
+	b.Cleanup(func() { _ = db.Close() })
+	create := mustParse("CREATE TABLE docs (id INT, label TEXT, score FLOAT)")
+	if _, err := Execute(b.Context(), db, "default", create); err != nil {
+		b.Fatal(err)
+	}
+	insert := mustParse("INSERT CACHED INTO docs VALUES (1, 'a', 1.5), (2, 'b', 2.5)")
+	discard := &DiscardInserts{Table: "docs"}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := Execute(b.Context(), db, "default", insert); err != nil {
+			b.Fatal(err)
+		}
+		rs, err := Execute(b.Context(), db, "default", discard)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if n := rs.Rows[0]["discarded"]; n != 2 {
+			b.Fatalf("discarded %v rows, want 2", n)
+		}
+	}
+}
+
 func BenchmarkEnqueueCachedInsert(b *testing.B) {
 	for _, width := range []int{3, 32} {
 		b.Run(fmt.Sprintf("columns=%d", width), func(b *testing.B) {

@@ -60,15 +60,24 @@ func CollectWALChanges(prev, next *DB) []WALChange {
 	// A transaction commonly writes just one of many visible tables.
 	changes := []WALChange{}
 	for tn, nextTenant := range next.tenants {
-		prevTenant := prev.tenants[tn]
+		var prevTables map[string]*Table
+		if prevTenant := prev.tenants[tn]; prevTenant != nil {
+			prevTables = prevTenant.tables
+		}
+		// If there are fewer tables or a new key, some old keys may be gone.
+		// Ordinary DML keeps the same directory and needs only one pass.
+		mayHaveDrops := len(nextTenant.tables) < len(prevTables)
 		for key, nt := range nextTenant.tables {
-			var pv *Table
-			if prevTenant != nil {
-				pv = prevTenant.tables[key]
+			pv := prevTables[key]
+			if pv == nt {
+				continue
+			}
+			if pv == nil {
+				mayHaveDrops = true
 			}
 			// A table a transaction shadow still shares with the live database
 			// has not been written by that transaction.
-			if pv == nt || next.isTxShared(nt) {
+			if next.isTxShared(nt) {
 				continue
 			}
 			recreated := pv != nil && pv.incarnation != 0 && nt.incarnation != 0 && pv.incarnation != nt.incarnation
@@ -76,13 +85,20 @@ func CollectWALChanges(prev, next *DB) []WALChange {
 				changes = append(changes, WALChange{Tenant: tn, Name: nt.Name, Table: nt, recreated: recreated})
 			}
 		}
+		if mayHaveDrops {
+			for key, pt := range prevTables {
+				if nextTenant.tables[key] == nil {
+					changes = append(changes, WALChange{Tenant: tn, Name: pt.Name, Drop: true})
+				}
+			}
+		}
 	}
 	for tn, prevTenant := range prev.tenants {
-		nextTenant := next.tenants[tn]
-		for key, pt := range prevTenant.tables {
-			if nextTenant == nil || nextTenant.tables[key] == nil {
-				changes = append(changes, WALChange{Tenant: tn, Name: pt.Name, Drop: true})
-			}
+		if next.tenants[tn] != nil {
+			continue
+		}
+		for _, pt := range prevTenant.tables {
+			changes = append(changes, WALChange{Tenant: tn, Name: pt.Name, Drop: true})
 		}
 	}
 	if len(changes) <= 1 {

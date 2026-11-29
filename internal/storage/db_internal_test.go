@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"strconv"
 	"testing"
 )
 
@@ -59,6 +60,9 @@ func TestCollectWALChanges(t *testing.T) {
 	if err := prev.Put("tenant", toDrop); err != nil {
 		t.Fatalf("failed to put ghost: %v", err)
 	}
+	if err := prev.Put("removed", NewTable("old", nil, false)); err != nil {
+		t.Fatal(err)
+	}
 
 	demoNext := NewTable("demo", []Column{{Name: "id", Type: IntType}}, false)
 	demoNext.Version = 2
@@ -73,8 +77,8 @@ func TestCollectWALChanges(t *testing.T) {
 	}
 
 	changes := CollectWALChanges(prev, next)
-	if len(changes) != 3 {
-		t.Fatalf("expected 3 WAL changes, got %d: %#v", len(changes), changes)
+	if len(changes) != 4 {
+		t.Fatalf("expected 4 WAL changes, got %d: %#v", len(changes), changes)
 	}
 
 	found := map[string]bool{}
@@ -97,6 +101,39 @@ func TestCollectWALChanges(t *testing.T) {
 	}
 	if !found["drop:ghost"] {
 		t.Fatalf("expected drop change for ghost: %#v", changes)
+	}
+	if !found["drop:old"] {
+		t.Fatalf("expected drop change for the removed tenant's table: %#v", changes)
+	}
+}
+
+func BenchmarkCollectWALChangesOneWrite(b *testing.B) {
+	db := NewDB()
+	b.Cleanup(func() { _ = db.Close() })
+	for i := range 500 {
+		if err := db.Put("default", NewTable("table_"+strconv.Itoa(i), nil, false)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	db.LockContentForRead()
+	base, shadow, release := db.SnapshotForTxShared()
+	db.UnlockContentForRead()
+	b.Cleanup(release)
+
+	shadow.LockContentForWrite()
+	shadow.DetachPinnedTableForWrite("default", "table_0")
+	table, err := shadow.Get("default", "table_0")
+	if err != nil {
+		shadow.UnlockContentForWrite()
+		b.Fatal(err)
+	}
+	table.Version++
+	shadow.UnlockContentForWrite()
+	b.ReportAllocs()
+	for b.Loop() {
+		if changes := CollectWALChanges(base, shadow); len(changes) != 1 {
+			b.Fatalf("got %d changes, want 1", len(changes))
+		}
 	}
 }
 

@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -162,8 +164,11 @@ func TestPrimaryKeyDeleteUsesBoundedRowsAndMaintainsSecondaryIndexes(t *testing.
 		t.Fatal(err)
 	}
 	pointDelete := mustParse(`DELETE FROM users WHERE id = 2`).(*Delete)
-	if _, _, ok := rowDeleteSnapshotTarget(newDMLPlan(&dmlPlan{}, db, "default", pointDelete)); ok {
-		t.Fatal("secondary-indexed table used the compact delete snapshot")
+	if tableName, rowIDs, ok := rowDeleteSnapshotTarget(newDMLPlan(&dmlPlan{}, db, "default", pointDelete)); !ok || tableName != "users" || len(rowIDs) != 1 || rowIDs[0] != 1 {
+		t.Fatalf("indexed bounded delete target = %q, %#v, %v; want users, [1], true", tableName, rowIDs, ok)
+	}
+	if _, _, ok := rowDeleteSnapshotTarget(newDMLPlan(&dmlPlan{}, db, "default", residual)); ok {
+		t.Fatal("secondary-indexed delete with a residual predicate used the compact snapshot")
 	}
 	rs, err = Execute(ctx, db, "default", pointDelete)
 	if err != nil {
@@ -188,5 +193,40 @@ func TestPrimaryKeyDeleteUsesBoundedRowsAndMaintainsSecondaryIndexes(t *testing.
 	constraintRows := lookupConstraintIndexRows(getConstraintIndex(table, 0), 3)
 	if len(constraintRows) != 1 || constraintRows[0] != 1 {
 		t.Fatalf("constraint index after point delete = %#v, want [1]", constraintRows)
+	}
+}
+
+func TestIndexedPointDeleteRollsBackAfterWALFailure(t *testing.T) {
+	db, err := storage.OpenDB(storage.StorageConfig{
+		Mode: storage.ModeWAL, Path: filepath.Join(t.TempDir(), "indexed.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	execSQL(t, db, "CREATE TABLE users (id INT PRIMARY KEY, bucket INT)")
+	execSQL(t, db, "CREATE UNIQUE INDEX idx_users_bucket ON users(bucket)")
+	execSQL(t, db, "INSERT INTO users VALUES (1, 10), (2, 20), (3, 30), (4, 40)")
+	table, err := db.Get("default", "users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := append([][]any(nil), table.Rows...)
+	if err := db.WAL().Close(); err != nil {
+		t.Fatal(err)
+	}
+	stmt := mustParse("DELETE FROM users WHERE id = 2")
+	if _, err := Execute(t.Context(), db, "default", stmt); err == nil || !strings.Contains(err.Error(), "wal is closed") {
+		t.Fatalf("delete returned %v, want WAL failure", err)
+	}
+	if !reflect.DeepEqual(table.Rows, before) {
+		t.Fatalf("rows after rollback = %v, want %v", table.Rows, before)
+	}
+	index := table.FindSecondaryIndex([]string{"bucket"})
+	for rowID, row := range before {
+		got, err := table.LookupSecondaryIndexPoint(index, []any{row[1]})
+		if err != nil || len(got) != 1 || got[0] != rowID {
+			t.Fatalf("index entry for %v after rollback = %v, %v; want [%d]", row[1], got, err, rowID)
+		}
 	}
 }

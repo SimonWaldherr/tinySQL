@@ -64,7 +64,16 @@ func (db *DB) stagedInsertTableForAppend(tenant, owner string, target *Table) (*
 	}
 	stage := byOwner[owner]
 	if stage == nil {
-		stage = NewTable(target.Name, cloneColumnsDeep(target.Cols), true)
+		// Staging owns a schema and rows, and only the destination table
+		// participates in index maintenance and WAL logging.
+		cols := cloneColumnsDeep(target.Cols)
+		stage = &Table{
+			Name:      target.Name,
+			Cols:      cols,
+			colPos:    columnPositions(cols),
+			IsTemp:    true,
+			dirtyFrom: -1,
+		}
 		byOwner[owner] = stage
 	}
 	return stage, nil

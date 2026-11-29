@@ -35,8 +35,7 @@ type StatementSnapshot struct {
 	// rowUpdate is the compact rollback state for a triggerless UPDATE whose
 	// constraint-index seek bounds the only rows it can replace.
 	rowUpdate *rowUpdateTableState
-	// rowDelete is the compact rollback state for a triggerless point DELETE
-	// on a table without secondary indexes.
+	// rowDelete is the compact rollback state for a triggerless point DELETE.
 	rowDelete *rowDeleteTableState
 	// rowsOnly is the rollback state for a triggerless UPDATE or DELETE that is
 	// not bounded by a constraint seek: a copy of the table's row HEADERS (no
@@ -451,8 +450,8 @@ func (db *DB) SnapshotForRowUpdateStatement(tenant, name string, rowIDs []int) (
 
 // SnapshotForRowDeleteStatement captures the single candidate row and table
 // metadata needed to undo a PRIMARY KEY/UNIQUE point delete. The caller must
-// use a table/full snapshot when triggers, foreign keys, or secondary indexes
-// can observe or mutate additional state.
+// use a table/full snapshot when triggers or foreign keys can mutate more
+// than those rows. Secondary indexes are rebuilt on rollback.
 func (db *DB) SnapshotForRowDeleteStatement(tenant, name string, rowIDs []int) (*StatementSnapshot, error) {
 	if db == nil {
 		return nil, nil
@@ -701,34 +700,7 @@ func restoreRowsOnlyTable(state *rowsOnlyTableState) {
 	table := state.table
 	table.dropDerivedExclusive()
 	table.Rows = state.rows
-	// Rebuilt from the restored rows: the statement may have mutated an index in
-	// place (UPDATE) or replaced it (DELETE). Every index is built first and
-	// installed only if all of them succeeded, so a failure cannot leave some
-	// indexes rebuilt and others not. Rows that were indexed before are indexed
-	// again, so a failure (a duplicate in a UNIQUE index) cannot happen unless the
-	// table was inconsistent already; the indexes are then left as the statement
-	// left them rather than half replaced.
-	if len(table.Indexes) > 0 {
-		rebuilt := make(map[*SecondaryIndex]*SkipList, len(table.Indexes))
-		ok := true
-		for _, idx := range table.Indexes {
-			fast, err := table.buildSecondaryIndex(idx)
-			if err != nil {
-				ok = false
-				break
-			}
-			rebuilt[idx] = fast
-		}
-		if ok {
-			for idx, fast := range rebuilt {
-				idx.mu.Lock()
-				idx.fast = fast
-				idx.shared = false
-				idx.Entries = nil
-				idx.mu.Unlock()
-			}
-		}
-	}
+	rebuildRollbackIndexes(table)
 	// A statement that ran a search over this table can have built or extended
 	// the full-text or vector index structures against rows that are now gone.
 	// They are derived data and rebuild on the next search; dropping them is
@@ -766,6 +738,29 @@ func restoreRowsOnlyTable(state *rowsOnlyTableState) {
 	table.dirtyFrom = state.dirtyFrom
 	table.dirtyRows = state.dirtyRows
 	table.dirtyRowsState = state.dirtyRowsState
+}
+
+// Rebuild all secondary indexes before publishing any of them. A rebuild
+// error indicates the restored rows were already inconsistent.
+func rebuildRollbackIndexes(table *Table) {
+	if len(table.Indexes) == 0 {
+		return
+	}
+	rebuilt := make(map[*SecondaryIndex]*SkipList, len(table.Indexes))
+	for _, idx := range table.Indexes {
+		fast, err := table.buildSecondaryIndex(idx)
+		if err != nil {
+			return
+		}
+		rebuilt[idx] = fast
+	}
+	for idx, fast := range rebuilt {
+		idx.mu.Lock()
+		idx.fast = fast
+		idx.shared = false
+		idx.Entries = nil
+		idx.mu.Unlock()
+	}
 }
 
 func restoreRowDeleteTable(state *rowDeleteTableState) {
@@ -809,6 +804,7 @@ func restoreRowDeleteTable(state *rowDeleteTableState) {
 			table.Rows[state.rowID] = state.row
 		}
 	}
+	rebuildRollbackIndexes(table)
 	table.Version = state.version
 	table.Stats = cloneTableStats(state.stats)
 	table.dirtyFrom = state.dirtyFrom

@@ -123,6 +123,31 @@ func BenchmarkTxWriteManyTables(b *testing.B) {
 	}
 }
 
+func BenchmarkSavepointRollbackWithIndex(b *testing.B) {
+	db := openTxBenchDB(b, 20_000)
+	if _, err := db.Exec(`CREATE INDEX bench_bucket ON bench(bucket)`); err != nil {
+		b.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer tx.Rollback()
+	b.ReportAllocs()
+	for b.Loop() {
+		for _, stmt := range []string{
+			`SAVEPOINT s`,
+			`UPDATE bench SET score = score + 1 WHERE id = 0`,
+			`ROLLBACK TO s`,
+			`RELEASE s`,
+		} {
+			if _, err := tx.Exec(stmt); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}
+
 func openTxBenchDB(b *testing.B, rows int) *sql.DB {
 	b.Helper()
 	db, err := sql.Open("tinysql", fmt.Sprintf("mem://?tenant=tx_bench_%d_%s", rows, b.Name()))

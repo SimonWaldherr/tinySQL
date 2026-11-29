@@ -223,7 +223,7 @@ func (c *conn) rollbackTx() error {
 
 type txSavepoint struct {
 	name   string
-	shadow *storage.DB
+	shadow *storage.DB // nil until the current shadow is about to diverge
 	dirty  bool
 }
 
@@ -238,6 +238,7 @@ func (c *conn) clearTxState() {
 	c.txReadOnly = false
 	c.txDirty = false
 	c.txCatalogRev = 0
+	c.txCatalog = storage.CatalogSnapshot{}
 	c.savepoints = nil
 }
 
@@ -245,14 +246,9 @@ func (c *conn) savepoint(name string) error {
 	if !c.inTx {
 		return fmt.Errorf("tinysql: SAVEPOINT requires an active transaction")
 	}
-	var spShadow *storage.DB
-	if c.shadow != nil {
-		spShadow = c.snapshotShadow()
-	}
 	c.savepoints = append(c.savepoints, txSavepoint{
-		name:   strings.ToLower(name),
-		shadow: spShadow,
-		dirty:  c.txDirty,
+		name:  strings.ToLower(name),
+		dirty: c.txDirty,
 	})
 	return nil
 }
@@ -279,31 +275,45 @@ func (c *conn) rollbackToSavepoint(name string) error {
 		return fmt.Errorf("tinysql: no such savepoint: %s", name)
 	}
 	sp := c.savepoints[idx]
-	var restored *storage.DB
 	if sp.shadow != nil {
 		if err := c.logSavepointRestore(sp.shadow); err != nil {
 			return err
 		}
-		// The savepoint copy is never written, so each rollback takes a fresh
-		// writable shadow and the same savepoint stays usable afterwards.
-		restored = sp.shadow.SnapshotForWriteTx()
-		restored.AdoptAmbientWALTx(c.shadow)
+		// Use the saved copy as the writable shadow. Savepoints at this same
+		// state can share a fresh copy when execution resumes.
+		sp.shadow.AdoptAmbientWALTx(c.shadow)
+		c.shadow = sp.shadow
+		for i := idx; i >= 0 && c.savepoints[i].shadow == sp.shadow; i-- {
+			c.savepoints[i].shadow = nil
+		}
 	}
-	c.shadow = restored
 	c.txDirty = sp.dirty
 	clear(c.savepoints[idx+1:])
 	c.savepoints = c.savepoints[:idx+1]
 	return nil
 }
 
-// snapshotShadow copies the transaction's shadow. Tables the shadow has not
-// written yet can still be shared with the live database (see
-// SnapshotForTxShared), so the copy is taken under the same content read lock
-// BeginTx holds for its own snapshot.
-func (c *conn) snapshotShadow() *storage.DB {
+// freezeSavepoints records the state shared by consecutive savepoints before
+// the next statement runs. Reads can also change the shadow, for example by
+// refreshing a materialized view.
+func (c *conn) freezeSavepoints() {
+	start := len(c.savepoints)
+	if start == 0 || c.savepoints[start-1].shadow != nil || c.shadow == nil {
+		return
+	}
+	for start > 0 && c.savepoints[start-1].shadow == nil {
+		start--
+	}
+	// The shadow can still share tables with the live database. Use the
+	// same content read lock as BeginTx when copying them.
+	c.shadow.LockContentForRead()
+	defer c.shadow.UnlockContentForRead()
 	c.srv.db.LockContentForRead()
-	defer c.srv.db.UnlockContentForRead()
-	return c.shadow.SnapshotForWriteTx()
+	saved := c.shadow.SnapshotForWriteTx()
+	c.srv.db.UnlockContentForRead()
+	for i := start; i < len(c.savepoints); i++ {
+		c.savepoints[i].shadow = saved
+	}
 }
 
 // logSavepointRestore records, in the transaction's AdvancedWAL transaction,

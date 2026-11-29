@@ -56,7 +56,18 @@ func BenchmarkPrimaryOptimization(b *testing.B) {
 }
 
 func BenchmarkPrimaryDeleteHit(b *testing.B) {
+	benchmarkPrimaryDeleteHit(b, false)
+}
+
+func BenchmarkPrimaryDeleteHitWithIndex(b *testing.B) {
+	benchmarkPrimaryDeleteHit(b, true)
+}
+
+func benchmarkPrimaryDeleteHit(b *testing.B, indexed bool) {
 	db := primaryOptimizationFixture(b, 20000)
+	if indexed {
+		benefitExec(b, db, "CREATE INDEX pk_value ON pk_opt(value)")
+	}
 	stmt := mustParse("DELETE FROM pk_opt WHERE id=-17")
 	insert := mustParse("INSERT INTO pk_opt VALUES (-17,-17,0)")
 	b.ReportAllocs()

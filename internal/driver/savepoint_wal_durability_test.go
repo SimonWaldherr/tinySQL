@@ -217,6 +217,21 @@ func TestSavepointRollbackIsDurableAcrossRestart(t *testing.T) {
 			want: []string{"1:a"},
 		},
 		{
+			name:  "consecutive savepoints can restore the same state independently",
+			setup: []string{createT, `INSERT INTO t VALUES (1, 'a'), (2, 'b')`, `CREATE INDEX t_val ON t (val)`},
+			tx: []savepointStep{
+				{sql: `SAVEPOINT outer_sp`},
+				{sql: `SAVEPOINT inner_sp`},
+				{sql: `ROLLBACK TO inner_sp`},
+				{sql: `UPDATE t SET val = 'x' WHERE val = 'a'`},
+				{sql: `ROLLBACK TO inner_sp`},
+				{sql: `UPDATE t SET val = 'y' WHERE val = 'b'`},
+				{sql: `ROLLBACK TO outer_sp`},
+				{sql: `UPDATE t SET val = 'kept' WHERE val = 'b'`},
+			},
+			want: []string{"1:a", "2:kept"},
+		},
+		{
 			name:  "rolling back a single update leaves the committed row",
 			setup: []string{createT, `INSERT INTO t VALUES (1, 'a')`},
 			tx: []savepointStep{

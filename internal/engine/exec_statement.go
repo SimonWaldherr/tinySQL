@@ -585,11 +585,17 @@ func rowDeleteSnapshotTarget(plan *dmlPlan) (string, []int, bool) {
 	if !ok || plan.tenantFK || plan.hasTriggers() {
 		return "", nil, false
 	}
-	if plan.table == nil || len(plan.table.Indexes) > 0 {
+	if plan.table == nil || !plan.rowIDsFound || len(plan.rowIDs) > 1 {
 		return "", nil, false
 	}
-	if !plan.rowIDsFound || len(plan.rowIDs) > 1 {
-		return "", nil, false
+	if len(plan.table.Indexes) > 0 {
+		// An equality seek with no RETURNING removes one row by swapping it
+		// with the last row. Keep the general snapshot for indexed scans and
+		// residual predicates, which can evaluate other expressions.
+		predicate, ok := s.Where.(*Binary)
+		if !ok || predicate.Op != "=" || len(s.Returning) != 0 {
+			return "", nil, false
+		}
 	}
 	return s.Table, plan.rowIDs, true
 }

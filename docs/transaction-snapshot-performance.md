@@ -142,3 +142,31 @@ Tests that pin the behaviour:
 * `internal/engine/constraint_index_entry_test.go`: a differential test of lent
   entries (originals, borrowers, borrowers of borrowers, flat copies) against a
   plain-map model, plus the multi-bucket refusal and the overlay fold-over.
+
+## Savepoints and commit change detection
+
+Consecutive `SAVEPOINT` calls share a copy of the transaction's state. The
+driver takes the copy before the next statement sent to the engine. That
+includes reads, which can have side effects such as refreshing a materialized
+view. The driver handles `SAVEPOINT`, `ROLLBACK TO`, and `RELEASE` directly.
+`ROLLBACK TO` makes a saved copy the working database and defers the next
+snapshot until another statement reaches the engine. Advanced WAL logs
+compensating row operations before restoring the savepoint.
+
+`COMMIT` also skips the second pass over a tenant's table directory when the
+first pass establishes that no table was dropped. The savepoint and commit
+benchmarks below are medians from before and after these changes on an Apple
+M2 Max with Go 1.27.4, `darwin/arm64`, and `-cpu=1`. The savepoint cycle uses
+20,000 rows, one secondary index, and an update of a non-indexed column. The
+commit comparison isolates change collection for one updated table among 500.
+
+| Workload | Time before → after | Allocated bytes before → after |
+| --- | ---: | ---: |
+| Savepoint, update, rollback, release | 1.02 → 0.49 ms | 3.17 → 1.59 MB |
+| Collect table changes for commit | 16.67 → 8.29 µs | 48 → 48 B |
+
+```sh
+go test ./internal/driver -run '^$' -bench '^BenchmarkSavepointRollbackWithIndex$' -benchmem -cpu=1
+go test ./internal/storage -run '^$' -bench '^BenchmarkCollectWALChangesOneWrite$' -benchmem -cpu=1
+go test ./internal/driver -run '^TestSavepointRollbackIsDurableAcrossRestart$'
+```

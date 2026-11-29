@@ -606,6 +606,7 @@ func (c *conn) executeWriteStatement(ctx context.Context, st engine.Statement) (
 		if _, err := c.shadow.BeginAmbientWALTx(); err != nil {
 			return nil, err
 		}
+		c.freezeSavepoints()
 		rs, err := engine.Execute(ctx, c.currentDB(), c.tenant, st)
 		if err != nil {
 			return nil, err
@@ -681,6 +682,7 @@ func (c *conn) execStatement(ctx context.Context, st engine.Statement) (driver.R
 	}
 
 	// READS: unter RLock auf aktueller DB
+	c.freezeSavepoints()
 	if err := c.srv.acquireReader(ctx); err != nil {
 		return nil, err
 	}

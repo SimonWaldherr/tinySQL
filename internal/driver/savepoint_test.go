@@ -88,6 +88,59 @@ func TestDriverSavepointsNestedRollbackAndRelease(t *testing.T) {
 	}
 }
 
+func TestSavepointRestoresLazyMaterializedViewRefresh(t *testing.T) {
+	for _, useQuery := range []bool{false, true} {
+		name := "Exec"
+		if useQuery {
+			name = "Query"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, err := sql.Open("tinysql", "mem://?tenant=savepoint_materialized_"+name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			for _, stmt := range []string{
+				`CREATE TABLE metrics (id INT)`,
+				`CREATE MATERIALIZED VIEW metric_count AS SELECT COUNT(*) AS n FROM metrics INVALIDATE ON CHANGE WITH DATA`,
+				`INSERT INTO metrics VALUES (1)`,
+			} {
+				if _, err := db.Exec(stmt); err != nil {
+					t.Fatalf("exec %q: %v", stmt, err)
+				}
+			}
+			tx, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if _, err := tx.Exec(`SAVEPOINT s`); err != nil {
+				t.Fatal(err)
+			}
+			const readView = `SELECT n FROM metric_count`
+			if useQuery {
+				var n int
+				if err := tx.QueryRow(readView).Scan(&n); err != nil || n != 1 {
+					t.Fatalf("view count = %d, %v; want 1", n, err)
+				}
+			} else if _, err := tx.Exec(readView); err != nil {
+				t.Fatal(err)
+			}
+			const readStaleness = `SELECT is_stale FROM catalog.materialized_views WHERE name = 'metric_count'`
+			var stale bool
+			if err := tx.QueryRow(readStaleness).Scan(&stale); err != nil || stale {
+				t.Fatalf("is_stale after refresh = %v, %v; want false", stale, err)
+			}
+			if _, err := tx.Exec(`ROLLBACK TO s`); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.QueryRow(readStaleness).Scan(&stale); err != nil || !stale {
+				t.Fatalf("is_stale after rollback = %v, %v; want true", stale, err)
+			}
+		})
+	}
+}
+
 func assertDiscardedSavepointsCleared(t *testing.T, sqlConn *sql.Conn) {
 	t.Helper()
 	err := sqlConn.Raw(func(driverConn any) error {

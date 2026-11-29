@@ -568,11 +568,15 @@ func NewTable(name string, cols []Column, isTemp bool) *Table {
 }
 
 func newTable(name string, cols []Column, isTemp bool, incarnation uint64) *Table {
+	return &Table{Name: name, Cols: cols, colPos: columnPositions(cols), IsTemp: isTemp, incarnation: incarnation, dirtyFrom: -1, Indexes: make(map[string]*SecondaryIndex), FTSIndexes: make(map[string]*FTSIndex), VectorIndexes: make(map[string]*VectorIndex)}
+}
+
+func columnPositions(cols []Column) map[string]int {
 	pos := make(map[string]int, len(cols))
 	for i, c := range cols {
 		pos[strings.ToLower(c.Name)] = i
 	}
-	return &Table{Name: name, Cols: cols, colPos: pos, IsTemp: isTemp, incarnation: incarnation, dirtyFrom: -1, Indexes: make(map[string]*SecondaryIndex), FTSIndexes: make(map[string]*FTSIndex), VectorIndexes: make(map[string]*VectorIndex)}
+	return pos
 }
 
 // Analyze computes exact cardinality, null and simple range summaries for the
