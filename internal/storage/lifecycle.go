@@ -173,9 +173,9 @@ func (t *Table) searchIndexPersistenceStateNoWait(skip bool) (ftsGeneration int,
 	if skip || !t.derivedMu.TryLock() {
 		return 0, false, 0, false
 	}
-	ftsGeneration = t.ftsGeneration
+	ftsGeneration = int(t.ftsGeneration.Load())
 	ftsDirty = ftsGeneration != t.ftsPersistedGeneration
-	vectorGeneration = t.vectorGeneration
+	vectorGeneration = int(t.vectorGeneration.Load())
 	vectorDirty = vectorGeneration != t.vectorPersistedGeneration
 	t.derivedMu.Unlock()
 	return ftsGeneration, ftsDirty, vectorGeneration, vectorDirty

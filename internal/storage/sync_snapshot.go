@@ -79,26 +79,18 @@ func syncTableKey(tenant, name string) string {
 // derived-state lock, so the caller must not hold the content lock: an index
 // build holds that lock for its whole duration.
 //
-// It lowers the PERSISTED counters and never touches the generations. A
-// statement that holds the content write lock reads the generations without the
-// derived-state lock (SnapshotForRowsOnlyStatement and its rollback) on the
-// premise that only a search run by that statement can move them; raising a
-// generation from here, with no content lock held, would be a data race with
-// that read and would make a rolled-back statement drop the table's images
-// because a Sync, not a search, moved the counter. The persisted counters are
-// only ever read and written under the derived-state lock. A table whose
-// counters already differ is dirty anyway and is left alone. The next Sync sees
-// generation != persisted, copies the images at that generation and
-// MarkFTSIndexesPersisted(generation) accepts it (generation > persisted and
-// generation <= current), so the flag clears exactly once.
+// Lowering only the persisted counters leaves the generations that statement
+// rollback uses to detect index changes intact. The derived-state lock
+// protects the persisted counters. An image already marked dirty keeps its
+// counters. After writing an image, Sync can mark its generation persisted.
 func (t *Table) flagSearchImagesForNextSync() {
 	t.DerivedLock()
 	defer t.DerivedUnlock()
-	if len(t.FTSIndexes) > 0 && t.ftsPersistedGeneration == t.ftsGeneration {
-		t.ftsPersistedGeneration = t.ftsGeneration - 1
+	if generation := int(t.ftsGeneration.Load()); len(t.FTSIndexes) > 0 && t.ftsPersistedGeneration == generation {
+		t.ftsPersistedGeneration = generation - 1
 	}
-	if len(t.VectorIndexes) > 0 && t.vectorPersistedGeneration == t.vectorGeneration {
-		t.vectorPersistedGeneration = t.vectorGeneration - 1
+	if generation := int(t.vectorGeneration.Load()); len(t.VectorIndexes) > 0 && t.vectorPersistedGeneration == generation {
+		t.vectorPersistedGeneration = generation - 1
 	}
 }
 
@@ -138,8 +130,8 @@ func (t *Table) copySearchImages() searchImages {
 	return searchImages{
 		fts:              cloneFTSIndexes(t.FTSIndexes),
 		vec:              cloneVectorIndexes(t.VectorIndexes),
-		ftsGeneration:    t.ftsGeneration,
-		vectorGeneration: t.vectorGeneration,
+		ftsGeneration:    int(t.ftsGeneration.Load()),
+		vectorGeneration: int(t.vectorGeneration.Load()),
 	}
 }
 

@@ -35,8 +35,8 @@ func TestFlagSearchImagesLeavesGenerationsAndRollbackAlone(t *testing.T) {
 	}
 	// A Sync flags the images while the statement runs.
 	table.flagSearchImagesForNextSync()
-	if table.ftsGeneration != generation || table.vectorGeneration != vgeneration {
-		t.Errorf("the flag moved the generations to %d/%d, were %d/%d", table.ftsGeneration, table.vectorGeneration, generation, vgeneration)
+	if int(table.ftsGeneration.Load()) != generation || int(table.vectorGeneration.Load()) != vgeneration {
+		t.Errorf("the flag moved the generations to %d/%d, were %d/%d", int(table.ftsGeneration.Load()), int(table.vectorGeneration.Load()), generation, vgeneration)
 	}
 	db.RestoreStatementSnapshot(snapshot)
 	db.UnlockContentForWrite()

@@ -339,3 +339,41 @@ go test ./benchmarks -run '^$' \
   -bench '^BenchmarkParityTxMany(Tables|Views)$/^(tables|views)=500$' \
   -benchmem -benchtime=3000x -cpu=2 -count=5
 ```
+
+## Borrowing the table directory at BEGIN
+
+A snapshot registers one pin group on the source database. For a database
+with one table, the group holds the table pointer directly and the snapshot
+copies the small directory. With multiple tables, the snapshot borrows each
+tenant's map. The first directory mutation during a loan creates a private
+map for that tenant. A transaction takes a private table copy on first write.
+Releasing a snapshot unlinks its pin group and returns its directory loans.
+After the last loan ends, the live database can update its directory in place
+again.
+
+Table replacement, rollback and concurrent snapshots are covered by the
+storage and driver tests. Statement snapshots read the FTS and vector index
+generations atomically. Row rollback takes the derived-state lock when a
+generation changes and checks it again before discarding the index.
+
+Five alternating in-memory runs of 5,000 operations on an Apple M2 Max
+with Go 1.27.4 and `GOMAXPROCS=2` gave these medians. The baseline copies
+the table directories at BEGIN. Each transaction reads one row in the default
+read-write mode and commits.
+
+| Data tables | tinySQL before | tinySQL after | SQLite | tinySQL allocated bytes before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 3.44 µs | 3.26 µs | 5.14 µs | 4,285 → 4,428 |
+| 50 | 7.42 µs | 3.31 µs | 5.19 µs | 8,452 → 4,435 |
+| 500 | 49.22 µs | 3.71 µs | 5.46 µs | 63,114 → 4,437 |
+
+SQLite allocated about 1,287 bytes per transaction. A separate one-row
+UPDATE in a single-table transaction moved from 4.95 µs and 7,110 bytes
+to 5.12 µs and 7,254 bytes in the same runs. The SQLite UPDATE median
+was 4.75 µs.
+
+```sh
+go test ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityTx(ManyTables|SmallWrite)$/^(tables=(1|50|500)|rows=1000)$' \
+  -benchmem -benchtime=5000x -cpu=2 -count=5
+```

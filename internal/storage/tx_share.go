@@ -41,6 +41,7 @@ import (
 type txTablePins struct {
 	source     *DB
 	prev, next *txTablePins // protected by source.streamSnapshotMu
+	one        *Table
 	tables     map[string]map[string]*Table
 	loans      []*atomic.Int64
 
@@ -56,9 +57,18 @@ func (p *txTablePins) lookup(t *Table, take bool) bool {
 	if p == nil {
 		return false
 	}
-	key := canonicalTableName(t.Name)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.one != nil {
+		if p.one != t || p.firstDetached != nil {
+			return false
+		}
+		if take {
+			p.firstDetached = t
+		}
+		return true
+	}
+	key := canonicalTableName(t.Name)
 	skip := p.moreDetached[t]
 	if p.firstDetached == t {
 		skip = p.firstCount
@@ -157,22 +167,29 @@ func (db *DB) SnapshotForReadTxShared() (shadow *DB, release func()) {
 func (db *DB) shareTablesInto(shadow *DB, base *TxBase) (release func()) {
 	db.mu.RLock()
 	count := db.residentTableCountLocked()
-	pins := &txTablePins{source: db, tables: make(map[string]map[string]*Table, len(db.tenants))}
+	pins := &txTablePins{source: db}
+	if count > 1 {
+		pins.tables = make(map[string]map[string]*Table, len(db.tenants))
+		pins.loans = make([]*atomic.Int64, 0, len(db.tenants))
+	}
 	if base != nil {
 		base.tableCount = count
-		switch {
-		case count > 1:
+		if count > 1 {
 			base.tables = pins.tables
 			shadow.txBase = base
-		case count == 1:
-			for tenant, td := range db.tenants {
-				for key, table := range td.tables {
-					base.recordVersion(tenant, key, table)
-				}
-			}
 		}
 	}
 	for tenant, td := range db.tenants {
+		if count <= 1 {
+			shadow.tenants[tenant] = &tenantDB{tables: maps.Clone(td.tables)}
+			for key, table := range td.tables {
+				pins.one = table
+				if base != nil {
+					base.recordVersion(tenant, key, table)
+				}
+			}
+			continue
+		}
 		loans := td.borrowTableDirectory()
 		pins.loans = append(pins.loans, loans)
 		borrower := &tenantDB{tables: td.tables, tablesBorrowed: true}

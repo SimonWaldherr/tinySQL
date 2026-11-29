@@ -49,9 +49,9 @@ type Table struct {
 	// ftsPersistedGeneration records the generation most recently flushed.
 	// This is deliberately separate from Version: a SELECT may build an index
 	// and must become durable without pretending the table's SQL data changed.
-	ftsGeneration             int
+	ftsGeneration             atomic.Int64
 	ftsPersistedGeneration    int
-	vectorGeneration          int
+	vectorGeneration          atomic.Int64
 	vectorPersistedGeneration int
 	IsTemp                    bool
 	CheckConstraints          []CheckConstraint
@@ -442,17 +442,17 @@ func (t *Table) HasDerivedState() bool { return t.derived != nil }
 
 // MarkFTSIndexesChanged records a persist-relevant FTS metadata change. The
 // caller must hold DerivedLock, matching direct access to FTSIndexes.
-func (t *Table) MarkFTSIndexesChanged() { t.ftsGeneration++ }
+func (t *Table) MarkFTSIndexesChanged() { t.ftsGeneration.Add(1) }
 
 // MarkVectorIndexesChanged records a persist-relevant ANN metadata change.
 // The caller must hold DerivedLock, matching direct access to VectorIndexes.
-func (t *Table) MarkVectorIndexesChanged() { t.vectorGeneration++ }
+func (t *Table) MarkVectorIndexesChanged() { t.vectorGeneration.Add(1) }
 
 // FTSIndexesPersistenceState atomically returns the current FTS generation
 // and whether it has been flushed to the storage backend.
 func (t *Table) FTSIndexesPersistenceState() (generation int, dirty bool) {
 	t.DerivedLock()
-	generation = t.ftsGeneration
+	generation = int(t.ftsGeneration.Load())
 	dirty = generation != t.ftsPersistedGeneration
 	t.DerivedUnlock()
 	return generation, dirty
@@ -462,7 +462,7 @@ func (t *Table) FTSIndexesPersistenceState() (generation int, dirty bool) {
 // completed while the backend was saving the older snapshot.
 func (t *Table) MarkFTSIndexesPersisted(generation int) {
 	t.DerivedLock()
-	if generation > t.ftsPersistedGeneration && generation <= t.ftsGeneration {
+	if generation > t.ftsPersistedGeneration && generation <= int(t.ftsGeneration.Load()) {
 		t.ftsPersistedGeneration = generation
 	}
 	t.DerivedUnlock()
@@ -472,7 +472,7 @@ func (t *Table) MarkFTSIndexesPersisted(generation int) {
 // and whether it has crossed a persistence boundary.
 func (t *Table) VectorIndexesPersistenceState() (generation int, dirty bool) {
 	t.DerivedLock()
-	generation = t.vectorGeneration
+	generation = int(t.vectorGeneration.Load())
 	dirty = generation != t.vectorPersistedGeneration
 	t.DerivedUnlock()
 	return generation, dirty
@@ -482,7 +482,7 @@ func (t *Table) VectorIndexesPersistenceState() (generation int, dirty bool) {
 // completed while the backend was saving an older snapshot.
 func (t *Table) MarkVectorIndexesPersisted(generation int) {
 	t.DerivedLock()
-	if generation > t.vectorPersistedGeneration && generation <= t.vectorGeneration {
+	if generation > t.vectorPersistedGeneration && generation <= int(t.vectorGeneration.Load()) {
 		t.vectorPersistedGeneration = generation
 	}
 	t.DerivedUnlock()

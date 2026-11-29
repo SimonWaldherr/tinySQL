@@ -211,10 +211,10 @@ func cloneTableCore(t *Table, rows [][]any, copySearchIndexes, borrow bool) *Tab
 	t.DerivedLock()
 	if copySearchIndexes {
 		nt.FTSIndexes = cloneFTSIndexes(t.FTSIndexes)
-		nt.ftsGeneration = t.ftsGeneration
+		nt.ftsGeneration.Store(t.ftsGeneration.Load())
 		nt.ftsPersistedGeneration = t.ftsPersistedGeneration
 		nt.VectorIndexes = cloneVectorIndexes(t.VectorIndexes)
-		nt.vectorGeneration = t.vectorGeneration
+		nt.vectorGeneration.Store(t.vectorGeneration.Load())
 		nt.vectorPersistedGeneration = t.vectorPersistedGeneration
 	}
 	if borrow {

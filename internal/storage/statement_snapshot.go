@@ -358,10 +358,9 @@ func (db *DB) SnapshotForRowsOnlyStatement(tenant, name string) (*StatementSnaps
 	}
 	rows := make([][]any, len(table.Rows))
 	copy(rows, table.Rows)
-	// The caller holds the content write lock, which excludes every search, the
-	// only writers of the generations; the derived-state lock is not needed, and
-	// a Sync holds it for the whole of its image copy.
-	ftsGeneration, vectorGeneration := table.ftsGeneration, table.vectorGeneration
+	// Capture the generations atomically without waiting for an index image
+	// to finish copying under the derived-state lock.
+	ftsGeneration, vectorGeneration := int(table.ftsGeneration.Load()), int(table.vectorGeneration.Load())
 	return &StatementSnapshot{
 		tenant: tenant,
 		rowsOnly: &rowsOnlyTableState{
@@ -708,19 +707,17 @@ func restoreRowsOnlyTable(state *rowsOnlyTableState) {
 	// did not search leaves them untouched, which is the common case and what
 	// keeps a searched RAG table cheap.
 	//
-	// Only a search the statement itself ran can have moved the generations (it
-	// holds the content write lock, which excludes every other search), so they are
-	// compared without the derived-state lock, and the lock, which a Sync holds for
-	// the whole of its image copy, is taken only when something has to be dropped.
-	if table.ftsGeneration != state.ftsGeneration || table.vectorGeneration != state.vectorGeneration {
+	// The generation counters are atomic. Only take the derived-state lock
+	// when something may have to be dropped, and recheck the counters under it.
+	if int(table.ftsGeneration.Load()) != state.ftsGeneration || int(table.vectorGeneration.Load()) != state.vectorGeneration {
 		table.DerivedLock()
-		if table.ftsGeneration != state.ftsGeneration && len(table.FTSIndexes) > 0 {
+		if int(table.ftsGeneration.Load()) != state.ftsGeneration && len(table.FTSIndexes) > 0 {
 			table.FTSIndexes = make(map[string]*FTSIndex)
 			// Clearing is itself a new persistent change, including when an
 			// intervening sync already recorded the discarded generation.
 			table.MarkFTSIndexesChanged()
 		}
-		if table.vectorGeneration != state.vectorGeneration && len(table.VectorIndexes) > 0 {
+		if int(table.vectorGeneration.Load()) != state.vectorGeneration && len(table.VectorIndexes) > 0 {
 			table.VectorIndexes = make(map[string]*VectorIndex)
 			table.MarkVectorIndexesChanged()
 		}
@@ -833,10 +830,10 @@ func restoreTable(dst, saved *Table) {
 	// A Sync copies the search images under this lock without the content lock.
 	dst.DerivedLock()
 	dst.FTSIndexes = copy.FTSIndexes
-	dst.ftsGeneration = copy.ftsGeneration
+	dst.ftsGeneration.Store(copy.ftsGeneration.Load())
 	dst.ftsPersistedGeneration = copy.ftsPersistedGeneration
 	dst.VectorIndexes = copy.VectorIndexes
-	dst.vectorGeneration = copy.vectorGeneration
+	dst.vectorGeneration.Store(copy.vectorGeneration.Load())
 	dst.vectorPersistedGeneration = copy.vectorPersistedGeneration
 	dst.DerivedUnlock()
 	dst.IsTemp = copy.IsTemp

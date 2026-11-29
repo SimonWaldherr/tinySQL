@@ -261,7 +261,7 @@ func TestRowsOnlySnapshotInvalidationMarksPersistedIndexesDirty(t *testing.T) {
 	table.VectorIndexes["v"] = &VectorIndex{}
 	table.MarkFTSIndexesChanged()
 	table.MarkVectorIndexesChanged()
-	fg, vg := table.ftsGeneration, table.vectorGeneration
+	fg, vg := int(table.ftsGeneration.Load()), int(table.vectorGeneration.Load())
 	table.DerivedUnlock()
 	table.MarkFTSIndexesPersisted(fg)
 	table.MarkVectorIndexesPersisted(vg)
@@ -274,7 +274,7 @@ func TestRowsOnlySnapshotInvalidationMarksPersistedIndexesDirty(t *testing.T) {
 	}
 }
 
-func TestRowsOnlySnapshotReadsSearchGenerationsUnderLock(t *testing.T) {
+func TestRowsOnlySnapshotReadsSearchGenerationsDuringUpdates(t *testing.T) {
 	db := NewDB()
 	t.Cleanup(func() { _ = db.Close() })
 	table := rowsOnlyTestTable(t, db)
