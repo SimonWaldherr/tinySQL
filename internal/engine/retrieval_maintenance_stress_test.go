@@ -1329,11 +1329,11 @@ func (h *rsHarness) startBackground(db *storage.DB, readers int) (stop func()) {
 	}
 }
 
-// checkCopy copies the storage directory while the writer runs (no Sync runs
-// meanwhile: that is what the gate is for, the files only change in a Sync),
-// opens the copy as a crashed process's files would be opened and requires it to
-// hold exactly one of the states the writer went through, the one its table
-// version names, and to answer searches like that state. A snapshot that mixed
+// checkCopy copies the storage directory while the writer runs and the gate
+// keeps background Sync calls out. A concurrent catalog update can still
+// publish an atomic replacement. The check opens the copy as a crashed
+// process would and verifies the rows and search results against the writer
+// state named by the copied table version. A snapshot that mixed
 // rows of different instants, a version recorded for the wrong rows, or a search
 // index image ahead of the rows would show here and nowhere else, because the
 // copies of crashPoint are taken while nothing else is writing.
@@ -1418,13 +1418,15 @@ func rsCheckSourceIndex(label string, db *storage.DB, tenant string, o rsOracle,
 }
 
 func rsCopyTree(src, dst string) error {
-	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+	// WalkDir does not stat each child before the callback. A catalog update
+	// can rename a .tmp entry away just after the directory has been listed.
+	return filepath.WalkDir(src, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		rel, _ := filepath.Rel(src, path)
 		target := filepath.Join(dst, rel)
-		if info.IsDir() {
+		if entry.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
 		if strings.HasSuffix(path, ".tmp") {
