@@ -4,8 +4,8 @@
 package wasmbridge
 
 import (
-	"encoding/json"
 	"math"
+	"strconv"
 	"syscall/js"
 	"unicode/utf8"
 )
@@ -22,20 +22,12 @@ const (
 // semantics differ use ValueOf without disabling batching for adjacent rows.
 func QueryResult(columns []string, rows [][]any, errMsg string, count int, elapsedNs int64) any {
 	end := 0
-	if len(rows) >= 32 && utf8.ValidString(errMsg) && validColumns(columns) {
+	if len(rows) > resultBatchRows || (len(rows) >= 32 && utf8.ValidString(errMsg) && validColumns(columns)) {
 		end = jsonBatchEnd(rows, 0)
 	}
-	if end == len(rows) && end != 0 {
-		payload := struct {
-			Columns []string `json:"columns"`
-			Rows    any      `json:"rows"`
-			Count   int      `json:"count"`
-			Elapsed int64    `json:"elapsed_ms"`
-			Error   string   `json:"error,omitempty"`
-		}{columns, jsonRows(rows), count, elapsedNs, errMsg}
-		if data, err := json.Marshal(payload); err == nil {
-			return js.Global().Get("JSON").Call("parse", string(data))
-		}
+	if end != 0 && end == len(rows) {
+		data := appendJSONResult(columns, rows, errMsg, count, elapsedNs)
+		return js.Global().Get("JSON").Call("parse", string(data))
 	}
 	var cols any
 	if columns != nil {
@@ -54,21 +46,19 @@ func QueryResult(columns []string, rows [][]any, errMsg string, count int, elaps
 		// would repeatedly copy the entire prefix as the result grows.
 		output := js.Global().Get("Array").New()
 		push := output.Get("push")
+		jsonObject := js.Global().Get("JSON")
+		var data []byte
 		for start := 0; start < len(rows); {
-			end = jsonBatchEnd(rows, start)
 			if end > start {
-				values := jsonRows(rows[start:end])
-				// Retain the outer interface so the common-value encoder also
-				// handles the array itself, not just its elements.
-				if data, err := json.Marshal(&values); err == nil {
-					batch := js.Global().Get("JSON").Call("parse", string(data))
-					push.Call("apply", output, batch)
-					start = end
-					continue
-				}
+				data = appendJSONRows(data[:0], rows[start:end])
+				batch := jsonObject.Call("parse", string(data))
+				push.Call("apply", output, batch)
+				start = end
+			} else {
+				output.SetIndex(start, js.ValueOf(rows[start]))
+				start++
 			}
-			output.SetIndex(start, js.ValueOf(rows[start]))
-			start++
+			end = jsonBatchEnd(rows, start)
 		}
 		result["rows"] = output
 	} else if rows != nil {
@@ -81,14 +71,109 @@ func QueryResult(columns []string, rows [][]any, errMsg string, count int, elaps
 	return result
 }
 
-// Use generic JSON arrays so the encoder's common-value path handles cells
-// without constructing an addressable reflection value for each one.
-func jsonRows(rows [][]any) any {
-	values := make([]any, len(rows))
-	for i, row := range rows {
-		values[i] = row
+func appendJSONResult(columns []string, rows [][]any, errMsg string, count int, elapsedNs int64) []byte {
+	data := append([]byte(nil), `{"columns":`...)
+	if columns == nil {
+		data = append(data, "null"...)
+	} else {
+		data = append(data, '[')
+		for i, column := range columns {
+			if i != 0 {
+				data = append(data, ',')
+			}
+			data = appendJSONText(data, column)
+		}
+		data = append(data, ']')
 	}
-	return values
+	data = append(data, `,"rows":`...)
+	data = appendJSONRows(data, rows)
+	data = append(data, `,"count":`...)
+	data = strconv.AppendInt(data, int64(count), 10)
+	data = append(data, `,"elapsed_ms":`...)
+	data = strconv.AppendInt(data, elapsedNs, 10)
+	if errMsg != "" {
+		data = append(data, `,"error":`...)
+		data = appendJSONText(data, errMsg)
+	}
+	return append(data, '}')
+}
+
+// appendJSONRows only receives batches checked by jsonBatchEnd.
+func appendJSONRows(dst []byte, rows [][]any) []byte {
+	dst = append(dst, '[')
+	for i, row := range rows {
+		if i != 0 {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, '[')
+		for j, value := range row {
+			if j != 0 {
+				dst = append(dst, ',')
+			}
+			dst = appendJSONCell(dst, value)
+		}
+		dst = append(dst, ']')
+	}
+	return append(dst, ']')
+}
+
+func appendJSONCell(dst []byte, value any) []byte {
+	switch v := value.(type) {
+	case nil:
+		return append(dst, "null"...)
+	case bool:
+		return strconv.AppendBool(dst, v)
+	case string:
+		return appendJSONText(dst, v)
+	case int:
+		return strconv.AppendInt(dst, int64(v), 10)
+	case int8:
+		return strconv.AppendInt(dst, int64(v), 10)
+	case int16:
+		return strconv.AppendInt(dst, int64(v), 10)
+	case int32:
+		return strconv.AppendInt(dst, int64(v), 10)
+	case int64:
+		return strconv.AppendInt(dst, v, 10)
+	case uint:
+		return strconv.AppendUint(dst, uint64(v), 10)
+	case uint8:
+		return strconv.AppendUint(dst, uint64(v), 10)
+	case uint16:
+		return strconv.AppendUint(dst, uint64(v), 10)
+	case uint32:
+		return strconv.AppendUint(dst, uint64(v), 10)
+	case uint64:
+		return strconv.AppendUint(dst, v, 10)
+	case float64:
+		return strconv.AppendFloat(dst, v, 'g', -1, 64)
+	default:
+		panic("unvalidated cell in a JSON result batch")
+	}
+}
+
+// JSON.parse needs control bytes, quotes and backslashes escaped. The batch
+// check already validated UTF-8; the strings never appear inside HTML.
+func appendJSONText(dst []byte, s string) []byte {
+	const hex = "0123456789abcdef"
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '"' || c == '\\':
+			dst = append(dst, s[start:i]...)
+			dst = append(dst, '\\', c)
+		case c < ' ':
+			dst = append(dst, s[start:i]...)
+			dst = append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&15])
+		default:
+			continue
+		}
+		start = i + 1
+	}
+	dst = append(dst, s[start:]...)
+	return append(dst, '"')
 }
 
 func validColumns(columns []string) bool {

@@ -13,7 +13,7 @@ import (
 func TestQueryResultMixedBatches(t *testing.T) {
 	rows := MakeRows(4*resultBatchRows+3, 2)
 	for i := range rows {
-		rows[i][0], rows[i][1] = i, "é漢🙂\x00<&\n\"\\"
+		rows[i][0], rows[i][1] = i, "é漢🙂\x00<&\n\"\\\u2028\u2029"
 	}
 	// Exercise fallback before, at and after batch boundaries, including the
 	// legacy empty-array conversion of a nil inner slice.
@@ -146,9 +146,13 @@ func TestQueryResultTransfer(t *testing.T) {
 	for _, n := range []int{0, 1, 31, 32, 200} {
 		rows := make([][]any, n)
 		for i := range rows {
-			rows[i] = []any{i, "é漢🙂\n\"\\", true, nil, float64(1.25), int64(9007199254740993), uint64(^uint64(0))}
+			rows[i] = []any{
+				i, "é漢🙂\x00\a\b\t\n\v\f\r\x1f\x7f<&\"\\\u2028\u2029", true, nil,
+				math.SmallestNonzeroFloat64, math.MaxFloat64, int64(9007199254740993), uint64(math.MaxUint64),
+			}
 		}
-		response := QueryResult([]string{"id", "text", "flag", "null", "float", "large", "uint"}, rows, "", n, 123)
+		columns := []string{"id", "text\n\"", "flag", "null", "tinyFloat", "largeFloat", "largeInt", "largeUint"}
+		response := QueryResult(columns, rows, "", n, 123)
 		_, batched := response.(js.Value)
 		if batched != (n >= 32) {
 			t.Fatalf("rows=%d: unexpected transfer path", n)
@@ -159,6 +163,9 @@ func TestQueryResultTransfer(t *testing.T) {
 		}
 		if !result.Get("error").IsUndefined() {
 			t.Fatal("empty error should be omitted")
+		}
+		if got := result.Get("columns").Index(1).String(); got != columns[1] {
+			t.Fatalf("column name changed: got %q, want %q", got, columns[1])
 		}
 		for i, row := range rows {
 			actual := result.Get("rows").Index(i)
