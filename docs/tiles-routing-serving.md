@@ -95,6 +95,22 @@ place instead of allocating a second path.
 
 ## Measured serving improvements
 
+Large TMS rectangles seek through the stored `(z,x,y)` keys. Empty X columns
+require no individual lookup. When the scan reaches a key outside the requested
+Y interval, it seeks to the next possible match before decoding a table row or
+reading the image BLOB. Flat and normalized artifacts both use this path.
+
+The sparse-range benchmarks use 1,024 stored tiles across 32 columns at zoom
+12. Each warm scan covers 4,096 columns, visits 64 tiles and checks the full
+900-byte payload of each tile. SQLite runs the same scan against an MBTiles
+table with a composite primary key and `WITHOUT ROWID`. Both timings exclude
+fixture creation and reader setup.
+
+```sh
+go test -tags sqliteimport ./internal/importer -run '^$' \
+  -bench '^BenchmarkSparseTileRange(SQLite)?$' -benchmem -cpu=2
+```
+
 For a read-only `paged_index` database, a prepared point lookup on a complete
 unique key seeks directly to its row in the B-tree. This covers both steps
 in a normalized MBTiles read, from `(zoom_level, tile_column, tile_row)` in

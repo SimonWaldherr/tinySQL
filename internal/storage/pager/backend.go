@@ -698,14 +698,31 @@ func (pb *PageBackend) ScanIndexRowsRange(tenant, table, indexName string, start
 	if index == nil || index.RootPageID == InvalidPageID {
 		return fmt.Errorf("range index %s is missing", indexName)
 	}
-	indexTree := NewBTree(pb.pager, index.RootPageID)
-	tableTree := NewBTree(pb.pager, entry.RootPageID)
+	return pb.scanIndexRowsByRoot(entry.RootPageID, index.RootPageID, indexName, startKey, endKey, nil, fn)
+}
+
+// ScanIndexRowsSeekingByRoot scans the interval through a resolved index.
+// selectKey can advance the lower bound before any referenced row is loaded.
+func (pb *PageBackend) ScanIndexRowsSeekingByRoot(tableRoot, indexRoot PageID, indexName string, startKey, endKey []byte, selectKey func([]byte) ([]byte, bool), fn func([]any) bool) error {
+	pb.mu.RLock()
+	defer pb.mu.RUnlock()
+	return pb.scanIndexRowsByRoot(tableRoot, indexRoot, indexName, startKey, endKey, selectKey, fn)
+}
+
+func (pb *PageBackend) scanIndexRowsByRoot(tableRoot, indexRoot PageID, indexName string, startKey, endKey []byte, selectKey func([]byte) ([]byte, bool), fn func([]any) bool) error {
+	indexTree := NewBTree(pb.pager, indexRoot)
+	tableTree := NewBTree(pb.pager, tableRoot)
 	var scanErr error
-	err = indexTree.ScanRange(startKey, endKey, func(_ []byte, value []byte) bool {
-		ids, decodeErr := unmarshalRowIDs(value)
-		if decodeErr != nil {
-			scanErr = decodeErr
-			return false
+	err := indexTree.scanRangeSeeking(startKey, endKey, selectKey, func(_ []byte, value []byte, _ bool) bool {
+		var single [1]int64
+		ids := single[:]
+		if len(value) == 12 && binary.BigEndian.Uint32(value[:4]) == 1 {
+			single[0] = int64(binary.BigEndian.Uint64(value[4:]))
+		} else {
+			ids, scanErr = unmarshalRowIDs(value)
+			if scanErr != nil {
+				return false
+			}
 		}
 		for _, id := range ids {
 			var row []any

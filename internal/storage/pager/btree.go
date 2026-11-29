@@ -2,6 +2,7 @@ package pager
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 )
 
@@ -352,13 +353,17 @@ func (bt *BTree) insertWithSplit(txID TxID, path []PageID, entry LeafEntry) erro
 		return bt.pager.WritePage(txID, leafID, freshBuf)
 	}
 
-	// Split by encoded bytes, not entry count. A count midpoint can put several
-	// large records on the right and fail after the old page has already been
-	// proved to fit.
-	mid, err := bt.leafSplitIndex(merged)
-	if err != nil {
-		bt.pager.UnpinPage(leafID)
-		return err
+	// A new maximum following a nearly full rightmost leaf can start the next
+	// leaf on its own. Ordered appends will fill that leaf in turn, so they
+	// don't leave every preceding leaf half full. Interior splits and updates
+	// still balance the two pages by encoded bytes.
+	mid := len(merged) - 1
+	if inserted || bp.NextLeaf() != InvalidPageID || mergedFootprint-leafRecordFootprint(entry) < 3*capacity/4 {
+		mid, err = bt.leafSplitIndex(merged)
+		if err != nil {
+			bt.pager.UnpinPage(leafID)
+			return err
+		}
 	}
 	leftEntries := merged[:mid]
 	rightEntries := merged[mid:]
@@ -685,20 +690,25 @@ func (bt *BTree) ScanRange(startKey, endKey []byte, fn func(key, value []byte) b
 // scanRange is the ownership-aware scan used by row decoders. owned is true
 // for an assembled overflow value and false for an inline leaf-page view.
 func (bt *BTree) scanRange(startKey, endKey []byte, fn func(key, value []byte, owned bool) bool) error {
-	leafID, err := bt.findLeaf(startKey)
+	return bt.scanRangeSeeking(startKey, endKey, nil, fn)
+}
+
+// scanRangeSeeking lets a scan skip records before reading their values. A
+// selector can accept the current key, stop, or supply a strictly greater
+// lower bound. It must keep that bound separate from the pinned page.
+func (bt *BTree) scanRangeSeeking(startKey, endKey []byte, selectKey func([]byte) (seek []byte, stop bool), fn func(key, value []byte, owned bool) bool) error {
+	leafID, buf, err := bt.findLeafPinned(startKey)
 	if err != nil {
 		return err
 	}
 
+	slot := WrapBTreePage(buf).searchLeaf(startKey)
+leaves:
 	for leafID != InvalidPageID {
-		buf, err := bt.pager.ReadPage(leafID)
-		if err != nil {
-			return err
-		}
 		bp := WrapBTreePage(buf)
 		sc := bp.slotCount()
 
-		for i := 0; i < sc; i++ {
+		for slot < sc {
 			// leafKeyAt/leafValueAt are the same zero-copy page views Get/
 			// getValue already use for point lookups: GetLeafEntry
 			// unconditionally deep-copies the whole record (see
@@ -709,15 +719,36 @@ func (bt *BTree) scanRange(startKey, endKey []byte, fn func(key, value []byte, o
 			// caller that actually needs to retain the data already makes.
 			// Safe because the page stays pinned for this whole per-leaf
 			// loop, matching the "owned" contract already documented above.
-			key := bp.leafKeyAt(i)
-			if bytes.Compare(key, startKey) < 0 {
-				continue
-			}
+			key := bp.leafKeyAt(slot)
 			if endKey != nil && bytes.Compare(key, endKey) > 0 {
 				bt.pager.UnpinPage(leafID)
 				return nil
 			}
-			val, overflow, overflowPageID, totalSize := bp.leafValueAt(i)
+			if selectKey != nil {
+				seek, stop := selectKey(key)
+				if stop || (seek != nil && endKey != nil && bytes.Compare(seek, endKey) > 0) {
+					bt.pager.UnpinPage(leafID)
+					return nil
+				}
+				if seek != nil {
+					if bytes.Compare(seek, key) <= 0 {
+						bt.pager.UnpinPage(leafID)
+						return errors.New("range scan seek must advance")
+					}
+					if bytes.Compare(seek, bp.leafKeyAt(sc-1)) <= 0 {
+						slot = bp.searchLeaf(seek)
+						continue
+					}
+					bt.pager.UnpinPage(leafID)
+					leafID, buf, err = bt.findLeafPinned(seek)
+					if err != nil {
+						return err
+					}
+					slot = WrapBTreePage(buf).searchLeaf(seek)
+					continue leaves
+				}
+			}
+			val, overflow, overflowPageID, totalSize := bp.leafValueAt(slot)
 			if overflow {
 				val, err = bt.readOverflow(overflowPageID, totalSize)
 				if err != nil {
@@ -729,11 +760,19 @@ func (bt *BTree) scanRange(startKey, endKey []byte, fn func(key, value []byte, o
 				bt.pager.UnpinPage(leafID)
 				return nil
 			}
+			slot++
 		}
 
 		nextLeaf := bp.NextLeaf()
 		bt.pager.UnpinPage(leafID)
 		leafID = nextLeaf
+		if leafID != InvalidPageID {
+			buf, err = bt.pager.ReadPage(leafID)
+			if err != nil {
+				return err
+			}
+			slot = 0
+		}
 	}
 	return nil
 }

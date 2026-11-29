@@ -556,6 +556,19 @@ func (locator *PagedIndexLocator) ContainsUnique(key []byte) (bool, error) {
 	return locator.page.LookupUniqueIndexRowExistsByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, key)
 }
 
+// ScanSeeking streams rows from an inclusive encoded key interval. The
+// selector may accept a key, stop, or return a strictly greater lower bound.
+// It must not retain the key or return a bound backed by the key's page.
+func (locator *PagedIndexLocator) ScanSeeking(start, end []byte, selectKey func(key []byte) (seek []byte, stop bool), visit func([]any) bool) error {
+	if locator == nil || locator.page == nil {
+		return errors.New("paged index locator is unavailable")
+	}
+	if visit == nil {
+		return errors.New("paged index locator callback is nil")
+	}
+	return locator.page.ScanIndexRowsSeekingByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, start, end, selectKey, visit)
+}
+
 // ScanIndexRowsRange streams rows in an ordered composite-index interval.
 func (b *PagedIndexBackend) ScanIndexRowsRange(tenant, table, indexName string, startValues, endValues []any, fn func([]any) bool) error {
 	return b.page.ScanIndexRowsRange(tenant, table, indexName, CanonicalIndexKey(startValues), CanonicalIndexKey(endValues), fn)

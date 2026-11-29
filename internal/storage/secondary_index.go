@@ -661,6 +661,18 @@ func AppendCanonicalIndexValue(dst []byte, value any) []byte {
 	return appendCanonicalIndexValue(dst, value)
 }
 
+const canonicalIndexIntTag = 0x02
+
+// ReadCanonicalIndexInt consumes the next component of an ordered index key
+// if it was encoded as int or int64.
+func ReadCanonicalIndexInt(key []byte) (int64, []byte, bool) {
+	const size = 1 + 4 + 8 // type tag, length, signed big-endian payload
+	if len(key) < size || key[0] != canonicalIndexIntTag || binary.BigEndian.Uint32(key[1:5]) != 8 {
+		return 0, nil, false
+	}
+	return int64(binary.BigEndian.Uint64(key[5:size]) ^ (1 << 63)), key[size:], true
+}
+
 // CanonicalIndexValueEqual reports whether two individual values have the
 // same durable index encoding. The hot primitive forms avoid constructing
 // temporary []any and []byte values, while the fallback deliberately uses the
@@ -720,11 +732,11 @@ func appendCanonicalIndexValue(dst []byte, value any) []byte {
 	case int:
 		var buf [8]byte
 		binary.BigEndian.PutUint64(buf[:], uint64(int64(v))^(1<<63))
-		return appendIndexPayload(dst, 0x02, buf[:])
+		return appendIndexPayload(dst, canonicalIndexIntTag, buf[:])
 	case int64:
 		var buf [8]byte
 		binary.BigEndian.PutUint64(buf[:], uint64(v)^(1<<63))
-		return appendIndexPayload(dst, 0x02, buf[:])
+		return appendIndexPayload(dst, canonicalIndexIntTag, buf[:])
 	case float64:
 		bits := math.Float64bits(v)
 		if bits&(1<<63) != 0 {

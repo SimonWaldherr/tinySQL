@@ -208,9 +208,7 @@ func (r *MBTilesReader) LookupTileFunc(ctx context.Context, z, x, y int, fn func
 		return false, errors.New("tile callback is nil")
 	}
 	var keyBuffer [64]byte
-	key := storage.AppendCanonicalIndexValue(keyBuffer[:0], z)
-	key = storage.AppendCanonicalIndexValue(key, x)
-	key = storage.AppendCanonicalIndexValue(key, y)
+	key := appendTileIndexKey(keyBuffer[:0], z, x, y)
 	if r.manifest.Schema == MBTilesSchemaFlat {
 		return r.tileIndex.LookupUniqueBytesColumn(key, 3, fn)
 	}
@@ -231,10 +229,16 @@ func (r *MBTilesReader) LookupTileFunc(ctx context.Context, z, x, y int, fn func
 	return r.imageIndex.LookupUniqueBytesColumn(imageKey, 1, fn)
 }
 
-// ScanTileRange streams a TMS rectangle. A z/x/y B+Tree cannot express a
-// rectangular y bound across multiple x values as one contiguous key range,
-// so scan one tightly bounded y interval per x. This avoids decoding every
-// tile in the selected columns for the common small map-window workload.
+func appendTileIndexKey(dst []byte, z, x, y int) []byte {
+	dst = storage.AppendCanonicalIndexValue(dst, z)
+	dst = storage.AppendCanonicalIndexValue(dst, x)
+	return storage.AppendCanonicalIndexValue(dst, y)
+}
+
+// ScanTileRange streams a TMS rectangle in x/y order. Larger windows walk
+// the ordered index, seeking past keys outside the Y interval before reading
+// the table or image records. The callback may retain each payload and
+// return false to stop the scan.
 func (r *MBTilesReader) ScanTileRange(ctx context.Context, z, xMin, xMax, yMin, yMax int, fn func(z, x, y int, data []byte) bool) error {
 	if r == nil || r.db == nil || r.manifest == nil {
 		return errors.New("MBTiles reader is closed")
@@ -270,79 +274,79 @@ func (r *MBTilesReader) ScanTileRange(ctx context.Context, z, xMin, xMax, yMin, 
 		}
 		return nil
 	}
-	table, index := "tiles", "tiles_zxy"
-	if r.manifest.Schema == MBTilesSchemaNormalized {
-		table, index = "map", "map_zxy"
-	}
-	var callbackErr error
-	for x := xMin; x <= xMax; x++ {
-		start := []any{z, x, yMin}
-		end := []any{z, x, yMax}
-		_, err := r.db.ScanPagedIndexRange("default", table, index, start, end, func(row []any) bool {
-			if callbackErr != nil {
-				return false
-			}
-			if err := checkContext(ctx); err != nil {
-				callbackErr = err
-				return false
-			}
-			if len(row) < 4 {
-				callbackErr = errors.New("tile range index row has fewer than four columns")
-				return false
-			}
-			zi, ok1 := artifactInt(row[0])
-			xi, ok2 := artifactInt(row[1])
-			yi, ok3 := artifactInt(row[2])
-			if !ok1 || !ok2 || !ok3 || zi != z || xi != x || yi < yMin || yi > yMax {
-				callbackErr = errors.New("tile range index returned an out-of-range key")
-				return false
-			}
-			var data []byte
-			if r.manifest.Schema == MBTilesSchemaFlat {
-				var ok bool
-				data, ok = row[3].([]byte)
-				if !ok {
-					callbackErr = errors.New("tile_data has invalid type")
-					return false
-				}
-			} else {
-				id, ok := row[3].(string)
-				if !ok {
-					callbackErr = errors.New("tile_id has invalid type")
-					return false
-				}
-				var found bool
-				found, callbackErr = r.imageIndex.LookupUniqueColumn(storage.AppendCanonicalIndexValue(nil, id), 1, func(raw any) error {
-					var ok bool
-					data, ok = raw.([]byte)
-					if !ok {
-						return fmt.Errorf("tile_data has invalid type for tile_id %q", id)
-					}
-					return nil
-				})
-				if callbackErr != nil {
-					return false
-				}
-				if !found {
-					callbackErr = fmt.Errorf("image index has no row for tile_id %q", id)
-					return false
-				}
-			}
-			// An empty tile is a valid BLOB. The type assertions above distinguish it
-			// from malformed stored data without treating []byte{} as a failure.
-			return fn(zi, xi, yi, data)
-		})
-		if err != nil {
-			return err
-		}
-		if callbackErr != nil {
-			return callbackErr
-		}
-	}
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	return nil
+	var startBuffer, endBuffer, seekBuffer [64]byte
+	start := appendTileIndexKey(startBuffer[:0], z, xMin, yMin)
+	end := appendTileIndexKey(endBuffer[:0], z, xMax, yMax)
+	var callbackErr error
+	var x, y int
+	err := r.tileIndex.ScanSeeking(start, end, func(key []byte) ([]byte, bool) {
+		if callbackErr = checkContext(ctx); callbackErr != nil {
+			return nil, true
+		}
+		zi, rest, okZ := storage.ReadCanonicalIndexInt(key)
+		xi, rest, okX := storage.ReadCanonicalIndexInt(rest)
+		yi, rest, okY := storage.ReadCanonicalIndexInt(rest)
+		if !okZ || !okX || !okY || len(rest) != 0 || zi != int64(z) || xi < int64(xMin) || xi > int64(xMax) || yi < 0 || yi >= int64(1)<<z {
+			callbackErr = errors.New("tile range index has invalid key")
+			return nil, true
+		}
+		x, y = int(xi), int(yi)
+		switch {
+		case y < yMin:
+			return appendTileIndexKey(seekBuffer[:0], z, x, yMin), false
+		case y > yMax:
+			return appendTileIndexKey(seekBuffer[:0], z, x+1, yMin), false
+		default:
+			return nil, false
+		}
+	}, func(row []any) bool {
+		if len(row) < 4 {
+			callbackErr = errors.New("tile range index row has fewer than four columns")
+			return false
+		}
+		zi, okZ := artifactInt(row[0])
+		xi, okX := artifactInt(row[1])
+		yi, okY := artifactInt(row[2])
+		if !okZ || !okX || !okY || zi != z || xi != x || yi != y {
+			callbackErr = errors.New("tile range index key does not match its row")
+			return false
+		}
+		if r.manifest.Schema == MBTilesSchemaFlat {
+			data, ok := row[3].([]byte)
+			if !ok {
+				callbackErr = errors.New("tile_data has invalid type")
+				return false
+			}
+			return fn(z, x, y, data)
+		}
+		id, ok := row[3].(string)
+		if !ok {
+			callbackErr = errors.New("tile_id has invalid type")
+			return false
+		}
+		var imageKeyBuffer [128]byte
+		imageKey := storage.AppendCanonicalIndexValue(imageKeyBuffer[:0], id)
+		keepGoing := true
+		found, err := r.imageIndex.LookupUniqueBytesColumn(imageKey, 1, func(data []byte) error {
+			keepGoing = fn(z, x, y, data)
+			return nil
+		})
+		callbackErr = err
+		if err == nil && !found {
+			callbackErr = fmt.Errorf("image index has no row for tile_id %q", id)
+		}
+		return callbackErr == nil && keepGoing
+	})
+	if err != nil {
+		return err
+	}
+	if callbackErr != nil {
+		return callbackErr
+	}
+	return checkContext(ctx)
 }
 
 func (r *MBTilesReader) Close() error {

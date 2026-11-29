@@ -10,6 +10,37 @@ import (
 	"testing"
 )
 
+func TestBTreeOrderedAppendsFillLeaves(t *testing.T) {
+	const rows = 320
+	p, err := OpenPager(PagerConfig{DBPath: filepath.Join(t.TempDir(), "ordered.pages"), PageSize: DefaultPageSize, MaxCachePages: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	tx, err := p.BeginTx()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bt, err := CreateBTree(p, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := bytes.Repeat([]byte{81}, 1200)
+	for i := 0; i < rows; i++ {
+		if err := bt.Insert(tx, RowKey(int64(i)), value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.CommitTx(tx); err != nil {
+		t.Fatal(err)
+	}
+	rowsPerLeaf := btreeRecordCapacity(p.pageSize) / leafRecordFootprint(LeafEntry{Key: RowKey(0), Value: value})
+	wantLeaves := (rows + rowsPerLeaf - 1) / rowsPerLeaf
+	if leaves, _ := countBTreePages(t, p, bt.Root()); leaves != wantLeaves {
+		t.Fatalf("ordered inserts use %d leaves, want %d", leaves, wantLeaves)
+	}
+}
+
 // TestBTreeLargeRecordsByteBalancedSplits is a regression for a real MBTiles
 // artifact that failed while rebuilding a leaf after a count-balanced split.
 // The mixed 1.4–2.5 KiB payloads deliberately straddle the inline/overflow
