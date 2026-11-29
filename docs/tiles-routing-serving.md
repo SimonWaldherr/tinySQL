@@ -152,6 +152,12 @@ leaf fills, the next row starts a new leaf. Regular paged-index databases
 use their default overflow policy. Published archives use the standard
 page format and open with the usual read-only reader.
 
+Inline packing reduced the complete demo artifact from 583,792 to 510,063
+bytes, about 6.4% above the source MBTiles. A fresh import passed the tinyTiles
+benchmark's byte-for-byte checks for all 341 tiles and all nine metadata
+entries. The current reader also opened demo artifacts built before inline
+packing.
+
 For a read-only `paged_index` database, a prepared point lookup on a complete
 unique key seeks directly to its row in the B-tree. This covers both steps
 in a normalized MBTiles read, from `(zoom_level, tile_column, tile_row)` in
