@@ -129,7 +129,24 @@ Subcommand flags must precede the database argument.
 ./tinysql schema mydb.dat  # CREATE statements; -tenant NAME
 ./tinysql query -mode csv mydb.dat "SELECT * FROM users"  # -tenant, -mode (default table)
 ./tinysql insert mydb.dat users '{"id":1,"name":"Alice"}' # JSON rows; -tenant NAME
+./tinysql check migration.sql  # -json for a structured report
 ```
+
+`tinysql check [-json] [file|-]` parses a complete script with the same
+semicolon, `GO`, and trigger-body rules as batch execution. Omit the filename
+or use `-` to read stdin. The command opens no database. It checks syntax
+and reports the starting line of each invalid statement. It exits with status
+1 if there are diagnostics or the input cannot be read. Schema references,
+constraints, and other runtime behavior require execution against a database.
+
+```bash
+./tinysql check -json - < migration.sql
+```
+
+JSON output contains `source`, `ok`, `statements`, and a `diagnostics` array.
+Each diagnostic gives a one-based `line` and a `message`. Parser diagnostics
+also give the one-based `statement` number. File and stdin read errors are
+written to stderr.
 
 ## Examples
 

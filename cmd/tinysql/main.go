@@ -123,6 +123,7 @@ func runCLI(args []string) (runErr error) {
 			"  schema [flags] <database>     Print the schema\n"+
 			"  query [flags] <db> <sql...>   Run one query\n"+
 			"  insert <db> <table> <json...> Insert JSON rows\n"+
+			"  check [-json] [file|-]        Check a SQL script without executing it\n"+
 			"  version                       Print version and exit\n"+
 			"  help                          Show this help\n\n")
 		fmt.Fprintf(fs.Output(), "Options:\n")
@@ -1521,6 +1522,8 @@ func tryUtilityCommand(name string, args []string) (bool, error) {
 		return true, runQueryUtil(args)
 	case "insert":
 		return true, runInsertUtil(args)
+	case "check":
+		return true, runCheckUtil(args, os.Stdin, os.Stdout)
 	default:
 		return false, nil
 	}

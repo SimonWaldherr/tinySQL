@@ -39,8 +39,8 @@ type lexer struct {
 	s   string
 	pos int
 	// Boundary scans use raw words and never read decoded literal values.
-	boundariesOnly  bool
-	unclosedComment bool
+	boundariesOnly bool
+	scriptIssue    *ScriptIssue
 	// Reused only for unusually long candidates; ordinary tokens use a
 	// stack buffer in canonicalKeyword.
 	scratch []byte
@@ -115,11 +115,14 @@ func (lx *lexer) skipWS() {
 				return
 			case '/':
 				if lx.peekN(1) == '*' {
+					start := lx.pos
 					lx.pos += 2
 					end := strings.Index(lx.s[lx.pos:], "*/")
 					if end < 0 {
 						lx.pos = len(lx.s)
-						lx.unclosedComment = true
+						if lx.boundariesOnly {
+							lx.scriptIssue = &ScriptIssue{Offset: start, Message: "unterminated block comment"}
+						}
 						return
 					}
 					lx.pos += end + 2
@@ -182,6 +185,8 @@ func (lx *lexer) tokenizeBlob(start int) token {
 	hexText := lx.s[begin:lx.pos]
 	if lx.pos < len(lx.s) {
 		lx.pos++
+	} else if lx.boundariesOnly {
+		lx.scriptIssue = &ScriptIssue{Offset: start, Message: "unterminated BLOB literal"}
 	}
 	if lx.boundariesOnly {
 		return token{Typ: tBlob, Pos: start}
@@ -214,6 +219,9 @@ func (lx *lexer) tokenizeQuoted(start int, quote byte, typ tokenType) token {
 		if i < 0 {
 			end = len(lx.s)
 			lx.pos = end
+			if lx.boundariesOnly {
+				lx.scriptIssue = &ScriptIssue{Offset: start, Message: "unterminated quoted value"}
+			}
 			break
 		}
 		end += i

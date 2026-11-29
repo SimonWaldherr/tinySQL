@@ -26,6 +26,10 @@ Script execution stops at the first error and keeps earlier successful
 statements. Use a [`database/sql` transaction](developer-integration.md#transactions-and-savepoints)
 for a group of commands that must commit or roll back together.
 
+Run `./bin/tinysql check -json script.sql` in CI to check script syntax
+without opening a database. The JSON report includes a line number for each
+diagnostic, and an invalid script exits with status 1.
+
 ## Open a database
 
 Run `./bin/tinysql shell :memory:` for an interactive session. Specify a

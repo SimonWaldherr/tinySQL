@@ -26,7 +26,23 @@ func SplitStatements(script string) []string {
 // VisitStatements walks the same trimmed statements as SplitStatements.
 // Returning false from visit stops scanning at that statement.
 func VisitStatements(script string, visit func(string) bool) {
-	scanStatements(script, visit)
+	if visit == nil {
+		return
+	}
+	scanStatements(script, func(statement string, _ int) bool { return visit(statement) })
+}
+
+// ScriptIssue identifies an open comment or quoted value at end of input.
+type ScriptIssue struct {
+	Offset  int
+	Message string
+}
+
+// VisitStatementsAt walks the same statements with their starting byte offsets.
+// It reports an unterminated comment or quoted value when it reaches EOF.
+func VisitStatementsAt(script string, visit func(statement string, offset int) bool) *ScriptIssue {
+	_, issue := scanStatements(script, visit)
+	return issue
 }
 
 // StatementComplete reports whether script ends with a complete statement:
@@ -35,7 +51,8 @@ func VisitStatements(script string, visit func(string) bool) {
 // equivalent of SQLite's sqlite3_complete and lets interactive shells decide
 // when buffered input is ready to execute. Syntax is not validated.
 func StatementComplete(script string) bool {
-	return scanStatements(script, nil)
+	complete, _ := scanStatements(script, nil)
+	return complete
 }
 
 // AppendStatementLine appends a line to an incomplete REPL buffer. It resets
@@ -61,7 +78,7 @@ func AppendStatementLine(buf *strings.Builder, line string) string {
 
 // scanStatements optionally visits SQL text and reports whether the input
 // ends after at least one complete statement.
-func scanStatements(script string, visit func(string) bool) bool {
+func scanStatements(script string, visit func(string, int) bool) (complete bool, issue *ScriptIssue) {
 	lx := lexer{s: script, boundariesOnly: true}
 	var (
 		start    = -1 // byte offset of the current statement's first token
@@ -83,8 +100,8 @@ func scanStatements(script string, visit func(string) bool) bool {
 		if depth == 0 && (isSemicolon || isGo) {
 			if start >= 0 {
 				finished = true
-				if visit != nil && !visit(strings.TrimSpace(script[start:tok.Pos])) {
-					return false
+				if visit != nil && !visit(strings.TrimSpace(script[start:tok.Pos]), start) {
+					return false, nil
 				}
 			}
 			start, tokens, parens, create, trigger = -1, 0, 0, false, false
@@ -128,10 +145,10 @@ func scanStatements(script string, visit func(string) bool) bool {
 	}
 	if visit != nil && start >= 0 {
 		if statement := strings.TrimSpace(script[start:]); statement != "" {
-			visit(statement)
+			visit(statement, start)
 		}
 	}
-	return finished && start < 0 && !lx.unclosedComment
+	return finished && start < 0 && lx.scriptIssue == nil, lx.scriptIssue
 }
 
 func isGOBatchLine(script string, start, end int) bool {
