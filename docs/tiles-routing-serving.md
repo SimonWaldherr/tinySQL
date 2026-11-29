@@ -95,6 +95,25 @@ place instead of allocating a second path.
 
 ## Measured serving improvements
 
+The first validation of a tile archive checks that each scanned table row has
+a unique index entry pointing to that row. Adjacent keys can reuse a pinned
+index leaf. The audit scans each table once, checks file checksums and logical digests,
+and accepts tiles stored in arbitrary row order. Concurrent opens share a
+successful audit per artifact path. Opens of different paths can proceed in
+parallel, and readers can cancel while waiting for an audit.
+
+For an archive of 8,192 900-byte tiles, the median full audit fell from
+22.2 ms to 17.5 ms and from 19.83 MB to 10.63 MB of allocations. These are
+five alternating runs for each version on an Apple M2 Max with Go 1.27.4
+and `GOMAXPROCS=2`. The benchmark bypasses the process's validation cache,
+uses warm filesystem reads, and excludes fixture creation and serving-reader
+setup.
+
+```sh
+go test ./internal/importer -run '^$' \
+  -bench '^BenchmarkValidateTileArtifact$' -benchmem -cpu=2
+```
+
 Large TMS rectangles seek through the stored `(z,x,y)` keys. Empty X columns
 require no individual lookup. When the scan reaches a key outside the requested
 Y interval, it seeks to the next possible match before decoding a table row or

@@ -678,6 +678,94 @@ func (pb *PageBackend) LookupUniqueIndexRowExistsByRoot(tableRoot, indexRoot Pag
 	return true, nil
 }
 
+// VerifyUniqueIndexByRoot scans the table once and compares each unique
+// index locator with the physical key of the row already being visited.
+// keyForRow may reuse its key buffer. It must not modify or retain row values.
+func (pb *PageBackend) VerifyUniqueIndexByRoot(tableRoot, indexRoot PageID, indexName string, keyForRow func([]any) ([]byte, error)) (int64, error) {
+	pb.mu.RLock()
+	defer pb.mu.RUnlock()
+	if tableRoot == InvalidPageID || indexRoot == InvalidPageID {
+		return 0, fmt.Errorf("index %s or its table has no root", indexName)
+	}
+
+	tableTree := NewBTree(pb.pager, tableRoot)
+	indexTree := NewBTree(pb.pager, indexRoot)
+	var indexLeaf PageID
+	var leaf BTreePage
+	nextSlot := 0
+	defer func() {
+		if indexLeaf != InvalidPageID {
+			pb.pager.UnpinPage(indexLeaf)
+		}
+	}()
+	findLocator := func(key []byte) ([]byte, error) {
+		// Reuse a pinned index leaf across nearby keys. Direct tile sources
+		// may emit rows out of order, so seek when the key leaves its bounds.
+		if indexLeaf == InvalidPageID || leaf.slotCount() == 0 ||
+			bytes.Compare(key, leaf.leafKeyAt(0)) < 0 ||
+			bytes.Compare(key, leaf.leafKeyAt(leaf.slotCount()-1)) > 0 {
+			if indexLeaf != InvalidPageID {
+				pb.pager.UnpinPage(indexLeaf)
+			}
+			id, buf, err := indexTree.findLeafPinned(key)
+			indexLeaf = id
+			if err != nil {
+				return nil, err
+			}
+			leaf = *WrapBTreePage(buf)
+			nextSlot = 0
+		}
+		slot := nextSlot
+		if slot >= leaf.slotCount() || !bytes.Equal(key, leaf.leafKeyAt(slot)) {
+			var found bool
+			slot, found = leaf.FindLeafEntry(key)
+			if !found {
+				return nil, fmt.Errorf("index %s is missing a table key", indexName)
+			}
+		}
+		nextSlot = slot + 1
+		value, overflow, id, size := leaf.leafValueAt(slot)
+		if overflow {
+			return indexTree.readOverflow(id, size)
+		}
+		return value, nil
+	}
+
+	var count int64
+	var rowErr error
+	err := tableTree.scanRange(nil, nil, func(rowKey, encoded []byte, _ bool) bool {
+		row, err := unmarshalRow(encoded, false)
+		if err != nil {
+			rowErr = err
+			return false
+		}
+		key, err := keyForRow(row)
+		if err != nil {
+			rowErr = err
+			return false
+		}
+		locator, err := findLocator(key)
+		if err != nil {
+			rowErr = err
+			return false
+		}
+		if len(locator) != 12 || binary.BigEndian.Uint32(locator[:4]) != 1 {
+			rowErr = fmt.Errorf("unique index %s has an invalid row locator", indexName)
+			return false
+		}
+		if len(rowKey) != 8 || !bytes.Equal(locator[4:], rowKey) {
+			rowErr = fmt.Errorf("unique index %s points to the wrong table row", indexName)
+			return false
+		}
+		count++
+		return true
+	})
+	if err != nil {
+		return count, err
+	}
+	return count, rowErr
+}
+
 // ScanIndexRowsRange streams rows selected by an ordered composite index. It
 // is the range counterpart to LookupIndexRows and deliberately invokes the
 // callback per row so spatial windows do not materialize a whole tile band.

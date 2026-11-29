@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -34,13 +35,12 @@ func hashMetadata(h io.Writer, name, value string) {
 }
 
 func hashTile(h io.Writer, z, x, y int, data []byte) {
-	var b [8]byte
-	for _, v := range []int{z, x, y} {
-		binary.BigEndian.PutUint64(b[:], uint64(int64(v)))
-		_, _ = h.Write(b[:])
-	}
-	binary.BigEndian.PutUint64(b[:], uint64(len(data)))
-	_, _ = h.Write(b[:])
+	var header [32]byte
+	binary.BigEndian.PutUint64(header[0:8], uint64(int64(z)))
+	binary.BigEndian.PutUint64(header[8:16], uint64(int64(x)))
+	binary.BigEndian.PutUint64(header[16:24], uint64(int64(y)))
+	binary.BigEndian.PutUint64(header[24:32], uint64(len(data)))
+	_, _ = h.Write(header[:])
 	_, _ = h.Write(data)
 }
 
@@ -72,15 +72,31 @@ func artifactDataFileNames(root string) []string {
 	return names
 }
 
-func checksumFile(path string) (sum string, err error) {
+func checksumFile(path string) (string, error) {
+	return checksumFileContext(context.Background(), path)
+}
+
+func checksumFileContext(ctx context.Context, path string) (sum string, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer errutil.Close(f, &err, "close checksum source")
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, artifactChecksumReader{ctx, f}); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+type artifactChecksumReader struct {
+	ctx context.Context
+	f   *os.File
+}
+
+func (r artifactChecksumReader) Read(p []byte) (int, error) {
+	if err := checkContext(r.ctx); err != nil {
+		return 0, err
+	}
+	return r.f.Read(p)
 }

@@ -16,25 +16,61 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/SimonWaldherr/tinySQL/internal/errutil"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
 type artifactValidationFingerprint struct {
-	files map[string]artifactValidationFile
-}
-
-type artifactValidationFile struct {
-	size    int64
-	modTime time.Time
+	files map[string]os.FileInfo
 }
 
 var artifactValidationCache = struct {
 	sync.Mutex
 	entries map[string]artifactValidationFingerprint
-}{entries: make(map[string]artifactValidationFingerprint)}
+	pending map[string]chan struct{}
+}{
+	entries: make(map[string]artifactValidationFingerprint),
+	pending: make(map[string]chan struct{}),
+}
+
+// beginArtifactValidation returns a completion channel when this caller must
+// run the audit, or nil when the same files have already passed it.
+func beginArtifactValidation(ctx context.Context, root string, fingerprint artifactValidationFingerprint) (chan struct{}, error) {
+	for {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		artifactValidationCache.Lock()
+		pending := artifactValidationCache.pending[root]
+		if pending == nil {
+			if cached, ok := artifactValidationCache.entries[root]; ok && sameArtifactFingerprint(cached, fingerprint) {
+				artifactValidationCache.Unlock()
+				return nil, nil
+			}
+			pending = make(chan struct{})
+			artifactValidationCache.pending[root] = pending
+			artifactValidationCache.Unlock()
+			return pending, nil
+		}
+		artifactValidationCache.Unlock()
+		select {
+		case <-pending:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func finishArtifactValidation(root string, pending chan struct{}, fingerprint artifactValidationFingerprint, passed bool) {
+	artifactValidationCache.Lock()
+	defer artifactValidationCache.Unlock()
+	if passed {
+		artifactValidationCache.entries[root] = fingerprint
+	}
+	delete(artifactValidationCache.pending, root)
+	close(pending)
+}
 
 // Validation streams tables and indexes and therefore does not benefit from
 // the larger interactive-reader cache. Keep first-open RSS bounded even for
@@ -61,6 +97,10 @@ func OpenMBTilesArtifact(ctx context.Context, artifactPath string, maxMemoryByte
 }
 
 func validateArtifact(ctx context.Context, root string, requireComplete bool) (result *MBTilesArtifactManifest, err error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	root = filepath.Clean(root)
 	if requireComplete {
 		if info, err := os.Stat(filepath.Join(root, "COMPLETE")); err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
 			return nil, errors.New("artifact is not complete")
@@ -95,18 +135,18 @@ func validateArtifact(ctx context.Context, root string, requireComplete bool) (r
 		if err != nil {
 			return nil, err
 		}
-		// A strict validation is expensive by design (it streams every
-		// checksummed byte and validates index reachability). Serialize and
-		// share the first complete proof before doing either expensive phase.
-		// A normal filesystem mutation changes size or mtime and invalidates
-		// the entry; a new process always performs a fresh strict validation.
-		artifactValidationCache.Lock()
-		defer artifactValidationCache.Unlock()
-		if cached, ok := artifactValidationCache.entries[root]; ok && sameArtifactFingerprint(cached, fingerprint) {
+		// Share a complete audit among readers of the same artifact. An
+		// independent tileset can finish even while this one is being audited.
+		pending, beginErr := beginArtifactValidation(ctx, root, fingerprint)
+		if beginErr != nil {
+			return nil, beginErr
+		}
+		if pending == nil {
 			return &manifest, nil
 		}
+		defer func() { finishArtifactValidation(root, pending, fingerprint, err == nil && result != nil) }()
 	}
-	if err := verifyArtifactChecksums(root, manifest, manifestBytes); err != nil {
+	if err := verifyArtifactChecksums(ctx, root, manifest, manifestBytes); err != nil {
 		return nil, err
 	}
 	indexConfig, err := os.ReadFile(filepath.Join(root, "indexes", "config.json"))
@@ -151,15 +191,12 @@ func validateArtifact(ctx context.Context, root string, requireComplete bool) (r
 	if expected, _ := manifest.IndexConfig["tile_digest_sha256"].(string); expected != "" && expected != digest {
 		return nil, fmt.Errorf("tile digest mismatch: got %s want %s", digest, expected)
 	}
-	if requireComplete {
-		artifactValidationCache.entries[root] = fingerprint
-	}
 	return &manifest, nil
 }
 
 func artifactFingerprint(root string) (artifactValidationFingerprint, error) {
 	names := append([]string{"COMPLETE", "manifest.json", "checksums.sha256"}, artifactDataFileNames(root)...)
-	fingerprint := artifactValidationFingerprint{files: make(map[string]artifactValidationFile, len(names))}
+	fingerprint := artifactValidationFingerprint{files: make(map[string]os.FileInfo, len(names))}
 	for _, name := range names {
 		info, err := os.Stat(filepath.Join(root, name))
 		if err != nil {
@@ -168,7 +205,7 @@ func artifactFingerprint(root string) (artifactValidationFingerprint, error) {
 		if !info.Mode().IsRegular() {
 			return artifactValidationFingerprint{}, fmt.Errorf("artifact file %s is not regular", name)
 		}
-		fingerprint.files[name] = artifactValidationFile{size: info.Size(), modTime: info.ModTime()}
+		fingerprint.files[name] = info
 	}
 	return fingerprint, nil
 }
@@ -179,72 +216,35 @@ func sameArtifactFingerprint(a, b artifactValidationFingerprint) bool {
 	}
 	for name, af := range a.files {
 		bf, ok := b.files[name]
-		if !ok || af.size != bf.size || !af.modTime.Equal(bf.modTime) {
+		if !ok || !os.SameFile(af, bf) || af.Size() != bf.Size() || !af.ModTime().Equal(bf.ModTime()) {
 			return false
 		}
 	}
 	return true
 }
 
-// duplicateKeyCursor tracks the most recently seen canonical index key while
-// scanning rows in key order, so a caller can detect a duplicate key without
-// buffering every key seen so far. Rows must be scanned in strictly
-// increasing key order, which every ScanRowsFast caller here already relies
-// on for its row-count check.
-type duplicateKeyCursor struct {
-	previous []byte
-}
-
-// advance reports whether key duplicates the previous key, then records key
-// as the new previous key when it does not. It performs no I/O.
-func (c *duplicateKeyCursor) advance(key []byte) (duplicate bool) {
-	if bytes.Equal(c.previous, key) {
-		return true
-	}
-	c.previous = append(c.previous[:0], key...)
-	return false
-}
-
 func validateArtifactImages(ctx context.Context, db *storage.DB, expectedRows int64) error {
-	imageIndex, found, err := db.LocatePagedIndex("default", "images", "images_tile_id")
+	index, found, err := db.LocatePagedIndex("default", "images", "images_tile_id")
 	if err != nil || !found {
 		return fmt.Errorf("validate images: locate image index: found=%v err=%v", found, err)
 	}
-	var callbackErr error
-	cursor := duplicateKeyCursor{}
-	var count int64
-	_, err = db.ScanRowsFast("default", "images", func(row []any) bool {
+	var key []byte
+	count, err := index.VerifyUniqueRows(func(row []any) ([]byte, error) {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
 		if len(row) != 2 {
-			callbackErr = errors.New("image row has wrong arity")
-			return false
+			return nil, errors.New("image row has wrong arity")
 		}
 		id, ok1 := row[0].(string)
 		if _, ok := row[1].([]byte); !ok || !ok1 {
-			callbackErr = fmt.Errorf("image row has wrong types: %T %T", row[0], row[1])
-			return false
+			return nil, fmt.Errorf("image row has wrong types: %T %T", row[0], row[1])
 		}
-		key := storage.CanonicalIndexKey([]any{id})
-		if cursor.advance(key) {
-			callbackErr = fmt.Errorf("duplicate image key %q", id)
-			return false
-		}
-		count++
-		indexed, lookupErr := imageIndex.ContainsUnique(key)
-		if lookupErr != nil || !indexed {
-			callbackErr = fmt.Errorf("image index incomplete for %q", id)
-			return false
-		}
-		if err := checkContext(ctx); err != nil {
-			callbackErr = err
-			return false
-		}
-		return true
+		key = storage.AppendCanonicalIndexValue(key[:0], id)
+		return key, nil
 	})
 	if err != nil {
 		return fmt.Errorf("validate images: %w", err)
-	}
-	if callbackErr != nil {
-		return fmt.Errorf("validate images: %w", callbackErr)
 	}
 	if count != expectedRows {
 		return fmt.Errorf("validate images: row count %d want %d", count, expectedRows)
@@ -252,7 +252,7 @@ func validateArtifactImages(ctx context.Context, db *storage.DB, expectedRows in
 	return nil
 }
 
-func verifyArtifactChecksums(root string, manifest MBTilesArtifactManifest, manifestBytes []byte) error {
+func verifyArtifactChecksums(ctx context.Context, root string, manifest MBTilesArtifactManifest, manifestBytes []byte) error {
 	b, err := os.ReadFile(filepath.Join(root, "checksums.sha256"))
 	if err != nil {
 		return fmt.Errorf("read checksums: %w", err)
@@ -276,7 +276,7 @@ func verifyArtifactChecksums(root string, manifest MBTilesArtifactManifest, mani
 		return fmt.Errorf("manifest checksum mismatch")
 	}
 	for name, expected := range listed {
-		got, err := checksumFile(filepath.Join(root, name))
+		got, err := checksumFileContext(ctx, filepath.Join(root, name))
 		if err != nil {
 			return fmt.Errorf("checksum file %s: %w", name, err)
 		}
@@ -325,44 +325,30 @@ func validateArtifactTable(ctx context.Context, db *storage.DB, want MBTilesArti
 }
 
 func validateArtifactMetadata(ctx context.Context, db *storage.DB, expectedRows int64) (string, error) {
-	metadataIndex, found, err := db.LocatePagedIndex("default", "metadata", "metadata_name")
+	index, found, err := db.LocatePagedIndex("default", "metadata", "metadata_name")
 	if err != nil || !found {
 		return "", fmt.Errorf("validate metadata: locate metadata index: found=%v err=%v", found, err)
 	}
 	h := sha256.New()
-	var callbackErr error
-	cursor := duplicateKeyCursor{}
-	var count int64
-	_, err = db.ScanRowsFast("default", "metadata", func(row []any) bool {
+	var key []byte
+	count, err := index.VerifyUniqueRows(func(row []any) ([]byte, error) {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
 		if len(row) != 2 {
-			callbackErr = errors.New("metadata row has wrong arity")
-			return false
+			return nil, errors.New("metadata row has wrong arity")
 		}
 		name, ok1 := row[0].(string)
 		value, ok2 := row[1].(string)
 		if !ok1 || !ok2 {
-			callbackErr = errors.New("metadata row has wrong types")
-			return false
-		}
-		key := storage.CanonicalIndexKey([]any{name})
-		if cursor.advance(key) {
-			callbackErr = fmt.Errorf("duplicate metadata key %q", name)
-			return false
-		}
-		count++
-		indexed, lookupErr := metadataIndex.ContainsUnique(key)
-		if lookupErr != nil || !indexed {
-			callbackErr = fmt.Errorf("metadata index incomplete for %q", name)
-			return false
+			return nil, errors.New("metadata row has wrong types")
 		}
 		hashMetadata(h, name, value)
-		return true
+		key = storage.AppendCanonicalIndexValue(key[:0], name)
+		return key, nil
 	})
 	if err != nil {
 		return "", fmt.Errorf("validate metadata: %w", err)
-	}
-	if callbackErr != nil {
-		return "", fmt.Errorf("validate metadata: %w", callbackErr)
 	}
 	if count != expectedRows {
 		return "", fmt.Errorf("validate metadata: row count %d want %d", count, expectedRows)
@@ -371,121 +357,70 @@ func validateArtifactMetadata(ctx context.Context, db *storage.DB, expectedRows 
 }
 
 func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesArtifactSchema, expectedRows map[string]int64) (string, error) {
-	h := sha256.New()
-	if schema == MBTilesSchemaFlat {
-		tileIndex, found, err := db.LocatePagedIndex("default", "tiles", "tiles_zxy")
+	table, index := "tiles", "tiles_zxy"
+	var imageIndex *storage.PagedIndexLocator
+	if schema == MBTilesSchemaNormalized {
+		table, index = "map", "map_zxy"
+		var err error
+		var found bool
+		imageIndex, found, err = db.LocatePagedIndex("default", "images", "images_tile_id")
 		if err != nil || !found {
-			return "", fmt.Errorf("validate tiles: locate tile index: found=%v err=%v", found, err)
+			return "", fmt.Errorf("validate tiles: locate image index: found=%v err=%v", found, err)
 		}
-		var callbackErr error
-		cursor := duplicateKeyCursor{}
-		var count int64
-		_, err = db.ScanRowsFast("default", "tiles", func(row []any) bool {
-			if len(row) != 4 {
-				callbackErr = errors.New("tile row has wrong arity")
-				return false
-			}
-			z, ok1 := artifactInt(row[0])
-			x, ok2 := artifactInt(row[1])
-			y, ok3 := artifactInt(row[2])
-			data, ok4 := row[3].([]byte)
-			if !ok1 || !ok2 || !ok3 || !ok4 {
-				callbackErr = errors.New("tile row has wrong types")
-				return false
-			}
-			if err := validateTileCoordinate(z, x, y); err != nil {
-				callbackErr = err
-				return false
-			}
-			key := storage.CanonicalIndexKey([]any{z, x, y})
-			if cursor.advance(key) {
-				callbackErr = fmt.Errorf("duplicate tile key z=%d x=%d y=%d", z, x, y)
-				return false
-			}
-			count++
-			indexed, lookupErr := tileIndex.ContainsUnique(key)
-			if lookupErr != nil || !indexed {
-				callbackErr = fmt.Errorf("tile index incomplete for z=%d x=%d y=%d", z, x, y)
-				return false
-			}
-			hashTile(h, z, x, y, data)
-			return true
-		})
-		if err != nil {
-			return "", fmt.Errorf("validate tiles: %w", err)
-		}
-		if callbackErr != nil {
-			return "", fmt.Errorf("validate tiles: %w", callbackErr)
-		}
-		if count != expectedRows["tiles"] {
-			return "", fmt.Errorf("validate tiles: row count %d want %d", count, expectedRows["tiles"])
-		}
-		return hex.EncodeToString(h.Sum(nil)), nil
 	}
-	mapIndex, found, err := db.LocatePagedIndex("default", "map", "map_zxy")
+	tileIndex, found, err := db.LocatePagedIndex("default", table, index)
 	if err != nil || !found {
-		return "", fmt.Errorf("validate normalized tiles: locate map index: found=%v err=%v", found, err)
+		return "", fmt.Errorf("validate tiles: locate %s index: found=%v err=%v", table, found, err)
 	}
-	imageIndex, found, err := db.LocatePagedIndex("default", "images", "images_tile_id")
-	if err != nil || !found {
-		return "", fmt.Errorf("validate normalized tiles: locate image index: found=%v err=%v", found, err)
-	}
-	var callbackErr error
-	cursor := duplicateKeyCursor{}
-	var count int64
-	_, err = db.ScanRowsFast("default", "map", func(row []any) bool {
+	h := sha256.New()
+	var keyBuffer [64]byte
+	var imageKey []byte
+	count, err := tileIndex.VerifyUniqueRows(func(row []any) ([]byte, error) {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
 		if len(row) != 4 {
-			callbackErr = errors.New("map row has wrong arity")
-			return false
+			return nil, fmt.Errorf("%s row has wrong arity", table)
 		}
-		z, ok1 := artifactInt(row[0])
-		x, ok2 := artifactInt(row[1])
-		y, ok3 := artifactInt(row[2])
-		id, ok4 := row[3].(string)
-		if !ok1 || !ok2 || !ok3 || !ok4 {
-			callbackErr = fmt.Errorf("map row has wrong types: %T %T %T %T", row[0], row[1], row[2], row[3])
-			return false
+		z, okZ := artifactInt(row[0])
+		x, okX := artifactInt(row[1])
+		y, okY := artifactInt(row[2])
+		if !okZ || !okX || !okY {
+			return nil, fmt.Errorf("%s row has invalid coordinate types", table)
 		}
 		if err := validateTileCoordinate(z, x, y); err != nil {
-			callbackErr = err
-			return false
+			return nil, err
 		}
-		key := storage.CanonicalIndexKey([]any{z, x, y})
-		if cursor.advance(key) {
-			callbackErr = fmt.Errorf("duplicate tile key z=%d x=%d y=%d", z, x, y)
-			return false
-		}
-		count++
-		indexed, lookupErr := mapIndex.ContainsUnique(key)
-		if lookupErr != nil || !indexed {
-			callbackErr = fmt.Errorf("map index incomplete for z=%d x=%d y=%d", z, x, y)
-			return false
-		}
-		var data []byte
-		imageKey := storage.CanonicalIndexKey([]any{id})
-		imageFound, lookupErr := imageIndex.LookupUniqueColumn(imageKey, 1, func(raw any) error {
-			var ok bool
-			data, ok = raw.([]byte)
+		if imageIndex == nil {
+			data, ok := row[3].([]byte)
 			if !ok {
-				return errors.New("image tile_data has wrong type")
+				return nil, errors.New("tile_data has wrong type")
 			}
-			return nil
-		})
-		if lookupErr != nil || !imageFound {
-			callbackErr = fmt.Errorf("image index incomplete for tile_id %q", id)
-			return false
+			hashTile(h, z, x, y, data)
+		} else {
+			id, ok := row[3].(string)
+			if !ok {
+				return nil, errors.New("tile_id has wrong type")
+			}
+			imageKey = storage.AppendCanonicalIndexValue(imageKey[:0], id)
+			found, err := imageIndex.LookupUniqueBytesColumn(imageKey, 1, func(data []byte) error {
+				hashTile(h, z, x, y, data)
+				return nil
+			})
+			if err != nil {
+				return nil, fmt.Errorf("look up tile_id %q: %w", id, err)
+			}
+			if !found {
+				return nil, fmt.Errorf("image index incomplete for tile_id %q", id)
+			}
 		}
-		hashTile(h, z, x, y, data)
-		return true
+		return appendTileIndexKey(keyBuffer[:0], z, x, y), nil
 	})
 	if err != nil {
-		return "", fmt.Errorf("validate normalized tiles: %w", err)
+		return "", fmt.Errorf("validate %s: %w", table, err)
 	}
-	if callbackErr != nil {
-		return "", fmt.Errorf("validate normalized tiles: %w", callbackErr)
-	}
-	if count != expectedRows["map"] {
-		return "", fmt.Errorf("validate normalized tiles: row count %d want %d", count, expectedRows["map"])
+	if count != expectedRows[table] {
+		return "", fmt.Errorf("validate %s: row count %d want %d", table, count, expectedRows[table])
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }

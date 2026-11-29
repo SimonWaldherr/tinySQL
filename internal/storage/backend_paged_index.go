@@ -556,6 +556,19 @@ func (locator *PagedIndexLocator) ContainsUnique(key []byte) (bool, error) {
 	return locator.page.LookupUniqueIndexRowExistsByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, key)
 }
 
+// VerifyUniqueRows checks the key and exact physical locator of each table row
+// against the resolved index. keyForRow may reuse its key buffer. It must not
+// modify or retain row values.
+func (locator *PagedIndexLocator) VerifyUniqueRows(keyForRow func([]any) ([]byte, error)) (int64, error) {
+	if locator == nil || locator.page == nil {
+		return 0, errors.New("paged index locator is unavailable")
+	}
+	if keyForRow == nil {
+		return 0, errors.New("paged index locator callback is nil")
+	}
+	return locator.page.VerifyUniqueIndexByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, keyForRow)
+}
+
 // ScanSeeking streams rows from an inclusive encoded key interval. The
 // selector may accept a key, stop, or return a strictly greater lower bound.
 // It must not retain the key or return a bound backed by the key's page.
