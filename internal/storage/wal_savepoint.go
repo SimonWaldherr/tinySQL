@@ -52,12 +52,9 @@ func (db *DB) AdoptAmbientWALTx(src *DB) {
 // yet, so nothing needs to be undone. Schema differences are checked before any
 // record is written, so a rejected rollback leaves the log untouched.
 //
-// The compensation is positional. Tables are compared row by row from the top;
-// everything after the first differing row is deleted from the end, and the
-// savepoint's remaining rows are appended. That is the same order in which
-// replay would have to reproduce them, because replay appends inserts and
-// deletes preserve order. Rows that the transaction never touched are not
-// logged again.
+// Restore cells in place when doing so preserves each surviving row's unique
+// keys. When keys moved, replace the changed suffix so individually applying
+// compensation records cannot temporarily introduce duplicate keys.
 func (db *DB) LogSavepointRestore(saved *DB) error {
 	if db == nil || saved == nil {
 		return nil
@@ -92,7 +89,8 @@ func (db *DB) LogSavepointRestore(saved *DB) error {
 	for _, key := range keys {
 		cur, inCurrent := current[key]
 		old, inSaved := before[key]
-		if inCurrent && inSaved && reflect.DeepEqual(cur.Cols, old.Cols) {
+		if inCurrent && inSaved && cur.incarnation == old.incarnation &&
+			reflect.DeepEqual(cur.Cols, old.Cols) && reflect.DeepEqual(cur.CheckConstraints, old.CheckConstraints) {
 			continue
 		}
 		name := key.name
@@ -107,22 +105,78 @@ func (db *DB) LogSavepointRestore(saved *DB) error {
 	for _, key := range keys {
 		cur := current[key]
 		old := before[key]
+		overlap := min(len(cur.Rows), len(old.Rows))
 		common := 0
-		for common < len(cur.Rows) && common < len(old.Rows) && rowsEqual(cur.Rows[common], old.Rows[common]) {
+		for common < overlap && equalSavepointRows(cur.Rows[common], old.Rows[common]) {
 			common++
 		}
-		for i := len(cur.Rows) - 1; i >= common; i-- {
+		if !savepointUpdatesKeepUniqueKeys(cur, old, common, overlap) {
+			overlap = common
+		}
+		for i := len(cur.Rows) - 1; i >= overlap; i-- {
 			if _, err := wal.LogDelete(txID, key.tenant, cur.Name, int64(i), cur.Rows[i], cur.Cols); err != nil {
 				return err
 			}
 		}
-		for i := common; i < len(old.Rows); i++ {
+		for i := common; i < overlap; i++ {
+			if equalSavepointRows(cur.Rows[i], old.Rows[i]) {
+				continue
+			}
+			if _, err := wal.LogUpdate(txID, key.tenant, cur.Name, int64(i), cur.Rows[i], old.Rows[i], cur.Cols); err != nil {
+				return err
+			}
+		}
+		for i := overlap; i < len(old.Rows); i++ {
 			if _, err := wal.LogInsert(txID, key.tenant, cur.Name, int64(i), old.Rows[i], cur.Cols); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func equalSavepointRows(a, b []any) bool {
+	return sameRowHeader(a, b) || rowsEqual(a, b)
+}
+
+func savepointUpdatesKeepUniqueKeys(cur, old *Table, from, end int) bool {
+	if from == end {
+		return true
+	}
+	var inline [8]int
+	columns := inline[:0]
+	for i, col := range cur.Cols {
+		if col.Constraint == PrimaryKey || col.Constraint == Unique {
+			columns = append(columns, i)
+		}
+	}
+	// A unique index could have been added or removed after the savepoint.
+	for _, table := range [2]*Table{cur, old} {
+		for _, idx := range table.Indexes {
+			if idx == nil || !idx.Unique {
+				continue
+			}
+			for _, column := range idx.Columns {
+				i, err := table.ColIndex(column)
+				if err != nil {
+					return false
+				}
+				columns = append(columns, i)
+			}
+		}
+	}
+	for i := from; len(columns) > 0 && i < end; i++ {
+		a, b := cur.Rows[i], old.Rows[i]
+		if sameRowHeader(a, b) {
+			continue
+		}
+		for _, j := range columns {
+			if j >= len(a) || j >= len(b) || !CanonicalIndexValueEqual(a[j], b[j]) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // savepointTableKey identifies a table across tenants with the case-insensitive

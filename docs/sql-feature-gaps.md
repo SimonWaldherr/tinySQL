@@ -228,9 +228,10 @@ COMMIT;
   the next statement sent to the engine, including reads. The driver handles
   `SAVEPOINT`, `ROLLBACK TO`, and `RELEASE` directly.
 - In `advanced_wal` mode, `ROLLBACK TO SAVEPOINT` logs compensating row
-  operations so a restart replays the same result. If the table set or column
-  definitions differ from the savepoint, the driver returns an error before
-  logging the compensation and leaves the transaction active.
+  operations so a restart replays the same result. With an active row log,
+  a changed table definition or a dropped and recreated table causes the
+  driver to reject the rollback before emitting compensation. The
+  transaction remains active. See [Advanced WAL compensation and recovery order](transaction-snapshot-performance.md#advanced-wal-compensation-and-recovery-order).
 - `RowsAffected` for an INSERT still counts the VALUES rows, so a skipped or
   unchanged conflict is included in the count.
 

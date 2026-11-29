@@ -170,3 +170,30 @@ go test ./internal/driver -run '^$' -bench '^BenchmarkSavepointRollbackWithIndex
 go test ./internal/storage -run '^$' -bench '^BenchmarkCollectWALChangesOneWrite$' -benchmem -cpu=1
 go test ./internal/driver -run '^TestSavepointRollbackIsDurableAcrossRestart$'
 ```
+
+### Advanced WAL compensation and recovery order
+
+Rollback to a savepoint removes extra tail rows, updates changed rows in
+place when their unique keys stay fixed, and appends missing tail rows.
+When key positions change, the WAL replaces the affected suffix. The
+suffix path keeps unique constraints valid even for consumers applying one
+operation at a time. With an active row log, a table dropped and recreated
+under the same name and schema is rejected before compensation, just like
+other changes to table structure.
+
+Point deletes move the last row into the deleted slot in memory. The WAL
+describes the same operation by deleting the last row and then updating
+the deleted slot with the saved tail row. This avoids a temporary duplicate
+of the moved row's unique keys. Recovery uses the existing record types
+and restores the same physical row sequence as the live database.
+
+For a 4,096-row table with two non-key cells updated and one row appended,
+rollback emits three compensation records. Replacing the suffix from
+the first changed position used 8,193 records for that fixture. Row
+comparison still scans the relevant table positions. The reduction is in
+WAL writes rather than the cost of creating the savepoint snapshot.
+
+```sh
+go test -race ./internal/storage ./internal/driver \
+  -run 'Test(SavepointRestoreWritesOnlyChangedPositions|SavepointRollback|AdvancedWALExplicitTransaction)'
+```

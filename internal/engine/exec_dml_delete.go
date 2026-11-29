@@ -352,7 +352,18 @@ func executeConstraintPointDelete(env ExecEnv, s *Delete, table *storage.Table, 
 		if !match {
 			continue
 		}
-		if err := wal.logDelete(env, rowID, table.Rows[rowID], table.Cols); err != nil {
+		last := len(table.Rows) - 1
+		// Replay normally removes a row by shifting the suffix. Describe the
+		// move explicitly so it keeps the same row order as swap-and-pop.
+		// Delete the tail first so a unique key never temporarily occurs twice.
+		if wal != nil && rowID != last {
+			if err := wal.logDelete(env, last, table.Rows[last], table.Cols); err != nil {
+				return nil, err
+			}
+			if err := wal.logUpdate(env, rowID, table.Rows[rowID], table.Rows[last], table.Cols); err != nil {
+				return nil, err
+			}
+		} else if err := wal.logDelete(env, rowID, table.Rows[rowID], table.Cols); err != nil {
 			return nil, err
 		}
 		deleteRowID = rowID

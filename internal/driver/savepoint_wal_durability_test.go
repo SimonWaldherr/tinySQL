@@ -242,6 +242,66 @@ func TestSavepointRollbackIsDurableAcrossRestart(t *testing.T) {
 			},
 			want: []string{"1:a"},
 		},
+		{
+			name: "committed point delete moves the tail in memory and replay",
+			setup: []string{
+				`CREATE TABLE t (id INT PRIMARY KEY, val TEXT)`,
+				`INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')`,
+			},
+			tx: []savepointStep{
+				{sql: `DELETE FROM t WHERE id = 1`},
+				{sql: `UPDATE t SET val = 'kept' WHERE id = 3`},
+			},
+			want: []string{"4:d", "2:b", "3:kept"},
+		},
+		{
+			name: "point delete before a sparse rollback keeps the moved tail",
+			setup: []string{
+				`CREATE TABLE t (id INT PRIMARY KEY, val TEXT)`,
+				`INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')`,
+			},
+			tx: []savepointStep{
+				{sql: `DELETE FROM t WHERE id = 1`},
+				{sql: `SAVEPOINT s`},
+				{sql: `UPDATE t SET val = 'temporary' WHERE id = 4`},
+				{sql: `ROLLBACK TO s`},
+				{sql: `UPDATE t SET val = 'kept' WHERE id = 3`},
+			},
+			want: []string{"4:d", "2:b", "3:kept"},
+		},
+		{
+			name: "rollback with shifted unique keys keeps the original order",
+			setup: []string{
+				`CREATE TABLE t (id INT PRIMARY KEY, val TEXT)`,
+				`CREATE UNIQUE INDEX t_val ON t (val)`,
+				`INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')`,
+			},
+			tx: []savepointStep{
+				{sql: `INSERT INTO t VALUES (5, 'kept')`},
+				{sql: `SAVEPOINT s`},
+				{sql: `DELETE FROM t WHERE id = 1`},
+				{sql: `UPDATE t SET val = 'a' WHERE id = 2`},
+				{sql: `ROLLBACK TO s`},
+			},
+			want: []string{"1:a", "2:b", "3:c", "4:d", "5:kept"},
+		},
+		{
+			name: "rollback restores secondary unique values exchanged between rows",
+			setup: []string{
+				`CREATE TABLE t (id INT PRIMARY KEY, val TEXT)`,
+				`CREATE UNIQUE INDEX t_val ON t (val)`,
+				`INSERT INTO t VALUES (1, 'a'), (2, 'b')`,
+			},
+			tx: []savepointStep{
+				{sql: `INSERT INTO t VALUES (3, 'kept')`},
+				{sql: `SAVEPOINT s`},
+				{sql: `UPDATE t SET val = 'scratch' WHERE id = 1`},
+				{sql: `UPDATE t SET val = 'a' WHERE id = 2`},
+				{sql: `UPDATE t SET val = 'b' WHERE id = 1`},
+				{sql: `ROLLBACK TO s`},
+			},
+			want: []string{"1:a", "2:b", "3:kept"},
+		},
 	}
 	for _, tc := range cases {
 		for _, mode := range savepointWALModes {
@@ -250,6 +310,20 @@ func TestSavepointRollbackIsDurableAcrossRestart(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestSavepointRollbackRefusesRecreatedTableOnAdvancedWAL(t *testing.T) {
+	runSavepointDurabilityScenario(t, "advancedwal",
+		[]string{`CREATE TABLE t (id INT, val TEXT)`, `CREATE TABLE transient (x INT)`},
+		[]savepointStep{
+			{sql: `INSERT INTO t VALUES (1, 'kept')`},
+			{sql: `SAVEPOINT s`},
+			{sql: `DROP TABLE transient`},
+			{sql: `CREATE TABLE transient (x INT)`},
+			{sql: `ROLLBACK TO s`, wantErr: "CREATE, DROP or ALTER TABLE"},
+		},
+		[]string{"1:kept"},
+	)
 }
 
 // A schema change cannot be undone in an AdvancedWAL record. The rollback is
