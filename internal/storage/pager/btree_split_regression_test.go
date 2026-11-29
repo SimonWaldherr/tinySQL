@@ -70,7 +70,7 @@ func TestLeafEntryNeedsOverflowBoundary(t *testing.T) {
 	}
 	for _, c := range cases {
 		value := make([]byte, c.size)
-		got := leafEntryNeedsOverflow(DefaultPageSize, key, value)
+		got := leafEntryNeedsOverflow(DefaultPageSize, threshold, key, value)
 		if got != c.wantOverflow {
 			t.Errorf("size %d: leafEntryNeedsOverflow = %v, want %v", c.size, got, c.wantOverflow)
 		}
@@ -89,7 +89,7 @@ func TestLeafEntryNeedsOverflowBoundary(t *testing.T) {
 
 	// A tiny value must never be pushed to overflow, no matter how the
 	// threshold is tuned.
-	if leafEntryNeedsOverflow(DefaultPageSize, key, []byte("x")) {
+	if leafEntryNeedsOverflow(DefaultPageSize, threshold, key, []byte("x")) {
 		t.Error("a 1-byte value must stay inline")
 	}
 
@@ -98,7 +98,7 @@ func TestLeafEntryNeedsOverflowBoundary(t *testing.T) {
 	// checks end-to-end; here it is pinned at the decision-function level.
 	longKey := bytes.Repeat([]byte("k"), 6_700)
 	modestValue := bytes.Repeat([]byte("v"), 1_500)
-	if !leafEntryNeedsOverflow(DefaultPageSize, longKey, modestValue) {
+	if !leafEntryNeedsOverflow(DefaultPageSize, threshold, longKey, modestValue) {
 		t.Error("long key + modest value should overflow: the combined inline footprint cannot fit an empty page")
 	}
 	if threshold <= 0 {

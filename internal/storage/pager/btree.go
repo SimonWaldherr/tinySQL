@@ -19,6 +19,7 @@ type BTree struct {
 	pager          *Pager
 	root           PageID
 	overflowThresh int // preferred maximum encoded inline leaf record footprint
+	packRightEdge  bool
 }
 
 // NewBTree creates a handle to an existing B+Tree with the given root.
@@ -196,7 +197,7 @@ func (bt *BTree) Insert(txID TxID, key, value []byte) error {
 // on another. Every accepted inline record must therefore be sized against
 // an *empty* page (btreeRecordCapacity), which is exactly what
 // leafRecordFootprint against that capacity guarantees.
-func leafEntryNeedsOverflow(pageSize int, key, value []byte) bool {
+func leafEntryNeedsOverflow(pageSize, inlineLimit int, key, value []byte) bool {
 	capacity := btreeRecordCapacity(pageSize)
 	inlineSize := leafRecordFootprint(LeafEntry{Key: key, Value: value})
 	if inlineSize > capacity {
@@ -205,7 +206,7 @@ func leafEntryNeedsOverflow(pageSize int, key, value []byte) bool {
 		// the record could ever be stored, short of erroring out entirely.
 		return true
 	}
-	if inlineSize <= overflowThresholdFor(pageSize) {
+	if inlineSize <= inlineLimit {
 		return false
 	}
 	// Above the preferred threshold but still inline-able: only actually
@@ -223,7 +224,7 @@ func (bt *BTree) makeLeafEntry(txID TxID, key, value []byte) (LeafEntry, error) 
 	}
 	capacity := btreeRecordCapacity(bt.pager.pageSize)
 
-	if leafEntryNeedsOverflow(bt.pager.pageSize, key, value) {
+	if leafEntryNeedsOverflow(bt.pager.pageSize, bt.overflowThresh, key, value) {
 		overflow := LeafEntry{Key: key, Overflow: true, TotalSize: uint32(len(value))}
 		if overflowSize := leafRecordFootprint(overflow); overflowSize <= capacity {
 			head, err := bt.writeOverflow(txID, value)
@@ -353,12 +354,12 @@ func (bt *BTree) insertWithSplit(txID TxID, path []PageID, entry LeafEntry) erro
 		return bt.pager.WritePage(txID, leafID, freshBuf)
 	}
 
-	// A new maximum following a nearly full rightmost leaf can start the next
-	// leaf on its own. Ordered appends will fill that leaf in turn, so they
-	// don't leave every preceding leaf half full. Interior splits and updates
-	// still balance the two pages by encoded bytes.
+	// A new maximum can start the next leaf on its own when the rightmost
+	// leaf is nearly full or the caller is building with ordered appends.
+	// Interior splits and updates still balance the pages by encoded bytes.
 	mid := len(merged) - 1
-	if inserted || bp.NextLeaf() != InvalidPageID || mergedFootprint-leafRecordFootprint(entry) < 3*capacity/4 {
+	nearlyFull := mergedFootprint-leafRecordFootprint(entry) >= 3*capacity/4
+	if inserted || bp.NextLeaf() != InvalidPageID || (!bt.packRightEdge && !nearlyFull) {
 		mid, err = bt.leafSplitIndex(merged)
 		if err != nil {
 			bt.pager.UnpinPage(leafID)

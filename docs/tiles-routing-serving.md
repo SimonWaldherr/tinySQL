@@ -146,6 +146,12 @@ Importing the repository's `cmd/query_files_wasm/demo.mbtiles` (341 PNG tiles,
 The tinyTiles CLI benchmark confirmed parity for all 341 tiles and all nine
 metadata entries.
 
+When building a streaming tile archive, table records with an encoded size
+of up to half the usable leaf capacity can stay inline. When a rightmost
+leaf fills, the next row starts a new leaf. Regular paged-index databases
+use their default overflow policy. Published archives use the standard
+page format and open with the usual read-only reader.
+
 For a read-only `paged_index` database, a prepared point lookup on a complete
 unique key seeks directly to its row in the B-tree. This covers both steps
 in a normalized MBTiles read, from `(zoom_level, tile_column, tile_row)` in

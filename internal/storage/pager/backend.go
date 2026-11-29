@@ -22,6 +22,9 @@ type PageBackendConfig struct {
 	PageSize      int    // 0 = DefaultPageSize (8 KiB)
 	MaxCachePages int    // buffer pool size (0 = default 1024)
 	ReadOnly      bool
+	// CompactAppendRows packs larger records inline when adding sequential
+	// row IDs to an artifact. The on-disk record encoding stays the same.
+	CompactAppendRows bool
 }
 
 // PageBackend implements a disk-based key-value store backed by B+Trees,
@@ -444,6 +447,10 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 
 	firstRowID := entry.RowCount
 	bt := NewBTree(pb.pager, entry.RootPageID)
+	if pb.config.CompactAppendRows {
+		bt.overflowThresh = btreeRecordCapacity(pb.pager.pageSize) / 2
+		bt.packRightEdge = true
+	}
 	// Unique secondary indexes must reject duplicates before any row or index
 	// page is changed. BTree.Insert is an upsert primitive, so silently letting
 	// it see a duplicate would overwrite an existing locator and make an import

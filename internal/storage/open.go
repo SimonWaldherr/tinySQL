@@ -59,6 +59,16 @@ func applyEncryptionKey(backend *DiskBackend, key []byte) error {
 // files in the configured directory. For ModeWAL, the existing WAL mechanism is
 // configured automatically.
 func OpenDB(cfg StorageConfig) (*DB, error) {
+	return openDB(cfg, false)
+}
+
+// OpenPagedArtifactBuilder opens the private database that a streaming tile
+// importer will validate and publish as an immutable artifact.
+func OpenPagedArtifactBuilder(path string, maxMemoryBytes int64) (*DB, error) {
+	return openDB(StorageConfig{Mode: ModePagedIndex, Path: path, MaxMemoryBytes: maxMemoryBytes}, true)
+}
+
+func openDB(cfg StorageConfig, compactAppend bool) (*DB, error) {
 	// WAL open/recovery currently opens its log read-write and can truncate a
 	// torn tail during recovery. Reject it rather than claiming that a
 	// read-only open is safe while creating or modifying a WAL sidecar.
@@ -279,7 +289,7 @@ func OpenDB(cfg StorageConfig) (*DB, error) {
 		if mem <= 0 {
 			mem = 64 * 1024 * 1024
 		}
-		backend, err := NewPagedIndexBackend(cfg.Path, mem, cfg.ReadOnly)
+		backend, err := newPagedIndexBackend(cfg.Path, mem, cfg.ReadOnly, compactAppend)
 		if err != nil {
 			return nil, fmt.Errorf("open paged index db: %w", err)
 		}

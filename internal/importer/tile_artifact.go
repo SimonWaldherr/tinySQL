@@ -92,7 +92,7 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 			err = errors.Join(err, fmt.Errorf("remove temporary artifact: %w", cleanupErr))
 		}
 	}()
-	db, err := storage.OpenDB(storage.StorageConfig{Mode: storage.ModePagedIndex, Path: filepath.Join(tmp, "database"), MaxMemoryBytes: opts.MaxMemoryBytes})
+	db, err := storage.OpenPagedArtifactBuilder(filepath.Join(tmp, "database"), opts.MaxMemoryBytes)
 	if err != nil {
 		return nil, fmt.Errorf("create paged-index database: %w", err)
 	}

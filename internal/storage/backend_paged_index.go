@@ -61,6 +61,10 @@ type pagedIndexTableMetadata struct {
 const pagedIndexFilename = "tinysql.pages"
 
 func NewPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly bool) (*PagedIndexBackend, error) {
+	return newPagedIndexBackend(dir, maxMemoryBytes, readOnly, false)
+}
+
+func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly, compactAppend bool) (*PagedIndexBackend, error) {
 	if readOnly {
 		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 			if err == nil {
@@ -87,9 +91,10 @@ func NewPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly bool) (*Pag
 		maxPages = 1
 	}
 	pb, err := pager.NewPageBackend(pager.PageBackendConfig{
-		Path:          path,
-		MaxCachePages: maxPages,
-		ReadOnly:      readOnly,
+		Path:              path,
+		MaxCachePages:     maxPages,
+		ReadOnly:          readOnly,
+		CompactAppendRows: compactAppend,
 	})
 	if err != nil {
 		return nil, err

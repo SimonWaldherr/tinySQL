@@ -95,7 +95,7 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 		}
 	}()
 
-	db, err := storage.OpenDB(storage.StorageConfig{Mode: storage.ModePagedIndex, Path: filepath.Join(tmp, "database"), MaxMemoryBytes: opts.MaxMemoryBytes})
+	db, err := storage.OpenPagedArtifactBuilder(filepath.Join(tmp, "database"), opts.MaxMemoryBytes)
 	if err != nil {
 		return nil, fmt.Errorf("create paged-index database: %w", err)
 	}
