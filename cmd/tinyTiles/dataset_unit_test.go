@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	tiles "github.com/SimonWaldherr/tinySQL/tiles"
 )
@@ -94,18 +95,21 @@ func TestDatasetCloseUnblocksWaitingLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := dataset.LookupTMS(context.Background(), tiles.Key{Z: 0, X: 0, Y: 0})
+		_, _, err := dataset.LookupTMS(ctx, tiles.Key{Z: 0, X: 0, Y: 0})
 		done <- err
 	}()
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- dataset.Close() }()
+	lookupErr := <-done
 	dataset.release(borrowed)
 	if err := <-closeDone; err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; !errors.Is(err, ErrClosed) {
-		t.Fatalf("waiting lookup error = %v, want ErrClosed", err)
+	if !errors.Is(lookupErr, ErrClosed) {
+		t.Fatalf("waiting lookup error = %v, want ErrClosed", lookupErr)
 	}
 }
