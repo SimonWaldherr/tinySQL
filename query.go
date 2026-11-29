@@ -344,15 +344,22 @@ func ExecSQLArgs(ctx context.Context, db *DB, tenant, sql string, args ...any) (
 // database/sql driver, not by this direct API.
 func ExecScript(ctx context.Context, db *DB, tenant, script string) (*ResultSet, error) {
 	var last *ResultSet
-	for i, statement := range engine.SplitStatements(script) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	var err error
+	var statementNumber int
+	engine.VisitStatements(script, func(statement string) bool {
+		if err = ctx.Err(); err != nil {
+			return false
 		}
-		rs, err := ExecSQL(ctx, db, tenant, statement)
+		statementNumber++
+		last, err = ExecSQL(ctx, db, tenant, statement)
 		if err != nil {
-			return nil, fmt.Errorf("statement %d: %w", i+1, err)
+			err = fmt.Errorf("statement %d: %w", statementNumber, err)
+			return false
 		}
-		last = rs
+		return true
+	})
+	if err != nil {
+		return nil, err
 	}
 	return last, nil
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -385,6 +386,32 @@ func TestExecuteStreamsCSVAndJSONLines(t *testing.T) {
 	})
 }
 
+func TestStreamExportHandlesBlobThenNull(t *testing.T) {
+	db := tsql.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := tsql.ExecScript(t.Context(), db, "default", `
+CREATE TABLE payloads (body BLOB);
+INSERT INTO payloads VALUES (X'00FF'), (NULL);`); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		mode OutputMode
+		want string
+	}{
+		{ModeCSV, "body\nbase64:AP8=\n\n"},
+		{ModeNDJSON, "{\"body\":{\"$tinysql\":\"blob\",\"base64\":\"AP8=\"}}\n{\"body\":null}\n"},
+	} {
+		var out bytes.Buffer
+		cfg := &Config{Tenant: "default", Mode: test.mode, Header: true}
+		if _, err := execute(t.Context(), db, cfg, "SELECT body FROM payloads", &out); err != nil {
+			t.Fatal(err)
+		}
+		if got := out.String(); got != test.want {
+			t.Fatalf("%s output = %q, want %q", test.mode, got, test.want)
+		}
+	}
+}
+
 // blockingFirstWrite proves that CSV output reaches its first record while the
 // direct ResultStream is still live. Its source table is pinned by identity,
 // so a concurrent writer may finish through copy-on-write without changing the
@@ -530,6 +557,62 @@ func BenchmarkCLIStreamFirstRow(b *testing.B) {
 	}
 }
 
+func BenchmarkCLIScriptEarlyError(b *testing.B) {
+	db := tsql.NewDB()
+	b.Cleanup(func() { _ = db.Close() })
+	cfg := &Config{Tenant: "default", Mode: ModeCSV}
+	script := "SELECT FROM;\n" + strings.Repeat("SELECT X'41424344' AS data;\n", 2048)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := execute(b.Context(), db, cfg, script, io.Discard); err == nil {
+			b.Fatal("invalid first statement succeeded")
+		}
+	}
+}
+
+func BenchmarkCLIResultExport(b *testing.B) {
+	db := tsql.NewDB()
+	b.Cleanup(func() { _ = db.Close() })
+	if _, err := tsql.ExecSQL(b.Context(), db, "default", "CREATE TABLE bench_export (id INT, label TEXT, active BOOL)"); err != nil {
+		b.Fatal(err)
+	}
+	table, err := db.Get("default", "bench_export")
+	if err != nil {
+		b.Fatal(err)
+	}
+	table.Rows = make([][]any, 10_000)
+	for i := range table.Rows {
+		table.Rows[i] = []any{i, "comma, inside", i%2 == 0}
+	}
+	table.Version++
+	for _, mode := range []OutputMode{ModeCSV, ModeNDJSON} {
+		b.Run(string(mode), func(b *testing.B) {
+			cfg := &Config{Tenant: "default", Mode: mode, Header: true}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := execute(b.Context(), db, cfg, "SELECT id, label, active FROM bench_export", io.Discard); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkCLIBatchSnapshot(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "new.gob")
+	script := "CREATE TABLE bench_snapshot (value TEXT); INSERT INTO bench_snapshot VALUES " +
+		strings.Repeat("('sample row'),", 9_999) + "('last row');"
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := runCLI([]string{path, script}); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.Remove(path); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestExecuteStreamingHonorsContextCancellation(t *testing.T) {
 	db := tsql.NewDB()
 	ctx := context.Background()
@@ -616,25 +699,80 @@ func TestStorageFlagsAndOpenDatabase(t *testing.T) {
 	}
 }
 
-func TestSplitStatements(t *testing.T) {
-	tests := []struct {
-		input string
-		want  int
-	}{
-		{"SELECT 1; SELECT 2", 2},
-		{"SELECT 'a;b' FROM t", 1},
-		{"CREATE TABLE t (x INT)", 1},
-		{"", 0},
-		// An apostrophe in a comment used to open a string literal.
-		{"CREATE TABLE t (x INT); -- don't panic\nINSERT INTO t VALUES (1); SELECT 1", 3},
-		// Trigger bodies contain semicolons.
-		{"CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO a VALUES (1); DELETE FROM b; END; SELECT 1", 2},
+func TestExecuteStopsAfterScriptError(t *testing.T) {
+	db := tsql.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	var out bytes.Buffer
+	cfg := &Config{Tenant: "default", Mode: ModeCSV, Header: true}
+	dirty, err := execute(t.Context(), db, cfg, `
+CREATE TABLE notes (body TEXT); -- don't split this comment
+INSERT INTO notes VALUES ('a;b')
+GO -- batch separator
+SELECT body FROM notes;
+SELECT * FROM missing;
+INSERT INTO notes VALUES ('unreached');`, &out)
+	if !dirty || err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("execute returned dirty=%t, err=%v", dirty, err)
 	}
-	for _, tc := range tests {
-		got := splitStatements(tc.input)
-		if len(got) != tc.want {
-			t.Errorf("splitStatements(%q): got %d stmts, want %d", tc.input, len(got), tc.want)
-		}
+	if got, want := out.String(), "body\na;b\n"; got != want {
+		t.Fatalf("script output = %q, want %q", got, want)
+	}
+	result, err := tsql.ExecSQL(t.Context(), db, "default", "SELECT body FROM notes")
+	if err != nil || len(result.Rows) != 1 || result.Rows[0]["body"] != "a;b" {
+		t.Fatalf("rows after script error = %#v, err=%v", result, err)
+	}
+}
+
+func TestLegacySnapshotReopenAcrossCLICommands(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.gob")
+	if err := runCLI([]string{path, "CREATE TABLE events (id INT PRIMARY KEY)"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Leave one committed row in the WAL before reopening the snapshot.
+	db, _, err := openDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, insertErr := tsql.ExecSQL(t.Context(), db, "default", "INSERT INTO events VALUES (1)")
+	if err := errors.Join(insertErr, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path + ".wal"); err != nil || info.Size() == 0 {
+		t.Fatalf("expected a pending WAL, stat returned %v, %v", info, err)
+	}
+
+	if err := runCLI([]string{path, "INSERT INTO events VALUES (2)"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runQueryUtil([]string{path, "INSERT INTO events VALUES (3)"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runInsertUtil([]string{path, "events", `{"id":4}`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runCLI([]string{path, "INSERT INTO events VALUES (5); SELECT * FROM missing"}); err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("expected the failing statement to return an error, got %v", err)
+	}
+
+	// Read the checkpoint on its own to verify that it includes the replayed
+	// row as well as all subsequent writes.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := tsql.LoadFromBytes(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = checkpoint.Close() })
+	var out bytes.Buffer
+	cfg := &Config{Tenant: "default", Mode: ModeCSV, Header: true}
+	if _, err := execute(t.Context(), checkpoint, cfg, "SELECT id FROM events ORDER BY id", &out); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := out.String(), "id\n1\n2\n3\n4\n5\n"; got != want {
+		t.Fatalf("checkpoint rows = %q, want %q", got, want)
 	}
 }
 

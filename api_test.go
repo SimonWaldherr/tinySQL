@@ -569,6 +569,27 @@ SELECT COUNT(*) AS n FROM audit;`
 	}
 }
 
+func TestExecScriptStopsAfterMalformedLiteral(t *testing.T) {
+	db := tsql.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	_, err := tsql.ExecScript(t.Context(), db, "default", `
+CREATE TABLE notes (body TEXT)
+GO -- schema
+INSERT INTO notes VALUES ('it''s; one row');
+SELECT X'ff;zz' AS bad;
+INSERT INTO notes VALUES ('unreached');`)
+	if err == nil || !strings.Contains(err.Error(), "statement 3") {
+		t.Fatalf("error = %v, want malformed literal in statement 3", err)
+	}
+	rs, err := tsql.ExecSQL(t.Context(), db, "default", "SELECT body FROM notes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rs.Rows) != 1 || rs.Rows[0]["body"] != "it's; one row" {
+		t.Fatalf("rows = %#v, want one inserted row", rs.Rows)
+	}
+}
+
 // --- Extensions ---
 
 type testExtension struct {

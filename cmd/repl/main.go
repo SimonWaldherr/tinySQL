@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	_ "github.com/SimonWaldherr/tinySQL/driver"
+	"github.com/SimonWaldherr/tinySQL/internal/engine"
 	"github.com/SimonWaldherr/tinySQL/sqlutil"
 )
 
@@ -166,30 +167,30 @@ func runREPL(db *sql.DB, echo bool, format string, beautiful bool, htmlMode bool
 			}
 		}
 
-		buf.WriteString(raw)
-		buf.WriteByte('\n')
 		// Execute only once the statement is complete, so a ';' inside a
 		// string or a CREATE TRIGGER body keeps reading the next line.
-		if sqlutil.StatementComplete(buf.String()) {
-			statements := sqlutil.SplitStatements(buf.String())
-			buf.Reset()
-
-			for _, q := range statements {
-				if echo && !beautiful && !htmlMode {
-					// In beautiful mode the source block is printed with results.
-					fmt.Println("--", q)
-				}
-
-				newSrcLines := executeStatement(session, q, beautiful, htmlMode, errorsOnly, format, srcLines, &htmlParts, interactive)
-				if newSrcLines == nil && beautiful {
-					srcLines = nil
-				} else if newSrcLines != nil {
-					srcLines = newSrcLines
-				}
+		for _, q := range appendREPLLine(&buf, raw) {
+			if echo && !beautiful && !htmlMode {
+				// In beautiful mode the source block is printed with results.
+				fmt.Println("--", q)
 			}
-			continue
+
+			newSrcLines := executeStatement(session, q, beautiful, htmlMode, errorsOnly, format, srcLines, &htmlParts, interactive)
+			if newSrcLines == nil && beautiful {
+				srcLines = nil
+			} else if newSrcLines != nil {
+				srcLines = newSrcLines
+			}
 		}
 	}
+}
+
+func appendREPLLine(buf *strings.Builder, line string) []string {
+	script := engine.AppendStatementLine(buf, line)
+	if script == "" {
+		return nil
+	}
+	return sqlutil.SplitStatements(script)
 }
 
 // replReadAndExecFile reads SQL statements from filename and executes them.

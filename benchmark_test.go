@@ -3,10 +3,35 @@ package tinysql
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 )
 
 var benchmarkRows int
+
+func BenchmarkExecScript(b *testing.B) {
+	script := strings.Repeat("SELECT 'escaped quote: it''s; still text' AS note, X'01020304aabbccdd' AS payload;\n", 512)
+	for _, tc := range []struct {
+		name    string
+		script  string
+		wantErr bool
+	}{
+		{name: "literal_batch", script: script},
+		{name: "first_statement_fails", script: "INSERT INTO missing_table VALUES (1);\n" + script, wantErr: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			db := NewDB()
+			b.Cleanup(func() { _ = db.Close() })
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := ExecScript(ctx, db, "default", tc.script); (err != nil) != tc.wantErr {
+					b.Fatalf("ExecScript error = %v, want error = %t", err, tc.wantErr)
+				}
+			}
+		})
+	}
+}
 
 func mustBenchmarkExec(b *testing.B, ctx context.Context, db *DB, sql string) *ResultSet {
 	b.Helper()

@@ -6,12 +6,43 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	_ "github.com/SimonWaldherr/tinySQL/driver"
+	"github.com/SimonWaldherr/tinySQL/sqlutil"
 )
+
+func TestAppendREPLLineMatchesSQLSplitter(t *testing.T) {
+	for _, tc := range []struct{ name, script string }{
+		{"values", "INSERT INTO t VALUES\n(1, 'text'),\n(2, 'more text');"},
+		{"batched", "SELECT 1; SELECT\n2\n  gO -- previous batch\nSELECT 3\rGO"},
+		{"quoted", "SELECT 'a\nGO\nb;c\nd', \"x\n;y\"\n;"},
+		{"comments", "/* lead;\nGO\n*/ SELECT 1 -- inline;\n;"},
+		{"comment after terminator", "SELECT 1; -- complete"},
+		{"block comment after terminator", "SELECT 1; /* continued\n across lines\n*/"},
+		{"trigger", "CREATE TRIGGER trg AFTER INSERT ON t BEGIN\nSELECT CASE WHEN 1 THEN 2 END;\nGO\nEND\n;"},
+		{"trailing partial", "SELECT 1; SELECT '\nphase two'\n;\nSELECT 3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pending, reference strings.Builder
+			for _, line := range strings.Split(tc.script, "\n") {
+				reference.WriteString(line)
+				reference.WriteByte('\n')
+				var want []string
+				if sqlutil.StatementComplete(reference.String()) {
+					want = sqlutil.SplitStatements(reference.String())
+					reference.Reset()
+				}
+				if got := appendREPLLine(&pending, line); !slices.Equal(got, want) || pending.String() != reference.String() {
+					t.Fatalf("line %q: got %q, want %q", line, got, want)
+				}
+			}
+		})
+	}
+}
 
 func TestREPLExecutesScriptsWithCommentsAndMultilineStrings(t *testing.T) {
 	db := openTestDB(t)

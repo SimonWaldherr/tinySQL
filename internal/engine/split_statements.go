@@ -15,8 +15,18 @@ import "strings"
 // empty statements are skipped. Splitting never validates syntax: each
 // returned statement is parsed and reported individually by its executor.
 func SplitStatements(script string) []string {
-	statements, _ := scanStatements(script, true)
+	var statements []string
+	VisitStatements(script, func(statement string) bool {
+		statements = append(statements, statement)
+		return true
+	})
 	return statements
+}
+
+// VisitStatements walks the same trimmed statements as SplitStatements.
+// Returning false from visit stops scanning at that statement.
+func VisitStatements(script string, visit func(string) bool) {
+	scanStatements(script, visit)
 }
 
 // StatementComplete reports whether script ends with a complete statement:
@@ -25,23 +35,42 @@ func SplitStatements(script string) []string {
 // equivalent of SQLite's sqlite3_complete and lets interactive shells decide
 // when buffered input is ready to execute. Syntax is not validated.
 func StatementComplete(script string) bool {
-	_, complete := scanStatements(script, false)
-	return complete
+	return scanStatements(script, nil)
 }
 
-// scanStatements optionally collects SQL text and reports whether the input
+// AppendStatementLine appends a line to an incomplete REPL buffer. It resets
+// the buffer and returns the script once the final statement is complete.
+func AppendStatementLine(buf *strings.Builder, line string) string {
+	buf.WriteString(line)
+	buf.WriteByte('\n')
+	// Look for a terminator or the end of a trailing block comment. A carriage
+	// return can precede a GO separator within a bufio.Scanner line.
+	if !strings.ContainsAny(line, ";\r") && !strings.Contains(line, "*/") {
+		trimmed := strings.TrimSpace(line)
+		if len(trimmed) < 2 || !strings.EqualFold(trimmed[:2], "GO") {
+			return ""
+		}
+	}
+	script := buf.String()
+	if !StatementComplete(script) {
+		return ""
+	}
+	buf.Reset()
+	return script
+}
+
+// scanStatements optionally visits SQL text and reports whether the input
 // ends after at least one complete statement.
-func scanStatements(script string, collect bool) ([]string, bool) {
-	lx := lexer{s: script}
+func scanStatements(script string, visit func(string) bool) bool {
+	lx := lexer{s: script, boundariesOnly: true}
 	var (
-		statements []string
-		start      = -1 // byte offset of the current statement's first token
-		tokens     int  // tokens seen in the current statement
-		create     bool // statement starts with CREATE
-		trigger    bool // statement is CREATE [...] TRIGGER
-		depth      int  // BEGIN/CASE nesting inside a trigger body
-		parens     int
-		finished   bool
+		start    = -1 // byte offset of the current statement's first token
+		tokens   int  // tokens seen in the current statement
+		create   bool // statement starts with CREATE
+		trigger  bool // statement is CREATE [...] TRIGGER
+		depth    int  // BEGIN/CASE nesting inside a trigger body
+		parens   int
+		finished bool
 	)
 	for {
 		tok := lx.nextToken()
@@ -54,8 +83,8 @@ func scanStatements(script string, collect bool) ([]string, bool) {
 		if depth == 0 && (isSemicolon || isGo) {
 			if start >= 0 {
 				finished = true
-				if collect {
-					statements = append(statements, strings.TrimSpace(script[start:tok.Pos]))
+				if visit != nil && !visit(strings.TrimSpace(script[start:tok.Pos])) {
+					return false
 				}
 			}
 			start, tokens, parens, create, trigger = -1, 0, 0, false, false
@@ -73,17 +102,17 @@ func scanStatements(script string, collect bool) ([]string, bool) {
 			}
 		}
 		tokens++
-		if tok.Typ != tKeyword {
+		if tok.Typ != tIdent || tok.Val == "" {
 			continue
 		}
 		switch {
 		case tokens == 1:
-			create = tok.Val == "CREATE"
-		case create && !trigger && tokens <= 5 && tok.Val == "TRIGGER":
+			create = lx.canonicalKeyword(tok.Val) == "CREATE"
+		case create && !trigger && tokens <= 5:
 			// CREATE [OR REPLACE] [TEMP] TRIGGER
-			trigger = true
+			trigger = lx.canonicalKeyword(tok.Val) == "TRIGGER"
 		case trigger:
-			switch tok.Val {
+			switch lx.canonicalKeyword(tok.Val) {
 			case "BEGIN":
 				depth++
 			case "CASE":
@@ -97,12 +126,12 @@ func scanStatements(script string, collect bool) ([]string, bool) {
 			}
 		}
 	}
-	if collect && start >= 0 {
+	if visit != nil && start >= 0 {
 		if statement := strings.TrimSpace(script[start:]); statement != "" {
-			statements = append(statements, statement)
+			visit(statement)
 		}
 	}
-	return statements, finished && start < 0
+	return finished && start < 0 && !lx.unclosedComment
 }
 
 func isGOBatchLine(script string, start, end int) bool {

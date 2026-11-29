@@ -8,6 +8,33 @@ import (
 	"testing"
 )
 
+func BenchmarkREPLMultilineInsert(b *testing.B) {
+	for _, count := range []int{1, 2000} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			lines := make([]string, 0, count+1)
+			if count == 1 {
+				lines = append(lines, "INSERT INTO log VALUES (1, 'entry');")
+			} else {
+				lines = append(lines, "INSERT INTO log VALUES")
+				for i := range count - 1 {
+					lines = append(lines, fmt.Sprintf("(%d, 'log entry'),", i))
+				}
+				lines = append(lines, "(2000, 'log entry');")
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				var buf strings.Builder
+				for i, line := range lines {
+					got := appendREPLLine(&buf, line)
+					if (i == len(lines)-1 && len(got) != 1) || (i < len(lines)-1 && len(got) != 0) {
+						b.Fatalf("line %d returned %d statements", i, len(got))
+					}
+				}
+			}
+		})
+	}
+}
+
 func replBenchmarkDB(b *testing.B) *sql.DB {
 	b.Helper()
 	db, err := sql.Open("tinysql", "mem://?tenant=default")

@@ -38,6 +38,9 @@ type token struct {
 type lexer struct {
 	s   string
 	pos int
+	// Boundary scans use raw words and never read decoded literal values.
+	boundariesOnly  bool
+	unclosedComment bool
 	// Reused only for unusually long candidates; ordinary tokens use a
 	// stack buffer in canonicalKeyword.
 	scratch []byte
@@ -113,13 +116,13 @@ func (lx *lexer) skipWS() {
 			case '/':
 				if lx.peekN(1) == '*' {
 					lx.pos += 2
-					for lx.pos < len(lx.s) {
-						if lx.s[lx.pos] == '*' && lx.peekN(1) == '/' {
-							lx.pos += 2
-							break
-						}
-						lx.pos++
+					end := strings.Index(lx.s[lx.pos:], "*/")
+					if end < 0 {
+						lx.pos = len(lx.s)
+						lx.unclosedComment = true
+						return
 					}
+					lx.pos += end + 2
 					continue
 				}
 				return
@@ -180,6 +183,9 @@ func (lx *lexer) tokenizeBlob(start int) token {
 	if lx.pos < len(lx.s) {
 		lx.pos++
 	}
+	if lx.boundariesOnly {
+		return token{Typ: tBlob, Pos: start}
+	}
 	decoded, err := hex.DecodeString(hexText)
 	if err != nil {
 		return token{Typ: tBlob, Pos: start, Err: err.Error()}
@@ -218,6 +224,9 @@ func (lx *lexer) tokenizeQuoted(start int, quote byte, typ tokenType) token {
 		}
 		lx.pos = end + 1
 		break
+	}
+	if lx.boundariesOnly {
+		return token{Typ: typ, Pos: start}
 	}
 	content := lx.s[begin:end]
 	if !utf8.ValidString(content) {
@@ -336,7 +345,7 @@ func (lx *lexer) tokenizeIdentOrKeyword(start int) token {
 	// the grammar contains '.', so avoid allocating an uppercased copy merely
 	// to reject it from keywordValue. Qualified references dominate joins and
 	// projections, making this a hot-path allocation reduction.
-	if hasDot {
+	if hasDot || lx.boundariesOnly {
 		return token{Typ: tIdent, Val: val, Pos: start}
 	}
 	if keyword := lx.canonicalKeyword(val); keyword != "" {

@@ -23,7 +23,7 @@ import (
 
 	tsql "github.com/SimonWaldherr/tinySQL"
 	"github.com/SimonWaldherr/tinySQL/exporter"
-	"github.com/SimonWaldherr/tinySQL/sqlutil"
+	"github.com/SimonWaldherr/tinySQL/internal/engine"
 )
 
 // Version is replaced at build time, for example with:
@@ -188,10 +188,8 @@ func runCLI(args []string) (runErr error) {
 		return err
 	}
 	defer func() {
-		// The compatibility "auto" backend retains the historical single-file
-		// snapshot behaviour. Explicit storage backends flush in DB.Close.
-		if savePath != "" && !storageOpts.ReadOnly {
-			if err := tsql.SaveToFile(db, savePath); err != nil && runErr == nil {
+		if savePath != "" {
+			if err := saveLegacyDatabase(db, savePath); err != nil && runErr == nil {
 				runErr = err
 			}
 		}
@@ -211,20 +209,10 @@ func runCLI(args []string) (runErr error) {
 		out = f
 	}
 
-	// Execution Helper
-	execSQL := func(ctx context.Context, sql string) error {
-		if strings.TrimSpace(sql) == "" {
-			return nil
-		}
-		dirty, err := execute(ctx, db, cfg, sql, out)
-		if dirty && savePath != "" && err == nil {
-			return tsql.SaveToFile(db, savePath)
-		}
-		return err
-	}
 	runBatch := func(sql string) error {
 		return runWithSignalContext(func(ctx context.Context) error {
-			return execSQL(ctx, sql)
+			_, err := execute(ctx, db, cfg, sql, out)
+			return err
 		})
 	}
 
@@ -502,15 +490,7 @@ func (r *Repl) Run() error {
 				continue
 			}
 
-			r.buf.WriteString(line)
-			r.buf.WriteByte('\n')
-
-			// A trailing ';' ends input only outside literals, comments and
-			// trigger bodies, so multi-line CREATE TRIGGER blocks work.
-			if strings.HasSuffix(trimmed, ";") && sqlutil.StatementComplete(r.buf.String()) {
-				sqlText := r.buf.String()
-				r.buf.Reset()
-
+			if sqlText := engine.AppendStatementLine(&r.buf, line); sqlText != "" {
 				dirty, err := r.execute(sqlText)
 				if err != nil {
 					if errors.Is(err, context.Canceled) {
@@ -520,7 +500,7 @@ func (r *Repl) Run() error {
 					}
 				}
 				if dirty && r.savePath != "" {
-					if err := tsql.SaveToFile(r.db, r.savePath); err != nil {
+					if err := saveLegacyDatabase(r.db, r.savePath); err != nil {
 						fmt.Fprintf(os.Stderr, "Auto-save failed: %v\n", err)
 					}
 				}
@@ -876,70 +856,64 @@ func showStats(out io.Writer, db *tsql.DB, tenant string) error {
 
 // ---- Execution Engine -------------------------------------------------------
 
-func execute(ctx context.Context, db *tsql.DB, cfg *Config, sqlText string, out io.Writer) (bool, error) {
-	stmts := splitStatements(sqlText)
-	dirty := false
-
-	for i, stmtSQL := range stmts {
+func execute(ctx context.Context, db *tsql.DB, cfg *Config, sqlText string, out io.Writer) (dirty bool, err error) {
+	var statement int
+	engine.VisitStatements(sqlText, func(stmtSQL string) bool {
+		statement++
 		if cfg.Echo {
 			fmt.Fprintln(out, stmtSQL)
 		}
+		var changed bool
 		if cfg.Profile {
-			changed, err := executeProfiledStatement(ctx, db, cfg, i+1, stmtSQL, out)
-			dirty = dirty || changed
-			if err != nil {
-				return dirty, err
-			}
-			continue
-		}
-
-		start := time.Now()
-		parsed, err := tsql.ParseSQL(stmtSQL)
-		if err != nil {
-			return dirty, err
-		}
-
-		// List, CSV and JSON-oriented output can be emitted one row at a time.
-		// Keep column/table and geo formats on the materialized path: they need
-		// global alignment or topology construction before their first byte is
-		// meaningful. The engine transparently materializes blocking SELECT
-		// shapes (ORDER BY, joins, aggregates, ...) behind ExecuteStream, so this
-		// remains semantically identical for those queries too.
-		if isStreamingOutputMode(cfg.Mode) && startsWithSelect(stmtSQL) {
-			err = executeAndPrintStream(ctx, db, cfg, parsed, out)
-			duration := time.Since(start)
-			if err != nil {
-				return dirty, err
-			}
-			if cfg.Timer {
-				fmt.Fprintf(out, "Run Time: real %.3fs\n", duration.Seconds())
-			}
-			continue
-		}
-
-		res, err := tsql.Execute(ctx, db, cfg.Tenant, parsed)
-		duration := time.Since(start)
-
-		if err != nil {
-			return dirty, err
-		}
-
-		if res == nil {
-			// DDL or INSERT/UPDATE usually returns nil ResultSet in tinySQL
-			dirty = true
+			changed, err = executeProfiledStatement(ctx, db, cfg, statement, stmtSQL, out)
 		} else {
-			// It's a query
-			printer := getPrinter(cfg.Mode)
-			if err := printer.Print(out, res, cfg); err != nil {
-				return dirty, err
-			}
+			changed, err = executeStatement(ctx, db, cfg, stmtSQL, out)
 		}
+		dirty = dirty || changed
+		return err == nil
+	})
+	return dirty, err
+}
 
+func executeStatement(ctx context.Context, db *tsql.DB, cfg *Config, sql string, out io.Writer) (bool, error) {
+	var start time.Time
+	if cfg.Timer {
+		start = time.Now()
+	}
+	parsed, err := tsql.ParseSQL(sql)
+	if err != nil {
+		return false, err
+	}
+
+	// Tabular layouts and geographical output need a materialized result.
+	// In streaming formats the engine still materializes blocking SELECTs.
+	if isStreamingOutputMode(cfg.Mode) && startsWithSelect(sql) {
+		if err := executeAndPrintStream(ctx, db, cfg, parsed, out); err != nil {
+			return false, err
+		}
 		if cfg.Timer {
-			fmt.Fprintf(out, "Run Time: real %.3fs\n", duration.Seconds())
+			fmt.Fprintf(out, "Run Time: real %.3fs\n", time.Since(start).Seconds())
+		}
+		return false, nil
+	}
+
+	result, err := tsql.Execute(ctx, db, cfg.Tenant, parsed)
+	if err != nil {
+		return false, err
+	}
+	var elapsed time.Duration
+	if cfg.Timer {
+		elapsed = time.Since(start)
+	}
+	if result != nil {
+		if err := getPrinter(cfg.Mode).Print(out, result, cfg); err != nil {
+			return false, err
 		}
 	}
-	return dirty, nil
+	if cfg.Timer {
+		fmt.Fprintf(out, "Run Time: real %.3fs\n", elapsed.Seconds())
+	}
+	return result == nil, nil
 }
 
 func executeProfiledStatement(ctx context.Context, db *tsql.DB, cfg *Config, statement int, sql string, out io.Writer) (bool, error) {
@@ -1098,9 +1072,9 @@ func printCSVStream(out io.Writer, stream *tsql.ResultStream, cols []string, cfg
 			return err
 		}
 	}
+	values := make([]string, len(cols))
 	for stream.Next() {
 		row := stream.Row()
-		values := make([]string, len(cols))
 		for i, col := range cols {
 			value, _ := tsql.GetVal(row, col)
 			values[i] = csvScalar(value)
@@ -1119,10 +1093,12 @@ func printCSVStream(out io.Writer, stream *tsql.ResultStream, cols []string, cfg
 }
 
 func printJSONStream(out io.Writer, stream *tsql.ResultStream, cols []string, lines bool) error {
+	values := make(map[string]any, len(cols))
 	if lines {
 		encoder := json.NewEncoder(out)
 		for stream.Next() {
-			if err := encoder.Encode(streamJSONRow(stream.Row(), cols)); err != nil {
+			fillStreamJSONRow(values, stream.Row(), cols)
+			if err := encoder.Encode(values); err != nil {
 				return err
 			}
 		}
@@ -1134,7 +1110,8 @@ func printJSONStream(out io.Writer, stream *tsql.ResultStream, cols []string, li
 	}
 	written := 0
 	for stream.Next() {
-		encoded, err := json.MarshalIndent(streamJSONRow(stream.Row(), cols), "  ", "  ")
+		fillStreamJSONRow(values, stream.Row(), cols)
+		encoded, err := json.MarshalIndent(values, "  ", "  ")
 		if err != nil {
 			return err
 		}
@@ -1162,10 +1139,9 @@ func printJSONStream(out io.Writer, stream *tsql.ResultStream, cols []string, li
 	return err
 }
 
-// streamJSONRow mirrors exporter.ExportJSON/ExportNDJSON: only display
-// columns are included and BLOBs use tinySQL's self-describing envelope.
-func streamJSONRow(row tsql.Row, cols []string) map[string]any {
-	result := make(map[string]any, len(cols))
+// fillStreamJSONRow overwrites every display column before the next encoding.
+// BLOBs use the same self-describing envelope as ExportJSON and ExportNDJSON.
+func fillStreamJSONRow(result map[string]any, row tsql.Row, cols []string) {
 	for _, col := range cols {
 		value, _ := tsql.GetVal(row, col)
 		if blob, ok := value.([]byte); ok {
@@ -1177,7 +1153,6 @@ func streamJSONRow(row tsql.Row, cols []string) map[string]any {
 		}
 		result[col] = value
 	}
-	return result
 }
 
 func csvScalar(value any) string {
@@ -1441,6 +1416,15 @@ func legacySavePath(path string, readOnly bool) string {
 	return path
 }
 
+func saveLegacyDatabase(db *tsql.DB, path string) error {
+	// LoadFromFile attaches the basic WAL. Its checkpoint records the replay
+	// watermark before resetting the log.
+	if wal := db.WAL(); wal != nil {
+		return wal.Checkpoint(db)
+	}
+	return tsql.SaveToFile(db, path)
+}
+
 func fmtScalar(v any, nullVal string) string {
 	if v == nil {
 		return nullVal
@@ -1510,13 +1494,6 @@ func printSchema(out io.Writer, db *tsql.DB, tenant, tableFilter string) error {
 		fmt.Fprintln(out, ");")
 	}
 	return nil
-}
-
-// splitStatements splits a script with the engine lexer: semicolons inside
-// literals, quoted identifiers, comments (including apostrophes in them) and
-// CREATE TRIGGER bodies do not end a statement.
-func splitStatements(sql string) []string {
-	return sqlutil.SplitStatements(sql)
 }
 
 // ---- Legacy Utility Commands (sqlite-utils style) ---------------------------
@@ -1636,8 +1613,8 @@ func runQueryUtil(args []string) (runErr error) {
 		return err
 	}
 	defer func() {
-		if savePath != "" && !storageOpts.ReadOnly && runErr == nil {
-			if err := tsql.SaveToFile(db, savePath); err != nil {
+		if savePath != "" && runErr == nil {
+			if err := saveLegacyDatabase(db, savePath); err != nil {
 				runErr = err
 			}
 		}
@@ -1649,14 +1626,8 @@ func runQueryUtil(args []string) (runErr error) {
 	sql := strings.Join(fs.Args()[1:], " ")
 	cfg := &Config{Tenant: *tenant, Mode: selectedMode, Header: *headers, Profile: *profile}
 	return runWithSignalContext(func(ctx context.Context) error {
-		dirty, err := execute(ctx, db, cfg, sql, os.Stdout)
-		if err != nil {
-			return err
-		}
-		if dirty && savePath != "" {
-			return tsql.SaveToFile(db, savePath)
-		}
-		return nil
+		_, err := execute(ctx, db, cfg, sql, os.Stdout)
+		return err
 	})
 }
 
@@ -1680,8 +1651,8 @@ func runInsertUtil(args []string) (runErr error) {
 		return err
 	}
 	defer func() {
-		if path != "" && !storageOpts.ReadOnly && runErr == nil {
-			if err := tsql.SaveToFile(db, path); err != nil {
+		if path != "" && runErr == nil {
+			if err := saveLegacyDatabase(db, path); err != nil {
 				runErr = err
 			}
 		}
