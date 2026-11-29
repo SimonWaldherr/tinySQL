@@ -212,8 +212,36 @@ knobs, not alternative backends:
   *before* the table gets there. Each block's checksum covers its position and the
   header's checksum, so reordered or foreign blocks are rejected as well as
   damaged ones.
-- **`EncryptionKey`** — encrypts data at rest, independent of which backend
-  manages it.
+- **`EncryptionKey`** — enables AES-256-GCM for table files and the catalog
+  sidecar in `disk`, `json`, `hybrid` and `index`. These modes also support
+  gzip compression before encryption. Other modes reject a supplied key.
+
+The catalog sidecar `.catalog.gob` includes schema, saved queries and RBAC
+metadata. With encryption enabled, the next successful `Sync` or `Close`
+rewrites a legacy plaintext sidecar as a versioned authenticated file. A
+read-only open can still read legacy metadata. Once encrypted, the sidecar
+requires the original key and a reader supporting the encrypted format.
+Keep the key and, for passphrase-derived keys, the original salt with the
+database's recovery materials. This migration covers the catalog sidecar.
+For existing plaintext table data, use an export and re-import or a staged
+migration to a new encrypted database. Storage manifests, directory and
+table names, and historic plaintext backups remain visible.
+
+Compressed table and checkpoint readers verify the gzip trailer before
+returning decoded data. The gzip format stays compatible with existing
+files. Checkpoint saves and row-block encoding reuse compressor workspaces
+between calls.
+
+In an isolated benchmark encoding one 64 KiB synthetic row-block payload,
+the median changed from 153 to 105 µs and allocated bytes from 1,152,392 to
+76,794 per frame. This was three alternating runs of each implementation
+on an Apple M2 Max with Go 1.27.4 and two logical Go processors. The
+benchmark excludes file writes and fsync.
+
+```sh
+go test ./internal/storage -run '^$' -bench '^BenchmarkCompressedRowBlockFrame$' \
+  -benchmem -benchtime=250ms -cpu=2 -count=3
+```
 
 **`Sync` does not block statements** (`disk`/`json`/`hybrid`/`index`). It copies
 each dirty table's row headers and schema under the engine's content read lock

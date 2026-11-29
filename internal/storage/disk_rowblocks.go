@@ -161,7 +161,8 @@ func encodeFramePayload(v any, compress bool) ([]byte, error) {
 		}
 		return buf.Bytes(), nil
 	}
-	gz := gzip.NewWriter(&buf)
+	gz := borrowDiskGzipWriter(&buf)
+	defer releaseDiskGzipWriter(gz)
 	if err := gob.NewEncoder(gz).Encode(v); err != nil {
 		_ = gz.Close()
 		return nil, err
@@ -418,7 +419,10 @@ func decodeFramePayload(payload []byte, compressed bool, v any) error {
 		defer gr.Close()
 		r = gr
 	}
-	return gob.NewDecoder(r).Decode(v)
+	if err := gob.NewDecoder(r).Decode(v); err != nil {
+		return err
+	}
+	return finishCompressedRead(r)
 }
 
 // decodeRowBlockFile reads a whole row-block file, magic included, from r.

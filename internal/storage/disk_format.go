@@ -6,8 +6,10 @@ package storage
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/gob"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -428,6 +430,24 @@ func (db *DB) backendCatalogPath() (string, bool) {
 	}
 }
 
+// The header keeps encrypted catalogs distinguishable from legacy GOB files
+// and authenticates the envelope type and version as GCM additional data.
+const (
+	catalogCipherMagic  = "\xfbtinySQL.catalog"
+	catalogCipherHeader = catalogCipherMagic + "\x01"
+)
+
+func (db *DB) backendCatalogEncryptor() *Encryptor {
+	switch backend := db.backend.(type) {
+	case *DiskBackend:
+		return backend.fileConfig().encryptor
+	case *HybridBackend:
+		return backend.Disk().fileConfig().encryptor
+	default:
+		return nil
+	}
+}
+
 func (db *DB) loadBackendCatalog() error {
 	path, ok := db.backendCatalogPath()
 	if !ok {
@@ -442,9 +462,34 @@ func (db *DB) loadBackendCatalog() error {
 	}
 	defer func() { _ = f.Close() }()
 
+	br := bufio.NewReader(f)
+	var r io.Reader = br
+	prefix, _ := br.Peek(len(catalogCipherHeader))
+	encrypted := bytes.HasPrefix(prefix, []byte(catalogCipherMagic))
+	if encrypted {
+		if !bytes.Equal(prefix, []byte(catalogCipherHeader)) {
+			return errors.New("unsupported encrypted backend catalog format")
+		}
+		encryptor := db.backendCatalogEncryptor()
+		if encryptor == nil {
+			return errors.New("encrypted backend catalog requires EncryptionKey")
+		}
+		if _, err := br.Discard(len(catalogCipherHeader)); err != nil {
+			return err
+		}
+		blob, err := io.ReadAll(br)
+		if err != nil {
+			return err
+		}
+		plaintext, err := encryptor.openInPlace(blob, []byte(catalogCipherHeader))
+		if err != nil {
+			return fmt.Errorf("decrypt backend catalog: %w", err)
+		}
+		r = bytes.NewReader(plaintext)
+	}
 	var dc diskCatalog
-	if err := gob.NewDecoder(bufio.NewReader(f)).Decode(&dc); err != nil {
-		if errors.Is(err, io.EOF) {
+	if err := gob.NewDecoder(r).Decode(&dc); err != nil {
+		if !encrypted && errors.Is(err, io.EOF) {
 			return nil
 		}
 		return err
@@ -471,13 +516,26 @@ func (db *DB) saveBackendCatalog() error {
 	db.catalogFileMu.Lock()
 	defer db.catalogFileMu.Unlock()
 	image := catalogToDisk(db.Catalog())
+	encryptor := db.backendCatalogEncryptor()
 	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
 	bw := bufio.NewWriter(f)
-	err = gob.NewEncoder(bw).Encode(image)
+	if encryptor == nil {
+		err = gob.NewEncoder(bw).Encode(image)
+	} else {
+		var buf bytes.Buffer
+		if err = gob.NewEncoder(&buf).Encode(image); err == nil {
+			header := []byte(catalogCipherHeader)
+			var blob []byte
+			blob, err = encryptor.seal(header, buf.Bytes(), header)
+			if err == nil {
+				_, err = bw.Write(blob)
+			}
+		}
+	}
 	if flushErr := bw.Flush(); err == nil {
 		err = flushErr
 	}

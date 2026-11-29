@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -303,5 +304,94 @@ func TestOpenDBRejectsWrongSizeEncryptionKey(t *testing.T) {
 	_, err := OpenDB(StorageConfig{Mode: ModeDisk, Path: dir, EncryptionKey: []byte("too-short")})
 	if err == nil {
 		t.Fatal("expected OpenDB to reject a wrong-size EncryptionKey immediately")
+	}
+}
+
+func TestEncryptedBackendCatalogMigratesLegacySidecar(t *testing.T) {
+	for _, mode := range []StorageMode{ModeDisk, ModeJSON, ModeHybrid, ModeIndex} {
+		t.Run(mode.String(), func(t *testing.T) {
+			const marker = "catalog-definition-confidential"
+			dir := t.TempDir()
+			cfg := StorageConfig{Mode: mode, Path: dir}
+			legacy, err := OpenDB(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := legacy.Catalog().RegisterView("main", "v", "SELECT '"+marker+"'"); err != nil {
+				t.Fatal(err)
+			}
+			if err := legacy.Close(); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, ".catalog.gob")
+			plaintext, err := os.ReadFile(path)
+			if err != nil || !bytes.Contains(plaintext, []byte(marker)) {
+				t.Fatalf("legacy sidecar fixture: length=%d err=%v", len(plaintext), err)
+			}
+
+			cfg.EncryptionKey = bytes.Repeat([]byte{0x74}, EncryptionKeySize)
+			db, err := OpenDB(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if view, ok := db.Catalog().GetView("main", "v"); !ok || view.SQLText != "SELECT '"+marker+"'" {
+				t.Fatal("legacy catalog definition was lost")
+			}
+			if err := db.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			ciphertext, err := os.ReadFile(path)
+			if err != nil || !bytes.HasPrefix(ciphertext, []byte(catalogCipherHeader)) || bytes.Contains(ciphertext, []byte(marker)) {
+				t.Fatalf("catalog encryption: length=%d err=%v", len(ciphertext), err)
+			}
+			cfg.ReadOnly = true
+			reopened, err := OpenDB(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if view, ok := reopened.Catalog().GetView("main", "v"); !ok || view.SQLText != "SELECT '"+marker+"'" {
+				t.Fatal("encrypted catalog definition was lost")
+			}
+			if err := reopened.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, key := range [][]byte{nil, bytes.Repeat([]byte{0x75}, EncryptionKeySize)} {
+				wrong := cfg
+				wrong.EncryptionKey = key
+				if unexpected, err := OpenDB(wrong); err == nil {
+					_ = unexpected.Close()
+					t.Fatal("encrypted catalog opened without its original key")
+				}
+			}
+
+			ciphertext[len(ciphertext)-1] ^= 1
+			if err := os.WriteFile(path, ciphertext, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if unexpected, err := OpenDB(cfg); err == nil {
+				_ = unexpected.Close()
+				t.Fatal("encrypted catalog with a damaged tag opened")
+			}
+		})
+	}
+}
+
+func TestOpenDBRejectsEncryptionInUnsupportedModes(t *testing.T) {
+	for _, mode := range []StorageMode{ModeMemory, ModeWAL, ModeAdvancedWAL, ModePagedIndex, ModeSQLite} {
+		t.Run(mode.String(), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "data")
+			_, err := OpenDB(StorageConfig{Mode: mode, Path: path, EncryptionKey: bytes.Repeat([]byte{42}, EncryptionKeySize)})
+			if err == nil || !strings.Contains(err.Error(), "EncryptionKey is unsupported") {
+				t.Fatalf("expected explicit unsupported-key error, got %v", err)
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("configuration created its target before failing: %v", err)
+			}
+		})
 	}
 }

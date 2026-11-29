@@ -69,6 +69,13 @@ func OpenPagedArtifactBuilder(path string, maxMemoryBytes int64) (*DB, error) {
 }
 
 func openDB(cfg StorageConfig, compactAppend bool) (*DB, error) {
+	if len(cfg.EncryptionKey) != 0 {
+		switch cfg.Mode {
+		case ModeDisk, ModeJSON, ModeIndex, ModeHybrid:
+		default:
+			return nil, fmt.Errorf("EncryptionKey is unsupported in %s storage mode", cfg.Mode)
+		}
+	}
 	// WAL open/recovery currently opens its log read-write and can truncate a
 	// torn tail during recovery. Reject it rather than claiming that a
 	// read-only open is safe while creating or modifying a WAL sidecar.
@@ -310,6 +317,9 @@ func openDB(cfg StorageConfig, compactAppend bool) (*DB, error) {
 		return nil, fmt.Errorf("unsupported storage mode: %v", cfg.Mode)
 	}
 
+	// The backend owns its cipher now. The retained configuration needs no
+	// reference to the caller's raw key bytes.
+	cfg.EncryptionKey = nil
 	if err := db.loadBackendCatalog(); err != nil {
 		return nil, err
 	}
@@ -350,16 +360,21 @@ func loadGOBInto(db *DB, filename string) (bool, error) {
 		}
 		return false, err
 	}
-	for _, dt := range dump {
-		_ = db.Put(dt.Tenant, diskToTableOwned(dt))
-	}
 	loadedCatalog := false
 	var dc diskCatalog
 	if err := dec.Decode(&dc); err == nil {
-		db.setCatalog(diskToCatalog(dc))
 		loadedCatalog = true
 	} else if !errors.Is(err, io.EOF) {
 		return false, err
+	}
+	if err := finishCompressedRead(r); err != nil {
+		return false, fmt.Errorf("verify compressed checkpoint %s: %w", filename, err)
+	}
+	for _, dt := range dump {
+		_ = db.Put(dt.Tenant, diskToTableOwned(dt))
+	}
+	if loadedCatalog {
+		db.setCatalog(diskToCatalog(dc))
 	}
 	return len(dump) > 0 || loadedCatalog, nil
 }
@@ -394,15 +409,18 @@ func ReadCheckpointWatermark(filename string) (uint64, error) {
 	dec := gob.NewDecoder(r)
 	var dump []diskTable
 	if err := dec.Decode(&dump); err != nil {
-		return 0, nil // empty or unreadable as a snapshot: nothing to skip
+		return 0, finishCompressedRead(r) // unreadable snapshot: nothing to skip
 	}
 	var dc diskCatalog
 	if err := dec.Decode(&dc); err != nil {
-		return 0, nil // no catalog section: predates any watermark too
+		return 0, finishCompressedRead(r) // legacy checkpoint without a catalog
 	}
 	var watermark uint64
 	if err := dec.Decode(&watermark); err != nil {
-		return 0, nil // predates the watermark being written: nothing to skip
+		return 0, finishCompressedRead(r) // legacy checkpoint without a watermark
+	}
+	if err := finishCompressedRead(r); err != nil {
+		return 0, err
 	}
 	return watermark, nil
 }
@@ -438,19 +456,22 @@ func ReadCheckpointEpoch(filename string) (uint64, error) {
 	dec := gob.NewDecoder(r)
 	var dump []diskTable
 	if err := dec.Decode(&dump); err != nil {
-		return 0, nil // empty or unreadable as a snapshot: nothing to skip
+		return 0, finishCompressedRead(r) // unreadable snapshot: nothing to skip
 	}
 	var dc diskCatalog
 	if err := dec.Decode(&dc); err != nil {
-		return 0, nil // no catalog section: predates any watermark/epoch too
+		return 0, finishCompressedRead(r) // legacy checkpoint without a catalog
 	}
 	var watermark uint64
 	if err := dec.Decode(&watermark); err != nil {
-		return 0, nil // predates the watermark being written: predates epoch too
+		return 0, finishCompressedRead(r) // legacy checkpoint without a watermark
 	}
 	var epoch uint64
 	if err := dec.Decode(&epoch); err != nil {
-		return 0, nil // predates the epoch being written: nothing to compare
+		return 0, finishCompressedRead(r) // legacy checkpoint without an epoch
+	}
+	if err := finishCompressedRead(r); err != nil {
+		return 0, err
 	}
 	return epoch, nil
 }
@@ -496,23 +517,26 @@ func readCheckpointDataWatermark(filename string) (uint64, bool, error) {
 	dec := gob.NewDecoder(r)
 	var dump []diskTable
 	if err := dec.Decode(&dump); err != nil {
-		return 0, false, nil
+		return 0, false, finishCompressedRead(r)
 	}
 	var dc diskCatalog
 	if err := dec.Decode(&dc); err != nil {
-		return 0, false, nil
+		return 0, false, finishCompressedRead(r)
 	}
 	var marker uint64
 	if err := dec.Decode(&marker); err != nil {
-		return 0, false, nil
+		return 0, false, finishCompressedRead(r)
 	}
 	var epoch uint64
 	if err := dec.Decode(&epoch); err != nil {
-		return 0, false, nil
+		return 0, false, finishCompressedRead(r)
 	}
 	var dataWatermark uint64
 	if err := dec.Decode(&dataWatermark); err != nil {
-		return 0, false, nil
+		return 0, false, finishCompressedRead(r)
+	}
+	if err := finishCompressedRead(r); err != nil {
+		return 0, false, err
 	}
 	return dataWatermark, true, nil
 }

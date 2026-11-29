@@ -91,11 +91,21 @@ func NewEncryptor(key []byte) (*Encryptor, error) {
 // security guarantees — reusing a nonce under the same key breaks
 // confidentiality — and cheap enough to pay per file write.
 func (e *Encryptor) Encrypt(plaintext []byte) ([]byte, error) {
-	nonce := make([]byte, e.gcm.NonceSize())
+	return e.seal(nil, plaintext, nil)
+}
+
+// seal appends a nonce and sealed payload to dst. aad binds the payload to
+// its file type when the caller defines an authenticated file envelope.
+func (e *Encryptor) seal(dst, plaintext, aad []byte) ([]byte, error) {
+	start := len(dst)
+	size := e.gcm.NonceSize() + len(plaintext) + e.gcm.Overhead()
+	buf := make([]byte, start+e.gcm.NonceSize(), start+size)
+	copy(buf, dst)
+	nonce := buf[start:]
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, fmt.Errorf("generate nonce: %w", err)
 	}
-	return e.gcm.Seal(nonce, nonce, plaintext, nil), nil
+	return e.gcm.Seal(buf, nonce, plaintext, aad), nil
 }
 
 // Decrypt reverses Encrypt. It returns an error — rather than corrupted or
@@ -103,12 +113,25 @@ func (e *Encryptor) Encrypt(plaintext []byte) ([]byte, error) {
 // key, or was altered after encryption: GCM's authentication tag check
 // fails closed on any of those.
 func (e *Encryptor) Decrypt(blob []byte) ([]byte, error) {
+	return e.open(nil, blob, nil)
+}
+
+// openInPlace reuses an exclusively owned file buffer for the plaintext.
+func (e *Encryptor) openInPlace(blob, aad []byte) ([]byte, error) {
+	ns := e.gcm.NonceSize()
+	if len(blob) < ns {
+		return nil, errors.New("ciphertext too short to contain a nonce")
+	}
+	return e.open(blob[ns:ns], blob, aad)
+}
+
+func (e *Encryptor) open(dst, blob, aad []byte) ([]byte, error) {
 	ns := e.gcm.NonceSize()
 	if len(blob) < ns {
 		return nil, errors.New("ciphertext too short to contain a nonce")
 	}
 	nonce, ciphertext := blob[:ns], blob[ns:]
-	plaintext, err := e.gcm.Open(nil, nonce, ciphertext, nil)
+	plaintext, err := e.gcm.Open(dst, nonce, ciphertext, aad)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt: %w (wrong key, or the data was corrupted/tampered with)", err)
 	}

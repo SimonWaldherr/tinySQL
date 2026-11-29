@@ -44,3 +44,13 @@ func releaseDiskGzipWriter(writer *gzip.Writer) {
 	writer.Reset(io.Discard)
 	diskGzipWriterPool.Put(writer)
 }
+
+// finishCompressedRead makes gzip verify the trailer before decoded data is
+// published. Decoders may finish before gzip reaches the end of the stream.
+func finishCompressedRead(r io.Reader) error {
+	if gz, ok := r.(*gzip.Reader); ok {
+		_, err := io.Copy(io.Discard, gz)
+		return err
+	}
+	return nil
+}

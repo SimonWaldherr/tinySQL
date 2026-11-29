@@ -260,13 +260,12 @@ type StorageConfig struct {
 	ReadOnly bool
 
 	// EncryptionKey, if set, must be exactly EncryptionKeySize (32) bytes
-	// and enables AES-256-GCM encryption at rest for table files (ModeDisk,
-	// ModeJSON, ModeHybrid, ModeIndex). Derive it from a passphrase with
+	// and enables AES-256-GCM encryption at rest for table and catalog files
+	// (ModeDisk, ModeJSON, ModeHybrid, ModeIndex). Derive it from a passphrase with
 	// DeriveKeyFromPassphrase (persist the salt yourself — this package
 	// doesn't manage key storage) or supply 32 cryptographically random
 	// bytes directly for a key-file-based setup. Leave nil for the default,
-	// unencrypted behavior. Not yet supported for ModeWAL/ModeAdvancedWAL —
-	// see README's Limitations section.
+	// unencrypted behavior. Other storage modes reject a non-empty key.
 	EncryptionKey []byte
 
 	// SkipSearchIndexPersistence keeps the derived full-text (FTS) and vector

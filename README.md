@@ -121,7 +121,8 @@ internals, compatibility, and workload-specific benchmarks.
 - GIS validity is structural rather than full topology validation.
   GEO_DISSOLVE/GEO_UNION_AGG require clean, vertex-aligned adjacent polygons;
   they are not general polygon-boolean union operations.
-- RBAC is coarse and single-table oriented. Encryption does not cover
-  WAL-backed modes or metadata files.
+- RBAC is coarse and single-table oriented. Table and catalog encryption
+  covers the disk, JSON, Hybrid and Index modes. Operational metadata such as
+  storage manifests remains visible.
 
 See [SQL feature gaps](docs/sql-feature-gaps.md) for details and current coverage.

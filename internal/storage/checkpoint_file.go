@@ -73,12 +73,14 @@ func SaveToFile(db *DB, filename string, extra ...any) error {
 		return err
 	}
 
-	bw := bufio.NewWriterSize(f, serializationBufferSize)
+	bw := borrowDiskWriter(f)
+	defer releaseDiskWriter(bw)
 	var w io.Writer = bw
 	// Enable gzip compression based on file extension.
 	var gz *gzip.Writer
 	if strings.HasSuffix(strings.ToLower(filename), ".gz") {
-		gz = gzip.NewWriter(w)
+		gz = borrowDiskGzipWriter(w)
+		defer releaseDiskGzipWriter(gz)
 		w = gz
 	}
 	enc := gob.NewEncoder(w)
@@ -144,15 +146,20 @@ func LoadFromFile(filename string) (*DB, error) {
 		}
 		return nil, err
 	}
+	var dc diskCatalog
+	catalogErr := dec.Decode(&dc)
+	if catalogErr != nil && !errors.Is(catalogErr, io.EOF) {
+		return nil, catalogErr
+	}
+	if err := finishCompressedRead(r); err != nil {
+		return nil, fmt.Errorf("verify compressed checkpoint %s: %w", filename, err)
+	}
 	db := NewDB()
 	for _, dt := range dump {
 		_ = db.Put(dt.Tenant, diskToTableOwned(dt))
 	}
-	var dc diskCatalog
-	if err := dec.Decode(&dc); err == nil {
+	if catalogErr == nil {
 		db.setCatalog(diskToCatalog(dc))
-	} else if !errors.Is(err, io.EOF) {
-		return nil, err
 	}
 	if filename != "" {
 		cfg := WALConfig{Path: filename}

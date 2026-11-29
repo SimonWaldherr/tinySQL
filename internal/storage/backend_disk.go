@@ -773,7 +773,7 @@ func (b *DiskBackend) readTableFile(path string) (*Table, error) {
 		if err != nil {
 			return nil, err
 		}
-		plaintext, err := b.encryptor.Decrypt(ciphertext)
+		plaintext, err := b.encryptor.openInPlace(ciphertext, nil)
 		if err != nil {
 			return nil, fmt.Errorf("decrypt table file %s: %w", path, err)
 		}
@@ -878,6 +878,9 @@ func (b *DiskBackend) readTableFile(path string) (*Table, error) {
 		if err := gob.NewDecoder(r).Decode(&dt); err != nil {
 			return nil, err
 		}
+	}
+	if err := finishCompressedRead(r); err != nil {
+		return nil, fmt.Errorf("verify compressed table file %s: %w", path, err)
 	}
 	return b.tableFromDisk(dt), nil
 }
