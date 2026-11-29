@@ -6,16 +6,18 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
+	"sync/atomic"
 )
 
 // ErrTableNotFound identifies an absent table without masking backend errors.
 var ErrTableNotFound = errors.New("no such table")
 
-// getTenant returns the tenantDB for the given tenant name, creating it
-// if necessary. Callers must hold db.mu (at least read-locked when only
-// reading, write-locked when creating/modifying).
+// getTenant returns a writable table directory for the tenant, creating it
+// if necessary. The caller holds db.mu for writing or owns the database
+// exclusively during construction.
 func (db *DB) getTenant(tn string) *tenantDB {
 	tn = strings.ToLower(tn)
 	td := db.tenants[tn]
@@ -23,7 +25,31 @@ func (db *DB) getTenant(tn string) *tenantDB {
 		td = &tenantDB{tables: map[string]*Table{}}
 		db.tenants[tn] = td
 	}
+	td.detachTableDirectory()
 	return td
+}
+
+// borrowTableDirectory installs or joins the loan counter for this map.
+// Called with db.mu held for reading. Every borrower releases its loan.
+func (td *tenantDB) borrowTableDirectory() *atomic.Int64 {
+	loans := td.tableLoans.Load()
+	if loans == nil {
+		loans = new(atomic.Int64)
+		if !td.tableLoans.CompareAndSwap(nil, loans) {
+			loans = td.tableLoans.Load()
+		}
+	}
+	loans.Add(1)
+	return loans
+}
+
+func (td *tenantDB) detachTableDirectory() {
+	loans := td.tableLoans.Load()
+	if td.tablesBorrowed || (loans != nil && loans.Load() != 0) {
+		td.tables = maps.Clone(td.tables)
+		td.tableLoans.Store(nil)
+		td.tablesBorrowed = false
+	}
 }
 
 // getTenantRO returns the tenantDB for reading. Returns nil if it does not

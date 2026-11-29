@@ -2,8 +2,8 @@ package storage
 
 import (
 	"maps"
-	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 // Lazily shared transaction snapshots.
@@ -29,55 +29,66 @@ import (
 //     copied.
 //
 // A table that is still shared when the transaction commits is by construction
-// unchanged, so CollectWALChanges skips it; the tables the transaction did write
+// unchanged, so TxBase.Changes skips it; the tables the transaction did write
 // are private copies that ApplyWALChanges installs into the live database.
 //
 // Backends whose tables are owned by an evictable pool cannot be pinned, so
 // those databases keep using the eager SnapshotForTx / SnapshotForReadTx.
 
-// txTablePins keeps the release list compact. A read transaction can often
-// release it without a single membership lookup. A few linear probes are
-// cheaper than indexing every table for a transaction touching only one.
+// txTablePins registers the immutable BEGIN directory once on the source.
+// Membership is checked on writes, so a read-only transaction needs no
+// per-table pin bookkeeping. The maps remain immutable until release.
 type txTablePins struct {
-	source *DB
-	tables []*Table
-	refs   map[*Table]int
-	probes int
+	source     *DB
+	prev, next *txTablePins // protected by source.streamSnapshotMu
+	tables     map[string]map[string]*Table
+	loans      []*atomic.Int64
+
+	mu            sync.Mutex // protects the detach counters, read by both DBs
+	firstDetached *Table
+	firstCount    int
+	moreDetached  map[*Table]int
 }
 
-// lookup optionally consumes one pin. Multiple tenant names can refer to the
-// same table, so both representations retain one pin per directory entry.
+// lookup optionally consumes a pin. The same Table may be registered in
+// several tenants, so each registration keeps its own pin.
 func (p *txTablePins) lookup(t *Table, take bool) bool {
 	if p == nil {
 		return false
 	}
-	if p.refs == nil {
-		if len(p.tables) <= 8 || p.probes < 4 {
-			p.probes++
-			i := slices.Index(p.tables, t)
-			if i >= 0 && take {
-				last := len(p.tables) - 1
-				p.tables[i] = p.tables[last]
-				p.tables[last] = nil
-				p.tables = p.tables[:last]
-			}
-			return i >= 0
-		}
-		p.refs = make(map[*Table]int, len(p.tables))
-		for _, table := range p.tables {
-			p.refs[table]++
-		}
-		p.tables = nil
+	key := canonicalTableName(t.Name)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	skip := p.moreDetached[t]
+	if p.firstDetached == t {
+		skip = p.firstCount
 	}
-	n := p.refs[t]
-	if take && n > 0 {
-		if n == 1 {
-			delete(p.refs, t)
-		} else {
-			p.refs[t] = n - 1
+	for _, tables := range p.tables {
+		if tables[key] != t {
+			continue
 		}
+		if skip > 0 {
+			skip--
+			continue
+		}
+		if take {
+			p.consumeLocked(t)
+		}
+		return true
 	}
-	return n > 0
+	return false
+}
+
+func (p *txTablePins) consumeLocked(t *Table) {
+	if p.firstDetached == nil || p.firstDetached == t {
+		p.firstDetached = t
+		p.firstCount++
+		return
+	}
+	if p.moreDetached == nil {
+		p.moreDetached = make(map[*Table]int)
+	}
+	p.moreDetached[t]++
 }
 
 // canShareTablesWithTx reports whether tx shadows of db may share its tables.
@@ -90,19 +101,42 @@ func (db *DB) canShareTablesWithTx() bool {
 // caller must run it exactly when the transaction ends (commit or rollback),
 // and may run it more than once. As for SnapshotForTx, the caller must hold
 // LockContentForRead while taking the snapshot.
-func (db *DB) SnapshotForTxShared() (base, shadow *DB, release func()) {
-	if !db.canShareTablesWithTx() {
-		base, shadow = db.SnapshotForTx()
-		return base, shadow, func() {}
-	}
-	base = newShadowDB()
+func (db *DB) SnapshotForTxShared() (base *TxBase, shadow *DB, release func()) {
 	shadow = newShadowDB()
-	// The shadow needs the full schema and a private catalog; the base is only
-	// read for table identity and Version. See SnapshotForTx.
 	db.copyRuntimeState(shadow, true)
 	markShadow(shadow)
-	markShadow(base)
-	return base, shadow, db.shareTablesInto(shadow, base)
+
+	if db.canShareTablesWithTx() {
+		base = &TxBase{stableIdentity: true}
+		return base, shadow, db.shareTablesInto(shadow, base)
+	}
+	// Evictable backends still need private table copies from the outset.
+	db.mu.RLock()
+	base = &TxBase{tableCount: db.residentTableCountLocked()}
+	if base.tableCount > 1 {
+		base.versions = make(map[TableRef]txTableVersion, base.tableCount)
+	}
+	for tn, tdb := range db.tenants {
+		shadow.tenants[tn] = &tenantDB{tables: maps.Clone(tdb.tables)}
+		for key, table := range tdb.tables {
+			base.recordVersion(tn, key, table)
+		}
+	}
+	db.mu.RUnlock()
+	for _, tenant := range shadow.tenants {
+		for key, table := range tenant.tables {
+			tenant.tables[key] = cloneTableForTx(table)
+		}
+	}
+	return base, shadow, func() {}
+}
+
+func (db *DB) residentTableCountLocked() int {
+	count := 0
+	for _, tdb := range db.tenants {
+		count += len(tdb.tables)
+	}
+	return count
 }
 
 // SnapshotForReadTxShared is SnapshotForReadTx without the up-front table copy.
@@ -120,82 +154,51 @@ func (db *DB) SnapshotForReadTxShared() (shadow *DB, release func()) {
 // shareTablesInto maps every table of db into shadow (and, when base is not
 // nil, records its identity and Version in base), pinning each table in db. It
 // returns the idempotent function that undoes the pins still held.
-func (db *DB) shareTablesInto(shadow, base *DB) (release func()) {
-	// shadow and base are not visible to any other goroutine yet, so they are
-	// filled without their own locks; only db's pin table is shared.
+func (db *DB) shareTablesInto(shadow *DB, base *TxBase) (release func()) {
 	db.mu.RLock()
-	count := 0
-	for _, tdb := range db.tenants {
-		count += len(tdb.tables)
-	}
-	pins := &txTablePins{source: db, tables: make([]*Table, 0, count)}
-	shadow.txShared = pins
-	shadow.txBase = base
-	db.streamSnapshotMu.Lock()
-	if db.streamSnapshots == nil {
-		db.streamSnapshots = make(map[*Table]uint32, count)
-	}
-	for tn, tdb := range db.tenants {
-		// The source's tenant and table keys are already canonical, and its
-		// table count is known, so the copies are sized once and filled without
-		// re-lowering any name.
-		shadowTables := make(map[string]*Table, len(tdb.tables))
-		shadow.tenants[tn] = &tenantDB{tables: shadowTables}
-		for key, t := range tdb.tables {
-			shadowTables[key] = t
-			pins.tables = append(pins.tables, t)
-			db.streamSnapshots[t]++
-		}
-		if base != nil {
-			// Pinned tables retain their BEGIN version. The base needs its
-			// own directory so recordBaseVersion can replace an entry.
-			base.tenants[tn] = &tenantDB{tables: maps.Clone(shadowTables)}
+	count := db.residentTableCountLocked()
+	pins := &txTablePins{source: db, tables: make(map[string]map[string]*Table, len(db.tenants))}
+	if base != nil {
+		base.tableCount = count
+		switch {
+		case count > 1:
+			base.tables = pins.tables
+			shadow.txBase = base
+		case count == 1:
+			for tenant, td := range db.tenants {
+				for key, table := range td.tables {
+					base.recordVersion(tenant, key, table)
+				}
+			}
 		}
 	}
-	db.streamSnapshotMu.Unlock()
+	for tenant, td := range db.tenants {
+		loans := td.borrowTableDirectory()
+		pins.loans = append(pins.loans, loans)
+		borrower := &tenantDB{tables: td.tables, tablesBorrowed: true}
+		borrower.tableLoans.Store(loans)
+		shadow.tenants[tenant] = borrower
+		pins.tables[tenant] = td.tables
+	}
+	if count != 0 {
+		shadow.txShared = pins
+		db.streamSnapshotMu.Lock()
+		pins.next = db.txPinGroups
+		if pins.next != nil {
+			pins.next.prev = pins
+		}
+		db.txPinGroups = pins
+		db.streamSnapshotMu.Unlock()
+	}
 	db.mu.RUnlock()
 
 	var once sync.Once
-	return func() { once.Do(shadow.releaseSharedTables) }
+	return func() { once.Do(func() { shadow.releaseSharedTables(pins, count != 0) }) }
 }
 
-// recordBaseVersion freezes, in this shadow's conflict-detection base, the
-// Version of a shared table the shadow is about to stop pinning. Until then the
-// base points at the live table itself; once the pin is gone that table may be
-// changed by other writers, so the base keeps a stub instead. The caller still
-// holds the pin.
-func (db *DB) recordBaseVersion(tenant, key string, t *Table) {
-	if db.txBase == nil {
-		return
-	}
-	if td := db.txBase.getTenantRO(tenant); td != nil && td.tables[key] == t {
-		td.tables[key] = versionStub(t)
-	}
-}
-
-// versionStub is the conflict-detection base's record of a table: its name and
-// Version, nothing else. The base is only ever asked whether a table existed at
-// BEGIN and what Version it had (CollectWALChanges, the driver's conflict check),
-// so building the schema maps and index tables cloneTableMeta makes for every
-// table would only be paid for on each BEGIN and never read. It must not be
-// handed to anything that executes against the table.
-func versionStub(t *Table) *Table {
-	return &Table{
-		Name:          t.Name,
-		Cols:          t.Cols,
-		incarnation:   t.incarnation,
-		IsTemp:        t.IsTemp,
-		Version:       t.Version,
-		structVersion: t.structVersion,
-		rowUpdateBase: t.rowUpdateBase,
-		dirtyFrom:     -1,
-	}
-}
-
-// releaseSharedTables drops every pin this shadow still holds on its source.
-func (db *DB) releaseSharedTables() {
+// releaseSharedTables removes the snapshot's whole pin group.
+func (db *DB) releaseSharedTables(pins *txTablePins, registered bool) {
 	db.streamSnapshotMu.Lock()
-	remaining := db.txShared
 	db.txShared = nil
 	private := db.txPrivate
 	db.txPrivate = nil
@@ -205,45 +208,43 @@ func (db *DB) releaseSharedTables() {
 	for _, t := range private {
 		db.returnTwins(t)
 	}
-	if remaining != nil {
-		source := remaining.source
+	if registered {
+		source := pins.source
 		source.streamSnapshotMu.Lock()
-		for _, t := range remaining.tables {
-			source.unpinLocked(t)
+		if pins.prev == nil {
+			source.txPinGroups = pins.next
+		} else {
+			pins.prev.next = pins.next
 		}
-		for t, n := range remaining.refs {
-			for range n {
-				source.unpinLocked(t)
-			}
+		if pins.next != nil {
+			pins.next.prev = pins.prev
 		}
+		pins.prev, pins.next = nil, nil
 		source.streamSnapshotMu.Unlock()
 	}
-}
-
-// unpinTxTable removes one pin that a transaction shadow held on t.
-func (db *DB) unpinTxTable(t *Table) {
-	db.streamSnapshotMu.Lock()
-	db.unpinLocked(t)
-	db.streamSnapshotMu.Unlock()
-}
-
-// unpinLocked drops one reference to t. The caller holds streamSnapshotMu.
-func (db *DB) unpinLocked(t *Table) {
-	if refs := db.streamSnapshots[t]; refs <= 1 {
-		delete(db.streamSnapshots, t)
-	} else {
-		db.streamSnapshots[t] = refs - 1
+	for _, loans := range pins.loans {
+		loans.Add(-1)
 	}
+}
+
+// pinnedOnSourceLocked checks a DB's outgoing stream and transaction pins.
+func (db *DB) pinnedOnSourceLocked(t *Table) bool {
+	if db.streamSnapshots[t] != 0 {
+		return true
+	}
+	for pins := db.txPinGroups; pins != nil; pins = pins.next {
+		if pins.lookup(t, false) {
+			return true
+		}
+	}
+	return false
 }
 
 // pinnedLocked reports whether t must not be written in place: a stream reads
 // it, or it is a table this transaction shadow still shares with the database
 // it was taken from. The caller holds streamSnapshotMu.
 func (db *DB) pinnedLocked(t *Table) bool {
-	if db.streamSnapshots[t] != 0 {
-		return true
-	}
-	return db.txShared.lookup(t, false)
+	return db.pinnedOnSourceLocked(t) || db.txShared.lookup(t, false)
 }
 
 // isTxShared reports whether t is still shared with the database this
@@ -259,21 +260,14 @@ func (db *DB) isTxShared(t *Table) bool {
 	return shared
 }
 
-// takeTxShared reports whether t is a table this shadow still shares with its
-// source and, if so, removes it from the shared set. It returns the source
-// database, whose pin the caller must release
-// after installing a private copy.
-func (db *DB) takeTxShared(t *Table) (*DB, bool) {
+// shareHolding reports which group keeps a table shared with the source.
+func (db *DB) shareHolding(t *Table) *txTablePins {
 	db.streamSnapshotMu.Lock()
 	defer db.streamSnapshotMu.Unlock()
-	pins := db.txShared
-	if !pins.lookup(t, true) {
-		return nil, false
+	if db.txShared.lookup(t, false) {
+		return db.txShared
 	}
-	if len(pins.tables) == 0 && len(pins.refs) == 0 {
-		db.txShared = nil
-	}
-	return pins.source, true
+	return nil
 }
 
 // privateCopyOfShared returns the table a transaction shadow writes to in place
@@ -304,7 +298,7 @@ func (db *DB) DetachAllPinnedForWrite() {
 	var pinned []ref
 	db.mu.RLock()
 	db.streamSnapshotMu.Lock()
-	if len(db.streamSnapshots) > 0 || db.txShared != nil {
+	if len(db.streamSnapshots) > 0 || db.txPinGroups != nil || db.txShared != nil {
 		for tn, tdb := range db.tenants {
 			for _, t := range tdb.tables {
 				if db.pinnedLocked(t) {

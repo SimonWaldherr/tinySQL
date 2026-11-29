@@ -270,7 +270,8 @@ func sortDiskCatalog(dc *diskCatalog) {
 // "this transaction ran an INSERT that happened to touch catalog bookkeeping",
 // which a revision counter alone cannot distinguish.
 type CatalogSnapshot struct {
-	dc diskCatalog
+	dc     diskCatalog
+	schema *catalogSchema // populated for immutable BEGIN images
 }
 
 // SnapshotCatalog copies this database's catalog contents for later comparison.
@@ -299,25 +300,50 @@ func (s CatalogSnapshot) Equal(other CatalogSnapshot) bool {
 }
 
 func diskToCatalog(dc diskCatalog) *CatalogManager {
-	c := NewCatalogManager()
-	for _, t := range dc.Tables {
-		if t == nil {
-			continue
-		}
-		cp := *t
-		c.tables[cp.Schema+"."+cp.Name] = &cp
+	return decodeCatalog(dc, nil)
+}
+
+func groupCatalogDependencies(dependencies []CatalogDependency) map[string][]CatalogDependency {
+	byObject := make(map[string][]CatalogDependency)
+	for _, dep := range dependencies {
+		key := dep.Schema + "." + dep.ObjectName
+		byObject[key] = append(byObject[key], dep)
 	}
-	for k, cols := range dc.Columns {
-		cp := make([]CatalogColumn, len(cols))
-		copy(cp, cols)
-		c.columns[k] = cp
-	}
-	for _, v := range dc.Views {
-		if v == nil {
-			continue
+	return byObject
+}
+
+func decodeCatalog(dc diskCatalog, schema *catalogSchema) *CatalogManager {
+	var c *CatalogManager
+	rbac := diskToRBAC(dc.RBAC)
+	if schema != nil {
+		c = newCatalogManager(*schema, rbac)
+		c.schemaShared = true
+	} else {
+		c = newCatalogManager(catalogSchema{
+			tables:       make(map[string]*CatalogTable, len(dc.Tables)),
+			columns:      make(map[string][]CatalogColumn, len(dc.Columns)),
+			views:        make(map[string]*CatalogView, len(dc.Views)),
+			dependencies: groupCatalogDependencies(dc.Dependencies),
+		}, rbac)
+		for _, t := range dc.Tables {
+			if t == nil {
+				continue
+			}
+			cp := *t
+			c.tables[cp.Schema+"."+cp.Name] = &cp
 		}
-		cp := *v
-		c.views[cp.Schema+"."+cp.Name] = &cp
+		for k, cols := range dc.Columns {
+			cp := make([]CatalogColumn, len(cols))
+			copy(cp, cols)
+			c.columns[k] = cp
+		}
+		for _, v := range dc.Views {
+			if v == nil {
+				continue
+			}
+			cp := *v
+			c.views[cp.Schema+"."+cp.Name] = &cp
+		}
 	}
 	for _, mv := range dc.MViews {
 		if mv == nil {
@@ -325,10 +351,6 @@ func diskToCatalog(dc diskCatalog) *CatalogManager {
 		}
 		cp := *mv
 		c.mviews[cp.Schema+"."+cp.Name] = &cp
-	}
-	for _, dep := range dc.Dependencies {
-		key := dep.Schema + "." + dep.ObjectName
-		c.dependencies[key] = append(c.dependencies[key], dep)
 	}
 	for _, idx := range dc.Indexes {
 		if idx == nil {
@@ -387,7 +409,6 @@ func diskToCatalog(dc diskCatalog) *CatalogManager {
 		c.triggers[cp.Name] = &cp
 		c.addTriggerEventLocked(&cp)
 	}
-	c.rbac = diskToRBAC(dc.RBAC)
 	return c
 }
 

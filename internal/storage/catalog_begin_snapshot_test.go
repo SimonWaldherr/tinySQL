@@ -3,6 +3,7 @@ package storage
 import (
 	"sync"
 	"testing"
+	"time"
 )
 
 func beginCatalogFixture(t *testing.T) *DB {
@@ -133,5 +134,62 @@ func TestBeginCatalogSnapshotPromotionReleasesImage(t *testing.T) {
 	}
 	if !shadow.BeginCatalogSnapshot().Equal(shadow.SnapshotCatalog()) || shadow.BeginCatalogSnapshot().Equal(current) {
 		t.Fatal("promoted database did not snapshot its latest catalog")
+	}
+}
+
+func TestBeginCatalogSharedSchemaHasPrivateWritersAndResults(t *testing.T) {
+	db := NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	live := db.Catalog()
+	if err := live.RegisterTable("main", "items", []Column{
+		{Name: "id", Type: IntType, HasDefault: true, DefaultValue: 7},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.RegisterMaterializedView(&CatalogMaterializedView{Schema: "main", Name: "counts"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.RegisterView("main", "saved", "SELECT id FROM items"); err != nil {
+		t.Fatal(err)
+	}
+	live.SetDependencies("main", "saved", "VIEW", []CatalogDependency{{DependsOnName: "items"}})
+	first := db.SnapshotForWriteTx()
+	second := db.SnapshotForWriteTx()
+	one, two := first.Catalog(), second.Catalog()
+	if !one.schemaShared || !two.schemaShared || one.tables["main.counts"] != two.tables["main.counts"] {
+		t.Fatal("snapshots did not share BEGIN metadata")
+	}
+
+	for _, table := range one.GetTables() {
+		table.Name = "caller copy"
+	}
+	for _, view := range one.GetViews() {
+		view.SQLText = "SELECT 'caller copy'"
+	}
+	deps := one.GetDependencies()
+	deps[0].DependsOnName = "caller copy"
+	cols := one.GetColumns("main", "items")
+	cols[0].Name = "caller copy"
+	*cols[0].DefaultValue = "changed"
+	all := one.GetAllColumns()
+	*all[0].DefaultValue = "changed twice"
+	if !first.SnapshotCatalog().Equal(first.BeginCatalogSnapshot()) {
+		t.Fatal("editing returned metadata changed the catalog")
+	}
+	if err := one.FinishMaterializedViewRefresh("main", "counts", time.Now(), 1, 42, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := one.RegisterTable("main", "items", []Column{{Name: "id", Type: TextType}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := one.DeleteView("main", "saved"); err != nil {
+		t.Fatal(err)
+	}
+	one.SetDependencies("main", "counts", "MATERIALIZED VIEW", []CatalogDependency{{DependsOnName: "items"}})
+	if got := one.tables["main.counts"].RowCount; got != 42 {
+		t.Fatalf("refreshed row count = %d", got)
+	}
+	if !second.SnapshotCatalog().Equal(first.BeginCatalogSnapshot()) || !db.SnapshotCatalog().Equal(first.BeginCatalogSnapshot()) {
+		t.Fatal("refresh or DDL changed sibling or live metadata")
 	}
 }

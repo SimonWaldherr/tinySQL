@@ -188,6 +188,7 @@ func cloneTableCore(t *Table, rows [][]any, copySearchIndexes, borrow bool) *Tab
 	cols := make([]Column, len(t.Cols))
 	copy(cols, t.Cols)
 	nt := newTable(t.Name, cols, t.IsTemp, t.incarnation)
+	nt.columnBindings.Store(t.columnBindings.Load())
 	nt.CheckConstraints = CloneCheckConstraints(t.CheckConstraints)
 	nt.Version = t.Version
 	nt.structVersion = t.structVersion

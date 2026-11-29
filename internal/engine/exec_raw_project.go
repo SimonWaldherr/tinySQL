@@ -219,16 +219,15 @@ func simpleColumnIndex(t *storage.Table, alias string) map[string]int {
 	aliasName := strings.ToLower(alias)
 	// An alias equal to the table name (every DML statement passes its own table
 	// name) would insert the same qualified keys twice.
-	qualifyAlias := aliasName != "" && aliasName != tableName
+	if aliasName == "" || aliasName == tableName {
+		return t.ColumnBindings()
+	}
 
 	// All qualified keys are cut from one string, so a statement allocates the
 	// map and one backing string instead of two concatenations per column.
 	size := 0
 	for _, c := range t.Cols {
-		size += len(tableName) + 1 + len(c.Name)
-		if qualifyAlias {
-			size += len(aliasName) + 1 + len(c.Name)
-		}
+		size += len(tableName) + len(aliasName) + 2*(1+len(c.Name))
 	}
 	var keys strings.Builder
 	keys.Grow(size)
@@ -247,13 +246,11 @@ func simpleColumnIndex(t *storage.Table, alias string) map[string]int {
 		keys.WriteByte('.')
 		keys.WriteString(col)
 		sp.table[1] = keys.Len()
-		if qualifyAlias {
-			sp.alias[0] = keys.Len()
-			keys.WriteString(aliasName)
-			keys.WriteByte('.')
-			keys.WriteString(col)
-			sp.alias[1] = keys.Len()
-		}
+		sp.alias[0] = keys.Len()
+		keys.WriteString(aliasName)
+		keys.WriteByte('.')
+		keys.WriteString(col)
+		sp.alias[1] = keys.Len()
 		spans = append(spans, sp)
 	}
 	all := keys.String()
@@ -261,9 +258,7 @@ func simpleColumnIndex(t *storage.Table, alias string) map[string]int {
 	for i, sp := range spans {
 		idx[sp.col] = i
 		idx[all[sp.table[0]:sp.table[1]]] = i
-		if qualifyAlias {
-			idx[all[sp.alias[0]:sp.alias[1]]] = i
-		}
+		idx[all[sp.alias[0]:sp.alias[1]]] = i
 	}
 	return idx
 }

@@ -101,8 +101,13 @@ func CollectWALChanges(prev, next *DB) []WALChange {
 			changes = append(changes, WALChange{Tenant: tn, Name: pt.Name, Drop: true})
 		}
 	}
+	sortWALChanges(changes)
+	return changes
+}
+
+func sortWALChanges(changes []WALChange) {
 	if len(changes) <= 1 {
-		return changes
+		return
 	}
 	sort.SliceStable(changes, func(i, j int) bool {
 		if changes[i].Tenant == changes[j].Tenant {
@@ -110,7 +115,6 @@ func CollectWALChanges(prev, next *DB) []WALChange {
 		}
 		return strings.ToLower(changes[i].Tenant) < strings.ToLower(changes[j].Tenant)
 	})
-	return changes
 }
 
 // ApplyWALChanges applies a set of table-level changes to the database. It is

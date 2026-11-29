@@ -320,3 +320,38 @@ func TestTxEndReleasesLivePins(t *testing.T) {
 		}
 	}
 }
+
+func TestTxCommitConflictsWithSameVersionTableReplacement(t *testing.T) {
+	db := openLazyTxDB(t)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("UPDATE a SET n = 999 WHERE id = 1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		"DROP TABLE a",
+		"CREATE TABLE a (id INT PRIMARY KEY, label TEXT, n INT)",
+		"CREATE INDEX a_label ON a (label)",
+	} {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Match the original table's number of writes and index DDL so its
+	// replacement can have the same Version but different contents.
+	for id := 1; id <= 5; id++ {
+		if _, err := db.Exec("INSERT INTO a VALUES (?, 'replacement', 0)", id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); !errors.Is(err, ErrTransactionConflict) {
+		t.Fatalf("commit = %v, want ErrTransactionConflict", err)
+	}
+	var value int
+	if err := db.QueryRow("SELECT n FROM a WHERE id = 1").Scan(&value); err != nil || value != 0 {
+		t.Fatalf("replacement table: n = %d, err = %v", value, err)
+	}
+}

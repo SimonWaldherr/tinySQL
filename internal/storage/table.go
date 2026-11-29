@@ -56,6 +56,7 @@ type Table struct {
 	IsTemp                    bool
 	CheckConstraints          []CheckConstraint
 	colPos                    map[string]int
+	columnBindings            atomic.Pointer[tableColumnBindings]
 	Version                   int
 	// Stats is populated by ANALYZE and persisted with the table. DML marks it
 	// stale rather than trying to estimate distinct values incrementally.
@@ -189,49 +190,62 @@ type rowUpdateFold struct {
 // rowUpdateChunk is the number of deltas per sealed block of a rowUpdateHistory.
 const rowUpdateChunk = 64
 
+// rowUpdateBlock can be shared by snapshots that see different prefixes.
+// claimed includes slots reserved by an appender. Only the history that
+// reserved a slot may write it and increase its visible length.
+type rowUpdateBlock struct {
+	claimed atomic.Uint32
+	deltas  []rowUpdateDelta
+}
+
 // rowUpdateHistory is an append-only list stored in blocks. Existing deltas
-// and sealed block headers are never overwritten, so clones can share them.
-// Clipped capacities make each clone copy a buffer before extending it.
+// and sealed block headers are never overwritten. A history can append to a
+// shared open block if no other branch has claimed its next position.
 type rowUpdateHistory struct {
-	sealed [][]rowUpdateDelta // full blocks of rowUpdateChunk deltas, immutable
-	open   []rowUpdateDelta   // the block being filled, owned by this history
+	sealed  []*rowUpdateBlock // full blocks of rowUpdateChunk deltas
+	open    *rowUpdateBlock
+	openLen uint32
 	// removedTotal is the number of positions held by the removal events of the
 	// log and of the folds that carry removals (kept by add; foldRowUpdateLog and
 	// shedRemovedPositions subtract what they forget).
 	removedTotal int
 }
 
-func (h *rowUpdateHistory) len() int { return len(h.sealed)*rowUpdateChunk + len(h.open) }
+func (h *rowUpdateHistory) len() int { return len(h.sealed)*rowUpdateChunk + int(h.openLen) }
 
 func (h *rowUpdateHistory) at(i int) rowUpdateDelta {
 	if block := i / rowUpdateChunk; block < len(h.sealed) {
-		return h.sealed[block][i%rowUpdateChunk]
+		return h.sealed[block].deltas[i%rowUpdateChunk]
 	}
-	return h.open[i-len(h.sealed)*rowUpdateChunk]
+	return h.open.deltas[:h.openLen][i-len(h.sealed)*rowUpdateChunk]
 }
 
 func (h *rowUpdateHistory) add(delta rowUpdateDelta) {
 	if delta.removed != nil {
 		h.removedTotal += len(delta.removed.positions)
 	}
-	if len(h.open) == rowUpdateChunk {
-		h.sealed = append(h.sealed, h.open[:rowUpdateChunk:rowUpdateChunk])
-		h.open = nil
+	if h.openLen == rowUpdateChunk {
+		h.sealed = append(h.sealed, h.open)
+		h.open, h.openLen = nil, 0
 	}
-	if len(h.open) == cap(h.open) {
-		// A cloned prefix has no spare capacity. Copy before extending it;
-		// the lender may independently append to its own open block.
+
+	pos := h.openLen
+	if h.open == nil || pos == uint32(len(h.open.deltas)) || !h.open.claimed.CompareAndSwap(pos, pos+1) {
+		// A competing branch or a full buffer requires a private copy.
+		// Reserve less for an early fork, then grow geometrically.
 		capacity := rowUpdateChunk
-		if len(h.open) > 0 {
-			// Reserve less for small cloned tails. Geometric growth bounds
-			// repeated prefix copies when a statement updates many rows.
-			capacity = min(rowUpdateChunk, 2*len(h.open))
+		if pos > 0 {
+			capacity = min(rowUpdateChunk, 2*int(pos))
 		}
-		open := make([]rowUpdateDelta, len(h.open), capacity)
-		copy(open, h.open)
-		h.open = open
+		block := &rowUpdateBlock{deltas: make([]rowUpdateDelta, capacity)}
+		if pos > 0 {
+			copy(block.deltas, h.open.deltas[:pos])
+		}
+		block.claimed.Store(pos + 1)
+		h.open = block
 	}
-	h.open = append(h.open, delta)
+	h.open.deltas[pos] = delta
+	h.openLen++
 }
 
 func (h *rowUpdateHistory) reset() { *h = rowUpdateHistory{} }
@@ -242,14 +256,12 @@ func (h *rowUpdateHistory) dropBlocks(n int) {
 	h.sealed = h.sealed[n:len(h.sealed):len(h.sealed)]
 }
 
-// clone shares immutable prefixes. Appends only write beyond those prefixes;
-// clipped capacities ensure a borrower cannot overwrite a lender's next slot.
+// clone shares the open block and clips the sealed directory. Block slots
+// are reserved individually; growing the shared directory takes a copy.
 func (h *rowUpdateHistory) clone() rowUpdateHistory {
-	return rowUpdateHistory{
-		sealed:       h.sealed[:len(h.sealed):len(h.sealed)],
-		open:         h.open[:len(h.open):len(h.open)],
-		removedTotal: h.removedTotal,
-	}
+	cloned := *h
+	cloned.sealed = cloned.sealed[:len(cloned.sealed):len(cloned.sealed)]
+	return cloned
 }
 
 // search returns the position of the first delta whose structVersion is at
@@ -577,6 +589,47 @@ func columnPositions(cols []Column) map[string]int {
 		pos[strings.ToLower(c.Name)] = i
 	}
 	return pos
+}
+
+type tableColumnBindings struct {
+	table     string
+	names     []string
+	positions map[string]int
+}
+
+func (b *tableColumnBindings) matches(t *Table) bool {
+	if b == nil || b.table != t.Name || len(b.names) != len(t.Cols) {
+		return false
+	}
+	for i, name := range b.names {
+		if name != t.Cols[i].Name {
+			return false
+		}
+	}
+	return true
+}
+
+// ColumnBindings returns the read-only SQL binding map for an unaliased table.
+// It includes bare and table-qualified names. A table clone with the same
+// column names can share the immutable map, even when its rows have changed.
+func (t *Table) ColumnBindings() map[string]int {
+	if cached := t.columnBindings.Load(); cached.matches(t) {
+		return cached.positions
+	}
+	table := strings.ToLower(t.Name)
+	bindings := &tableColumnBindings{
+		table:     t.Name,
+		names:     make([]string, len(t.Cols)),
+		positions: make(map[string]int, 2*len(t.Cols)),
+	}
+	for i, col := range t.Cols {
+		bindings.names[i] = col.Name
+		name := strings.ToLower(col.Name)
+		bindings.positions[name] = i
+		bindings.positions[table+"."+name] = i
+	}
+	t.columnBindings.Store(bindings)
+	return bindings.positions
 }
 
 // Analyze computes exact cardinality, null and simple range summaries for the
@@ -1033,7 +1086,7 @@ func (t *Table) shedRemovedPositions(need int) bool {
 		t.rowUpdateFolds = t.rowUpdateFolds[1:len(t.rowUpdateFolds):len(t.rowUpdateFolds)]
 	}
 	for log.removedTotal+need > maxRowRemovedPositions && len(log.sealed) > 0 {
-		block := log.sealed[0]
+		block := log.sealed[0].deltas
 		for _, delta := range block {
 			if delta.removed != nil {
 				log.removedTotal -= len(delta.removed.positions)

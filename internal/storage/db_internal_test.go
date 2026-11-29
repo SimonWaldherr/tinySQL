@@ -131,7 +131,7 @@ func BenchmarkCollectWALChangesOneWrite(b *testing.B) {
 	shadow.UnlockContentForWrite()
 	b.ReportAllocs()
 	for b.Loop() {
-		if changes := CollectWALChanges(base, shadow); len(changes) != 1 {
+		if changes := base.Changes(shadow); len(changes) != 1 {
 			b.Fatalf("got %d changes, want 1", len(changes))
 		}
 	}

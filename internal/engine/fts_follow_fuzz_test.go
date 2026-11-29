@@ -619,7 +619,7 @@ func (h *fzHarness) transaction() {
 	}
 	if h.r.Intn(2) == 0 {
 		h.db.LockContentForWrite()
-		changes := storage.CollectWALChanges(base, shadow)
+		changes := base.Changes(shadow)
 		err := h.db.ApplyWALChanges(changes)
 		h.db.UnlockContentForWrite()
 		if err != nil {

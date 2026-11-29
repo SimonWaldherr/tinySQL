@@ -256,3 +256,86 @@ also checks invalidation through the separate RBAC write lock and isolation of
 the previous image. The existing pin, conflict and
 catalog-visibility tests in `internal/storage` and `internal/driver` cover the
 rest.
+
+## Reusing UPDATE history blocks across commits
+
+Transaction snapshots share the visible prefix of the open UPDATE history
+block. A writer reserves the next slot atomically and then extends only its
+own view of the block. A second writer starting from the same prefix takes a
+private copy. Successive commits can fill a block without copying its prefix
+each time. The simple SQL execution paths also reuse the binding map for
+unaliased tables across copies with matching table and column names.
+
+Three alternating measurements of 4,000 in-memory transactions per version
+used Go 1.27.4 on an Apple M2 Max with `GOMAXPROCS=2`. Each transaction updated
+one row by primary key. These medians exclude seeding, disk persistence and
+fsync.
+
+| Starting rows | tinySQL before | tinySQL after | SQLite | tinySQL allocated bytes before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 10.05 µs | 7.40 µs | 5.92 µs | 11,085 → 8,841 |
+| 100,000 | 9.48 µs | 7.46 µs | 5.57 µs | 11,751 → 9,483 |
+
+SQLite allocated 652 and 655 bytes per transaction in the after runs.
+
+```sh
+go test ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityTxSmallWrite$/^rows=(1000|100000)$' \
+  -benchmem -benchtime=4000x -cpu=2 -count=3
+```
+
+## Compact conflict snapshots
+
+A transaction records one table's identity and version inline. With several
+tables, it tracks their pinned begin-time entries in the shared tenant
+directories. When a writer detaches one of them, it saves that table's
+version before releasing its pin. This replaces the second database object
+and the per-write table stub. For resident tables, commit also checks the
+table's identity so a drop and recreate with the same version counts as a
+conflict.
+
+Medians of five alternating runs with 3,000 operations per sample on an
+Apple M2 Max, Go 1.27.4 and `GOMAXPROCS=2`. These are in-memory
+`database/sql` transactions opened with the default read-write options.
+Each read workload selects one row and commits without making a write.
+
+| Workload | tinySQL before | tinySQL after | SQLite | tinySQL allocated bytes before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Update one row by primary key, 1,000 rows | 7.19 µs | 6.42 µs | 5.09 µs | 8,835 → 7,451 |
+| Insert one row, 1,000 starting rows | 8.23 µs | 7.64 µs | 6.71 µs | 9,525 → 8,140 |
+| Read one row, 1,000 rows | 5.43 µs | 4.48 µs | 6.27 µs | 5,650 → 4,643 |
+| Read one row, 500 tables | 58.55 µs | 58.38 µs | 6.31 µs | 63,941 → 63,453 |
+
+```sh
+go test ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityTx(SmallWrite|SmallInsert|ReadOnly|ManyTables)$/^(rows=1000|tables=500)$' \
+  -benchmem -benchtime=3000x -cpu=2 -count=5
+```
+
+## Sharing schema definitions at BEGIN
+
+Transactions borrow the table, column and view definitions and the dependency
+lists from the cached BEGIN image. The first schema change gives the
+transaction its own schema maps. Catalog introspection returns independent
+metadata, including column defaults. Live catalog changes, sibling
+transactions and materialized-view refreshes keep their own definitions.
+
+`BenchmarkParityTxManyViews` reads one row from the base table and commits
+a default in-memory transaction. With 499 saved views and one data table,
+the median fell from 196.36 µs to 4.02 µs and from 398,016 to 4,458
+allocated bytes per operation. SQLite took 5.29 µs and allocated 1,288
+bytes per operation in the same runs. The medians come from five alternating
+runs of 3,000 operations on an Apple M2 Max with Go 1.27.4 and
+`GOMAXPROCS=2`. View creation is outside the measurement. The first BEGIN
+can construct the cached image once per sample.
+
+The 500-data-table fixture exercises a separate cost. In the bulk-map-cloning
+version, the median moved from 52.14 µs to 50.64 µs. SQLite took 5.59 µs.
+The transaction now borrows those directories and copies a tenant's map when
+its table entries change.
+
+```sh
+go test ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityTxMany(Tables|Views)$/^(tables|views)=500$' \
+  -benchmem -benchtime=3000x -cpu=2 -count=5
+```

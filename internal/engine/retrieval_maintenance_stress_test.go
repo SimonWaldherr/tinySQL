@@ -915,7 +915,7 @@ type rsSave struct {
 // runTx runs one transaction; sideOnly ones touch nothing but the side table.
 func (h *rsHarness) runTx(sideOnly bool) {
 	live := h.db
-	base, shadow, release := func() (*storage.DB, *storage.DB, func()) {
+	base, shadow, release := func() (*storage.TxBase, *storage.DB, func()) {
 		live.LockContentForRead()
 		defer live.UnlockContentForRead()
 		return live.SnapshotForTxShared()
@@ -965,7 +965,7 @@ func (h *rsHarness) runTx(sideOnly bool) {
 		err := func() error {
 			live.LockContentForWrite()
 			defer live.UnlockContentForWrite() // also when a verification panics: the readers must be able to finish
-			return live.ApplyWALChanges(storage.CollectWALChanges(base, tg.db))
+			return live.ApplyWALChanges(base.Changes(tg.db))
 		}()
 		if err != nil {
 			h.fatalf("commit: %v", err)

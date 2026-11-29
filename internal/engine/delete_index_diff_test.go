@@ -65,7 +65,7 @@ type rmWorld struct {
 	r       *rand.Rand
 	live    rmPair
 	inTx    bool
-	base    rmPair // the transaction's conflict-detection bases
+	base    struct{ idx, ref *storage.TxBase } // the transaction's conflict-detection bases
 	shadow  rmPair
 	release [2]func()
 	saves   []rmSavepoint
@@ -609,7 +609,7 @@ func (w *rmWorld) endTx(commit bool) {
 				base, shadow = w.base.ref, w.shadow.ref
 			}
 			db.LockContentForWrite()
-			err := db.ApplyWALChanges(storage.CollectWALChanges(base, shadow))
+			err := db.ApplyWALChanges(base.Changes(shadow))
 			db.UnlockContentForWrite()
 			if err != nil {
 				w.t.Fatal(err)

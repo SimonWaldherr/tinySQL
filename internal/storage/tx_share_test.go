@@ -24,7 +24,7 @@ func newSharedTestDB(t *testing.T) (*DB, *Table, *Table) {
 	return db, big, small
 }
 
-func takeShared(t *testing.T, db *DB) (base, shadow *DB, release func()) {
+func takeShared(t *testing.T, db *DB) (base *TxBase, shadow *DB, release func()) {
 	t.Helper()
 	db.LockContentForRead()
 	defer db.UnlockContentForRead()
@@ -116,13 +116,13 @@ func TestCollectWALChangesSkipsSharedTables(t *testing.T) {
 	base, shadow, release := takeShared(t, db)
 	defer release()
 
-	if changes := CollectWALChanges(base, shadow); len(changes) != 0 {
+	if changes := base.Changes(shadow); len(changes) != 0 {
 		t.Fatalf("untouched transaction reports %d changes", len(changes))
 	}
 	shadow.DetachPinnedTableForWrite("default", "big")
 	private, _ := shadow.Get("default", "big")
 	private.Version++
-	changes := CollectWALChanges(base, shadow)
+	changes := base.Changes(shadow)
 	if len(changes) != 1 || changes[0].Name != "big" || changes[0].Table != private {
 		t.Fatalf("changes = %+v, want only the written table", changes)
 	}
@@ -140,8 +140,8 @@ func TestSharedSnapshotReleaseUnpins(t *testing.T) {
 	if db.IsTablePinnedForStream(big) || db.IsTablePinnedForStream(small) {
 		t.Fatal("pins outlived the transaction")
 	}
-	if len(db.streamSnapshots) != 0 {
-		t.Fatalf("live pin table not empty: %v", db.streamSnapshots)
+	if db.txPinGroups != nil {
+		t.Fatal("transaction pin group remained registered after release")
 	}
 	if shadow.isTxShared(small) {
 		t.Fatal("shadow still reports shared tables after release")
@@ -193,7 +193,7 @@ func TestSharedSnapshotPinsSameTableAcrossTenants(t *testing.T) {
 				t.Fatal("detaching the second tenant did not consume the last pin")
 			}
 			release()
-			if len(db.streamSnapshots) != 0 {
+			if db.txPinGroups != nil {
 				t.Fatal("transaction pins leaked after release")
 			}
 		})
@@ -288,25 +288,17 @@ func TestSharedBaseKeepsBeginVersionAfterPrivateCopy(t *testing.T) {
 	big.Rows[0] = []any{0, "changed by another connection"}
 	big.Version++
 
-	recorded, err := base.Get("default", "big")
-	if err != nil {
-		t.Fatal(err)
+	recorded, ok := base.lookup(TableRef{Tenant: "default", Table: "big"})
+	if !ok || recorded.version != 3 {
+		t.Fatalf("base version = %d, want the BEGIN-time 3", recorded.version)
 	}
-	if recorded == big {
-		t.Fatal("base still aliases the live table after the pin was released")
+	if base.Matches("DEFAULT", "BIG", big) {
+		t.Fatal("base accepted the live table after it changed")
 	}
-	if recorded.Version != 3 {
-		t.Fatalf("base Version = %d, want the BEGIN-time 3", recorded.Version)
+	if !base.Matches("default", "small", small) || !db.IsTablePinnedForStream(small) {
+		t.Fatal("an unwritten table must stay pinned at its BEGIN version")
 	}
-	// A table the shadow never wrote stays pinned and is its own record.
-	untouched, err := base.Get("default", "small")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if untouched != small || !db.IsTablePinnedForStream(small) {
-		t.Fatal("an unwritten table must stay pinned and shared with the base")
-	}
-	changes := CollectWALChanges(base, shadow)
+	changes := base.Changes(shadow)
 	if len(changes) != 0 {
 		t.Fatalf("a private copy that was not written produced %d changes", len(changes))
 	}
@@ -377,5 +369,107 @@ func TestBeginCatalogImageInvalidatesAfterRBACWrite(t *testing.T) {
 	}
 	if catalog.beginSnapshot() != after {
 		t.Fatal("unchanged RBAC catalog did not reuse its image")
+	}
+}
+
+func TestTxBaseChangesDetectsDropsAcrossTenantsAndRecreatedTables(t *testing.T) {
+	db := NewDB()
+	for _, tenant := range []string{"east", "west"} {
+		if err := db.Put(tenant, NewTable("Items", nil, false)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base, shadow, release := takeShared(t, db)
+	defer release()
+
+	for _, tenant := range []string{"east", "west"} {
+		if err := shadow.Drop(tenant, "items"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newTable := NewTable("Items", nil, false)
+	if err := shadow.Put("west", newTable); err != nil {
+		t.Fatal(err)
+	}
+	added := NewTable("Items", nil, false)
+	if err := shadow.Put("north", added); err != nil {
+		t.Fatal(err)
+	}
+	want := []WALChange{
+		{Tenant: "east", Name: "Items", Drop: true},
+		{Tenant: "north", Name: "Items", Table: added},
+		{Tenant: "west", Name: "Items", Table: newTable, recreated: true},
+	}
+	got := base.Changes(shadow)
+	if len(got) != len(want) {
+		t.Fatalf("got %d changes, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("change %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestTransactionDirectoryLoansProtectLiveAndShadowDDL(t *testing.T) {
+	db, big, small := newSharedTestDB(t)
+	base, first, releaseFirst := takeShared(t, db)
+	defer releaseFirst()
+	_, _, releaseSecond := takeShared(t, db)
+	defer releaseSecond()
+	_, third, releaseThird := takeShared(t, db)
+	defer releaseThird()
+	initial := db.tenants["default"].tables
+	loans := db.tenants["default"].tableLoans.Load()
+	if loans.Load() != 3 {
+		t.Fatalf("loan count = %d, want 3", loans.Load())
+	}
+
+	// The middle snapshot may end without unlinking either neighbour.
+	releaseSecond()
+	if loans.Load() != 2 || !db.IsTablePinnedForStream(big) {
+		t.Fatal("ending the middle snapshot removed another loan or pin")
+	}
+	if err := first.Drop("default", "small"); err != nil {
+		t.Fatal(err)
+	}
+	if got := base.Changes(first); len(got) != 1 || !got[0].Drop || got[0].Name != "small" {
+		t.Fatalf("transaction changes = %+v, want drop of small", got)
+	}
+	if initial["small"] != small {
+		t.Fatal("private DDL changed the borrowed directory")
+	}
+
+	// Live DDL must detach before updating an active snapshot's directory.
+	added := NewTable("later", nil, false)
+	if err := db.Put("default", added); err != nil {
+		t.Fatal(err)
+	}
+	if initial["later"] != nil {
+		t.Fatal("live DDL changed an active snapshot's directory")
+	}
+	if _, err := third.Get("default", "later"); err == nil {
+		t.Fatal("old snapshot observed a later table")
+	}
+	releaseFirst()
+	if !db.IsTablePinnedForStream(big) {
+		t.Fatal("ending first snapshot dropped last transaction pin")
+	}
+	releaseThird()
+	if loans.Load() != 0 || db.IsTablePinnedForStream(big) || db.txPinGroups != nil {
+		t.Fatal("last transaction leaked its pins or directory loan")
+	}
+
+	// A future write may modify the live directory in place after its last
+	// borrower has returned, instead of copying a large map on autocommit.
+	_, _, releaseLast := takeShared(t, db)
+	releaseLast()
+	current := db.tenants["default"].tables
+	after := NewTable("after", nil, false)
+	if err := db.Put("default", after); err != nil {
+		t.Fatal(err)
+	}
+	if current["after"] != after {
+		t.Fatal("live write copied an unborrowed table directory")
 	}
 }

@@ -72,6 +72,28 @@ func TestRowUpdateHistoryCloneBranchesStayIndependent(t *testing.T) {
 	}
 }
 
+func TestRowUpdateHistoryCommittedBranchReusesOpenBlock(t *testing.T) {
+	history, original := makeHistoryTestData(2)
+	block := history.open
+	frozen := history.clone()
+	for i := 0; i < rowUpdateChunk-len(original); i++ {
+		next := history.clone()
+		next.add(rowUpdateDelta{structVersion: 200 + i, row: i})
+		if next.open != block {
+			t.Fatalf("successive branch copied its open block at append %d", i)
+		}
+		history = next
+	}
+	checkHistoryTestData(t, &frozen, original)
+
+	// A rolled-back or competing branch starts from the same prefix and may
+	// write a different value at the same logical position.
+	frozen.add(rowUpdateDelta{structVersion: 201, row: 77})
+	if frozen.open == block || history.at(2).row != 0 || frozen.at(2).row != 77 {
+		t.Fatal("independent branch reused a slot already written by another history")
+	}
+}
+
 func TestUpdatedRowsSinceHistoryBoundaries(t *testing.T) {
 	for _, count := range []int{0, 1, 63, 64, 65, 4095, 4096, 4097} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {

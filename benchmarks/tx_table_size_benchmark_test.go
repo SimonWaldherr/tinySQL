@@ -14,6 +14,7 @@ package benchmarks
 //	go test ./benchmarks/ -run='^$' -bench='ParityTx' -benchmem
 
 import (
+	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -126,14 +127,28 @@ func BenchmarkParityTxReadOnly(b *testing.B) {
 // tables in the database rather than the number of rows. A transaction that
 // reads one row of one table should not pay for the other tables.
 func BenchmarkParityTxManyTables(b *testing.B) {
-	for _, tables := range []int{1, 50, 500} {
+	benchmarkParityTxCatalogSize(b, "tables", func(b *testing.B, db *sql.DB, i int) {
+		mustExec(b, db, fmt.Sprintf(`CREATE TABLE extra_%d (id INT PRIMARY KEY, v TEXT)`, i))
+		mustExec(b, db, fmt.Sprintf(`INSERT INTO extra_%d VALUES (1, 'x')`, i))
+	})
+}
+
+// BenchmarkParityTxManyViews measures the BEGIN cost of a BI catalog with
+// saved queries, while keeping the number of data tables constant.
+func BenchmarkParityTxManyViews(b *testing.B) {
+	benchmarkParityTxCatalogSize(b, "views", func(b *testing.B, db *sql.DB, i int) {
+		mustExec(b, db, fmt.Sprintf(`CREATE VIEW extra_%d AS SELECT id FROM bench`, i))
+	})
+}
+
+func benchmarkParityTxCatalogSize(b *testing.B, label string, addObject func(*testing.B, *sql.DB, int)) {
+	for _, count := range []int{1, 50, 500} {
 		for _, e := range memParityEngines() {
-			b.Run(fmt.Sprintf("tables=%d/%s", tables, e.name), func(b *testing.B) {
+			b.Run(fmt.Sprintf("%s=%d/%s", label, count, e.name), func(b *testing.B) {
 				db := e.open(b)
 				seedRows(b, db, e, 100)
-				for i := 1; i < tables; i++ {
-					mustExec(b, db, fmt.Sprintf(`CREATE TABLE extra_%d (id INT PRIMARY KEY, v TEXT)`, i))
-					mustExec(b, db, fmt.Sprintf(`INSERT INTO extra_%d VALUES (1, 'x')`, i))
+				for i := 1; i < count; i++ {
+					addObject(b, db, i)
 				}
 				b.ReportAllocs()
 				b.ResetTimer()

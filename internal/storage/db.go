@@ -23,7 +23,9 @@ import (
 )
 
 type tenantDB struct {
-	tables map[string]*Table
+	tables         map[string]*Table
+	tableLoans     atomic.Pointer[atomic.Int64]
+	tablesBorrowed bool
 }
 
 // RecoveryStatus describes the last recovery pass performed while opening a DB.
@@ -114,13 +116,13 @@ type DB struct {
 	// contentMu's global read side for its whole lifetime.
 	streamSnapshotMu sync.Mutex
 	streamSnapshots  map[*Table]uint32
+	txPinGroups      *txTablePins // outgoing transaction pins, under streamSnapshotMu
 
 	// txShared tracks the live tables still pinned by a transaction shadow.
 	// Protected by streamSnapshotMu.
 	txShared *txTablePins
-	// txBase is the conflict-detection base that belongs to this transaction
-	// shadow, or nil for a read-only one. See shareTablesInto.
-	txBase *DB
+	// txBase freezes versions before unpinning a table in a shared snapshot.
+	txBase *TxBase
 	// beginCatalog is the immutable image a transaction shadow's private
 	// catalog was built from. Promotion releases it; ordinary deep clones
 	// do not retain it. See BeginCatalogSnapshot.
@@ -363,10 +365,10 @@ func (db *DB) copyRuntimeState(out *DB, isolateCatalog bool) {
 
 	live := db.Catalog()
 	if isolateCatalog {
-		// Decoding rebuilds private maps and slices from the image, which
-		// also records the catalog contents at construction time.
+		// Borrow immutable table, column and view metadata from the BEGIN image.
+		// Other catalog state is decoded into private maps and slices.
 		image := live.beginSnapshot()
-		copied := diskToCatalog(image.dc)
+		copied := decodeCatalog(image.dc, image.schema)
 		copied.setRevision(live.Revision())
 		out.setCatalog(copied)
 		out.beginCatalog.Store(image)

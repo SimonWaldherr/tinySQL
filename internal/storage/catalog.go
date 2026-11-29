@@ -6,6 +6,7 @@ package storage
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,14 @@ type CatalogTrigger struct {
 	CreatedAt  time.Time
 }
 
+// catalogSchema holds the immutable definitions a BEGIN image can lend.
+type catalogSchema struct {
+	tables       map[string]*CatalogTable
+	columns      map[string][]CatalogColumn
+	views        map[string]*CatalogView
+	dependencies map[string][]CatalogDependency
+}
+
 // CatalogManager manages system catalog tables (`catalog.tables`,
 // `catalog.columns`, etc.) and provides thread-safe registration and
 // lookup helpers used by the rest of the system for introspection and
@@ -67,12 +76,12 @@ type CatalogManager struct {
 	revision atomic.Uint64
 	// beginImage caches the catalog image the last BEGIN built, with the
 	// revision it describes. See beginSnapshot.
-	beginImage    atomic.Pointer[catalogBeginImage]
-	tables        map[string]*CatalogTable
-	columns       map[string][]CatalogColumn
-	views         map[string]*CatalogView
+	beginImage atomic.Pointer[catalogBeginImage]
+	catalogSchema
+	// A transaction may borrow these maps from its immutable BEGIN image.
+	// Entries are replaced, so only the map directories need copying on write.
+	schemaShared  bool
 	mviews        map[string]*CatalogMaterializedView
-	dependencies  map[string][]CatalogDependency
 	indexes       map[string]*CatalogIndex
 	funcs         map[string]*CatalogFunction
 	jobs          map[string]*CatalogJob
@@ -188,6 +197,19 @@ func (c *CatalogManager) beginSnapshot() *CatalogSnapshot {
 		return cached.snapshot
 	}
 	snapshot := &CatalogSnapshot{dc: catalogToDisk(c)}
+	schema := &catalogSchema{
+		tables:       make(map[string]*CatalogTable, len(snapshot.dc.Tables)),
+		columns:      snapshot.dc.Columns,
+		views:        make(map[string]*CatalogView, len(snapshot.dc.Views)),
+		dependencies: groupCatalogDependencies(snapshot.dc.Dependencies),
+	}
+	for _, table := range snapshot.dc.Tables {
+		schema.tables[table.Schema+"."+table.Name] = table
+	}
+	for _, view := range snapshot.dc.Views {
+		schema.views[view.Schema+"."+view.Name] = view
+	}
+	snapshot.schema = schema
 	if c.revision.Load() == revision {
 		c.beginImage.Store(&catalogBeginImage{revision: revision, snapshot: snapshot})
 	}
@@ -196,12 +218,18 @@ func (c *CatalogManager) beginSnapshot() *CatalogSnapshot {
 
 // NewCatalogManager allocates and returns an initialized CatalogManager.
 func NewCatalogManager() *CatalogManager {
+	return newCatalogManager(catalogSchema{
+		tables:       make(map[string]*CatalogTable),
+		columns:      make(map[string][]CatalogColumn),
+		views:        make(map[string]*CatalogView),
+		dependencies: make(map[string][]CatalogDependency),
+	}, newRBACState())
+}
+
+func newCatalogManager(schema catalogSchema, rbac *rbacState) *CatalogManager {
 	return &CatalogManager{
-		tables:        make(map[string]*CatalogTable),
-		columns:       make(map[string][]CatalogColumn),
-		views:         make(map[string]*CatalogView),
+		catalogSchema: schema,
 		mviews:        make(map[string]*CatalogMaterializedView),
-		dependencies:  make(map[string][]CatalogDependency),
 		indexes:       make(map[string]*CatalogIndex),
 		funcs:         make(map[string]*CatalogFunction),
 		jobs:          make(map[string]*CatalogJob),
@@ -209,7 +237,18 @@ func NewCatalogManager() *CatalogManager {
 		nextRun:       1,
 		triggers:      make(map[string]*CatalogTrigger),
 		triggerEvents: make(map[triggerEventKey]triggerEventLists),
-		rbac:          newRBACState(),
+		rbac:          rbac,
+	}
+}
+
+// detachSchemaLocked gives a catalog writer its own map directories.
+func (c *CatalogManager) detachSchemaLocked() {
+	if c.schemaShared {
+		c.tables = maps.Clone(c.tables)
+		c.columns = maps.Clone(c.columns)
+		c.views = maps.Clone(c.views)
+		c.dependencies = maps.Clone(c.dependencies)
+		c.schemaShared = false
 	}
 }
 
@@ -360,6 +399,7 @@ type CatalogJobHistory struct {
 func (c *CatalogManager) RegisterTable(schema, name string, cols []Column) error {
 	c.lockWrite()
 	defer c.unlockWrite()
+	c.detachSchemaLocked()
 
 	key := schema + "." + name
 	c.tables[key] = &CatalogTable{
@@ -417,6 +457,7 @@ func catalogDefaultValue(v any) string {
 func (c *CatalogManager) RegisterView(schema, name, sqlText string) error {
 	c.lockWrite()
 	defer c.unlockWrite()
+	c.detachSchemaLocked()
 
 	key := schema + "." + name
 	now := time.Now()
@@ -445,6 +486,7 @@ func (c *CatalogManager) DeleteView(schema, name string) error {
 	if _, ok := c.views[key]; !ok {
 		return fmt.Errorf("view %q not found", name)
 	}
+	c.detachSchemaLocked()
 	delete(c.views, key)
 	delete(c.tables, key)
 	delete(c.columns, key)
@@ -471,6 +513,7 @@ func (c *CatalogManager) RegisterMaterializedView(mv *CatalogMaterializedView) e
 	}
 	c.lockWrite()
 	defer c.unlockWrite()
+	c.detachSchemaLocked()
 	if mv.Schema == "" {
 		mv.Schema = "main"
 	}
@@ -506,6 +549,7 @@ func (c *CatalogManager) DeleteMaterializedView(schema, name string) error {
 	if _, ok := c.mviews[key]; !ok {
 		return fmt.Errorf("materialized view %q not found", name)
 	}
+	c.detachSchemaLocked()
 	delete(c.mviews, key)
 	delete(c.tables, key)
 	delete(c.columns, key)
@@ -581,9 +625,13 @@ func (c *CatalogManager) FinishMaterializedViewRefresh(schema, name string, refr
 		mv.IsStale = false
 	}
 	mv.UpdatedAt = time.Now()
-	if t := c.tables[schema+"."+name]; t != nil {
-		t.RowCount = rowCount
-		t.UpdatedAt = mv.UpdatedAt
+	key := schema + "." + name
+	if t := c.tables[key]; t != nil {
+		c.detachSchemaLocked()
+		cp := *t
+		cp.RowCount = rowCount
+		cp.UpdatedAt = mv.UpdatedAt
+		c.tables[key] = &cp
 	}
 	return nil
 }
@@ -592,6 +640,7 @@ func (c *CatalogManager) FinishMaterializedViewRefresh(schema, name string, refr
 func (c *CatalogManager) SetDependencies(schema, objectName, objectType string, deps []CatalogDependency) {
 	c.lockWrite()
 	defer c.unlockWrite()
+	c.detachSchemaLocked()
 	key := schema + "." + objectName
 	if len(deps) == 0 {
 		delete(c.dependencies, key)
@@ -1049,8 +1098,11 @@ func (c *CatalogManager) GetTables() []*CatalogTable {
 	defer c.mu.RUnlock()
 
 	tables := make([]*CatalogTable, 0, len(c.tables))
+	copies := make([]CatalogTable, len(c.tables))
 	for _, t := range c.tables {
-		tables = append(tables, t)
+		i := len(tables)
+		copies[i] = *t
+		tables = append(tables, &copies[i])
 	}
 	return tables
 }
@@ -1073,8 +1125,11 @@ func (c *CatalogManager) GetViews() []*CatalogView {
 	defer c.mu.RUnlock()
 
 	views := make([]*CatalogView, 0, len(c.views))
+	copies := make([]CatalogView, len(c.views))
 	for _, v := range c.views {
-		views = append(views, v)
+		i := len(views)
+		copies[i] = *v
+		views = append(views, &copies[i])
 	}
 	return views
 }
@@ -1090,6 +1145,7 @@ func (c *CatalogManager) GetAllColumns() []CatalogColumn {
 	for _, list := range c.columns {
 		cols = append(cols, list...)
 	}
+	copyColumnDefaults(cols)
 	return cols
 }
 
@@ -1100,7 +1156,18 @@ func (c *CatalogManager) GetColumns(schema, tableName string) []CatalogColumn {
 	defer c.mu.RUnlock()
 
 	key := schema + "." + tableName
-	return c.columns[key]
+	cols := append([]CatalogColumn(nil), c.columns[key]...)
+	copyColumnDefaults(cols)
+	return cols
+}
+
+func copyColumnDefaults(cols []CatalogColumn) {
+	for i := range cols {
+		if v := cols[i].DefaultValue; v != nil {
+			value := *v
+			cols[i].DefaultValue = &value
+		}
+	}
 }
 
 // RegisterTrigger stores a trigger definition in the catalog. If a trigger with

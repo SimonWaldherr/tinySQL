@@ -134,7 +134,7 @@ func (c *conn) commitTxApply(ctx context.Context, oldDB, newDB *storage.DB) (wal
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	changes := storage.CollectWALChanges(c.txBase, newDB)
+	changes := c.txBase.Changes(newDB)
 	// The transaction's catalog work — CREATE VIEW/TRIGGER/JOB, GRANT, and the
 	// materialized-view staleness marks DML leaves behind — lives on the
 	// shadow's private catalog copy and is not part of `changes`, which covers
@@ -193,16 +193,11 @@ func (c *conn) detectTxConflicts(current *storage.DB, changes []storage.WALChang
 		return nil
 	}
 	for _, ch := range changes {
-		baseTable, baseErr := c.txBase.Get(ch.Tenant, ch.Name)
 		currentTable, currentErr := current.Get(ch.Tenant, ch.Name)
-		baseExists := baseErr == nil
-		currentExists := currentErr == nil
-		switch {
-		case !baseExists && currentExists:
-			return fmt.Errorf("%w on table %q", ErrTransactionConflict, ch.Name)
-		case baseExists && !currentExists:
-			return fmt.Errorf("%w on table %q", ErrTransactionConflict, ch.Name)
-		case baseExists && currentExists && baseTable.Version != currentTable.Version:
+		if currentErr != nil {
+			currentTable = nil
+		}
+		if !c.txBase.Matches(ch.Tenant, ch.Name, currentTable) {
 			return fmt.Errorf("%w on table %q", ErrTransactionConflict, ch.Name)
 		}
 	}

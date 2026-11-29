@@ -20,8 +20,8 @@ type conn struct {
 	tenant string
 
 	inTx   bool
-	txBase *storage.DB // Snapshot base used for conflict detection
-	shadow *storage.DB // Snapshot copy (MVCC-light)
+	txBase *storage.TxBase // Snapshot base used for conflict detection
+	shadow *storage.DB     // Snapshot copy (MVCC-light)
 	// txRelease unpins the live tables the shadow still shares (see
 	// storage.SnapshotForTxShared). It must run when the transaction ends, on
 	// every path; clearTxState is the single place that does.
@@ -179,7 +179,8 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 	// choke point executeStatement already uses for every ordinary
 	// statement, driver-mediated or not.
 	c.srv.db.LockContentForRead()
-	var base, shadow *storage.DB
+	var base *storage.TxBase
+	var shadow *storage.DB
 	var release func()
 	if opts.ReadOnly {
 		shadow, release = c.srv.db.SnapshotForReadTxShared()
@@ -187,7 +188,7 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 		// A read-only transaction produces no changes to merge, so it needs
 		// only a single stable read snapshot and no conflict-detection base.
 		// A read-write transaction needs a mutable shadow plus a
-		// lightweight version-only base. Neither copies a table up front: the
+		// compact version-only base. Neither copies a table up front: the
 		// shadow shares the live tables and takes a private copy of one only
 		// when the transaction first writes it, so BEGIN costs the number of
 		// tables, not the number of rows.

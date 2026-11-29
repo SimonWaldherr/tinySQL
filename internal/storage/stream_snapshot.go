@@ -85,24 +85,27 @@ func (db *DB) detachPinnedTable(tenant, name string, schemaWrite bool) bool {
 	// the live database's instance: never write to it. The streams that may
 	// also be reading it keep their own pins, which stay valid on the old
 	// instance.
-	if src, shared := db.takeTxShared(table); shared {
-		db.recordBaseVersion(tenant, key, table)
-		private := privateCopyOfShared(src, table, schemaWrite)
+	if pins := db.shareHolding(table); pins != nil {
+		db.txBase.freezeBeforeUnpin(tenant, key, table)
+		private := privateCopyOfShared(pins.source, table, schemaWrite)
+		tenantDB.detachTableDirectory()
 		tenantDB.tables[key] = private
 		db.streamSnapshotMu.Lock()
 		db.txPrivate = append(db.txPrivate, private)
 		db.streamSnapshotMu.Unlock()
-		src.unpinTxTable(table)
+		// The live table stays pinned until the private copy has been installed.
+		pins.lookup(table, true)
 		return true
 	}
 
 	db.streamSnapshotMu.Lock()
-	pinned := db.streamSnapshots[table] != 0
+	pinned := db.pinnedOnSourceLocked(table)
 	db.streamSnapshotMu.Unlock()
 	if !pinned {
 		return false
 	}
 
+	tenantDB.detachTableDirectory()
 	if schemaWrite {
 		tenantDB.tables[key] = cloneTable(table)
 		return true
