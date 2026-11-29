@@ -165,6 +165,8 @@ func (s *Scheduler) runTask(task *jobTask) {
 	if delay > s.maxStartDelay {
 		s.maxStartDelay = delay
 	}
+	// Keep retries on the executor that started this run.
+	executor := s.executor
 	s.mu.Unlock()
 	status := "SUCCEEDED"
 	message := ""
@@ -184,12 +186,12 @@ func (s *Scheduler) runTask(task *jobTask) {
 		}
 		attempts++
 		task.info.Attempt = attempts
-		if s.executor == nil {
+		if executor == nil {
 			status = "SKIPPED"
 			message = "no executor configured"
 			break
 		}
-		err := s.executeAttempt(task)
+		err := executeJobAttempt(executor, task)
 		if err == nil {
 			break
 		}
@@ -232,13 +234,13 @@ func (s *Scheduler) runTask(task *jobTask) {
 	finished := time.Now()
 	_ = s.catalog.AddJobHistory(&CatalogJobHistory{RunID: task.info.RunID, JobName: job.Name, IdempotencyKey: task.info.IdempotencyKey, Attempts: attempts, QueuedAt: task.queuedAt, QueueWaitMs: task.startedAt.Sub(task.queuedAt).Milliseconds(), StartDelayMs: delay.Milliseconds(), StartedAt: task.startedAt, FinishedAt: finished, DurationMs: finished.Sub(task.startedAt).Milliseconds(), Status: status, ErrorMessage: message})
 }
-func (s *Scheduler) executeAttempt(task *jobTask) (err error) {
+func executeJobAttempt(executor JobExecutor, task *jobTask) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("panic executing job: %v", r)
 		}
 	}()
-	_, err = s.executor.ExecuteSQL(context.WithValue(task.ctx, jobRunContextKey{}, task.info), task.job.SQLText)
+	_, err = executor.ExecuteSQL(context.WithValue(task.ctx, jobRunContextKey{}, task.info), task.job.SQLText)
 	return err
 }
 func jobRetryDelay(ms int64, attempt int) time.Duration {

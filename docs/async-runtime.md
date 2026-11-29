@@ -38,6 +38,10 @@ limit preserves work already admitted and rejects later work when necessary.
 covers queued and running instances; `RemoveJob` and `Stop` cancel both.
 Rejected scheduled work is recorded, and a due one-time job stays eligible when
 admission fails.
+The scheduler shares one 30-second shutdown window between cron callbacks
+and admitted jobs. A stopped scheduler instance can restart once both groups
+have finished. Replacing the executor applies to new runs. A running job
+keeps its executor for every retry.
 
 Retries are opt-in: `MaxAttempts` defaults to one and is capped at 100. Delays
 start at 100 ms by default, double up to 30 seconds, and include jitter. Queue

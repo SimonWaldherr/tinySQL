@@ -1321,12 +1321,15 @@ func (db *DB) AdoptCatalog(catalog *CatalogManager) {
 }
 
 // StartJobScheduler starts the database job scheduler with the given executor.
+// A replacement executor applies to runs starting after the update.
 func (db *DB) StartJobScheduler(executor JobExecutor) error {
 	db.mu.Lock()
 	if db.scheduler == nil {
 		db.scheduler = NewScheduler(db, executor)
 	} else {
+		db.scheduler.mu.Lock()
 		db.scheduler.executor = executor
+		db.scheduler.mu.Unlock()
 	}
 	scheduler := db.scheduler
 	db.mu.Unlock()

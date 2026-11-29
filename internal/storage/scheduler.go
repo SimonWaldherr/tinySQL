@@ -31,9 +31,10 @@ type Scheduler struct {
 	// It permits bounded shutdown without spawning a goroutine stuck in Wait.
 	workDone chan struct{}
 	pending  int
-	executor JobExecutor // Interface for executing SQL
+	executor JobExecutor // protected by mu
 
 	lifeMu                         sync.Mutex
+	cronDone                       <-chan struct{} // last stopped cron generation, protected by lifeMu
 	active                         map[int64]*jobTask
 	queue                          []*jobTask
 	workers, maxWorkers, maxQueued int
@@ -80,13 +81,12 @@ type jobExecution struct {
 
 // NewScheduler creates a new job scheduler
 func NewScheduler(db *DB, executor JobExecutor) *Scheduler {
-	loc, _ := time.LoadLocation("UTC")
 	done := make(chan struct{})
 	close(done)
 	return &Scheduler{
 		db:          db,
 		catalog:     db.Catalog(),
-		cron:        cron.New(cron.WithLocation(loc), cron.WithSeconds()),
+		cron:        cron.New(cron.WithLocation(time.UTC), cron.WithSeconds()),
 		running:     make(map[string]*jobExecution),
 		cronEntries: make(map[string]cron.EntryID),
 		stopCh:      make(chan struct{}),
@@ -107,12 +107,18 @@ func (s *Scheduler) Start() error {
 	if s.started {
 		return nil
 	}
+	if s.stopped {
+		select {
+		case <-s.cronDone:
+			s.cronDone = nil
+		default:
+		}
+		if s.pending > 0 || s.cronDone != nil {
+			return errors.New("scheduler is still stopping")
+		}
+	}
 	if s.stopCh == nil {
 		s.stopCh = make(chan struct{})
-	}
-
-	if s.stopped && s.pending > 0 {
-		return errors.New("scheduler is still stopping")
 	}
 	s.stopped = false
 
@@ -166,18 +172,16 @@ func (s *Scheduler) stopWithTimeout(timeout time.Duration) {
 	// Retain queued jobs for workers to record cancellation without executing SQL.
 	done := s.workDone
 	s.mu.Unlock()
-	<-s.cron.Stop().Done()
-	select {
-	case <-done:
-		return
-	default:
-	}
+	s.cronDone = s.cron.Stop().Done()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	select {
-	case <-done:
-	case <-timer.C:
-		log.Print("job scheduler shutdown timed out")
+	for _, drained := range []<-chan struct{}{s.cronDone, done} {
+		select {
+		case <-drained:
+		case <-timer.C:
+			log.Print("job scheduler shutdown timed out")
+			return
+		}
 	}
 }
 
@@ -203,9 +207,8 @@ func (s *Scheduler) finishWork() {
 	s.finishWorkLocked()
 }
 
-// schedulerShutdownTimeout bounds how long Stop waits for already-running
-// jobs to exit after their context is canceled, so a misbehaving job (one
-// that doesn't check ctx.Done()) can't hang the whole DB.Close() path.
+// schedulerShutdownTimeout bounds how long Stop waits for cron callbacks and
+// admitted jobs to finish after cancellation.
 const schedulerShutdownTimeout = 30 * time.Second
 
 // scheduleJob registers a job with the appropriate scheduler
