@@ -21,10 +21,11 @@ export TINYSQL_AUTH_TOKEN="$(openssl rand -hex 32)"
 docker compose -f deploy/cluster/compose.yaml up --build -d
 ```
 
-This starts one persistent primary, two in-memory replicas, and HAProxy at
-`http://127.0.0.1:8080`. Only the load balancer publishes a host port. The same
-token authenticates clients and replication; probes are public. Keep the token
-for subsequent Compose commands and client requests.
+This starts one persistent primary, two in-memory replicas, and HAProxy on
+`http://127.0.0.1:8080` and `127.0.0.1:9090` for gRPC. Only the load balancer
+publishes host ports. The same token authenticates clients and replication.
+Probes are public. Keep the token for subsequent Compose commands and client
+requests.
 
 ```bash
 curl --fail-with-body http://127.0.0.1:8080/api/exec \
@@ -61,8 +62,25 @@ curl --fail-with-body http://127.0.0.1:8080/api/query \
 
 `X-tinySQL-Consistency` is a routing convention implemented by the supplied
 HAProxy configuration. A direct request to a replica cannot request primary
-consistency. gRPC clients should use the primary address for writes and immediate
-read-after-write queries, and a separate read pool for `Query` / `QueryStream`.
+consistency.
+
+On the example's loopback gRPC listener, use plaintext HTTP/2. `Exec` goes to
+the primary. `Query` and `QueryStream` go to ready replicas, with the primary
+as a fallback. Each RPC is routed independently, including RPCs multiplexed
+on the same connection. Add lowercase `x-tinysql-consistency: primary` as
+outgoing metadata for read-after-write queries. The selected server is
+returned as `x-tinysql-backend` response metadata. Replication RPCs use
+the internal node addresses. Configure TLS at the public endpoint before
+exposing the service beyond loopback.
+
+If you have `grpcurl` available, run this from the repository root.
+
+```bash
+grpcurl -plaintext -import-path cmd/server -proto tinysql.proto \
+  -H "authorization: Bearer $TINYSQL_AUTH_TOKEN" \
+  -H 'x-tinysql-consistency: primary' \
+  -d '{"sql":"SELECT * FROM items"}' 127.0.0.1:9090 tinysql.TinySQL/Query
+```
 
 The example uses [HAProxy HTTP health checks](https://www.haproxy.com/documentation/haproxy-configuration-tutorials/reliability/health-checks/)
 to remove unready backends. It disables retries so SQL POST requests are not
@@ -85,10 +103,16 @@ on a feed error or freshness timeout. Restore the primary from its durable
 storage or a verified backup. Starting a new independent writer behind the
 balancer would create a different database.
 
-The smoke test creates and removes a uniquely named test table. It verifies
+The HTTP smoke test creates and removes a uniquely named test table. It verifies
 primary writes, forced-primary reads, and convergence on every expected replica
-using HAProxy's `X-tinySQL-Backend` response header. The cluster CI workflow also
-runs it after removing and restarting a replica.
+using HAProxy's `X-tinySQL-Backend` response header. The cluster CI workflow
+also checks the gRPC proxy before and after removing replicas, with all reads
+falling back to the primary, and after both replicas rejoin.
+
+```bash
+(cd cmd/server && TINYSQL_CLUSTER_GRPC_ADDR=127.0.0.1:9090 \
+  go test -run '^TestClusterGRPCProxy$' -count=1 .)
+```
 
 ## Start individual nodes
 

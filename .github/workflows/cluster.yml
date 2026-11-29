@@ -19,22 +19,37 @@ jobs:
     timeout-minutes: 15
     env:
       TINYSQL_AUTH_TOKEN: cluster-ci-local-test-token
+      TINYSQL_CLUSTER_GRPC_ADDR: 127.0.0.1:9090
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cmd/server/go.mod
+          cache-dependency-path: |
+            go.sum
+            cmd/server/go.sum
       - name: Validate deployment configuration
         run: docker compose -f deploy/cluster/compose.yaml config --quiet
       - name: Start primary, replicas and balancer
         run: docker compose -f deploy/cluster/compose.yaml up --build -d
       - name: Check replication and read routing
-        run: python3 deploy/cluster/smoke.py --timeout 90
+        run: |
+          python3 deploy/cluster/smoke.py --timeout 90
+          (cd cmd/server && go test -run '^TestClusterGRPCProxy$' -count=1 .)
       - name: Remove one read replica
         run: |
           docker compose -f deploy/cluster/compose.yaml stop replica1
           python3 deploy/cluster/smoke.py --replicas replica2 --timeout 90
-      - name: Rejoin the replica
+          (cd cmd/server && TINYSQL_CLUSTER_READ_BACKENDS=replica2 go test -run '^TestClusterGRPCProxy$' -count=1 .)
+      - name: Check primary fallback
         run: |
-          docker compose -f deploy/cluster/compose.yaml start replica1
+          docker compose -f deploy/cluster/compose.yaml stop replica2
+          (cd cmd/server && TINYSQL_CLUSTER_READ_BACKENDS=primary go test -run '^TestClusterGRPCProxy$' -count=1 .)
+      - name: Rejoin both replicas
+        run: |
+          docker compose -f deploy/cluster/compose.yaml start replica1 replica2
           python3 deploy/cluster/smoke.py --timeout 90
+          (cd cmd/server && go test -run '^TestClusterGRPCProxy$' -count=1 .)
       - name: Show logs
         if: failure()
         run: docker compose -f deploy/cluster/compose.yaml logs --no-color
