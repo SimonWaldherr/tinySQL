@@ -26,7 +26,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -647,39 +646,11 @@ func runReplica(replicaOf string) error {
 	db.SetReadOnly(true)
 	srv := newServer(db, resolveRunTenant("default"), *flagAuth, nil, trustedProxies, peerDialCreds)
 	srv.replica = &replicaHealth{primary: replicaOf, transport: strings.ToLower(strings.TrimSpace(*flagReplicaTransport)), timeout: *flagReplicaReadyTimeout}
-	defer func() {
-		_ = srv.closeDatabase()
-	}()
-	encoding.RegisterCodec(jsonCodec{})
-	encoding.RegisterCodec(protobufCodec{})
-	warnIfUnauthenticatedAndExposed(*flagAuth, httpAddr, grpcAddr)
-
-	errChan := make(chan error, 2)
-	httpSrv, err := startHTTPServer(srv, db, httpAddr, minTLSVersion, errChan)
-	if err != nil {
-		return err
-	}
-	grpcSrv, _, err := startGRPCServer(srv, db, grpcAddr, minTLSVersion, errChan)
-	if err != nil {
-		_ = shutdownRunServers(httpSrv, nil, nil)
-		return err
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan struct{})
 	opts := replicaOptions{
 		AuthToken: strings.TrimSpace(*flagAuth), CallTimeout: *flagPeerTimeout,
 		MaxRecvMsgSize: *flagGRPCMaxRecv, TransportCreds: peerDialCreds,
-		Observe: srv.replica.observe,
 	}
-	go func() {
-		defer close(done)
+	return srv.serve(httpAddr, grpcAddr, minTLSVersion, func(ctx context.Context) {
 		srv.serveReplicaLoop(ctx, replicaOf, opts, changesLoop)
-	}()
-	runErr := waitForServerStop(errChan)
-	srv.beginShutdown()
-	cancel()
-	shutdownErr := shutdownRunServers(httpSrv, grpcSrv, nil)
-	<-done
-	return errors.Join(runErr, shutdownErr)
+	})
 }

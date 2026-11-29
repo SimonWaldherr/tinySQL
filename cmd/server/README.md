@@ -169,6 +169,10 @@ before the header is a normal JSON HTTP error with its HTTP status. If an
 execution error occurs after records have begun, HTTP remains `200 OK` and the
 final record is `{"type":"error","error":"..."}`. Consumers should process
 records incrementally and treat `error` as terminal.
+An unexpected handler panic before the response begins returns HTTP 500.
+If the response has started, the server aborts it and records a 500 in the
+request metrics. Treat a stream that ends without an `end` or `error`
+record as incomplete.
 
 `QueryStream` is the matching gRPC server-streaming RPC at
 `/tinysql.TinySQL/QueryStream`. Its schema is

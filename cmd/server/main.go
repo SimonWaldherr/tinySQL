@@ -17,14 +17,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/SimonWaldherr/tinySQL/internal/engine"
@@ -34,7 +33,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -766,31 +764,38 @@ func (s *server) grpcUnaryInterceptor() grpc.UnaryServerInterceptor {
 	}
 }
 
-func (s *server) recoverMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer func() {
-			if rec := recover(); rec != nil {
-				log.Printf("panic in HTTP %s %s: %v", r.Method, r.URL.Path, rec)
-				writeErrorJSON(w, http.StatusInternalServerError, "internal server error")
-			}
-		}()
-		next.ServeHTTP(w, r)
-	})
-}
-
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
-	s.status = code
+	if s.status == 0 && ((code >= 200 && code <= 999) || code == http.StatusSwitchingProtocols) {
+		s.status = code
+	}
 	s.ResponseWriter.WriteHeader(code)
 }
 
-// Unwrap lets http.ResponseController reach optional capabilities such as
-// Flush through the metrics recorder. Without it, an NDJSON endpoint wrapped
-// by instrumentHTTP would silently lose its incremental delivery behavior.
+func (s *statusRecorder) Write(p []byte) (int, error) {
+	if s.status == 0 {
+		s.status = http.StatusOK
+	}
+	return s.ResponseWriter.Write(p)
+}
+
+func (s *statusRecorder) FlushError() error {
+	first := s.status == 0
+	if first {
+		s.status = http.StatusOK
+	}
+	err := http.NewResponseController(s.ResponseWriter).Flush()
+	if first && errors.Is(err, http.ErrNotSupported) {
+		s.status = 0
+	}
+	return err
+}
+
+// Unwrap lets http.ResponseController reach the remaining optional methods.
 func (s *statusRecorder) Unwrap() http.ResponseWriter {
 	return s.ResponseWriter
 }
@@ -860,20 +865,42 @@ func (s *server) clientIPFromRequest(r *http.Request) string {
 func (s *server) instrumentHTTP(route string, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		rec := &statusRecorder{ResponseWriter: w}
+		defer func() {
+			recovered := recover()
+			code := rec.status
+			if recovered != nil {
+				code = http.StatusInternalServerError
+				if recovered != http.ErrAbortHandler {
+					log.Printf("panic in HTTP route=%s method=%s type=%T\n%s", route, r.Method, recovered, debug.Stack())
+					if rec.status == 0 {
+						clear(w.Header())
+						writeErrorJSON(rec, code, "internal server error")
+						recovered = nil
+					}
+				}
+			}
+			if code == 0 {
+				code = http.StatusOK
+			}
+			s.observeHTTP(route, r, code, time.Since(start))
+			if recovered != nil {
+				// net/http must abort a partial response without appending a
+				// second document or making a truncated stream look complete.
+				panic(http.ErrAbortHandler)
+			}
+		}()
 		h(rec, r)
-		dur := time.Since(start)
+	}
+}
 
-		s.metrics.Observe("http", route, r.Method, rec.status, dur)
-		if s.verbose {
-			log.Printf("http route=%s method=%s status=%d duration=%s client_ip=%s", route, r.Method, rec.status, dur, s.clientIPFromRequest(r))
-		}
-		// Always log non-2xx responses, regardless of -v, so failures aren't
-		// silent by default. Only route/method/status/error-class are logged
-		// here -- never request bodies, SQL text, or parameter values.
-		if rec.status < 200 || rec.status >= 300 {
-			log.Printf("http FAILED route=%s method=%s status=%d class=%s", route, r.Method, rec.status, httpErrorClass(rec.status))
-		}
+func (s *server) observeHTTP(route string, r *http.Request, code int, duration time.Duration) {
+	s.metrics.Observe("http", route, r.Method, code, duration)
+	if s.verbose {
+		log.Printf("http route=%s method=%s status=%d duration=%s client_ip=%s", route, r.Method, code, duration, s.clientIPFromRequest(r))
+	}
+	if code < 200 || code >= 300 {
+		log.Printf("http FAILED route=%s method=%s status=%d class=%s", route, r.Method, code, httpErrorClass(code))
 	}
 }
 
@@ -2234,55 +2261,17 @@ func run() error {
 		Analytics:          *flagAnalytics,
 	})
 
+	peerDialCreds, err := buildRunPeerDialCreds(minTLSVersion)
+	if err != nil {
+		return err
+	}
 	db, dsnTenant, err := openDBFromDSN(*flagDSN)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = db.Close() }()
 
-	tenant := resolveRunTenant(dsnTenant)
-
-	peerDialCreds, err := buildRunPeerDialCreds(minTLSVersion)
-	if err != nil {
-		_ = db.Close()
-		return err
-	}
-
-	warnIfUnauthenticatedAndExposed(*flagAuth, httpAddr, grpcAddr)
-
-	srv := newServer(db, tenant, *flagAuth, parsePeerList(*flagPeers), trustedProxies, peerDialCreds)
-	encoding.RegisterCodec(jsonCodec{})
-	encoding.RegisterCodec(protobufCodec{})
-
-	errChan := make(chan error, 2)
-
-	httpSrv, err := startHTTPServer(srv, db, httpAddr, minTLSVersion, errChan)
-	if err != nil {
-		return err
-	}
-
-	grpcSrv, _, err := startGRPCServer(srv, db, grpcAddr, minTLSVersion, errChan)
-	if err != nil {
-		_ = shutdownRunServers(httpSrv, nil, nil)
-		return err
-	}
-
-	runErr := waitForServerStop(errChan)
-
-	srv.beginShutdown()
-
-	shutdownErr := shutdownRunServers(httpSrv, grpcSrv, nil)
-	if err := srv.closeDatabase(); err != nil {
-		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("close db: %w", err))
-	}
-
-	if runErr != nil {
-		return runErr
-	}
-	if shutdownErr != nil {
-		return shutdownErr
-	}
-	return nil
+	srv := newServer(db, resolveRunTenant(dsnTenant), *flagAuth, parsePeerList(*flagPeers), trustedProxies, peerDialCreds)
+	return srv.serve(httpAddr, grpcAddr, minTLSVersion, nil)
 }
 
 // warnIfUnauthenticatedAndExposed logs a loud, hard-to-miss warning when the
@@ -2409,17 +2398,20 @@ func (srv *server) httpHandler() http.Handler {
 	mux.HandleFunc("/readyz", srv.instrumentHTTP("/readyz", srv.handleReady))
 	mux.HandleFunc("/readyz/read", srv.instrumentHTTP("/readyz/read", srv.handleReady))
 	mux.HandleFunc("/readyz/write", srv.instrumentHTTP("/readyz/write", srv.handleReady))
-	return srv.recoverMiddleware(mux)
+	return mux
 }
 
-func startHTTPServer(srv *server, db *storage.DB, httpAddr string, minTLSVersion uint16, errChan chan<- error) (*http.Server, error) {
+func startHTTPServer(srv *server, httpAddr string, minTLSVersion uint16, errChan chan<- error) (*http.Server, <-chan struct{}, error) {
 	if httpAddr == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	httpTLSCfg, err := loadServerTLSConfig(*flagHTTPTLSCert, *flagHTTPTLSKey, minTLSVersion)
 	if err != nil {
-		srv.ready.Store(false)
-		return nil, err
+		return nil, nil, err
+	}
+	listener, err := net.Listen("tcp", httpAddr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("http listen: %w", err)
 	}
 
 	httpSrv := &http.Server{
@@ -2433,23 +2425,26 @@ func startHTTPServer(srv *server, db *storage.DB, httpAddr string, minTLSVersion
 		TLSConfig:         httpTLSCfg,
 	}
 
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
+		defer listener.Close()
 		proto := "http"
 		var serveErr error
 		if httpTLSCfg != nil {
 			proto = "https"
 		}
-		log.Printf("HTTP listening on %s (%s)", httpAddr, proto)
+		log.Printf("HTTP listening on %s (%s)", listener.Addr(), proto)
 		if httpTLSCfg != nil {
-			serveErr = httpSrv.ListenAndServeTLS("", "")
+			serveErr = httpSrv.ServeTLS(listener, "", "")
 		} else {
-			serveErr = httpSrv.ListenAndServe()
+			serveErr = httpSrv.Serve(listener)
 		}
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errChan <- fmt.Errorf("http serve: %w", serveErr)
 		}
 	}()
-	return httpSrv, nil
+	return httpSrv, done, nil
 }
 
 // startGRPCServer returns the *grpc.Server plus the address it actually
@@ -2508,24 +2503,7 @@ func startGRPCServer(srv *server, db *storage.DB, grpcAddr string, minTLSVersion
 	return grpcSrv, boundAddr, nil
 }
 
-func waitForServerStop(errChan <-chan error) error {
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
-	select {
-	case err := <-errChan:
-		if err != nil {
-			log.Printf("server error: %v", err)
-		}
-		return err
-	case sig := <-sigCh:
-		log.Printf("received signal %s, shutting down", sig)
-		return nil
-	}
-}
-
-func shutdownRunServers(httpSrv *http.Server, grpcSrv *grpc.Server, db *storage.DB) error {
+func shutdownRunServers(httpSrv *http.Server, grpcSrv *grpc.Server) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), *flagShutdownTimeout)
 	defer cancel()
 
@@ -2549,17 +2527,14 @@ func shutdownRunServers(httpSrv *http.Server, grpcSrv *grpc.Server, db *storage.
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 			// Cancel streams still holding a database generation after the
 			// graceful deadline before closing that database.
-			_ = httpSrv.Close()
 			shutdownErr = errors.Join(shutdownErr, fmt.Errorf("http shutdown: %w", err))
+			if closeErr := httpSrv.Close(); closeErr != nil {
+				shutdownErr = errors.Join(shutdownErr, fmt.Errorf("force close http: %w", closeErr))
+			}
 		}
 	}
 	if grpcDone != nil {
 		shutdownErr = errors.Join(shutdownErr, <-grpcDone)
-	}
-	if db != nil {
-		if err := db.Close(); err != nil {
-			shutdownErr = errors.Join(shutdownErr, fmt.Errorf("close db: %w", err))
-		}
 	}
 	return shutdownErr
 }

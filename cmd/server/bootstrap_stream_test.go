@@ -231,7 +231,7 @@ func TestShutdownDrainsReplicationBeforeClosingDatabase(t *testing.T) {
 		t.Fatal("draining node became ready again")
 	}
 	done := make(chan error, 1)
-	go func() { done <- errors.Join(shutdownRunServers(nil, grpcSrv, nil), s.closeDatabase()) }()
+	go func() { done <- errors.Join(shutdownRunServers(nil, grpcSrv), s.closeDatabase()) }()
 	select {
 	case err := <-done:
 		if err != nil {
