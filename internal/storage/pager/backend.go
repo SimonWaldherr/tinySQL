@@ -25,6 +25,7 @@ type PageBackendConfig struct {
 	// CompactAppendRows packs larger records inline when adding sequential
 	// row IDs to an artifact. The on-disk record encoding stays the same.
 	CompactAppendRows bool
+	ArtifactBuild     bool // create a fresh, unpublished database without a WAL
 }
 
 // PageBackend implements a disk-based key-value store backed by B+Trees,
@@ -56,6 +57,7 @@ func NewPageBackend(cfg PageBackendConfig) (*PageBackend, error) {
 		PageSize:      ps,
 		MaxCachePages: cfg.MaxCachePages,
 		ReadOnly:      cfg.ReadOnly,
+		ArtifactBuild: cfg.ArtifactBuild,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open page backend: %w", err)
@@ -340,12 +342,19 @@ func (pb *PageBackend) SaveTable(tenant string, td *TableData) error {
 		return err
 	}
 
+	// Row IDs increase monotonically during a rebuild. Pack the right edge
+	// and store medium-sized records inline to avoid overflow pages and
+	// their corresponding WAL images.
+	bt.overflowThresh = btreeRecordCapacity(pb.pager.pageSize) / 2
+	bt.packRightEdge = true
+
 	// Insert all rows using compact binary encoding.
 	var encBuf []byte
+	var key [8]byte
 	for i, row := range td.Rows {
-		key := RowKey(int64(i))
+		binary.BigEndian.PutUint64(key[:], uint64(i))
 		encBuf = MarshalRow(row, encBuf)
-		if err := bt.Insert(txID, key, encBuf); err != nil {
+		if err := bt.Insert(txID, key[:], encBuf); err != nil {
 			_ = pb.pager.AbortTx(txID)
 			return fmt.Errorf("insert row %d: %w", i, err)
 		}
@@ -455,7 +464,14 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 	// page is changed. BTree.Insert is an upsert primitive, so silently letting
 	// it see a duplicate would overwrite an existing locator and make an import
 	// appear successful while losing a tile.
-	for _, index := range entry.Indexes {
+	var leafBuf [4]PageID
+	appendLeaves := leafBuf[:0]
+	if len(entry.Indexes) <= cap(appendLeaves) {
+		appendLeaves = appendLeaves[:len(entry.Indexes)]
+	} else {
+		appendLeaves = make([]PageID, len(entry.Indexes))
+	}
+	for i, index := range entry.Indexes {
 		if !index.Unique {
 			continue
 		}
@@ -463,8 +479,19 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 		if !ok {
 			continue
 		}
-		seen := make(map[string]struct{}, len(keys))
 		idxTree := NewBTree(pb.pager, index.RootPageID)
+		if len(keys) == len(newRows) {
+			leaf, err := idxTree.strictAppendLeaf(keys)
+			if err != nil {
+				_ = pb.pager.AbortTx(txID)
+				return 0, fmt.Errorf("check index %s: %w", index.Name, err)
+			}
+			if leaf != InvalidPageID {
+				appendLeaves[i] = leaf
+				continue
+			}
+		}
+		seen := make(map[string]struct{}, len(keys))
 		for i, key := range keys {
 			if i >= len(newRows) || len(key) == 0 {
 				continue
@@ -486,16 +513,19 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 		}
 	}
 	var encBuf []byte
+	var rowKey [8]byte
 	for i, row := range newRows {
-		key := RowKey(firstRowID + int64(i))
+		binary.BigEndian.PutUint64(rowKey[:], uint64(firstRowID+int64(i)))
 		encBuf = MarshalRow(row, encBuf)
-		if err := bt.Insert(txID, key, encBuf); err != nil {
+		if err := bt.Insert(txID, rowKey[:], encBuf); err != nil {
 			_ = pb.pager.AbortTx(txID)
 			return 0, fmt.Errorf("append row %d: %w", i, err)
 		}
 	}
 	entry.RootPageID = bt.Root()
 
+	var locator [12]byte
+	binary.BigEndian.PutUint32(locator[:4], 1)
 	for idxPos := range entry.Indexes {
 		idx := &entry.Indexes[idxPos]
 		keys, ok := newIndexKeys[idx.Name]
@@ -503,12 +533,15 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 			continue
 		}
 		idxTree := NewBTree(pb.pager, idx.RootPageID)
+		idxTree.appendLeaf = appendLeaves[idxPos]
+		idxTree.packRightEdge = idxTree.appendLeaf != InvalidPageID
 		for i, key := range keys {
 			if len(key) == 0 || i >= len(newRows) {
 				continue
 			}
 			rowID := firstRowID + int64(i)
-			if err := idxTree.Insert(txID, key, marshalRowIDs([]int{int(rowID)})); err != nil {
+			binary.BigEndian.PutUint64(locator[4:], uint64(rowID))
+			if err := idxTree.Insert(txID, key, locator[:]); err != nil {
 				_ = pb.pager.AbortTx(txID)
 				return 0, fmt.Errorf("append index %s entry %d: %w", idx.Name, i, err)
 			}
@@ -529,19 +562,9 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 		return 0, err
 	}
 
-	// CommitTx durably records the transaction in the WAL but does not flush
-	// or clean dirty pages -- only Checkpoint does that (see its doc
-	// comment). Without one here, every page this batch touched -- and every
-	// batch before it in the same import -- stays pinned dirty and
-	// unevictable in the buffer pool: pager.PageBufferPool.evictOne only
-	// evicts clean pages, by design, since a dirty page is the only copy of
-	// data the WAL has not yet been checkpointed to. Across many batches
-	// that turns AppendRows's O(batch) cost into an effectively O(rows so
-	// far) cost per batch, since every allocation has to scan a growing list
-	// of unevictable pages before giving up -- the whole point of batching
-	// is lost. Checkpointing once per batch keeps the dirty set bounded to
-	// one batch's worth, tying checkpoint frequency to the caller's own
-	// BatchSize instead of adding a separate tuning knob.
+	// Checkpoint after each batch so dirty pages become eligible for eviction.
+	// Retaining every dirty page would grow the cache and make eviction scan
+	// more unevictable pages as the import proceeds.
 	if err := pb.Sync(); err != nil {
 		return firstRowID, fmt.Errorf("checkpoint after append: %w", err)
 	}
@@ -740,8 +763,9 @@ func (pb *PageBackend) VerifyUniqueIndexByRoot(tableRoot, indexRoot PageID, inde
 
 	var count int64
 	var rowErr error
+	var rowBuf [8]any
 	err := tableTree.scanRange(nil, nil, func(rowKey, encoded []byte, _ bool) bool {
-		row, err := unmarshalRow(encoded, false)
+		row, err := unmarshalRowInto(encoded, false, rowBuf[:0])
 		if err != nil {
 			rowErr = err
 			return false

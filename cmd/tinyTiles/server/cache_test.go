@@ -90,12 +90,19 @@ func TestCachedTilesHTTPAndConcurrentRequests(t *testing.T) {
 		if head.Code != 200 || head.Body.Len() != 0 || head.Header().Get("Content-Length") != w.Header().Get("Content-Length") {
 			t.Fatal("HEAD mismatch")
 		}
-		req := httptest.NewRequest("GET", path, nil)
-		req.Header.Set("If-None-Match", w.Header().Get("ETag"))
-		conditional := httptest.NewRecorder()
-		h.ServeHTTP(conditional, req)
-		if conditional.Code != 304 || conditional.Body.Len() != 0 {
-			t.Fatal("conditional response mismatch")
+		etag := w.Header().Get("ETag")
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			for _, values := range [][]string{{etag}, {"W/" + etag}, {`"unrelated,tag", W/` + etag}, {`"unrelated"`, etag}, {"*"}} {
+				req := httptest.NewRequest(method, path, nil)
+				for _, value := range values {
+					req.Header.Add("If-None-Match", value)
+				}
+				conditional := httptest.NewRecorder()
+				h.ServeHTTP(conditional, req)
+				if conditional.Code != http.StatusNotModified || conditional.Body.Len() != 0 || conditional.Header().Get("ETag") != etag {
+					t.Fatalf("%s %s with validators %q: status=%d body=%d bytes ETag=%q", method, path, values, conditional.Code, conditional.Body.Len(), conditional.Header().Get("ETag"))
+				}
+			}
 		}
 	}
 	if len(s.tileCache.entries) != 1 {
@@ -136,6 +143,60 @@ func TestCachedTilesHTTPAndConcurrentRequests(t *testing.T) {
 	}
 }
 
+func TestMissingTileConditionalResponses(t *testing.T) {
+	ds, _ := cacheDataset(t)
+	s, err := New(Config{Dataset: ds, DatasetID: "cache", TileCacheBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := s.Handler()
+	for _, tc := range []struct {
+		path, tag string
+		status    int
+	}{
+		{"/tiles/2/0/3.mvt", ":xyz:2/0/3", http.StatusNoContent},
+		{"/sync/tiles/" + s.revision + "/2/0/0", ":tms:2/0/0", http.StatusNotFound},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			for _, validator := range []string{"*", quoteETag(s.revision + tc.tag)} {
+				req := httptest.NewRequest(method, tc.path, nil)
+				req.Header.Set("If-None-Match", validator)
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				if w.Code != tc.status || w.Header().Get("ETag") != "" {
+					t.Fatalf("%s %s with validator %q: status=%d ETag=%q", method, tc.path, validator, w.Code, w.Header().Get("ETag"))
+				}
+			}
+		}
+	}
+	key := tiles.Key{Z: 2, X: 0, Y: 0}
+	if entry, ok := s.tileCache.get(key); !ok || !entry.missing || len(s.tileCache.entries) != 1 {
+		t.Fatal("XYZ and TMS did not share the cached absence")
+	}
+}
+
+func TestIfNoneMatchEntityTags(t *testing.T) {
+	const etag = `"id,part"`
+	for _, tc := range []struct {
+		fields []string
+		match  bool
+	}{
+		{[]string{`"other", , W/"id,part", `}, true},
+		{[]string{`"other"`, "\tW/" + etag + "\t"}, true},
+		{[]string{`"id", "part"`}, false},
+		{[]string{`w/"id,part"`}, false},
+		{[]string{etag + ` "other"`}, false},
+		{[]string{etag + `, "invalid space"`}, false},
+		{[]string{etag + `, "unterminated`}, false},
+		{[]string{etag, "*"}, false},
+		{[]string{`"*"`}, false},
+	} {
+		if got := matchesIfNoneMatch(tc.fields, etag); got != tc.match {
+			t.Errorf("If-None-Match %q = %t, want %t", tc.fields, got, tc.match)
+		}
+	}
+}
+
 type benchmarkTileWriter struct {
 	header        http.Header
 	bytes, status int
@@ -167,6 +228,31 @@ func BenchmarkTileServerCache(b *testing.B) {
 				h.ServeHTTP(w, req)
 				if w.status != 200 || w.bytes != len(data) {
 					b.Fatal("bad response")
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkTileServerMissingTile(b *testing.B) {
+	ds, _ := cacheDataset(b)
+	for _, budget := range []int64{0, 1 << 20} {
+		b.Run(fmt.Sprintf("bytes=%d", budget), func(b *testing.B) {
+			s, err := New(Config{Dataset: ds, DatasetID: "cache", TileCacheBytes: budget})
+			if err != nil {
+				b.Fatal(err)
+			}
+			h := s.Handler()
+			req := httptest.NewRequest(http.MethodGet, "/tiles/2/0/3.mvt", nil)
+			w := &benchmarkTileWriter{header: make(http.Header)}
+			h.ServeHTTP(w, req)
+			b.ReportAllocs()
+			for b.Loop() {
+				clear(w.header)
+				w.status = 0
+				h.ServeHTTP(w, req)
+				if w.status != http.StatusNoContent || w.bytes != 0 {
+					b.Fatal("bad missing tile response")
 				}
 			}
 		})

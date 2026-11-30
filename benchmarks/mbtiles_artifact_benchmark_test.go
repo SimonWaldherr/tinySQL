@@ -18,48 +18,81 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/importer"
 )
 
-// BenchmarkMBTilesArtifactAgainstSQLite compares the complete artifact import
-// with a SQLite copy of the same flat MBTiles rows. It is intentionally an
-// opt-in benchmark (the work is proportional to b.N) and reports import time,
-// artifact/database size and validated point-open time. Access p50/p95/p99
+// BenchmarkMBTilesArtifactAgainstSQLite measures production artifact import
+// and a transactional SQLite copy of the same flat MBTiles data. ns/op measures
+// import; open_point_us measures an immediate reopen and first point read in
+// the importing process, including any validation the production APIs perform. Access p50/p95/p99
 // and parallel reader measurements live in BenchmarkPagedIndexMBTilesAccess.
 func BenchmarkMBTilesArtifactAgainstSQLite(b *testing.B) {
 	source := filepath.Join(b.TempDir(), "source.mbtiles")
 	buildValidArtifactBenchmarkSource(b, source, 4096)
 	ctx := context.Background()
+	wantTile := mbtilesBenchmarkPayload(7*256 + 7)
 
 	b.Run("tinySQL/dataset.tinysql", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
-			target := filepath.Join(b.TempDir(), fmt.Sprintf("tinysql-%d.tinysql", i))
-			start := time.Now()
+		dir := b.TempDir()
+		var totalBytes int64
+		var openPointTime time.Duration
+		for i := 0; b.Loop(); i++ {
+			target := filepath.Join(dir, fmt.Sprintf("tinysql-%d.tinysql", i))
 			_, err := importer.ImportMBTilesArtifact(ctx, source, target, &importer.MBTilesArtifactOptions{Schema: importer.MBTilesSchemaFlat, BatchSize: 512, MaxMemoryBytes: 64 << 20})
+			b.StopTimer()
 			if err != nil {
 				b.Fatal(err)
 			}
-			b.ReportMetric(float64(time.Since(start).Microseconds()), "import_us")
-			b.ReportMetric(float64(directoryBytes(b, target)), "artifact_B")
+			totalBytes += directoryBytes(b, target)
 			openStart := time.Now()
 			reader, err := importer.OpenMBTilesReader(ctx, target, 16<<20)
 			if err != nil {
 				b.Fatal(err)
 			}
-			_, found, err := reader.LookupTile(ctx, 8, 7, 7)
-			if err != nil || !found {
-				b.Fatalf("point parity lookup: found=%v err=%v", found, err)
+			data, found, err := reader.LookupTile(ctx, 8, 7, 7)
+			openPointTime += time.Since(openStart)
+			if err != nil || !found || !bytes.Equal(data, wantTile) {
+				b.Fatalf("point parity lookup: found=%v bytes=%d err=%v", found, len(data), err)
 			}
-			_ = reader.Close()
-			b.ReportMetric(float64(time.Since(openStart).Microseconds()), "open_point_us")
+			if err := reader.Close(); err != nil {
+				b.Fatal(err)
+			}
+			if err := os.RemoveAll(target); err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
 		}
+		b.ReportMetric(float64(totalBytes)/float64(b.N), "artifact_B")
+		b.ReportMetric(float64(openPointTime.Nanoseconds())/float64(b.N)/1000, "open_point_us")
 	})
 
 	b.Run("SQLite/mbtiles-copy", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
-			target := filepath.Join(b.TempDir(), fmt.Sprintf("sqlite-%d.mbtiles", i))
-			start := time.Now()
+		dir := b.TempDir()
+		var totalBytes int64
+		var openPointTime time.Duration
+		for i := 0; b.Loop(); i++ {
+			target := filepath.Join(dir, fmt.Sprintf("sqlite-%d.mbtiles", i))
 			copyFlatSQLiteBenchmark(b, source, target)
-			b.ReportMetric(float64(time.Since(start).Microseconds()), "import_us")
-			b.ReportMetric(float64(directoryBytes(b, target)), "database_B")
+			b.StopTimer()
+			totalBytes += directoryBytes(b, target)
+			openStart := time.Now()
+			reader, err := sql.Open("sqlite", "file:"+target+"?mode=ro&immutable=1")
+			if err != nil {
+				b.Fatal(err)
+			}
+			var data []byte
+			err = reader.QueryRowContext(ctx, `SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?`, 8, 7, 7).Scan(&data)
+			openPointTime += time.Since(openStart)
+			if err != nil || !bytes.Equal(data, wantTile) {
+				b.Fatalf("point parity lookup: bytes=%d err=%v", len(data), err)
+			}
+			if err := reader.Close(); err != nil {
+				b.Fatal(err)
+			}
+			if err := os.Remove(target); err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
 		}
+		b.ReportMetric(float64(totalBytes)/float64(b.N), "database_B")
+		b.ReportMetric(float64(openPointTime.Nanoseconds())/float64(b.N)/1000, "open_point_us")
 	})
 }
 
@@ -278,7 +311,12 @@ func buildValidArtifactBenchmarkSource(tb testing.TB, path string, n int) {
 	if _, err := db.Exec(`CREATE TABLE metadata(name TEXT,value TEXT); CREATE TABLE tiles(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_data BLOB); INSERT INTO metadata VALUES('name','benchmark');`); err != nil {
 		tb.Fatal(err)
 	}
-	stmt, err := db.Prepare(`INSERT INTO tiles VALUES(?,?,?,?)`)
+	tx, err := db.Begin()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`INSERT INTO tiles VALUES(?,?,?,?)`)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -290,50 +328,36 @@ func buildValidArtifactBenchmarkSource(tb testing.TB, path string, n int) {
 			tb.Fatal(err)
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		tb.Fatal(err)
+	}
 }
 
 func copyFlatSQLiteBenchmark(tb testing.TB, source, target string) {
 	tb.Helper()
-	src, err := sql.Open("sqlite", source)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	defer src.Close()
 	dst, err := sql.Open("sqlite", target)
 	if err != nil {
 		tb.Fatal(err)
 	}
+	dst.SetMaxOpenConns(1)
 	defer dst.Close()
-	if _, err := dst.Exec(`CREATE TABLE tiles(z INTEGER,x INTEGER,y INTEGER,tile_data BLOB); CREATE UNIQUE INDEX tiles_zxy ON tiles(z,x,y);`); err != nil {
+	if _, err := dst.Exec(`ATTACH DATABASE ? AS source`, "file:"+source+"?mode=ro&immutable=1"); err != nil {
 		tb.Fatal(err)
 	}
 	tx, err := dst.Begin()
 	if err != nil {
 		tb.Fatal(err)
 	}
-	stmt, err := tx.Prepare(`INSERT INTO tiles VALUES(?,?,?,?)`)
-	if err != nil {
+	defer tx.Rollback()
+	if _, err := tx.Exec(`
+		CREATE TABLE metadata(name TEXT, value TEXT);
+		INSERT INTO metadata SELECT name, value FROM source.metadata;
+		CREATE TABLE tiles(zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
+		INSERT INTO tiles SELECT zoom_level, tile_column, tile_row, tile_data FROM source.tiles;
+		CREATE UNIQUE INDEX tiles_zxy ON tiles(zoom_level, tile_column, tile_row);
+	`); err != nil {
 		tb.Fatal(err)
 	}
-	rows, err := src.Query(`SELECT zoom_level,tile_column,tile_row,tile_data FROM tiles ORDER BY zoom_level,tile_column,tile_row`)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	for rows.Next() {
-		var z, x, y int
-		var data []byte
-		if err := rows.Scan(&z, &x, &y, &data); err != nil {
-			tb.Fatal(err)
-		}
-		if _, err := stmt.Exec(z, x, y, data); err != nil {
-			tb.Fatal(err)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		tb.Fatal(err)
-	}
-	_ = rows.Close()
-	_ = stmt.Close()
 	if err := tx.Commit(); err != nil {
 		tb.Fatal(err)
 	}

@@ -20,6 +20,7 @@ type BTree struct {
 	root           PageID
 	overflowThresh int // preferred maximum encoded inline leaf record footprint
 	packRightEdge  bool
+	appendLeaf     PageID // last leaf written by an exclusive sequential builder
 }
 
 // NewBTree creates a handle to an existing B+Tree with the given root.
@@ -49,8 +50,7 @@ func overflowThresholdFor(pageSize int) int {
 func CreateBTree(p *Pager, txID TxID) (*BTree, error) {
 	rootID, rootBuf := p.AllocPage()
 	InitBTreePage(rootBuf, rootID, true)
-	SetPageCRC(rootBuf)
-	if err := p.WritePage(txID, rootID, rootBuf); err != nil {
+	if err := p.writeTreePage(txID, rootID, rootBuf); err != nil {
 		return nil, err
 	}
 	p.UnpinPage(rootID)
@@ -170,6 +170,33 @@ func (bt *BTree) findLeafPinned(key []byte) (PageID, []byte, error) {
 	}
 }
 
+// strictAppendLeaf locates the rightmost leaf after proving the keys
+// are distinct and beyond the current maximum.
+// The caller holds the backend write lock through verification and insertion.
+func (bt *BTree) strictAppendLeaf(keys [][]byte) (PageID, error) {
+	if len(keys) == 0 || len(keys[0]) == 0 {
+		return InvalidPageID, nil
+	}
+	for i := 1; i < len(keys); i++ {
+		if bytes.Compare(keys[i-1], keys[i]) >= 0 {
+			return InvalidPageID, nil
+		}
+	}
+
+	id, buf, err := bt.findLeafPinned(keys[0])
+	if err != nil {
+		return InvalidPageID, err
+	}
+	defer bt.pager.UnpinPage(id)
+	leaf := WrapBTreePage(buf)
+	slots := leaf.slotCount()
+	if leaf.NextLeaf() == InvalidPageID &&
+		(slots == 0 || bytes.Compare(leaf.leafKeyAt(slots-1), keys[0]) < 0) {
+		return id, nil
+	}
+	return InvalidPageID, nil
+}
+
 // ── Insert ────────────────────────────────────────────────────────────────
 
 // Insert adds or updates a key-value pair within the given transaction.
@@ -248,8 +275,15 @@ func (bt *BTree) makeLeafEntry(txID TxID, key, value []byte) (LeafEntry, error) 
 }
 
 func (bt *BTree) insertIntoTree(txID TxID, key []byte, entry LeafEntry) error {
+	if bt.packRightEdge && bt.appendLeaf != InvalidPageID {
+		done, err := bt.tryCachedAppend(txID, entry)
+		if done || err != nil {
+			return err
+		}
+	}
 	// Walk down to find the leaf.
-	path, err := bt.pathToLeaf(key)
+	var pathBuf [8]PageID
+	path, err := bt.pathToLeaf(key, pathBuf[:0])
 	if err != nil {
 		return err
 	}
@@ -274,9 +308,8 @@ func (bt *BTree) insertIntoTree(txID TxID, key []byte, entry LeafEntry) error {
 			bt.pager.UnpinPage(leafID)
 			return bt.insertWithSplit(txID, path, entry)
 		}
-		SetPageCRC(buf)
 		bt.pager.UnpinPage(leafID)
-		return bt.pager.WritePage(txID, leafID, buf)
+		return bt.pager.writeTreePage(txID, leafID, buf)
 	}
 
 	// New key — try inserting.
@@ -286,9 +319,35 @@ func (bt *BTree) insertIntoTree(txID TxID, key []byte, entry LeafEntry) error {
 		return bt.insertWithSplit(txID, path, entry)
 	}
 
-	SetPageCRC(buf)
 	bt.pager.UnpinPage(leafID)
-	return bt.pager.WritePage(txID, leafID, buf)
+	if err := bt.pager.writeTreePage(txID, leafID, buf); err != nil {
+		return err
+	}
+	if bt.packRightEdge && bp.NextLeaf() == InvalidPageID {
+		bt.appendLeaf = leafID
+	}
+	return nil
+}
+
+// tryCachedAppend avoids traversing internal pages for a new maximum that
+// fits in the last written leaf. Splits and unordered keys use the full path.
+func (bt *BTree) tryCachedAppend(txID TxID, entry LeafEntry) (bool, error) {
+	id := bt.appendLeaf
+	buf, err := bt.pager.ReadPage(id)
+	if err != nil {
+		return false, err
+	}
+	defer bt.pager.UnpinPage(id)
+	leaf := WrapBTreePage(buf)
+	slots := leaf.slotCount()
+	if leaf.NextLeaf() != InvalidPageID || leaf.freeSpace() < leafRecordSize(entry) ||
+		(slots != 0 && bytes.Compare(leaf.leafKeyAt(slots-1), entry.Key) >= 0) {
+		return false, nil
+	}
+	if err := leaf.insertLeafEntryAt(slots, entry); err != nil {
+		return false, err
+	}
+	return true, bt.pager.writeTreePage(txID, id, buf)
 }
 
 func (bt *BTree) insertWithSplit(txID TxID, path []PageID, entry LeafEntry) error {
@@ -298,13 +357,15 @@ func (bt *BTree) insertWithSplit(txID TxID, path []PageID, entry LeafEntry) erro
 	if err != nil {
 		return err
 	}
+	defer bt.pager.UnpinPage(leafID)
 	bp := WrapBTreePage(buf)
 
 	// Collect all entries + new entry, sorted.
-	entries := bp.GetAllLeafEntries()
+	count := bp.slotCount()
 	inserted := false
-	merged := make([]LeafEntry, 0, len(entries)+1)
-	for _, e := range entries {
+	merged := make([]LeafEntry, 0, count+1)
+	for i := 0; i < count; i++ {
+		e := viewLeafRecord(bp.getRecord(i))
 		if !inserted && bytes.Compare(entry.Key, e.Key) <= 0 {
 			merged = append(merged, entry)
 			inserted = true
@@ -343,15 +404,12 @@ func (bt *BTree) insertWithSplit(txID TxID, path []PageID, entry LeafEntry) erro
 		freshBP := InitBTreePage(freshBuf, leafID, true)
 		for _, e := range merged {
 			if _, err := freshBP.InsertLeafEntry(e); err != nil {
-				bt.pager.UnpinPage(leafID)
 				return fmt.Errorf("leaf compaction insert: %w", err)
 			}
 		}
 		freshBP.SetNextLeaf(bp.NextLeaf())
 		freshBP.SetPrevLeaf(bp.PrevLeaf())
-		SetPageCRC(freshBuf)
-		bt.pager.UnpinPage(leafID)
-		return bt.pager.WritePage(txID, leafID, freshBuf)
+		return bt.pager.writeTreePage(txID, leafID, freshBuf)
 	}
 
 	// A new maximum can start the next leaf on its own when the rightmost
@@ -362,25 +420,30 @@ func (bt *BTree) insertWithSplit(txID TxID, path []PageID, entry LeafEntry) erro
 	if inserted || bp.NextLeaf() != InvalidPageID || (!bt.packRightEdge && !nearlyFull) {
 		mid, err = bt.leafSplitIndex(merged)
 		if err != nil {
-			bt.pager.UnpinPage(leafID)
 			return err
 		}
 	}
 	leftEntries := merged[:mid]
 	rightEntries := merged[mid:]
-	splitKey := rightEntries[0].Key
+	// Writing the left page overwrites the original key storage.
+	splitKey := bytes.Clone(rightEntries[0].Key)
 
-	// Rewrite left leaf (reuse old page).
-	leftBuf := make([]byte, bt.pager.pageSize)
-	leftBP := InitBTreePage(leftBuf, leafID, true)
-	for _, e := range leftEntries {
-		if _, err := leftBP.InsertLeafEntry(e); err != nil {
-			return fmt.Errorf("split left insert: %w", err)
+	// If only the new maximum moves, the original records and slots stay
+	// in place. The left page only needs its next-leaf pointer updated.
+	leftBuf, leftBP := buf, bp
+	if inserted || mid != count {
+		leftBuf = make([]byte, bt.pager.pageSize)
+		leftBP = InitBTreePage(leftBuf, leafID, true)
+		for _, e := range leftEntries {
+			if _, err := leftBP.InsertLeafEntry(e); err != nil {
+				return fmt.Errorf("split left insert: %w", err)
+			}
 		}
 	}
 
 	// Allocate right leaf.
 	rightID, rightBuf := bt.pager.AllocPage()
+	defer bt.pager.UnpinPage(rightID)
 	rightBP := InitBTreePage(rightBuf, rightID, true)
 	for _, e := range rightEntries {
 		if _, err := rightBP.InsertLeafEntry(e); err != nil {
@@ -396,16 +459,12 @@ func (bt *BTree) insertWithSplit(txID TxID, path []PageID, entry LeafEntry) erro
 	rightBP.SetNextLeaf(oldNext)
 
 	// Write both leaves.
-	SetPageCRC(leftBuf)
-	if err := bt.pager.WritePage(txID, leafID, leftBuf); err != nil {
+	if err := bt.pager.writeTreePage(txID, leafID, leftBuf); err != nil {
 		return err
 	}
-	SetPageCRC(rightBuf)
-	if err := bt.pager.WritePage(txID, rightID, rightBuf); err != nil {
+	if err := bt.pager.writeTreePage(txID, rightID, rightBuf); err != nil {
 		return err
 	}
-	bt.pager.UnpinPage(leafID)
-	bt.pager.UnpinPage(rightID)
 
 	// Update next leaf's prevLeaf pointer if it exists.
 	if oldNext != InvalidPageID {
@@ -413,8 +472,7 @@ func (bt *BTree) insertWithSplit(txID TxID, path []PageID, entry LeafEntry) erro
 		if err == nil {
 			nextBP := WrapBTreePage(nextBuf)
 			nextBP.SetPrevLeaf(rightID)
-			SetPageCRC(nextBuf)
-			if err := bt.pager.WritePage(txID, oldNext, nextBuf); err != nil {
+			if err := bt.pager.writeTreePage(txID, oldNext, nextBuf); err != nil {
 				bt.pager.UnpinPage(oldNext)
 				return err
 			}
@@ -422,8 +480,14 @@ func (bt *BTree) insertWithSplit(txID TxID, path []PageID, entry LeafEntry) erro
 		}
 	}
 
-	// Propagate split upward.
-	return bt.insertIntoParent(txID, path[:len(path)-1], leafID, splitKey, rightID)
+	// Propagate split upward before reusing the new rightmost leaf.
+	if err := bt.insertIntoParent(txID, path[:len(path)-1], leafID, splitKey, rightID); err != nil {
+		return err
+	}
+	if bt.packRightEdge && oldNext == InvalidPageID {
+		bt.appendLeaf = rightID
+	}
+	return nil
 }
 
 func (bt *BTree) leafSplitIndex(entries []LeafEntry) (int, error) {
@@ -474,6 +538,21 @@ func (bt *BTree) insertIntoParent(txID TxID, path []PageID, leftID PageID, key [
 		return err
 	}
 	bp := WrapBTreePage(buf)
+	// Splitting the rightmost child adds a separator at the end. Every
+	// previous separator and child remains valid in its original slot.
+	n := bp.slotCount()
+	separator := InternalEntry{Key: key, ChildID: leftID}
+	if bp.RightChild() == leftID && bp.freeSpace() >= internalRecordFootprint(separator)-slotEntrySize &&
+		(n == 0 || bytes.Compare(internalRecordKey(bp.getRecord(n-1)), key) < 0) {
+		if err := bp.InsertInternalEntry(separator); err != nil {
+			bt.pager.UnpinPage(parentID)
+			return err
+		}
+		bp.SetRightChild(rightID)
+		err := bt.pager.writeTreePage(txID, parentID, buf)
+		bt.pager.UnpinPage(parentID)
+		return err
+	}
 	entries, rightChild, err := internalEntriesAfterChildSplit(bp, leftID, key, rightID)
 	bt.pager.UnpinPage(parentID)
 	if err != nil {
@@ -485,8 +564,7 @@ func (bt *BTree) insertIntoParent(txID TxID, path []PageID, leftID PageID, key [
 	newBuf := make([]byte, bt.pager.pageSize)
 	newBP := InitBTreePage(newBuf, parentID, false)
 	if err := buildInternalPage(newBP, entries, rightChild); err == nil {
-		SetPageCRC(newBuf)
-		return bt.pager.WritePage(txID, parentID, newBuf)
+		return bt.pager.writeTreePage(txID, parentID, newBuf)
 	}
 	return bt.splitInternal(txID, path, entries, rightChild)
 }
@@ -573,12 +651,10 @@ func (bt *BTree) splitInternal(txID TxID, path []PageID, entries []InternalEntry
 	}
 
 	// Write both pages.
-	SetPageCRC(leftBuf)
-	if err := bt.pager.WritePage(txID, parentID, leftBuf); err != nil {
+	if err := bt.pager.writeTreePage(txID, parentID, leftBuf); err != nil {
 		return err
 	}
-	SetPageCRC(rightBuf)
-	if err := bt.pager.WritePage(txID, newRightID, rightBuf); err != nil {
+	if err := bt.pager.writeTreePage(txID, newRightID, rightBuf); err != nil {
 		return err
 	}
 	bt.pager.UnpinPage(newRightID)
@@ -630,8 +706,7 @@ func (bt *BTree) createNewRoot(txID TxID, leftID PageID, key []byte, rightID Pag
 		return err
 	}
 	rootBP.SetRightChild(rightID)
-	SetPageCRC(rootBuf)
-	if err := bt.pager.WritePage(txID, rootID, rootBuf); err != nil {
+	if err := bt.pager.writeTreePage(txID, rootID, rootBuf); err != nil {
 		return err
 	}
 	bt.pager.UnpinPage(rootID)
@@ -670,9 +745,8 @@ func (bt *BTree) Delete(txID TxID, key []byte) (bool, error) {
 		return false, err
 	}
 
-	SetPageCRC(buf)
 	bt.pager.UnpinPage(leafID)
-	if err := bt.pager.WritePage(txID, leafID, buf); err != nil {
+	if err := bt.pager.writeTreePage(txID, leafID, buf); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -811,8 +885,7 @@ func (bt *BTree) writeOverflow(txID TxID, data []byte) (PageID, error) {
 		if prevBuf != nil {
 			prevOP := WrapOverflowPage(prevBuf)
 			prevOP.SetNextOverflow(pid)
-			SetPageCRC(prevBuf)
-			if err := bt.pager.WritePage(txID, prevID, prevBuf); err != nil {
+			if err := bt.pager.writeTreePage(txID, prevID, prevBuf); err != nil {
 				return 0, err
 			}
 			bt.pager.UnpinPage(prevID)
@@ -827,8 +900,7 @@ func (bt *BTree) writeOverflow(txID TxID, data []byte) (PageID, error) {
 	// The last page in the chain was never written above (its NextOverflow
 	// is left at the zero value, InvalidPageID, correctly marking chain end).
 	if prevBuf != nil {
-		SetPageCRC(prevBuf)
-		if err := bt.pager.WritePage(txID, prevID, prevBuf); err != nil {
+		if err := bt.pager.writeTreePage(txID, prevID, prevBuf); err != nil {
 			return 0, err
 		}
 		bt.pager.UnpinPage(prevID)
@@ -1026,8 +1098,7 @@ func (bt *BTree) freeSubtree(pid PageID) {
 }
 
 // pathToLeaf returns the page IDs from root to the leaf containing key.
-func (bt *BTree) pathToLeaf(key []byte) ([]PageID, error) {
-	var path []PageID
+func (bt *BTree) pathToLeaf(key []byte, path []PageID) ([]PageID, error) {
 	pageID := bt.root
 	for {
 		path = append(path, pageID)

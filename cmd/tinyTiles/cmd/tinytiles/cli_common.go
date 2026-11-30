@@ -37,6 +37,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return commandInspect(args[1:], stdout, stderr)
 	case "tile":
 		return commandTile(args[1:], stdout, stderr)
+	case "scan":
+		return commandScan(args[1:], stdout, stderr)
 	case "benchmark":
 		return commandBenchmark(args[1:], stdout, stderr)
 	default:
@@ -54,6 +56,7 @@ Usage:
   tinytiles validate dataset.ttiles/
   tinytiles inspect dataset.ttiles/
   tinytiles tile [flags] dataset.ttiles/ z x y
+  tinytiles scan [flags] dataset.ttiles/ z xmin ymin xmax ymax
   tinytiles benchmark [flags] --source source.mbtiles --artifact dataset.ttiles/
   tinytiles version
 
@@ -63,10 +66,11 @@ Commands:
   validate   run the complete checksum, table, index and tile-digest audit
   inspect    print the published semantic artifact information as JSON
   tile       read one TMS tile; use -out to write binary data to a file
+  scan       stream coordinates and payload sizes in a TMS rectangle as JSONL
   benchmark  compare warm TMS point-lookups with SQLite
 
 build, import and benchmark require the sqliteimport build tag. validate,
-inspect and tile use only the SQLite-free artifact reader on native targets.
+inspect, tile and scan use the SQLite-free artifact reader on native targets.
 tinyTiles is a separate read artifact format. It does not claim to be a
 standards-compliant MBTiles/SQLite replacement.
 `)

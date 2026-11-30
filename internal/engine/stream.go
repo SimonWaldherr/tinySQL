@@ -67,6 +67,11 @@ type ResultStream struct {
 	rows   chan Row
 	done   chan struct{}
 
+	// Completed streams can hold one row inline. The consumer owns singleRow;
+	// Stats reads singlePending concurrently without touching the row.
+	singleRow     Row
+	singlePending atomic.Bool
+
 	errMu       sync.RWMutex
 	current     Row
 	producerErr error
@@ -97,6 +102,11 @@ func (s *ResultStream) Columns() []string {
 func (s *ResultStream) Next() bool {
 	if s == nil {
 		return false
+	}
+	if s.rows == nil {
+		s.current = s.singleRow
+		s.singleRow = nil
+		return s.singlePending.Swap(false)
 	}
 	row, ok := <-s.rows
 	if !ok {
@@ -171,6 +181,9 @@ func (s *ResultStream) Stats() StreamStats {
 		BufferCapacity:  s.bufferCapacity,
 		Materialized:    s.materialized.Load(),
 		Complete:        s.complete.Load(),
+	}
+	if s.singlePending.Load() {
+		stats.BufferOccupancy = 1
 	}
 	if ns := s.firstRowAt.Load(); ns != 0 {
 		stats.FirstRowAt = time.Unix(0, ns)
@@ -565,21 +578,27 @@ func lookupPagedSelectRow(ctx context.Context, db *storage.DB, plan *simpleSelec
 
 // completedResultStream wraps already-produced rows in a finished ResultStream.
 func completedResultStream(ctx context.Context, cols []string, rows []Row, scanned uint64, err error, buffer int) *ResultStream {
-	ch := make(chan Row, len(rows))
-	for _, row := range rows {
-		ch <- row
-	}
-	close(ch)
 	now := time.Now()
 	stream := &ResultStream{
 		Cols:           append([]string(nil), cols...),
 		ctx:            ctx,
 		cancel:         func(error) {},
-		rows:           ch,
 		done:           closedResultStreamDone,
 		producerErr:    err,
 		startedAt:      now,
 		bufferCapacity: buffer,
+	}
+	switch len(rows) {
+	case 0:
+	case 1:
+		stream.singleRow = rows[0]
+		stream.singlePending.Store(true)
+	default:
+		stream.rows = make(chan Row, len(rows))
+		for _, row := range rows {
+			stream.rows <- row
+		}
+		close(stream.rows)
 	}
 	stream.rowsScanned.Store(scanned)
 	stream.rowsProduced.Store(uint64(len(rows)))

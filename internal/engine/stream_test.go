@@ -277,8 +277,14 @@ func TestExecuteStreamEOFReleasesCurrentRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stream.Close()
+	if got := stream.Stats().BufferOccupancy; got != 1 {
+		t.Fatalf("initial buffer occupancy = %d, want 1", got)
+	}
 	if !stream.Next() || stream.Row() == nil {
 		t.Fatal("missing row")
+	}
+	if got := stream.Stats().BufferOccupancy; got != 0 {
+		t.Fatalf("buffer occupancy after Next = %d, want 0", got)
 	}
 	if stream.Next() || stream.Err() != nil {
 		t.Fatalf("EOF: %v", stream.Err())

@@ -174,12 +174,21 @@ func UnmarshalRow(data []byte) ([]any, error) {
 // alias query-owned data; callers must never use that mode for an inline view
 // into a pinned pager page.
 func unmarshalRow(data []byte, copyBytes bool) ([]any, error) {
+	return unmarshalRowInto(data, copyBytes, nil)
+}
+
+func unmarshalRowInto(data []byte, copyBytes bool, row []any) ([]any, error) {
 	if len(data) < 2 {
 		return nil, fmt.Errorf("row data too short")
 	}
 	colCount := int(binary.LittleEndian.Uint16(data[:2]))
 	off := 2
-	row := make([]any, colCount)
+	if cap(row) < colCount {
+		row = make([]any, colCount)
+	} else {
+		row = row[:colCount]
+		clear(row) // json.Unmarshal may otherwise reuse a preceding row's value.
+	}
 
 	for i := 0; i < colCount; i++ {
 		if off >= len(data) {

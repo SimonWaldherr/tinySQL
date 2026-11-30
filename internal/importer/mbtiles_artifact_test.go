@@ -16,7 +16,7 @@ import (
 )
 
 func TestMBTilesArtifactFlatRoundTripAndRejectsCorruption(t *testing.T) {
-	source := filepath.Join(t.TempDir(), "source.mbtiles")
+	source := filepath.Join(t.TempDir(), "source #50%.mbtiles")
 	db, err := sql.Open("sqlite", source)
 	if err != nil {
 		t.Fatal(err)

@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -58,7 +60,7 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 	if err != nil {
 		return nil, fmt.Errorf("stat MBTiles source: %w", err)
 	}
-	src, err := sql.Open("sqlite", "file:"+sourcePath+"?mode=ro&immutable=1")
+	src, err := sql.Open("sqlite", "file:"+url.PathEscape(sourcePath)+"?mode=ro&immutable=1")
 	if err != nil {
 		return nil, fmt.Errorf("open MBTiles source: %w", err)
 	}
@@ -106,7 +108,7 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 		}
 	}()
 
-	metadataRows, metadataDigest, err := readArtifactMetadata(ctx, src)
+	metadataRows, metadataDigest, err := readArtifactMetadata(ctx, src, estimate.MetadataRows)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +175,7 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 		IndexConfig:    indexConfig,
 		Checksums:      map[string]string{},
 	}
-	manifest.Checksums, err = checksumFiles(tmp, artifactDataFileNames(tmp))
+	manifest.Checksums, err = checksumFiles(ctx, tmp, artifactDataFileNames(tmp))
 	if err != nil {
 		return nil, err
 	}
@@ -182,22 +184,10 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 	if err := writeJSONFile(filepath.Join(tmp, "manifest.json"), manifest); err != nil {
 		return nil, err
 	}
-	if err := writeChecksumsFile(tmp); err != nil {
+	if err := writeChecksumsFile(ctx, tmp, manifest.Checksums); err != nil {
 		return nil, err
 	}
-	if _, err := validateArtifact(ctx, tmp, false); err != nil {
-		return nil, fmt.Errorf("validate temporary artifact: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(tmp, "COMPLETE"), []byte(""), 0o644); err != nil {
-		return nil, fmt.Errorf("write completion marker: %w", err)
-	}
-	// The only mutation after the complete validation above is creation of the
-	// zero-byte marker. Readers in a new process still perform the strict
-	// checksum and logical validation before opening the published path.
-	if err := syncArtifactTree(tmp); err != nil {
-		return nil, err
-	}
-	if err := publishArtifact(tmp, artifactPath, opts.ReplaceExisting); err != nil {
+	if err := finalizeTileArtifact(ctx, tmp, artifactPath, opts.ReplaceExisting); err != nil {
 		return nil, err
 	}
 	if opts.Progress != nil {
@@ -211,6 +201,9 @@ func detectArtifactSourceSchema(ctx context.Context, db *sql.DB) (artifactSource
 	if err != nil {
 		return "", err
 	}
+	if flat {
+		return artifactSourceFlat, nil
+	}
 	normMap, err := artifactTableExists(ctx, db, "map")
 	if err != nil {
 		return "", err
@@ -218,9 +211,6 @@ func detectArtifactSourceSchema(ctx context.Context, db *sql.DB) (artifactSource
 	normImages, err := artifactTableExists(ctx, db, "images")
 	if err != nil {
 		return "", err
-	}
-	if flat {
-		return artifactSourceFlat, nil
 	}
 	if normMap && normImages {
 		return artifactSourceNormalized, nil
@@ -243,8 +233,11 @@ func artifactTableExists(ctx context.Context, db *sql.DB, table string) (bool, e
 func estimateArtifactResources(ctx context.Context, db *sql.DB, schema artifactSourceSchema, sourceBytes int64, diskPath string, opts *MBTilesArtifactOptions) (MBTilesResourceEstimate, error) {
 	var rows, maxTile, totalTileBytes int64
 	var query string
+	flatten := schema == artifactSourceNormalized && opts.Schema == MBTilesSchemaFlat
 	if schema == artifactSourceFlat {
 		query = "SELECT COUNT(*), COALESCE(MAX(length(tile_data)),0), COALESCE(SUM(length(tile_data)),0) FROM tiles"
+	} else if flatten {
+		query = "SELECT COUNT(*), 0, 0 FROM images"
 	} else {
 		query = "SELECT COUNT(*), COALESCE(MAX(length(tile_data)),0), COALESCE(SUM(length(tile_data)),0) FROM images"
 	}
@@ -257,6 +250,22 @@ func estimateArtifactResources(ctx context.Context, db *sql.DB, schema artifactS
 			return MBTilesResourceEstimate{}, fmt.Errorf("count normalized MBTiles map: %w", err)
 		}
 	}
+	// Flattening writes a payload for each map row, even when coordinates
+	// share an image. Estimate that output rather than the deduplicated source.
+	outputRows := rows
+	if flatten {
+		var matched int64
+		if err := db.QueryRowContext(ctx, `
+			SELECT COUNT(*), COALESCE(MAX(length(i.tile_data)),0), COALESCE(SUM(length(i.tile_data)),0)
+			FROM map AS m JOIN images AS i ON i.tile_id=m.tile_id
+		`).Scan(&matched, &maxTile, &totalTileBytes); err != nil {
+			return MBTilesResourceEstimate{}, fmt.Errorf("estimate flattened MBTiles resources: %w", err)
+		}
+		if matched != mapRows {
+			return MBTilesResourceEstimate{}, fmt.Errorf("normalized MBTiles map has %d rows but joins to %d images", mapRows, matched)
+		}
+		outputRows = mapRows
+	}
 	var metadataRows int64
 	if exists, err := artifactTableExists(ctx, db, "metadata"); err != nil {
 		return MBTilesResourceEstimate{}, err
@@ -265,22 +274,28 @@ func estimateArtifactResources(ctx context.Context, db *sql.DB, schema artifactS
 			return MBTilesResourceEstimate{}, fmt.Errorf("count MBTiles metadata: %w", err)
 		}
 	}
-	batch := opts.BatchSize
-	memory := maxTile*int64(batch) + int64(batch)*768 + 2*int64(1<<20)
-	disk := sourceBytes + totalTileBytes + rows*320 + int64(8<<20)
+	memory, disk, err := estimateDirectTileResources(TileArtifactInfo{
+		TileCount: outputRows, MaxTileBytes: maxTile, TileBytes: totalTileBytes,
+	}, opts.BatchSize)
+	if err != nil {
+		return MBTilesResourceEstimate{}, fmt.Errorf("estimate MBTiles resources: %w", err)
+	}
+	if sourceBytes > math.MaxInt64-disk {
+		return MBTilesResourceEstimate{}, errors.New("MBTiles disk estimate overflows")
+	}
+	disk += sourceBytes
 	return MBTilesResourceEstimate{
 		SourceBytes: sourceBytes, TileCount: mapRows, MapRows: mapRows, ImageRows: imageRows, MetadataRows: metadataRows,
 		EstimatedMemory: memory, EstimatedDisk: disk,
-		AvailableDisk: availableDiskBytes(diskPath), BatchSize: batch,
+		AvailableDisk: availableDiskBytes(diskPath), BatchSize: opts.BatchSize,
 	}, nil
 }
 
-func readArtifactMetadata(ctx context.Context, db *sql.DB) (out [][]any, digest string, err error) {
+func readArtifactMetadata(ctx context.Context, db *sql.DB, metadataRows int64) (out [][]any, digest string, err error) {
 	rows := [][]any{}
 	h := sha256.New()
-	exists, err := artifactTableExists(ctx, db, "metadata")
-	if err != nil || !exists {
-		return rows, hex.EncodeToString(h.Sum(nil)), err
+	if metadataRows == 0 {
+		return rows, hex.EncodeToString(h.Sum(nil)), nil
 	}
 	sqlRows, err := db.QueryContext(ctx, "SELECT name,value FROM metadata ORDER BY name")
 	if err != nil {
@@ -314,9 +329,9 @@ func importFlatToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p *artif
 	if err != nil {
 		return err
 	}
+	var z, x, y int
+	var data []byte
 	for rows.Next() {
-		var z, x, y int
-		var data []byte
 		if err := rows.Scan(&z, &x, &y, &data); err != nil {
 			return err
 		}
@@ -354,9 +369,9 @@ func importFlatToNormalized(ctx context.Context, src *sql.DB, db *storage.DB, p 
 	if err != nil {
 		return err
 	}
+	var z, x, y int
+	var data []byte
 	for rows.Next() {
-		var z, x, y int
-		var data []byte
 		if err := rows.Scan(&z, &x, &y, &data); err != nil {
 			return err
 		}
@@ -399,10 +414,11 @@ func importNormalizedToNormalized(ctx context.Context, src *sql.DB, db *storage.
 	if err != nil {
 		return err
 	}
+	var z, x, y int
+	var id string
+	// This pass hashes the payload before the next row and only retains tile IDs.
+	var data sql.RawBytes
 	for rows.Next() {
-		var z, x, y int
-		var id string
-		var data []byte
 		if err := rows.Scan(&z, &x, &y, &id, &data); err != nil {
 			return err
 		}
@@ -439,9 +455,9 @@ func importNormalizedToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p 
 	if err != nil {
 		return err
 	}
+	var z, x, y int
+	var data []byte
 	for rows.Next() {
-		var z, x, y int
-		var data []byte
 		if err := rows.Scan(&z, &x, &y, &data); err != nil {
 			return err
 		}
@@ -475,9 +491,9 @@ func importNormalizedImages(ctx context.Context, src *sql.DB, db *storage.DB, p 
 	if err != nil {
 		return err
 	}
+	var id string
+	var data []byte
 	for rows.Next() {
-		var id string
-		var data []byte
 		if err := rows.Scan(&id, &data); err != nil {
 			return err
 		}

@@ -15,6 +15,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -698,13 +699,28 @@ func (db *DB) AppendRowsFast(tenant, tableName string, newRows [][]any) (ok bool
 		if !idx.Unique {
 			continue
 		}
-		keys := make([][]byte, len(newRows))
+		// Record offsets while the buffer grows, then expose keys backed by
+		// the final allocation. The pager consumes them synchronously.
+		ends := make([]int, len(newRows))
+		var encoded []byte
 		for i, row := range newRows {
-			key, kErr := meta.indexKey(idx.Columns, row)
+			var kErr error
+			encoded, kErr = meta.indexKeyInto(encoded, idx.Columns, row)
 			if kErr != nil {
 				return true, fmt.Errorf("index %q: %w", idx.Name, kErr)
 			}
-			keys[i] = key
+			ends[i] = len(encoded)
+			if i == 0 {
+				// Estimate from the first key with a bounded reservation for
+				// batches containing unusually large or uneven text keys.
+				encoded = slices.Grow(encoded, min(len(newRows)-1, 4096)*min(len(encoded), 64))
+			}
+		}
+		keys := make([][]byte, len(newRows))
+		start := 0
+		for i, end := range ends {
+			keys[i] = encoded[start:end:end]
+			start = end
 		}
 		newIndexKeys[idx.Name] = keys
 	}

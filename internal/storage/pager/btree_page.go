@@ -200,14 +200,12 @@ func (bp *BTreePage) getRecord(i int) []byte {
 	return bp.buf[int(e.Offset) : int(e.Offset)+int(e.Length)]
 }
 
-// insertRecordAt inserts a record at position pos, shifting later slots.
-func (bp *BTreePage) insertRecordAt(pos int, data []byte) error {
-	needed := len(data)
+// reserveRecordAt allocates space within the page and shifts later slots.
+func (bp *BTreePage) reserveRecordAt(pos, needed int) (int, error) {
 	if bp.freeSpace() < needed {
-		return fmt.Errorf("btree page full: need %d, have %d free", needed, bp.freeSpace())
+		return 0, fmt.Errorf("btree page full: need %d, have %d free", needed, bp.freeSpace())
 	}
 	newEnd := bp.freeSpaceEnd() - needed
-	copy(bp.buf[newEnd:], data)
 	bp.setFreeSpaceEnd(newEnd)
 
 	sc := bp.slotCount()
@@ -224,7 +222,7 @@ func (bp *BTreePage) insertRecordAt(pos int, data []byte) error {
 		copy(bp.buf[dst:dst+nb], bp.buf[src:src+nb])
 	}
 	bp.setSlotEntry(pos, SlotEntry{Offset: uint16(newEnd), Length: uint16(needed)})
-	return nil
+	return newEnd, nil
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -239,15 +237,6 @@ type InternalEntry struct {
 
 const internalRecordHeaderSize = 4 + 2 // child page ID and key length
 
-// marshalInternalRecord creates the wire format for an internal record.
-func marshalInternalRecord(entry InternalEntry) []byte {
-	rec := make([]byte, internalRecordHeaderSize+len(entry.Key))
-	binary.LittleEndian.PutUint32(rec[0:4], uint32(entry.ChildID))
-	binary.LittleEndian.PutUint16(rec[4:6], uint16(len(entry.Key)))
-	copy(rec[6:], entry.Key)
-	return rec
-}
-
 func internalRecordFootprint(entry InternalEntry) int {
 	return internalRecordHeaderSize + len(entry.Key) + slotEntrySize
 }
@@ -255,10 +244,13 @@ func internalRecordFootprint(entry InternalEntry) int {
 // unmarshalInternalRecord parses an internal record.
 func unmarshalInternalRecord(rec []byte) InternalEntry {
 	child := PageID(binary.LittleEndian.Uint32(rec[0:4]))
+	return InternalEntry{ChildID: child, Key: bytes.Clone(internalRecordKey(rec))}
+}
+
+// internalRecordKey borrows the key bytes for comparisons on a pinned page.
+func internalRecordKey(rec []byte) []byte {
 	kl := int(binary.LittleEndian.Uint16(rec[4:6]))
-	key := make([]byte, kl)
-	copy(key, rec[6:6+kl])
-	return InternalEntry{ChildID: child, Key: key}
+	return rec[6 : 6+kl]
 }
 
 // GetInternalEntry returns the i-th separator key and its left child.
@@ -268,11 +260,16 @@ func (bp *BTreePage) GetInternalEntry(i int) InternalEntry {
 
 // InsertInternalEntry inserts a separator key at the correct sorted position.
 func (bp *BTreePage) InsertInternalEntry(entry InternalEntry) error {
-	rec := marshalInternalRecord(entry)
 	pos := bp.searchInternal(entry.Key)
-	if err := bp.insertRecordAt(pos, rec); err != nil {
+	size := internalRecordHeaderSize + len(entry.Key)
+	offset, err := bp.reserveRecordAt(pos, size)
+	if err != nil {
 		return err
 	}
+	rec := bp.buf[offset : offset+size]
+	binary.LittleEndian.PutUint32(rec[0:4], uint32(entry.ChildID))
+	binary.LittleEndian.PutUint16(rec[4:6], uint16(len(entry.Key)))
+	copy(rec[6:], entry.Key)
 	bp.setKeyCount(bp.KeyCount() + 1)
 	return nil
 }
@@ -283,8 +280,7 @@ func (bp *BTreePage) searchInternal(key []byte) int {
 	lo, hi := 0, sc
 	for lo < hi {
 		mid := (lo + hi) / 2
-		e := bp.GetInternalEntry(mid)
-		if bytes.Compare(e.Key, key) < 0 {
+		if bytes.Compare(internalRecordKey(bp.getRecord(mid)), key) < 0 {
 			lo = mid + 1
 		} else {
 			hi = mid
@@ -331,8 +327,13 @@ func leafRecordSize(entry LeafEntry) int {
 
 // marshalLeafRecord creates the wire format for a leaf record.
 func marshalLeafRecord(entry LeafEntry) []byte {
-	kl := len(entry.Key)
 	rec := make([]byte, leafRecordSize(entry))
+	encodeLeafRecord(rec, entry)
+	return rec
+}
+
+func encodeLeafRecord(rec []byte, entry LeafEntry) {
+	kl := len(entry.Key)
 	binary.LittleEndian.PutUint16(rec[0:2], uint16(kl))
 	copy(rec[2:2+kl], entry.Key)
 	off := 2 + kl
@@ -340,11 +341,11 @@ func marshalLeafRecord(entry LeafEntry) []byte {
 		binary.LittleEndian.PutUint16(rec[off:off+2], leafFlagOverflow)
 		binary.LittleEndian.PutUint32(rec[off+2:off+6], uint32(entry.OverflowPageID))
 		binary.LittleEndian.PutUint32(rec[off+6:off+10], entry.TotalSize)
-		return rec
+		return
 	}
+	binary.LittleEndian.PutUint16(rec[off:off+2], 0)
 	binary.LittleEndian.PutUint16(rec[off+2:off+4], uint16(len(entry.Value)))
 	copy(rec[off+4:], entry.Value)
-	return rec
 }
 
 func leafRecordFootprint(entry LeafEntry) int {
@@ -353,9 +354,18 @@ func leafRecordFootprint(entry LeafEntry) int {
 
 // unmarshalLeafRecord parses a leaf record.
 func unmarshalLeafRecord(rec []byte) LeafEntry {
+	entry := viewLeafRecord(rec)
+	entry.Key = bytes.Clone(entry.Key)
+	if !entry.Overflow {
+		entry.Value = bytes.Clone(entry.Value)
+	}
+	return entry
+}
+
+// viewLeafRecord borrows key and value bytes from a pinned, unmodified page.
+func viewLeafRecord(rec []byte) LeafEntry {
 	kl := int(binary.LittleEndian.Uint16(rec[0:2]))
-	key := make([]byte, kl)
-	copy(key, rec[2:2+kl])
+	key := rec[2 : 2+kl]
 	off := 2 + kl
 	flags := binary.LittleEndian.Uint16(rec[off : off+2])
 	if flags&leafFlagOverflow != 0 {
@@ -364,9 +374,7 @@ func unmarshalLeafRecord(rec []byte) LeafEntry {
 		return LeafEntry{Key: key, Overflow: true, OverflowPageID: opid, TotalSize: ts}
 	}
 	vl := int(binary.LittleEndian.Uint16(rec[off+2 : off+4]))
-	val := make([]byte, vl)
-	copy(val, rec[off+4:off+4+vl])
-	return LeafEntry{Key: key, Value: val}
+	return LeafEntry{Key: key, Value: rec[off+4 : off+4+vl]}
 }
 
 // GetLeafEntry returns the i-th key-value pair.
@@ -377,13 +385,22 @@ func (bp *BTreePage) GetLeafEntry(i int) LeafEntry {
 // InsertLeafEntry inserts a key-value pair at the correct sorted position.
 // Returns the slot index.
 func (bp *BTreePage) InsertLeafEntry(entry LeafEntry) (int, error) {
-	rec := marshalLeafRecord(entry)
 	pos := bp.searchLeaf(entry.Key)
-	if err := bp.insertRecordAt(pos, rec); err != nil {
+	if err := bp.insertLeafEntryAt(pos, entry); err != nil {
 		return -1, err
 	}
-	bp.setKeyCount(bp.KeyCount() + 1)
 	return pos, nil
+}
+
+func (bp *BTreePage) insertLeafEntryAt(pos int, entry LeafEntry) error {
+	size := leafRecordSize(entry)
+	offset, err := bp.reserveRecordAt(pos, size)
+	if err != nil {
+		return err
+	}
+	encodeLeafRecord(bp.buf[offset:offset+size], entry)
+	bp.setKeyCount(bp.KeyCount() + 1)
+	return nil
 }
 
 // UpdateLeafEntry replaces the value at the given sorted position.
@@ -416,7 +433,7 @@ func (bp *BTreePage) DeleteLeafEntry(pos int) error {
 		return fmt.Errorf("delete: slot %d out of range", pos)
 	}
 	// Shift slots [pos+1..sc) left by one, same bulk-copy approach as
-	// insertRecordAt's right-shift.
+	// reserveRecordAt's right-shift.
 	sc := bp.slotCount()
 	if n := sc - 1 - pos; n > 0 {
 		dst := btreeSlotDirOff + pos*slotEntrySize
@@ -511,9 +528,7 @@ func (bp *BTreePage) SearchInternal(key []byte) PageID {
 	lo, hi := 0, sc
 	for lo < hi {
 		mid := (lo + hi) / 2
-		rec := bp.getRecord(mid)
-		kl := int(binary.LittleEndian.Uint16(rec[4:6]))
-		if bytes.Compare(key, rec[6:6+kl]) < 0 {
+		if bytes.Compare(key, internalRecordKey(bp.getRecord(mid))) < 0 {
 			hi = mid
 		} else {
 			lo = mid + 1

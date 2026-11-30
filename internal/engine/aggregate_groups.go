@@ -240,22 +240,33 @@ type aggregateStateArena struct {
 	sumStart, sumCount      int
 	needMinMax              bool
 	remaining               []simpleAggregateState
-	blockSize               int
+	nextBlockSize           int
 }
 
 func (a *aggregateStateArena) next() *simpleAggregateState {
 	if len(a.remaining) == 0 {
-		a.blockSize = min(64, max(1, a.blockSize*2))
-		a.remaining = make([]simpleAggregateState, a.blockSize)
-		counts := make([]int, a.blockSize*a.projections)
-		values := make([]any, a.blockSize*a.groupCount)
+		blockSize := a.nextBlockSize
+		if blockSize == 0 {
+			blockSize = 1
+			if a.groupCount > 0 {
+				blockSize = 4
+			}
+			// Start with two equal blocks so cumulative capacity is a
+			// power of two until growth reaches the fixed block limit.
+			a.nextBlockSize = blockSize
+		} else {
+			a.nextBlockSize = min(64, blockSize*2)
+		}
+		a.remaining = make([]simpleAggregateState, blockSize)
+		counts := make([]int, blockSize*a.projections)
+		values := make([]any, blockSize*a.groupCount)
 		var sums []sumAccumulator
 		var minmax []any
 		if a.sumCount > 0 {
-			sums = make([]sumAccumulator, a.blockSize*a.sumCount)
+			sums = make([]sumAccumulator, blockSize*a.sumCount)
 		}
 		if a.needMinMax {
-			minmax = make([]any, a.blockSize*a.projections)
+			minmax = make([]any, blockSize*a.projections)
 		}
 		for i := range a.remaining {
 			state := &a.remaining[i]

@@ -51,7 +51,7 @@ func buildStreamingSimpleSelectPlan(env ExecEnv, s *Select) (*simpleSelectPlan, 
 	source := &pagedSimpleSelectSource{tenant: env.tenant, table: s.From.Table}
 
 	// A complete equality predicate on a unique index maps to one physical key.
-	if idx, values, predicates, residual := selectSecondaryIndex(metadata, plan.colIndex, s.Where); idx != nil && len(values) == len(idx.Columns) {
+	if idx, values, residual := selectSecondaryIndex(metadata, plan.colIndex, s.Where); idx != nil && len(values) == len(idx.Columns) {
 		start := storage.CanonicalIndexKey(values)
 		source.indexName = idx.Name
 		source.startKey = start
@@ -63,7 +63,8 @@ func buildStreamingSimpleSelectPlan(env ExecEnv, s *Select) (*simpleSelectPlan, 
 		plan.scanType = "PAGED INDEX POINT SEEK"
 		plan.pagedSingleRow = idx.Unique
 		plan.indexName = idx.Name
-		plan.indexPredicates = predicates
+		plan.indexPredicates = idx.Columns[:len(values)]
+		plan.indexPredicatesAreColumns = true
 		plan.residualFilter = residual
 		plan.coveringIndex = projectionsCoveredByIndex(plan.projs, idx, metadata)
 	} else if rangePlan, haveRange := selectPagedStreamRangeIndex(metadata, plan.colIndex, s.Where); haveRange {

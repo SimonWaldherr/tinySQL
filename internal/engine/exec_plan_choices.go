@@ -65,7 +65,7 @@ func selectIndexChoices(table *storage.Table, colIndex map[string]int, where Exp
 			continue
 		}
 		var candidates []int
-		if idx, values, _, _ := selectSecondaryIndex(table, colIndex, choice); idx != nil {
+		if idx, values, _ := selectSecondaryIndex(table, colIndex, choice); idx != nil {
 			// A prefix may fan out into many rows before a union budget can be
 			// checked. Keep this path to complete point keys; other shapes scan.
 			if len(values) != len(idx.Columns) {

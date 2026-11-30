@@ -57,7 +57,7 @@ func buildSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (
 			return true, nil
 		}
 		colIndex := simpleColumnIndex(metadata, aliasOr(s.From))
-		if idx, values, predicates, residual := selectSecondaryIndex(metadata, colIndex, s.Where); idx != nil && len(values) == len(idx.Columns) {
+		if idx, values, residual := selectSecondaryIndex(metadata, colIndex, s.Where); idx != nil && len(values) == len(idx.Columns) {
 			rows, exists, seekErr := env.db.PagedIndexRows(env.tenant, s.From.Table, idx.Name, values)
 			if seekErr != nil {
 				return true, seekErr
@@ -76,7 +76,8 @@ func buildSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (
 				plan.rows = rows
 				plan.scanType = "PAGED INDEX POINT SEEK"
 				plan.indexName = idx.Name
-				plan.indexPredicates = predicates
+				plan.indexPredicates = idx.Columns[:len(values)]
+				plan.indexPredicatesAreColumns = true
 				plan.residualFilter = residual
 				plan.coveringIndex = projectionsCoveredByIndex(plan.projs, idx, metadata)
 				plan.estimatedRows = len(rows)
@@ -125,7 +126,7 @@ func buildSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (
 // candidate, and sorted row IDs preserve scan-order accumulation semantics.
 func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr) error {
 	table := plan.table
-	idx, values, predicates, residual := selectSecondaryIndex(table, plan.colIndex, where)
+	idx, values, residual := selectSecondaryIndex(table, plan.colIndex, where)
 	rangePlan, haveRange := selectRangeIndex(table, plan.colIndex, where)
 	// A range plan is preferred only when it matches at least as many equality
 	// columns as the equality-only plan would. Then it is the same key prefix plus
@@ -153,7 +154,8 @@ func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr) error {
 		plan.rowIDs = rowIDs
 		plan.scanType = "INDEX " + seekKind(len(values), len(idx.Columns))
 		plan.indexName = idx.Name
-		plan.indexPredicates = predicates
+		plan.indexPredicates = idx.Columns[:len(values)]
+		plan.indexPredicatesAreColumns = true
 		plan.residualFilter = residual
 		plan.coveringIndex = projectionsCoveredByIndex(plan.projs, idx, table)
 		plan.estimatedRows = len(rowIDs)
@@ -219,6 +221,7 @@ func resetSimplePlanAccess(plan *simpleSelectPlan, rows int) {
 	plan.scanType = "TABLE SCAN"
 	plan.indexName = ""
 	plan.indexPredicates = nil
+	plan.indexPredicatesAreColumns = false
 	plan.residualFilter = false
 	plan.filterFullyCovered = false
 	plan.coveringIndex = false
@@ -410,17 +413,17 @@ func seekKind(prefixCols, allCols int) string {
 // statistics stale) it deterministically falls back to the longest prefix.
 // Other predicates stay as residual filters and are still evaluated by the
 // normal raw evaluator.
-func selectSecondaryIndex(table *storage.Table, colIndex map[string]int, where Expr) (*storage.SecondaryIndex, []any, []string, bool) {
+func selectSecondaryIndex(table *storage.Table, colIndex map[string]int, where Expr) (*storage.SecondaryIndex, []any, bool) {
 	if where == nil || len(table.Indexes) == 0 {
-		return nil, nil, nil, false
+		return nil, nil, false
 	}
 	equalities := make(map[int]any)
 	totalTerms := collectSecondaryEqualityTerms(where, table, colIndex, equalities)
 	var chosen *storage.SecondaryIndex
 	var values []any
-	var predicates []string
 	bestEstimate := 0.0
-	indexNames := make([]string, 0, len(table.Indexes))
+	var nameBuf [8]string
+	indexNames := nameBuf[:0]
 	for name := range table.Indexes {
 		indexNames = append(indexNames, name)
 	}
@@ -428,7 +431,6 @@ func selectSecondaryIndex(table *storage.Table, colIndex map[string]int, where E
 	for _, indexName := range indexNames {
 		idx := table.Indexes[indexName]
 		candidate := make([]any, 0, len(idx.Columns))
-		candidatePredicates := make([]string, 0, len(idx.Columns))
 		for _, column := range idx.Columns {
 			pos, err := table.ColIndex(column)
 			if err != nil {
@@ -449,7 +451,6 @@ func selectSecondaryIndex(table *storage.Table, colIndex map[string]int, where E
 				break
 			}
 			candidate = append(candidate, value)
-			candidatePredicates = append(candidatePredicates, column+" = ?")
 		}
 		if len(candidate) == 0 {
 			continue
@@ -458,17 +459,17 @@ func selectSecondaryIndex(table *storage.Table, colIndex map[string]int, where E
 		if chosen != nil && !preferSecondaryIndex(idx, len(candidate), estimate, chosen, len(values), bestEstimate) {
 			continue
 		}
-		chosen, values, predicates, bestEstimate = idx, candidate, candidatePredicates, estimate
+		chosen, values, bestEstimate = idx, candidate, estimate
 	}
 	if chosen == nil {
-		return nil, nil, nil, false
+		return nil, nil, false
 	}
 	// An index expected to return the full table costs more than a sequential
 	// scan because it still has to visit rows through RowIDs.
 	if table.Stats != nil && !table.Stats.Stale && len(table.Rows) > 0 && bestEstimate >= float64(len(table.Rows)) {
-		return nil, nil, nil, false
+		return nil, nil, false
 	}
-	return chosen, values, predicates, totalTerms != len(values)
+	return chosen, values, totalTerms != len(values)
 }
 
 // selectConstraintIndex finds a single-column PRIMARY KEY or UNIQUE equality

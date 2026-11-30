@@ -134,6 +134,9 @@ func (p *Pager) recoverFlushSuperblock(txMap map[TxID]*recoverTxEntry, maxLSN LS
 
 // Recover replays the WAL and applies committed transactions.
 func (p *Pager) Recover() error {
+	if p.wal == nil {
+		return fmt.Errorf("pager has no writable WAL")
+	}
 	records, err := ReadAllRecords(p.walPath)
 	if err != nil {
 		return fmt.Errorf("recover read WAL: %w", err)

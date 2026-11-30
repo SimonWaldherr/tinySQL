@@ -5,9 +5,8 @@ import (
 	"math/bits"
 )
 
-// Batches are query-local scratch, never a second copy of a table. Keeping the
-// source as row IDs lets filtering precede column extraction and bounds memory
-// by batch size and the number of referenced aggregate columns.
+// Batches reference the original rows. Filtering precedes column extraction,
+// and scratch memory is bounded by the batch size and referenced columns.
 const aggregateBatchSize = 256
 const aggregateBatchMinRows = 2048
 
@@ -145,7 +144,7 @@ func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *sim
 	if source.rowIDs != nil {
 		n = len(source.rowIDs)
 	}
-	var selected [aggregateBatchSize]int
+	var selected [aggregateBatchSize][]any
 	var states [aggregateBatchSize]*simpleAggregateState
 	groups := newAggregateGroups(plan.projs, len(plan.groupCols))
 	key := make([]byte, 0, 64)
@@ -158,42 +157,53 @@ func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *sim
 	scalar := false
 	needsFilter := source.where != nil && !source.filterFullyCovered
 	for start := 0; start < n; start += aggregateBatchSize {
-		count := 0
-		for i := start; i < min(start+aggregateBatchSize, n); i++ {
-			if i&63 == 0 {
-				if err := checkCtx(env.ctx); err != nil {
-					return nil, true, err
+		end := min(start+aggregateBatchSize, n)
+		var batch [][]any
+		if source.rowIDs == nil && !needsFilter {
+			if err := checkCtx(env.ctx); err != nil {
+				return nil, true, err
+			}
+			batch = rows[start:end]
+		} else {
+			count := 0
+			for i := start; i < end; i++ {
+				if i&63 == 0 {
+					if err := checkCtx(env.ctx); err != nil {
+						return nil, true, err
+					}
+				}
+				id := i
+				if source.rowIDs != nil {
+					id = source.rowIDs[i]
+				}
+				if id < 0 || id >= len(rows) {
+					return nil, true, fmt.Errorf("index %q returned invalid row id %d", source.indexName, id)
+				}
+				match := true
+				if needsFilter {
+					var err error
+					if source.filter != nil {
+						match, err = source.filter(rows[id])
+					} else {
+						match, err = evalRawWhere(source, rows[id])
+					}
+					if err != nil {
+						return nil, true, err
+					}
+				}
+				if match {
+					selected[count] = rows[id]
+					count++
 				}
 			}
-			id := i
-			if source.rowIDs != nil {
-				id = source.rowIDs[i]
-			}
-			if id < 0 || id >= len(rows) {
-				return nil, true, fmt.Errorf("index %q returned invalid row id %d", source.indexName, id)
-			}
-			match := true
-			if needsFilter {
-				var err error
-				if source.filter != nil {
-					match, err = source.filter(rows[id])
-				} else {
-					match, err = evalRawWhere(source, rows[id])
-				}
-				if err != nil {
-					return nil, true, err
-				}
-			}
-			if match {
-				selected[count] = id
-				count++
-			}
+			batch = selected[:count]
 		}
+		count := len(batch)
 		if count == 0 {
 			continue
 		}
 		if !scalar {
-			scalar = !extractAggregateColumns(rows, selected[:count], cols)
+			scalar = !extractAggregateColumns(batch, cols)
 			if scalar {
 				// Materialize shared states before the first scalar row. COUNT(x)
 				// and SUM(x) can diverge on nonnumeric values, and decimal promotion
@@ -203,14 +213,13 @@ func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *sim
 		}
 		if whole == nil {
 			if len(plan.groupCols) == 1 {
-				for i, id := range selected[:count] {
-					states[i] = groups.state(rows[id], plan.groupCols)
+				for i, raw := range batch {
+					states[i] = groups.state(raw, plan.groupCols)
 				}
 			} else {
 				// Keep the composite-key buffer local to the batch loop; storing
 				// it through the group store on every row adds write barriers.
-				for i, id := range selected[:count] {
-					raw := rows[id]
+				for i, raw := range batch {
 					if len(plan.groupCols) == 2 {
 						if state := groups.pairState(raw, plan.groupCols); state != nil {
 							states[i] = state
@@ -233,12 +242,12 @@ func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *sim
 			}
 		}
 		if scalar {
-			for i, id := range selected[:count] {
+			for i, raw := range batch {
 				state := whole
 				if state == nil {
 					state = states[i]
 				}
-				if err := accumulateSimpleAggregateState(env, source, rows[id], state, plan.projs); err != nil {
+				if err := accumulateSimpleAggregateState(env, source, raw, state, plan.projs); err != nil {
 					return nil, true, err
 				}
 			}
@@ -277,17 +286,17 @@ func copyAggregateBatchStates(states []*simpleAggregateState, ops []aggregateBat
 	}
 }
 
-func extractAggregateColumns(rows [][]any, selected []int, cols []aggregateBatchColumn) bool {
+func extractAggregateColumns(rows [][]any, cols []aggregateBatchColumn) bool {
 	for c := range cols {
 		col := &cols[c]
 		clear(col.valid[:])
 		clear(col.isInt[:])
 		col.hasInt, col.hasFloat = false, false
-		for i, id := range selected {
-			if col.column >= len(rows[id]) {
+		for i, row := range rows {
+			if col.column >= len(row) {
 				return false // scalar evaluation reports the usual column error
 			}
-			v := rows[id][col.column]
+			v := row[col.column]
 			if v == nil {
 				continue
 			}

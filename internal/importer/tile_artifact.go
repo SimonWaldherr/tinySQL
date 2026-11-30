@@ -177,7 +177,7 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 		IndexConfig:    indexConfig,
 		Checksums:      map[string]string{},
 	}
-	manifest.Checksums, err = checksumFiles(tmp, artifactDataFileNames(tmp))
+	manifest.Checksums, err = checksumFiles(ctx, tmp, artifactDataFileNames(tmp))
 	if err != nil {
 		return nil, err
 	}
@@ -186,19 +186,10 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 	if err := writeJSONFile(filepath.Join(tmp, "manifest.json"), manifest); err != nil {
 		return nil, err
 	}
-	if err := writeChecksumsFile(tmp); err != nil {
+	if err := writeChecksumsFile(ctx, tmp, manifest.Checksums); err != nil {
 		return nil, err
 	}
-	if _, err := validateArtifact(ctx, tmp, false); err != nil {
-		return nil, fmt.Errorf("validate temporary artifact: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(tmp, "COMPLETE"), nil, 0o644); err != nil {
-		return nil, fmt.Errorf("write completion marker: %w", err)
-	}
-	if err := syncArtifactTree(tmp); err != nil {
-		return nil, err
-	}
-	if err := publishArtifact(tmp, artifactPath, opts.ReplaceExisting); err != nil {
+	if err := finalizeTileArtifact(ctx, tmp, artifactPath, opts.ReplaceExisting); err != nil {
 		return nil, err
 	}
 	if opts.Progress != nil {

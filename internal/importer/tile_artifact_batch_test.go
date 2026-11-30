@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -106,7 +107,7 @@ func TestTileArtifactBatchReusePreservesPayloads(t *testing.T) {
 }
 
 func TestTileArtifactBatchFailureDoesNotPublish(t *testing.T) {
-	for _, mode := range []string{"source-error", "cancel", "duplicate-in-batch", "duplicate-after-batch"} {
+	for _, mode := range []string{"source-error", "cancel", "duplicate-in-batch", "duplicate-after-batch", "sorted-duplicate-after-batch"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -127,6 +128,8 @@ func TestTileArtifactBatchFailureDoesNotPublish(t *testing.T) {
 				source.duplicateAt = 1
 			case "duplicate-after-batch":
 				source.duplicateAt = 3
+			case "sorted-duplicate-after-batch":
+				source.duplicateAt = 2
 			}
 			parent := t.TempDir()
 			target := filepath.Join(parent, "dataset.tinysql")
@@ -158,5 +161,65 @@ func BenchmarkImportTileArtifactBatch(b *testing.B) {
 		if err := os.RemoveAll(target); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestArtifactDiskReserveCannotWrapOrReduceRequirement(t *testing.T) {
+	estimate := MBTilesResourceEstimate{EstimatedDisk: 10, AvailableDisk: 9}
+	for _, reserve := range []int64{math.MaxInt64, -1} {
+		opts := &MBTilesArtifactOptions{MinFreeBytes: reserve}
+		if err := checkArtifactResourceBudget(estimate, opts, "tile import"); err == nil {
+			t.Fatalf("allowed insufficient disk space with reserve %d", reserve)
+		}
+	}
+	estimate.AvailableDisk = 12
+	if err := checkArtifactResourceBudget(estimate, &MBTilesArtifactOptions{MinFreeBytes: 2}, "tile import"); err != nil {
+		t.Fatalf("rejected exact disk budget: %v", err)
+	}
+}
+
+func TestPublishArtifactRetainsRollbackOnConflict(t *testing.T) {
+	parent := t.TempDir()
+	target := filepath.Join(parent, "archive.ttiles")
+	backup := target + ".rollback"
+	build := filepath.Join(parent, "build")
+	for _, dir := range []string{target, backup, build} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "marker"), []byte(filepath.Base(dir)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertMarker := func(dir, want string) {
+		t.Helper()
+		got, err := os.ReadFile(filepath.Join(dir, "marker"))
+		if err != nil || string(got) != want {
+			t.Fatalf("%s marker = %q, err = %v, want %q", dir, got, err, want)
+		}
+	}
+	if err := publishArtifact(build, target, true); err == nil {
+		t.Fatal("publication overwrote a pre-existing rollback")
+	}
+	assertMarker(backup, filepath.Base(backup))
+	assertMarker(target, filepath.Base(target))
+
+	if err := os.RemoveAll(backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishArtifact(filepath.Join(parent, "missing"), target, true); err == nil {
+		t.Fatal("publication accepted a missing build")
+	}
+	assertMarker(target, filepath.Base(target))
+	if _, err := os.Stat(backup); !os.IsNotExist(err) {
+		t.Fatalf("rollback remains after restoration: %v", err)
+	}
+
+	if err := publishArtifact(build, target, true); err != nil {
+		t.Fatal(err)
+	}
+	assertMarker(target, filepath.Base(build))
+	if _, err := os.Stat(backup); !os.IsNotExist(err) {
+		t.Fatalf("rollback remains after replacement: %v", err)
 	}
 }

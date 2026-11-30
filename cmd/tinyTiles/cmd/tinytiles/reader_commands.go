@@ -97,3 +97,50 @@ func commandTile(args []string, stdout, stderr io.Writer) int {
 	}
 	return 0
 }
+
+func commandScan(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	memory := fs.Int64("max-memory", 64<<20, "maximum reader cache budget in bytes")
+	if fs.Parse(args) != nil || fs.NArg() != 6 {
+		fmt.Fprintln(stderr, "usage: tinytiles scan [-max-memory bytes] dataset.ttiles/ z xmin ymin xmax ymax")
+		return 2
+	}
+	var bounds [5]int
+	for i, arg := range fs.Args()[1:] {
+		value, err := strconv.Atoi(arg)
+		if err != nil {
+			fmt.Fprintf(stderr, "tinytiles scan: coordinates must be integers: %v\n", err)
+			return 2
+		}
+		bounds[i] = value
+	}
+	rectangle := tiles.Range{Z: bounds[0], XMin: bounds[1], YMin: bounds[2], XMax: bounds[3], YMax: bounds[4]}
+	if err := rectangle.Validate(); err != nil {
+		fmt.Fprintf(stderr, "tinytiles scan: %v\n", err)
+		return 2
+	}
+	ctx := context.Background()
+	reader, err := tiles.OpenArtifact(ctx, fs.Arg(0), tiles.OpenOptions{MaxMemoryBytes: *memory})
+	if err != nil {
+		fmt.Fprintf(stderr, "tinytiles scan: %v\n", err)
+		return 1
+	}
+	defer reader.Close()
+	encoder := json.NewEncoder(stdout)
+	err = reader.Scan(ctx, rectangle, func(tile tiles.Tile) error {
+		entry := struct {
+			tiles.Key
+			Bytes int `json:"bytes"`
+		}{Key: tile.Key, Bytes: len(tile.Data)}
+		if err := encoder.Encode(entry); err != nil {
+			return fmt.Errorf("write: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "tinytiles scan: %v\n", err)
+		return 1
+	}
+	return 0
+}

@@ -63,7 +63,7 @@ build: ## Build the native tinytiles CLI into dist/.
 	mkdir -p $(BUILD_DIR)
 	$(GO) build -tags=$(SQLITE_TAGS) $(BUILD_FLAGS) -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/tinytiles ./cmd/tinytiles
 
-build-reader-cli: ## Build the SQLite-free validate/inspect/tile CLI into dist/.
+build-reader-cli: ## Build the SQLite-free validate/inspect/tile/scan CLI into dist/.
 	mkdir -p $(BUILD_DIR)
 	$(GO) build $(BUILD_FLAGS) -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/tinytiles-reader ./cmd/tinytiles
 

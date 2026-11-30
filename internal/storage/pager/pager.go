@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -162,15 +163,6 @@ func (bp *PageBufferPool) markDirty(f *PageFrame) {
 	bp.dirty[f.id] = f
 }
 
-// clearDirty flags the frame at id as clean and drops it from the
-// incremental dirty set. No-op if id isn't currently dirty.
-func (bp *PageBufferPool) clearDirty(id PageID) {
-	if f, ok := bp.dirty[id]; ok {
-		f.dirty = false
-		delete(bp.dirty, id)
-	}
-}
-
 // evictOne removes the least-recently-used clean, unpinned page.
 // Returns false if no page can be evicted.
 //
@@ -188,19 +180,6 @@ func (bp *PageBufferPool) evictOne() bool {
 		}
 	}
 	return false
-}
-
-// dirtyPages returns all dirty page frames, from the incrementally
-// maintained set rather than scanning every resident frame.
-func (bp *PageBufferPool) dirtyPages() []*PageFrame {
-	if len(bp.dirty) == 0 {
-		return nil
-	}
-	out := make([]*PageFrame, 0, len(bp.dirty))
-	for _, f := range bp.dirty {
-		out = append(out, f)
-	}
-	return out
 }
 
 func (bp *PageBufferPool) pushFront(f *PageFrame) {
@@ -246,6 +225,9 @@ type PagerConfig struct {
 	PageSize      int
 	MaxCachePages int // buffer pool capacity (0 = default 1024)
 	ReadOnly      bool
+	// ArtifactBuild is only for a fresh, disposable database whose caller
+	// abandons it on error and syncs it before publishing it.
+	ArtifactBuild bool
 }
 
 // Pager manages page-level I/O, WAL, buffer pool, and free-list.
@@ -261,6 +243,8 @@ type Pager struct {
 	walPath  string
 	readOnly bool
 	closed   bool
+
+	checkpointBuf []byte // bounded scratch for private artifact page runs
 
 	pageReads   atomic.Int64
 	cacheHits   atomic.Int64
@@ -286,7 +270,13 @@ func OpenPager(cfg PagerConfig) (*Pager, error) {
 	}
 
 	flags := os.O_RDWR | os.O_CREATE
-	if cfg.ReadOnly {
+	if cfg.ArtifactBuild {
+		if cfg.ReadOnly {
+			return nil, fmt.Errorf("artifact build requires a writable pager")
+		}
+		flags |= os.O_EXCL
+		isNew = true
+	} else if cfg.ReadOnly {
 		flags = os.O_RDONLY
 	}
 	f, err := os.OpenFile(cfg.DBPath, flags, 0644)
@@ -311,9 +301,11 @@ func OpenPager(cfg PagerConfig) (*Pager, error) {
 			_ = f.Close()
 			return nil, fmt.Errorf("write superblock: %w", err)
 		}
-		if err := f.Sync(); err != nil {
-			_ = f.Close()
-			return nil, err
+		if !cfg.ArtifactBuild {
+			if err := f.Sync(); err != nil {
+				_ = f.Close()
+				return nil, err
+			}
 		}
 		p.sb = sb
 	} else {
@@ -342,10 +334,10 @@ func OpenPager(cfg PagerConfig) (*Pager, error) {
 		walPath = cfg.DBPath + ".wal"
 	}
 	p.walPath = walPath
-	if cfg.ReadOnly {
+	if cfg.ReadOnly || cfg.ArtifactBuild {
 		if info, err := os.Stat(walPath); err == nil && info.Size() > WALFileHdrSize {
 			_ = f.Close()
-			return nil, fmt.Errorf("read-only pager refuses active WAL %q", walPath)
+			return nil, fmt.Errorf("pager opened without recovery refuses active WAL %q", walPath)
 		} else if err != nil && !os.IsNotExist(err) {
 			_ = f.Close()
 			return nil, err
@@ -560,9 +552,17 @@ func (p *Pager) UnpinPage(id PageID) {
 	p.pool.unpin(id)
 }
 
-// WritePage writes (updates) a page through the WAL. The page image is
-// logged to the WAL and cached as dirty. The caller should have called
-// BeginTx beforehand.
+// WAL images need a CRC before logging. Private builds keep dirty pages
+// in the cache until writePageRaw seals them.
+func (p *Pager) writeTreePage(txID TxID, id PageID, buf []byte) error {
+	if p.wal != nil {
+		SetPageCRC(buf)
+	}
+	return p.WritePage(txID, id, buf)
+}
+
+// WritePage caches a dirty page and logs its image for recoverable databases.
+// The caller should have called BeginTx beforehand.
 func (p *Pager) WritePage(txID TxID, id PageID, buf []byte) error {
 	if p.readOnly {
 		return fmt.Errorf("pager is read-only")
@@ -570,19 +570,19 @@ func (p *Pager) WritePage(txID TxID, id PageID, buf []byte) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	// NOTE: CRC is set by the caller (BTree layer).  We skip re-computing
-	// it here to avoid redundant work.
-
-	// Log full page image to WAL.
-	rec := &WALRecord{
-		Type:   WALRecordPageImage,
-		TxID:   txID,
-		PageID: id,
-		Data:   append([]byte{}, buf...), // copy
-	}
-	lsn, err := p.wal.AppendRecord(rec)
-	if err != nil {
-		return fmt.Errorf("WAL write page %d: %w", id, err)
+	var lsn LSN
+	if p.wal != nil {
+		rec := &WALRecord{
+			Type:   WALRecordPageImage,
+			TxID:   txID,
+			PageID: id,
+			Data:   buf, // AppendRecord copies the image synchronously.
+		}
+		var err error
+		lsn, err = p.wal.AppendRecord(rec)
+		if err != nil {
+			return fmt.Errorf("WAL write page %d: %w", id, err)
+		}
 	}
 
 	// Update buffer pool.
@@ -613,7 +613,7 @@ func (p *Pager) WritePage(txID TxID, id PageID, buf []byte) error {
 
 // ── Transaction management ────────────────────────────────────────────────
 
-// BeginTx starts a new transaction and writes a BEGIN record to the WAL.
+// BeginTx assigns a transaction ID and logs BEGIN when a WAL is present.
 func (p *Pager) BeginTx() (TxID, error) {
 	if p.readOnly {
 		return 0, fmt.Errorf("pager is read-only")
@@ -623,6 +623,9 @@ func (p *Pager) BeginTx() (TxID, error) {
 	p.sb.NextTxID++
 	p.mu.Unlock()
 
+	if p.wal == nil {
+		return txID, nil
+	}
 	rec := &WALRecord{Type: WALRecordBegin, TxID: txID}
 	if _, err := p.wal.AppendRecord(rec); err != nil {
 		return 0, err
@@ -630,8 +633,14 @@ func (p *Pager) BeginTx() (TxID, error) {
 	return txID, nil
 }
 
-// CommitTx writes a COMMIT record and fsyncs the WAL.
+// CommitTx writes a COMMIT record and fsyncs the WAL when present.
 func (p *Pager) CommitTx(txID TxID) error {
+	if p.readOnly {
+		return fmt.Errorf("pager is read-only")
+	}
+	if p.wal == nil {
+		return nil
+	}
 	rec := &WALRecord{Type: WALRecordCommit, TxID: txID}
 	if _, err := p.wal.AppendRecord(rec); err != nil {
 		return err
@@ -639,9 +648,15 @@ func (p *Pager) CommitTx(txID TxID) error {
 	return p.wal.Sync()
 }
 
-// AbortTx writes an ABORT record. Dirty pages for this TX will be
-// discarded on the next recovery or checkpoint.
+// AbortTx writes an ABORT record when a WAL is present. An artifact builder
+// must discard its entire private database after an aborted write.
 func (p *Pager) AbortTx(txID TxID) error {
+	if p.readOnly {
+		return fmt.Errorf("pager is read-only")
+	}
+	if p.wal == nil {
+		return nil
+	}
 	rec := &WALRecord{Type: WALRecordAbort, TxID: txID}
 	_, err := p.wal.AppendRecord(rec)
 	return err
@@ -704,8 +719,8 @@ func (p *Pager) freeOldFreeListChain(head PageID) {
 
 // ── Checkpoint ────────────────────────────────────────────────────────────
 
-// Checkpoint flushes all dirty pages to the database file, writes an updated
-// superblock, fsyncs the file, then truncates the WAL.
+// Checkpoint flushes dirty pages and writes the updated superblock. With a
+// WAL, it also syncs the database file and truncates the log.
 func (p *Pager) Checkpoint() error {
 	if p.readOnly {
 		return nil
@@ -713,28 +728,22 @@ func (p *Pager) Checkpoint() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	// Write checkpoint record to WAL.
-	rec := &WALRecord{Type: WALRecordCheckpoint}
-	lsn, err := p.wal.AppendRecord(rec)
-	if err != nil {
-		return err
-	}
-	if err := p.wal.Sync(); err != nil {
-		return err
+	var lsn LSN
+	if p.wal != nil {
+		rec := &WALRecord{Type: WALRecordCheckpoint}
+		var err error
+		lsn, err = p.wal.AppendRecord(rec)
+		if err != nil {
+			return err
+		}
+		if err := p.wal.Sync(); err != nil {
+			return err
+		}
 	}
 
-	// Flush dirty pages to main file.
-	p.pool.mu.Lock()
-	dirty := p.pool.dirtyPages()
-	for _, f := range dirty {
-		SetPageCRC(f.buf)
-		if err := p.writePageRaw(f.id, f.buf); err != nil {
-			p.pool.mu.Unlock()
-			return fmt.Errorf("checkpoint flush page %d: %w", f.id, err)
-		}
-		p.pool.clearDirty(f.id)
+	if err := p.flushDirtyPages(); err != nil {
+		return err
 	}
-	p.pool.mu.Unlock()
 
 	// Free old free-list chain pages before writing the new one.
 	oldFLHead := p.sb.FreeListRoot
@@ -764,6 +773,12 @@ func (p *Pager) Checkpoint() error {
 		return fmt.Errorf("checkpoint superblock: %w", err)
 	}
 
+	// Artifact batches flush pages to bound memory. Sync the completed
+	// database at Close before the importer validates and publishes it.
+	if p.wal == nil {
+		return nil
+	}
+
 	// Fsync the main file.
 	if err := p.file.Sync(); err != nil {
 		return err
@@ -771,6 +786,68 @@ func (p *Pager) Checkpoint() error {
 
 	// Truncate WAL.
 	return p.wal.Truncate()
+}
+
+// flushDirtyPages is called with p.mu held. Published mutable databases
+// retain their WAL-backed page-at-a-time path.
+func (p *Pager) flushDirtyPages() error {
+	p.pool.mu.Lock()
+	defer p.pool.mu.Unlock()
+	if p.wal == nil && len(p.pool.dirty) > 1 {
+		return p.flushArtifactPages()
+	}
+	for id, f := range p.pool.dirty {
+		if err := p.writePageRaw(id, f.buf); err != nil {
+			return fmt.Errorf("checkpoint flush page %d: %w", id, err)
+		}
+		f.dirty = false
+		delete(p.pool.dirty, id)
+	}
+	return nil
+}
+
+// flushArtifactPages writes adjacent private-build pages in bounded runs.
+// The caller holds both pager and pool locks. Mark a run clean only after
+// the whole write succeeds, so a failed run remains eligible for retry.
+func (p *Pager) flushArtifactPages() error {
+	const maxRunPages = 32
+	ids := make([]PageID, 0, len(p.pool.dirty))
+	for id := range p.pool.dirty {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for len(ids) != 0 {
+		n := 1
+		for n < min(len(ids), maxRunPages) && ids[n]-ids[n-1] == 1 {
+			n++
+		}
+		first := ids[0]
+		if n == 1 {
+			if err := p.writePageRaw(first, p.pool.dirty[first].buf); err != nil {
+				return fmt.Errorf("checkpoint flush page %d: %w", first, err)
+			}
+		} else {
+			size := n * p.pageSize
+			if cap(p.checkpointBuf) < size {
+				p.checkpointBuf = make([]byte, size)
+			}
+			buf := p.checkpointBuf[:size]
+			for i, id := range ids[:n] {
+				page := p.pool.dirty[id].buf
+				SetPageCRC(page)
+				copy(buf[i*p.pageSize:], page)
+			}
+			if _, err := p.file.WriteAt(buf, int64(first)*int64(p.pageSize)); err != nil {
+				return fmt.Errorf("checkpoint flush pages %d..%d: %w", first, ids[n-1], err)
+			}
+		}
+		for _, id := range ids[:n] {
+			p.pool.dirty[id].dirty = false
+			delete(p.pool.dirty, id)
+		}
+		ids = ids[n:]
+	}
+	return nil
 }
 
 // ── Superblock access ─────────────────────────────────────────────────────
@@ -855,6 +932,8 @@ func (p *Pager) Close() error {
 	err := p.Checkpoint()
 	if p.wal != nil {
 		err = errors.Join(err, p.wal.Close())
+	} else if !p.readOnly && err == nil {
+		err = p.file.Sync()
 	}
 	return errors.Join(err, p.file.Close())
 }

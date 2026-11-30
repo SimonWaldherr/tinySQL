@@ -621,11 +621,12 @@ type simpleSelectPlan struct {
 	pagedSource *pagedSimpleSelectSource
 	// pagedSingleRow marks a paged point seek on a unique index with every
 	// column bound: it can yield at most one row.
-	pagedSingleRow  bool
-	scanType        string
-	indexName       string
-	indexPredicates []string
-	residualFilter  bool
+	pagedSingleRow            bool
+	scanType                  string
+	indexName                 string
+	indexPredicates           []string
+	indexPredicatesAreColumns bool
+	residualFilter            bool
 	// filterFullyCovered marks access paths that already applied every WHERE
 	// predicate, avoiding a redundant raw predicate evaluation per matched row.
 	filterFullyCovered bool

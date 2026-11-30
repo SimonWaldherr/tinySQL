@@ -90,3 +90,20 @@ go test ./internal/engine -run '^$' -bench '^(BenchmarkBlobKernels|BenchmarkRawB
 go test ./internal/engine/search -run '^$' -bench '^BenchmarkVectorNumeric$' -benchmem -benchtime=300ms -count=3
 go test ./internal/engine -run '^$' -fuzz '^FuzzVectorJSONCompatibility$' -fuzztime=10s -parallel=2
 ```
+
+## Exact cosine top-k scans
+
+Flat workers visit rows in physical order and skip heap operations for
+candidates that cannot improve the cutoff. Equal distances keep the lower
+row ID. For adjacent vector segments with cached norms, the cosine scan
+reads those segments directly and uses the existing distance calculation.
+
+On one Go worker on an Apple M2 Max, the cached scan of 200,000 64-dimensional
+embeddings took a median 3.32 ms across five runs, down from 3.70 ms before
+specializing the cosine scan. This measures exact cosine top-k search in
+tinySQL during one cached query.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkVecSearchFlatScanManySmallEmbeddings$' -benchmem -count=5
+```

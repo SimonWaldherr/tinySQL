@@ -1226,18 +1226,21 @@ func vecSearchWorkerCount(rows, dims int) int {
 }
 
 type vecFlatScan struct {
-	cache    vecSearchColumnCacheEntry
-	distance vecDistanceFunc
-	needNorm bool
-	l2Query  []float64 // non-nil only for adjacent segments without overrides
+	cache       vecSearchColumnCacheEntry
+	distance    vecDistanceFunc
+	needNorm    bool
+	directQuery []float64 // non-nil only for adjacent segments without overrides
+	queryNorm   float64
 }
 
 func vecSearchFlat(ctx context.Context, rows [][]any, metric string, query []float64, queryNorm float64, k int, cache vecSearchColumnCacheEntry) ([]vecScoredRow, error) {
-	if metric == "l2" && k > 0 && len(query) != 0 && len(rows) == cache.rows && cache.directScanSegments(0, len(rows)) {
-		scan := vecFlatScan{cache: cache, l2Query: query}
+	needNorm := vecDistanceFuncNeedsNorm(metric)
+	if (metric == "l2" || (needNorm && cache.normsReady)) &&
+		k > 0 && len(query) != 0 && len(rows) == cache.rows && cache.directScanSegments(0, len(rows)) {
+		scan := vecFlatScan{cache: cache, needNorm: needNorm, directQuery: query, queryNorm: queryNorm}
 		return scan.topK(ctx, rows, len(query), k)
 	}
-	return vecSearchTopK(ctx, rows, len(query), k, cache, buildVecDistanceFunc(metric, query, queryNorm), vecDistanceFuncNeedsNorm(metric))
+	return vecSearchTopK(ctx, rows, len(query), k, cache, buildVecDistanceFunc(metric, query, queryNorm), needNorm)
 }
 
 func vecSearchTopK(ctx context.Context, rows [][]any, queryLen int, k int, cache vecSearchColumnCacheEntry, distFn vecDistanceFunc, needNorm bool) ([]vecScoredRow, error) {
@@ -1246,8 +1249,11 @@ func vecSearchTopK(ctx context.Context, rows [][]any, queryLen int, k int, cache
 }
 
 func (scan *vecFlatScan) scanRange(ctx context.Context, rows [][]any, start, end, queryLen, k int) (vecScoredHeap, error) {
-	if scan.l2Query != nil {
-		return scanVecL2Range(ctx, scan.cache.segments, scan.l2Query, start, end, k)
+	if scan.directQuery != nil {
+		if scan.needNorm {
+			return scanVecCosineRange(ctx, scan.cache.segments, scan.directQuery, scan.queryNorm, start, end, k)
+		}
+		return scanVecL2Range(ctx, scan.cache.segments, scan.directQuery, start, end, k)
 	}
 	return vecSearchTopKRange(ctx, rows, start, end, queryLen, k, scan.cache, scan.distance, scan.needNorm)
 }
@@ -1306,6 +1312,15 @@ func (scan vecFlatScan) topKParallel(ctx context.Context, rows [][]any, queryLen
 	return mergeVecSearchResults(results, k, len(rows))
 }
 
+// Flat workers visit candidates in increasing row order, so a candidate
+// tied with the cutoff cannot displace an earlier row.
+func pushAscendingVecTopK(heapRows *vecScoredHeap, row int, distance float64, k int) {
+	rows := *heapRows
+	if len(rows) < k || (k > 0 && distance < rows[0].distance) {
+		pushTopK(heapRows, row, distance, k)
+	}
+}
+
 func vecSearchTopKRange(ctx context.Context, _ [][]any, start, end, queryLen, k int, cache vecSearchColumnCacheEntry, distFn vecDistanceFunc, needNorm bool) (vecScoredHeap, error) {
 	scoredRows := newScoredHeap(k, end-start)
 	if k >= vecTopKBatchMin && end-start >= vecTopKBatchMin {
@@ -1347,7 +1362,7 @@ func vecSearchTopKRange(ctx context.Context, _ [][]any, start, end, queryLen, k 
 				if !ok {
 					continue
 				}
-				pushTopK(scoredRows, i, dist, k)
+				pushAscendingVecTopK(scoredRows, i, dist, k)
 			}
 			return nil
 		}
@@ -1370,7 +1385,7 @@ func vecSearchTopKRange(ctx context.Context, _ [][]any, start, end, queryLen, k 
 				vec, norm, valid := cache.resolveRow(row, needNorm)
 				if valid && len(vec) == queryLen {
 					if dist, ok := distFn(vec, norm); ok {
-						pushTopK(scoredRows, row, dist, k)
+						pushAscendingVecTopK(scoredRows, row, dist, k)
 					}
 				}
 				overrides = overrides[1:]
@@ -1397,7 +1412,7 @@ func vecSearchTopKRange(ctx context.Context, _ [][]any, start, end, queryLen, k 
 		if !ok {
 			continue
 		}
-		pushTopK(scoredRows, i, dist, k)
+		pushAscendingVecTopK(scoredRows, i, dist, k)
 	}
 
 	return *scoredRows, nil

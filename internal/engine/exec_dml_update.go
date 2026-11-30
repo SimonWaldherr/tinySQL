@@ -573,7 +573,7 @@ func buildSimpleUpdatePlan(env ExecEnv, s *Update) (*simpleUpdatePlan, bool, err
 // row IDs from the very index run being traversed. Both point and prefix seeks
 // retain table order, including for RETURNING and constraint-error precedence.
 func selectUpdateSecondaryRows(table *storage.Table, columns map[string]int, where Expr) ([]int, bool) {
-	index, values, _, _ := selectSecondaryIndex(table, columns, where)
+	index, values, _ := selectSecondaryIndex(table, columns, where)
 	if index == nil {
 		return nil, false
 	}

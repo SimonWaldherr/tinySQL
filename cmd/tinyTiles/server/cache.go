@@ -18,6 +18,7 @@ const tileCacheMaxEntries = 4096
 type tilePayload struct {
 	data     []byte
 	checksum string
+	missing  bool
 }
 type tileCacheEntry struct {
 	key     tiles.Key
@@ -78,11 +79,16 @@ func (s *Server) lookupTile(ctx context.Context, key tiles.Key) (tilePayload, bo
 		return tilePayload{}, false, err
 	}
 	if payload, ok := s.tileCache.get(key); ok {
-		return payload, true, nil
+		return payload, !payload.missing, nil
 	}
 	tile, found, err := s.dataset.LookupTMS(ctx, key)
-	if err != nil || !found {
-		return tilePayload{}, found, err
+	if err != nil {
+		return tilePayload{}, false, err
+	}
+	if !found {
+		// Absence is stable for the lifetime of this immutable revision.
+		s.tileCache.put(key, tilePayload{missing: true})
+		return tilePayload{}, false, nil
 	}
 	// Reader.Lookup transfers ownership of the payload. The HTTP path only
 	// reads these bytes, including while another request evicts the entry.

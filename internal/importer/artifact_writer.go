@@ -69,8 +69,10 @@ func checkArtifactResourceBudget(estimate MBTilesResourceEstimate, opts *MBTiles
 	if estimate.EstimatedMemory > opts.MaxMemoryBytes {
 		return fmt.Errorf("insufficient memory for %s: need %d bytes, limit %d bytes", kind, estimate.EstimatedMemory, opts.MaxMemoryBytes)
 	}
-	if estimate.AvailableDisk >= 0 && estimate.AvailableDisk < estimate.EstimatedDisk+opts.MinFreeBytes {
-		return fmt.Errorf("insufficient disk space for %s: need %d bytes plus reserve %d, available %d", kind, estimate.EstimatedDisk, opts.MinFreeBytes, estimate.AvailableDisk)
+	reserve := max(opts.MinFreeBytes, 0)
+	if estimate.AvailableDisk >= 0 &&
+		(reserve > estimate.AvailableDisk || estimate.EstimatedDisk > estimate.AvailableDisk-reserve) {
+		return fmt.Errorf("insufficient disk space for %s: need %d bytes plus reserve %d, available %d", kind, estimate.EstimatedDisk, reserve, estimate.AvailableDisk)
 	}
 	return nil
 }
@@ -253,10 +255,10 @@ func writeJSONFile(path string, value any) error {
 	return os.WriteFile(path, b, 0o644)
 }
 
-func checksumFiles(root string, names []string) (map[string]string, error) {
+func checksumFiles(ctx context.Context, root string, names []string) (map[string]string, error) {
 	out := make(map[string]string, len(names))
 	for _, name := range names {
-		sum, err := checksumFile(filepath.Join(root, name))
+		sum, err := checksumFileContext(ctx, filepath.Join(root, name))
 		if err != nil {
 			return nil, fmt.Errorf("checksum %s: %w", name, err)
 		}
@@ -265,8 +267,16 @@ func checksumFiles(root string, names []string) (map[string]string, error) {
 	return out, nil
 }
 
-func writeChecksumsFile(root string) (err error) {
-	names := append([]string{"manifest.json"}, artifactDataFileNames(root)...)
+func writeChecksumsFile(ctx context.Context, root string, dataChecksums map[string]string) (err error) {
+	manifestSum, err := checksumFileContext(ctx, filepath.Join(root, "manifest.json"))
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(dataChecksums)+1)
+	names = append(names, "manifest.json")
+	for name := range dataChecksums {
+		names = append(names, name)
+	}
 	sort.Strings(names)
 	f, err := os.OpenFile(filepath.Join(root, "checksums.sha256"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -274,15 +284,43 @@ func writeChecksumsFile(root string) (err error) {
 	}
 	defer errutil.Close(f, &err, "close artifact checksums")
 	for _, name := range names {
-		sum, err := checksumFile(filepath.Join(root, name))
-		if err != nil {
-			return err
+		sum := dataChecksums[name]
+		if name == "manifest.json" {
+			sum = manifestSum
 		}
 		if _, err := fmt.Fprintf(f, "%s  %s\n", sum, name); err != nil {
 			return err
 		}
 	}
-	return f.Sync()
+	// The publication step syncs this file alongside the rest of the archive.
+	return nil
+}
+
+// finalizeTileArtifact validates the private build and records the identity
+// of the audited files before renaming them into place. Capture the identity
+// before publication so a concurrent replacement cannot inherit this audit.
+func finalizeTileArtifact(ctx context.Context, tmp, target string, replace bool) error {
+	if _, err := validateArtifact(ctx, tmp, false); err != nil {
+		return fmt.Errorf("validate temporary artifact: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "COMPLETE"), nil, 0o644); err != nil {
+		return fmt.Errorf("write completion marker: %w", err)
+	}
+	if err := syncArtifactTree(tmp); err != nil {
+		return err
+	}
+	fingerprint, err := artifactFingerprint(tmp)
+	if err != nil {
+		return err
+	}
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if err := publishArtifact(tmp, target, replace); err != nil {
+		return err
+	}
+	rememberPublishedArtifact(target, fingerprint)
+	return nil
 }
 
 func syncArtifactTree(root string) (err error) {
@@ -304,42 +342,76 @@ func syncArtifactTree(root string) (err error) {
 			return err
 		}
 	}
+	for _, dir := range []string{"database", "indexes", "."} {
+		if err := syncArtifactDirectory(filepath.Join(root, dir)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func syncArtifactDirectory(dir string) (err error) {
 	if runtime.GOOS == "windows" {
-		// Directory fsync is not portable on Windows (FlushFileBuffers on a
-		// directory handle fails with "Access is denied"); the per-file
-		// syncs above already made each file's own contents durable.
+		// FlushFileBuffers does not support directory handles.
 		return nil
 	}
-	d, err := os.Open(root)
+	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
 	defer errutil.Close(d, &err, "close artifact directory")
-	return d.Sync()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("sync artifact directory %s: %w", dir, err)
+	}
+	return nil
 }
 
 func publishArtifact(tmp, target string, replace bool) error {
-	if !replace {
-		return os.Rename(tmp, target)
-	}
+	target = filepath.Clean(target)
+	parent := filepath.Dir(target)
 	backup := target + ".rollback"
-	if err := os.RemoveAll(backup); err != nil {
-		return fmt.Errorf("remove previous artifact backup: %w", err)
-	}
-	if _, err := os.Lstat(target); err == nil {
-		if err := os.Rename(target, backup); err != nil {
+	hadPrevious := false
+	if replace {
+		if _, err := os.Lstat(backup); err == nil {
+			return fmt.Errorf("artifact backup already exists at %q", backup)
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+		if _, err := os.Lstat(target); err == nil {
+			if err := os.Rename(target, backup); err != nil {
+				return err
+			}
+			hadPrevious = true
+			if err := syncArtifactDirectory(parent); err != nil {
+				return restoreArtifactBackup(parent, backup, target, err)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	if err := os.Rename(tmp, target); err != nil {
-		if _, backupErr := os.Lstat(backup); backupErr == nil {
-			if restoreErr := os.Rename(backup, target); restoreErr != nil {
-				return errors.Join(err, fmt.Errorf("restore artifact backup: %w", restoreErr))
-			}
+		if hadPrevious {
+			return restoreArtifactBackup(parent, backup, target, err)
 		}
 		return err
 	}
-	return os.RemoveAll(backup)
+	if err := syncArtifactDirectory(parent); err != nil {
+		return fmt.Errorf("artifact installed at %q, but publication sync failed: %w", target, err)
+	}
+	if hadPrevious {
+		if err := os.RemoveAll(backup); err != nil {
+			return fmt.Errorf("artifact installed at %q, but removing backup %q failed: %w", target, backup, err)
+		}
+		if err := syncArtifactDirectory(parent); err != nil {
+			return fmt.Errorf("artifact installed at %q, but backup removal sync failed: %w", target, err)
+		}
+	}
+	return nil
+}
+
+func restoreArtifactBackup(parent, backup, target string, publishErr error) error {
+	if err := os.Rename(backup, target); err != nil {
+		return errors.Join(publishErr, fmt.Errorf("restore artifact backup %q: %w", backup, err))
+	}
+	return errors.Join(publishErr, syncArtifactDirectory(parent))
 }

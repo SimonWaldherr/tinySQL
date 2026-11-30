@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 )
 
@@ -36,6 +37,38 @@ func segmentScanCache(rows [][]any, boundaries []int, includeNorms bool) vecSear
 		start = end
 	}
 	return cache
+}
+
+func TestVecCosineFlatScanMatchesGeneric(t *testing.T) {
+	rows := [][]any{
+		{nil}, {[]float64{1}}, {[]float64{0, 0}}, {[]float64{1, 2}},
+		{[]float64{math.NaN(), 1}}, {[]float64{math.Inf(1), 2}},
+		{[]float64{math.SmallestNonzeroFloat64, 0}},
+		{[]float64{math.MaxFloat64, math.MaxFloat64}},
+	}
+	for i := range 128 {
+		rows = append(rows, []any{[]float64{1, float64(i % 5)}})
+	}
+	for _, ends := range [][]int{{len(rows)}, {5, 65, 65, len(rows)}} {
+		cache := segmentScanCache(rows, ends, true)
+		for _, query := range [][]float64{{1, 2}, {0, 0}, {math.MaxFloat64, 1}} {
+			norm := vectorL2Norm(query)
+			for _, k := range []int{1, 7, 64, len(rows) + 1} {
+				got, err := vecSearchFlat(t.Context(), rows, "cosine", query, norm, k, cache)
+				want, refErr := vecSearchTopK(t.Context(), rows, len(query), k, cache, buildVecDistanceFunc("cosine", query, norm), true)
+				if err != nil || refErr != nil || !slices.EqualFunc(got, want, func(a, b vecScoredRow) bool {
+					return a.rowIdx == b.rowIdx && math.Float64bits(a.distance) == math.Float64bits(b.distance)
+				}) {
+					t.Fatalf("segments=%v query=%v k=%d: got %v/%v, want %v/%v", ends, query, k, got, err, want, refErr)
+				}
+			}
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := vecSearchFlat(ctx, rows, "cosine", []float64{1, 0}, 1, 5, cache); !errors.Is(err, context.Canceled) {
+			t.Fatalf("segments=%v: got %v, want context cancellation", ends, err)
+		}
+	}
 }
 
 func TestVecSegmentScanMatchesResolver(t *testing.T) {

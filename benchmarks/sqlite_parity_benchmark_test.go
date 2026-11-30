@@ -285,6 +285,75 @@ func BenchmarkParityPointLookupPK(b *testing.B) {
 	}
 }
 
+// BenchmarkParityKeyValueLookup measures prepared text-key lookups of small
+// BLOBs through database/sql. The mixed trace has a miss every eighth request.
+func BenchmarkParityKeyValueLookup(b *testing.B) {
+	const rowCount = 4096
+	const payloadSize = 256
+	keys := make([]string, rowCount)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("key-%06d", i)
+	}
+	for _, e := range []struct{ name, driver, dsn, ddl string }{
+		{"tinySQL", "tinysql", "mem://?tenant=default", "CREATE VIRTUAL TABLE kv USING keyvalue"},
+		{"SQLite", "sqlite", ":memory:", "CREATE TABLE kv (key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID"},
+	} {
+		b.Run(e.name, func(b *testing.B) {
+			db := openParity(b, e.driver, e.dsn)
+			mustExec(b, db, e.ddl)
+			tx, err := db.Begin()
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer tx.Rollback()
+			payload := make([]byte, payloadSize)
+			for i, key := range keys {
+				binary.LittleEndian.PutUint64(payload, uint64(i))
+				if _, err := tx.Exec(`INSERT INTO kv (key, value) VALUES (?, ?)`, key, payload); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				b.Fatal(err)
+			}
+			stmt, err := db.Prepare(`SELECT value FROM kv WHERE key = ?`)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer stmt.Close()
+			for _, workload := range []struct {
+				name  string
+				mixed bool
+			}{{"hit", false}, {"mixed", true}} {
+				b.Run(workload.name, func(b *testing.B) {
+					b.ReportAllocs()
+					i := 0
+					var got []byte
+					for b.Loop() {
+						id := (i * 73) % len(keys)
+						miss := workload.mixed && i%8 == 7
+						i++
+						key := keys[id]
+						if miss {
+							key = "absent"
+						}
+						err := stmt.QueryRow(key).Scan(&got)
+						if miss {
+							if err != sql.ErrNoRows {
+								b.Fatalf("lookup absent key: %v", err)
+							}
+							continue
+						}
+						if err != nil || len(got) != payloadSize || binary.LittleEndian.Uint64(got) != uint64(id) {
+							b.Fatalf("lookup %q: got %d bytes, err %v", key, len(got), err)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
 func BenchmarkParityRangeScan(b *testing.B) {
 	for _, e := range parityEngines() {
 		b.Run(e.name, func(b *testing.B) {

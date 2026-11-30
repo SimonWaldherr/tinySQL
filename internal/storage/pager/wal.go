@@ -87,12 +87,13 @@ type WALRecord struct {
 
 // WALFile manages the append-only WAL file.
 type WALFile struct {
-	mu       sync.Mutex
-	f        *os.File
-	path     string
-	pageSize int
-	nextLSN  LSN
-	writePos int64 // current write offset — avoids Seek syscall
+	mu        sync.Mutex
+	f         *os.File
+	path      string
+	pageSize  int
+	nextLSN   LSN
+	writePos  int64 // current write offset — avoids Seek syscall
+	recordBuf []byte
 }
 
 // OpenWALFile opens or creates a WAL file. If the file exists, it validates
@@ -185,7 +186,10 @@ func (wf *WALFile) AppendRecord(rec *WALRecord) (LSN, error) {
 	wf.nextLSN++
 	rec.LSN = lsn
 
-	data := marshalWALRecord(rec)
+	data := marshalWALRecord(wf.recordBuf, rec)
+	if len(rec.Data) <= wf.pageSize {
+		wf.recordBuf = data
+	}
 	n, err := wf.f.WriteAt(data, wf.writePos)
 	if err != nil {
 		return 0, fmt.Errorf("WAL append: %w", err)
@@ -237,9 +241,15 @@ func (wf *WALFile) SetNextLSN(lsn LSN) {
 // Serialization
 // ───────────────────────────────────────────────────────────────────────────
 
-func marshalWALRecord(rec *WALRecord) []byte {
+func marshalWALRecord(buf []byte, rec *WALRecord) []byte {
 	dataLen := len(rec.Data)
-	buf := make([]byte, WALRecHdrSize+dataLen)
+	size := WALRecHdrSize + dataLen
+	if cap(buf) < size {
+		buf = make([]byte, size)
+	} else {
+		buf = buf[:size]
+	}
+	clear(buf[:WALRecHdrSize])
 	buf[0] = byte(rec.Type)
 	// bytes 1..4 reserved (flags)
 	binary.LittleEndian.PutUint64(buf[5:13], uint64(rec.LSN))
@@ -251,11 +261,7 @@ func marshalWALRecord(rec *WALRecord) []byte {
 		copy(buf[WALRecHdrSize:], rec.Data)
 	}
 	// Compute CRC over entire record with CRC field zeroed.
-	h := crc32.New(crcTable)
-	h.Write(buf[:29])
-	h.Write([]byte{0, 0, 0, 0})
-	h.Write(buf[WALRecHdrSize:])
-	binary.LittleEndian.PutUint32(buf[29:33], h.Sum32())
+	binary.LittleEndian.PutUint32(buf[29:33], crc32.Checksum(buf, crcTable))
 	return buf
 }
 

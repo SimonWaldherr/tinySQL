@@ -72,10 +72,6 @@ func artifactDataFileNames(root string) []string {
 	return names
 }
 
-func checksumFile(path string) (string, error) {
-	return checksumFileContext(context.Background(), path)
-}
-
 func checksumFileContext(ctx context.Context, path string) (sum string, err error) {
 	f, err := os.Open(path)
 	if err != nil {

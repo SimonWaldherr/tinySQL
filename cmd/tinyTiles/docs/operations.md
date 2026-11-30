@@ -29,30 +29,38 @@ for small test fixtures.
 
 For a host that only validates or serves an existing artifact, `make
 build-reader-cli` produces `tinytiles-reader` without SQLite. It retains only
-the `validate`, `inspect` and `tile` CLI commands; import/build/benchmark are
-explicitly unavailable because they require an MBTiles SQLite source.
+the `validate`, `inspect`, `tile` and `scan` commands. Import, build and
+benchmark require the SQLite-enabled CLI.
 
-## Atomic artifact publication and rollback
+## Artifact publication and rollback
 
-Import writes to a temporary sibling directory, not the destination:
+Import prepares the archive in a temporary sibling directory.
 
 ```text
 parent/
   .tinysql-artifact-.../      ← import, page/index flush and full validation
   dataset.ttiles/             ← existing published artifact, if any
-  dataset.ttiles.rollback/    ← temporary only during replacement
+  dataset.ttiles.rollback/    ← previous artifact during replacement
 ```
 
-The sequence is:
+The importer publishes the archive in this order.
 
-1. stream bounded batches into the temporary paged-index database;
-2. write index configuration, manifest and checksums;
-3. validate tables, unique keys, index completeness, data digests, checksums
-   and required directories;
-4. write `COMPLETE`, validate again, fsync the tree;
-5. rename the temporary artifact into place;
-6. on replacement, restore the old artifact from `.rollback` if the final
-   rename fails, then remove the rollback directory after success.
+1. Stream bounded batches into the temporary paged-index database.
+2. Write index configuration, manifest and checksums.
+3. Validate tables, unique keys, index completeness, data digests, checksums
+   and required directories.
+4. Write `COMPLETE` after validation, then sync the archive files and, on
+   Unix, its directories.
+5. Rename the temporary artifact into place and sync the parent directory
+   on Unix.
+
+Replacement first renames the old archive to `.rollback`, then installs the
+new archive. The destination path is briefly absent between those renames.
+If the installation rename fails, the importer attempts to restore the old
+archive. It removes the rollback directory after installation and sync
+succeed. An existing `.rollback` blocks replacement and is preserved for
+recovery. After an interruption, inspect the destination and validate the
+rollback before restoring it.
 
 No reader should open a path without a valid `COMPLETE` marker. The reader
 performs the same integrity checks on opening, so manually copied, partial or
@@ -79,6 +87,12 @@ integration: put authentication, TLS termination, rate limits, request
 timeouts, observability and deployment policy in the surrounding application
 or proxy. `-public-base` is strongly recommended behind a reverse proxy.
 
+Tile and metadata endpoints support `If-None-Match` on GET and HEAD with a
+single tag, a list of tags, or `*`. Matching uses weak comparison, so a client
+can send the tag with a `W/` prefix. A match for an existing representation
+returns an empty `304 Not Modified` response. Missing tiles keep their normal
+responses (`204` for XYZ and `404` for TMS sync). [HTTP cache validators](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.2)
+
 For the long-term boundary, SQL-driver policy and the separate routing decision,
 see [tinySQL integration API](tinysql-api.md).
 
@@ -96,7 +110,7 @@ cache or resynchronize it, never edit its names or bytes.
 
 | Situation | Safe action |
 |---|---|
-| Import was interrupted | Delete only the generated temporary sibling directory if it remains; the destination remains valid. |
+| Import was interrupted | Validate the destination if present. If it is absent during replacement, check and validate `dataset.ttiles.rollback` before restoring it. Remove a leftover temporary build only after identifying the archive to keep. |
 | `validate` fails | Do not serve the artifact. Rebuild into a fresh destination and compare source/digest information. |
 | Replacement failed | Inspect `dataset.ttiles.rollback`; the importer attempts restoration automatically. Do not delete it until a known-good artifact is validated. |
 | Offline sync failed | Keep using the active local revision. Retry the same manifest; valid inactive tiles are reused. |

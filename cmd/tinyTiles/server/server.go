@@ -170,10 +170,6 @@ func (s *Server) serveXYZ(w http.ResponseWriter, request *http.Request) {
 		}
 		cacheControl = "public, max-age=31536000, immutable"
 	}
-	etag := quoteETag(s.revision + ":xyz:" + strconv.Itoa(z) + "/" + strconv.Itoa(x) + "/" + strconv.Itoa(y))
-	if writeConditionalHeaders(w, request, etag, cacheControl) {
-		return
-	}
 	yTMS, _ := tinytiles.XYZToTMSY(z, y) // parseXYZPath already validated coordinates
 	tile, found, err := s.lookupTile(request.Context(), tiles.Key{Z: z, X: x, Y: yTMS})
 	if err != nil {
@@ -183,6 +179,10 @@ func (s *Server) serveXYZ(w http.ResponseWriter, request *http.Request) {
 	if !found {
 		w.Header().Set("Cache-Control", "public, max-age=60")
 		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	etag := quoteETag(s.revision + ":xyz:" + strconv.Itoa(z) + "/" + strconv.Itoa(x) + "/" + strconv.Itoa(y))
+	if writeConditionalHeaders(w, request, etag, cacheControl) {
 		return
 	}
 	s.writeTileHeaders(w, tile, true)
@@ -235,10 +235,6 @@ func (s *Server) serveTMSSync(w http.ResponseWriter, request *http.Request) {
 		http.Error(w, "invalid TMS tile coordinate", http.StatusBadRequest)
 		return
 	}
-	etag := quoteETag(s.revision + ":tms:" + key.String())
-	if writeConditionalHeaders(w, request, etag, "public, max-age=31536000, immutable") {
-		return
-	}
 	tile, found, err := s.lookupTile(request.Context(), key)
 	if err != nil {
 		http.Error(w, "tile lookup failed", http.StatusInternalServerError)
@@ -246,6 +242,10 @@ func (s *Server) serveTMSSync(w http.ResponseWriter, request *http.Request) {
 	}
 	if !found {
 		http.NotFound(w, request)
+		return
+	}
+	etag := quoteETag(s.revision + ":tms:" + key.String())
+	if writeConditionalHeaders(w, request, etag, "public, max-age=31536000, immutable") {
 		return
 	}
 	// Do not set HTTP Content-Encoding here. Browser Fetch may transparently
@@ -408,11 +408,65 @@ func parseCoordinates(parts []string) (int, int, int, error) {
 func writeConditionalHeaders(w http.ResponseWriter, request *http.Request, etag, cacheControl string) bool {
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", cacheControl)
-	if request.Header.Get("If-None-Match") == etag {
+	if matchesIfNoneMatch(request.Header.Values("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return true
 	}
 	return false
+}
+
+// matchesIfNoneMatch applies weak comparison to a selected representation.
+// An invalid field is ignored as a whole, including a wildcard in a list.
+func matchesIfNoneMatch(fields []string, etag string) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	value := fields[0]
+	if len(fields) > 1 {
+		value = strings.Join(fields, ", ")
+	}
+	value = strings.Trim(value, " \t")
+	if value == "*" || value == etag {
+		return true
+	}
+	etag = strings.TrimPrefix(etag, "W/")
+	matched := false
+	for value != "" {
+		if value[0] == ',' {
+			// HTTP recipients allow empty elements in comma-delimited fields.
+			value = strings.TrimLeft(value[1:], " \t")
+			continue
+		}
+		tag, rest := scanEntityTag(value)
+		if tag == "" {
+			return false
+		}
+		matched = matched || tag == etag
+		value = strings.TrimLeft(rest, " \t")
+		if value != "" && value[0] != ',' {
+			return false
+		}
+	}
+	return matched
+}
+
+// scanEntityTag returns the quoted opaque tag without its optional W/ prefix.
+// Commas and backslashes are legal tag bytes, and quotes have no escape syntax.
+func scanEntityTag(value string) (tag, rest string) {
+	value = strings.TrimPrefix(value, "W/")
+	if len(value) < 2 || value[0] != '"' {
+		return "", ""
+	}
+	for i := 1; i < len(value); i++ {
+		c := value[i]
+		if c == '"' {
+			return value[:i+1], value[i+1:]
+		}
+		if c < 0x21 || c == 0x7f {
+			return "", ""
+		}
+	}
+	return "", ""
 }
 
 func writeJSON(w http.ResponseWriter, request *http.Request, payload []byte, etag, cacheControl string) {

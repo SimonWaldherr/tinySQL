@@ -72,3 +72,34 @@ func TestMBTilesArtifactBatchConversions(t *testing.T) {
 		}
 	}
 }
+
+func TestFlattenedMBTilesResourceEstimateCountsSharedPayloads(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`
+		CREATE TABLE images (tile_id TEXT PRIMARY KEY, tile_data BLOB);
+		CREATE TABLE map (tile_id TEXT);
+		INSERT INTO images VALUES ('shared', zeroblob(4096)), ('unused', zeroblob(8192));
+		INSERT INTO map VALUES ('shared'), ('shared'), ('shared');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	opts := &MBTilesArtifactOptions{Schema: MBTilesSchemaFlat, BatchSize: 1}
+	dir := t.TempDir()
+	estimate, err := estimateArtifactResources(t.Context(), db, artifactSourceNormalized, 0, dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := int64(3*4096 + 3*320 + 8<<20); estimate.EstimatedDisk != want {
+		t.Fatalf("disk estimate = %d, want %d", estimate.EstimatedDisk, want)
+	}
+	if _, err := db.Exec("INSERT INTO map VALUES ('missing')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := estimateArtifactResources(t.Context(), db, artifactSourceNormalized, 0, dir, opts); err == nil {
+		t.Fatal("resource preflight accepted a missing image reference")
+	}
+}

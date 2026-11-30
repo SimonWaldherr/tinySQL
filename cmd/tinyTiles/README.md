@@ -27,11 +27,17 @@ SQLite-free reader instead:
 make build-reader-cli
 ./dist/tinytiles-reader validate region.ttiles/
 ./dist/tinytiles-reader tile region.ttiles/ 8 137 167 > tile.pbf
+./dist/tinytiles-reader scan region.ttiles/ 8 137 167 140 170 > tiles.jsonl
 ```
 
 All tile coordinates accepted by the CLI are TMS (z, x, y). The reader CLI
-supports validate, inspect, and tile; build, import, and benchmark explicitly
+supports validate, inspect, tile, and scan. Build, import, and benchmark
 require SQLite support.
+
+Scan emits one JSON object per matching tile in z/x/y order, with
+`z`, `x`, `y`, and the payload size in `bytes`. Both corners are inclusive.
+An empty rectangle result succeeds with no output. Use `-max-memory` before
+the artifact path to set the reader cache budget in bytes.
 
 ## Build an artifact
 
@@ -41,6 +47,7 @@ tinytiles import     source.mbtiles dataset.ttiles/
 tinytiles validate   dataset.ttiles/
 tinytiles inspect    dataset.ttiles/
 tinytiles tile       dataset.ttiles/ z x y
+tinytiles scan       dataset.ttiles/ z xmin ymin xmax ymax
 tinytiles benchmark  --source source.mbtiles --artifact dataset.ttiles/
 ```
 

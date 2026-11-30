@@ -2,6 +2,7 @@ package pager
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,10 +17,10 @@ func TestCompactAppendRowsReopenWithDefaultReader(t *testing.T) {
 		}
 		rows[i] = []any{int64(i), bytes.Repeat([]byte{byte(i)}, size)}
 	}
-	write := func(compact bool) (string, int64) {
+	write := func(compact, artifactBuild bool) (string, int64) {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "tiles.pages")
-		pb, err := NewPageBackend(PageBackendConfig{Path: path, CompactAppendRows: compact, MaxCachePages: 16})
+		pb, err := NewPageBackend(PageBackendConfig{Path: path, CompactAppendRows: compact, ArtifactBuild: artifactBuild, MaxCachePages: 16})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -38,14 +39,25 @@ func TestCompactAppendRowsReopenWithDefaultReader(t *testing.T) {
 		if err := pb.Close(); err != nil {
 			t.Fatal(err)
 		}
+		if artifactBuild {
+			if _, err := os.Stat(path + ".wal"); !os.IsNotExist(err) {
+				t.Fatalf("private builder left a WAL: %v", err)
+			}
+			if other, err := NewPageBackend(PageBackendConfig{Path: path, ArtifactBuild: true}); err == nil {
+				_ = other.Close()
+				t.Fatal("private builder reopened an existing database")
+			} else if !errors.Is(err, os.ErrExist) {
+				t.Fatalf("reopening with private builder: %v", err)
+			}
+		}
 		info, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return path, info.Size()
 	}
-	_, standard := write(false)
-	path, compact := write(true)
+	_, standard := write(false, false)
+	path, compact := write(true, true)
 	if compact >= standard*3/4 {
 		t.Fatalf("compact file = %d bytes, standard = %d bytes", compact, standard)
 	}

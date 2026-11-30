@@ -64,7 +64,7 @@ func NewPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly bool) (*Pag
 	return newPagedIndexBackend(dir, maxMemoryBytes, readOnly, false)
 }
 
-func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly, compactAppend bool) (*PagedIndexBackend, error) {
+func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly, artifactBuild bool) (*PagedIndexBackend, error) {
 	if readOnly {
 		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 			if err == nil {
@@ -94,7 +94,8 @@ func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly, compactApp
 		Path:              path,
 		MaxCachePages:     maxPages,
 		ReadOnly:          readOnly,
-		CompactAppendRows: compactAppend,
+		CompactAppendRows: artifactBuild,
+		ArtifactBuild:     artifactBuild,
 	})
 	if err != nil {
 		return nil, err

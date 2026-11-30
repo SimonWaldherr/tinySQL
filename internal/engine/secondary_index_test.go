@@ -56,7 +56,11 @@ func TestCompositeSecondaryIndexPointAndPrefixSeek(t *testing.T) {
 	explain := executeIndexSQL(t, db, `EXPLAIN SELECT tile_id FROM map WHERE zoom_level = 9 AND tile_column = 270 AND tile_row = 175`)
 	found := false
 	for _, row := range explain.Rows {
-		if row["operation"] == "INDEX POINT SEEK" && strings.Contains(row["detail"].(string), "index=idx_map_zxy") && strings.Contains(row["detail"].(string), "covering_index=false") {
+		detail, _ := row["detail"].(string)
+		if row["operation"] == "INDEX POINT SEEK" &&
+			strings.Contains(detail, "index=idx_map_zxy") &&
+			strings.Contains(detail, "predicates=zoom_level = ?, tile_column = ?, tile_row = ?") &&
+			strings.Contains(detail, "covering_index=false") {
 			found = true
 		}
 	}

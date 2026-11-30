@@ -134,7 +134,12 @@ func explainSelect(env ExecEnv, rows *[]Row, sel *Select, prefix string) {
 		if err == nil && ok {
 			detail := fmt.Sprintf("table=%s scan=%s estimated_rows=%d", sel.From.Table, plan.scanType, plan.estimatedRows)
 			if plan.indexName != "" {
-				preds := strings.Join(plan.indexPredicates, ", ")
+				var preds string
+				if plan.indexPredicatesAreColumns {
+					preds = strings.Join(plan.indexPredicates, " = ?, ") + " = ?"
+				} else {
+					preds = strings.Join(plan.indexPredicates, ", ")
+				}
 				if preds == "" && plan.scanType == "CONSTRAINT INDEX POINT SEEK" {
 					preds = plan.indexName + " = ?"
 				}

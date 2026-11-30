@@ -44,7 +44,10 @@ cap. It is additional to each reader's page-cache budget and other process
 memory. Large tiles exceeding the budget bypass the payload cache.
 
 The cache is scoped to a Server and its immutable dataset revision; XYZ and
-TMS hits reuse the same raw bytes and checksum. Restart/replace the Server
+TMS hits reuse the same raw bytes and checksum. Repeated requests for an
+absent coordinate share a cached miss and skip the reader pool. Misses count
+toward the same entry cap as payloads. Tile ETags are issued only for
+existing tiles. Restart/replace the Server
 when publishing a new artifact. Do not modify an artifact being served.
 Revisioned URLs get immutable HTTP caching, while bare XYZ URLs revalidate.
 Requests naming an obsolete revision return 404. Cache hits do not avoid
@@ -92,6 +95,42 @@ and concurrent requests do not reuse another query's estimates. A* needs an
 additional eight bytes per node in its scratch buffer; Dijkstra does not
 allocate that buffer itself. Path reconstruction reverses its owned slice in
 place instead of allocating a second path.
+
+## Archive import and publication
+
+Tile imports build a fresh database in a sibling temporary directory. They
+flush dirty pages after each batch, writing adjacent pages in runs of up to
+32. The builder syncs the completed database before validation. Mutable
+paged-index databases use WAL-backed writes.
+
+The manifest and checksum sidecar share the initial file digests. The
+publication audit independently recomputes them from disk, verifies the
+indexes and checks the logical digests. For conversion from normalized
+MBTiles to a flat archive, the disk estimate counts the image bytes for
+every coordinate that will store them.
+
+The publisher syncs the archive files and, on Unix, the directories inside
+the archive and its parent. When replacing an archive, it holds the previous
+version at `<target>.rollback` until the new version is installed and synced.
+The target path can be briefly absent between the two renames. An existing
+rollback blocks replacement. After an interruption or an error reported
+after installation, check which version is present and validate the rollback
+before restoring it.
+
+An immediate open in the importing process can reuse the audit if the file
+identities, sizes and modification times still match. A separate serving
+process runs its own first-open audit.
+
+The import benchmark uses 4,096 synthetic tiles with mixed BLOB sizes. On an
+Apple M2 Max with Go 1.27.4 and one Go worker, median import time over three
+samples (five imports each) fell from 271 ms with individual page writes to
+116 ms with grouped writes. The SQLite copy took 64 ms and produced a 13.1 MB
+file. The tinySQL archive was 15.8 MB and included the publication audit.
+
+```sh
+GOMAXPROCS=1 go test -tags sqliteimport ./benchmarks -run '^$' \
+  -bench '^BenchmarkMBTilesArtifactAgainstSQLite$' -benchmem -benchtime=5x -count=3
+```
 
 ## Measured serving improvements
 

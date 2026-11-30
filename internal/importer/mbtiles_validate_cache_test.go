@@ -43,6 +43,18 @@ func TestTileArtifactValidationCacheRejectsReplacedFile(t *testing.T) {
 	if _, err := ImportTileArtifact(ctx, fixture, target, &MBTilesArtifactOptions{MaxMemoryBytes: 16 << 20}); err != nil {
 		t.Fatal(err)
 	}
+	fingerprint, err := artifactFingerprint(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := beginArtifactValidation(ctx, target, fingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending != nil {
+		finishArtifactValidation(target, pending, fingerprint, false)
+		t.Fatal("published archive did not retain its import audit")
+	}
 	if _, err := ValidateMBTilesArtifact(ctx, target); err != nil {
 		t.Fatal(err)
 	}

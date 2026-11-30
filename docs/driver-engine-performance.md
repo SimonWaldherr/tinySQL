@@ -284,3 +284,22 @@ Vector JSON and binary codecs allocate their final result directly, and scaled
 numeric fallbacks handle extreme finite magnitudes. See
 [BLOB and vector execution](blob-vector-performance.md) for compatibility,
 allocation measurements, the HEX concatenation tradeoff and regression commands.
+
+## Grouped analytics and key-value lookups
+
+Unfiltered batch aggregation reads the original row slices. Filtered and
+indexed scans keep one reference per selected row. Grouped accumulators grow
+in blocks, reserving 64 slots for a query with 64 groups. In the 10,000-row
+`COUNT` and `SUM` fixture, the block change reduced Go allocations from about
+60.8 to 48.5 KB per query. SQLite through the benchmark's Go driver used
+about 2.6 KB.
+
+The prepared key-value benchmark reads 256-byte BLOBs through `database/sql`.
+It covers hits and a trace that misses every eighth request. Returning a
+completed stream with zero or one row inline removes two allocations from
+each trace. The SQLite comparison uses a text primary key and `WITHOUT ROWID`.
+
+```sh
+go test ./benchmarks -run '^$' \
+  -bench '^BenchmarkParity(Aggregate|KeyValueLookup)$' -benchmem -count=3
+```

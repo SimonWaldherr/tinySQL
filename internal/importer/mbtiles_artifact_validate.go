@@ -66,10 +66,28 @@ func finishArtifactValidation(root string, pending chan struct{}, fingerprint ar
 	artifactValidationCache.Lock()
 	defer artifactValidationCache.Unlock()
 	if passed {
-		artifactValidationCache.entries[root] = fingerprint
+		cacheArtifactFingerprintLocked(root, fingerprint)
 	}
 	delete(artifactValidationCache.pending, root)
 	close(pending)
+}
+
+func rememberPublishedArtifact(root string, fingerprint artifactValidationFingerprint) {
+	artifactValidationCache.Lock()
+	defer artifactValidationCache.Unlock()
+	cacheArtifactFingerprintLocked(filepath.Clean(root), fingerprint)
+}
+
+// cacheArtifactFingerprintLocked keeps at most 128 audited paths, including
+// archives built by a long-running importer.
+func cacheArtifactFingerprintLocked(root string, fingerprint artifactValidationFingerprint) {
+	if _, exists := artifactValidationCache.entries[root]; !exists && len(artifactValidationCache.entries) >= 128 {
+		for path := range artifactValidationCache.entries {
+			delete(artifactValidationCache.entries, path)
+			break
+		}
+	}
+	artifactValidationCache.entries[root] = fingerprint
 }
 
 // Validation streams tables and indexes and therefore does not benefit from
