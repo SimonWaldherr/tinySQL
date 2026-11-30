@@ -11,14 +11,17 @@ const aggregateBatchSize = 256
 const aggregateBatchMinRows = 2048
 
 type aggregateBatchColumn struct {
-	column  int
-	numeric bool
-	values  [aggregateBatchSize]float64 // REAL cells
-	ints    [aggregateBatchSize]int64   // integer cells, marked in isInt
-	valid   [aggregateBatchSize / 64]uint64
-	isInt   [aggregateBatchSize / 64]uint64
-	// hasInt/hasFloat describe the current batch's non-NULL cells, so the
-	// common homogeneous batches take a loop without per-cell type checks.
+	column     int
+	numberSlot int // numeric scratch index + 1, or zero for COUNT-only columns
+	valid      [aggregateBatchSize / 64]uint64
+}
+
+type aggregateBatchNumbers struct {
+	values [aggregateBatchSize]float64 // REAL cells
+	ints   [aggregateBatchSize]int64   // integer cells, marked in isInt
+	isInt  [aggregateBatchSize / 64]uint64
+	// These describe the current batch's non-NULL cells, so homogeneous
+	// batches can accumulate without testing each cell's numeric type.
 	hasInt, hasFloat bool
 }
 
@@ -108,9 +111,14 @@ func buildAggregateBatch(plan *simpleAggregatePlan, source *simpleSelectPlan) ([
 	for i, id := range columnIDs {
 		cols[i].column = id
 	}
+	numberSlots := 0
 	for _, op := range ops {
 		if op.kind == aggSum || op.kind == aggAvg {
-			cols[op.column].numeric = true
+			col := &cols[op.column]
+			if col.numberSlot == 0 {
+				numberSlots++
+				col.numberSlot = numberSlots
+			}
 		}
 	}
 	// Numeric SUM/AVG/COUNT of the same column have identical sample counts,
@@ -121,7 +129,7 @@ func buildAggregateBatch(plan *simpleAggregatePlan, source *simpleSelectPlan) ([
 			if candidate.column != op.column {
 				continue
 			}
-			if op.column >= 0 && cols[op.column].numeric && candidate.kind == aggCount {
+			if op.column >= 0 && cols[op.column].numberSlot != 0 && candidate.kind == aggCount {
 				continue // a count cannot supply the sum needed by SUM/AVG
 			}
 			if candidate.projection != op.projection {
@@ -134,6 +142,19 @@ func buildAggregateBatch(plan *simpleAggregatePlan, source *simpleSelectPlan) ([
 }
 
 func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *simpleSelectPlan, cols []aggregateBatchColumn, ops []aggregateBatchOp) (*ResultSet, bool, error) {
+	numberSlots := 0
+	for _, col := range cols {
+		numberSlots = max(numberSlots, col.numberSlot)
+	}
+	// COUNT needs just the validity bitmap. A single SUM or AVG column
+	// fits in local scratch, and wider aggregations allocate only what they use.
+	var scratch [1]aggregateBatchNumbers
+	var numbers []aggregateBatchNumbers
+	if numberSlots <= len(scratch) {
+		numbers = scratch[:numberSlots]
+	} else {
+		numbers = make([]aggregateBatchNumbers, numberSlots)
+	}
 	var scanPhase *queryPhase
 	if env.profile != nil {
 		_, scanPhase = startQueryPhase(env, "SCAN/FILTER/AGGREGATE", "batched accumulation; scalar fallback for nonnumeric values")
@@ -203,7 +224,7 @@ func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *sim
 			continue
 		}
 		if !scalar {
-			scalar = !extractAggregateColumns(batch, cols)
+			scalar = !extractAggregateColumns(batch, cols, numbers)
 			if scalar {
 				// Materialize shared states before the first scalar row. COUNT(x)
 				// and SUM(x) can diverge on nonnumeric values, and decimal promotion
@@ -258,9 +279,9 @@ func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *sim
 				continue
 			}
 			if whole != nil {
-				accumulateWholeBatch(whole, count, cols, op)
+				accumulateWholeBatch(whole, count, cols, numbers, op)
 			} else {
-				accumulateGroupedBatch(states[:count], cols, op)
+				accumulateGroupedBatch(states[:count], cols, numbers, op)
 			}
 		}
 	}
@@ -286,12 +307,16 @@ func copyAggregateBatchStates(states []*simpleAggregateState, ops []aggregateBat
 	}
 }
 
-func extractAggregateColumns(rows [][]any, cols []aggregateBatchColumn) bool {
+func extractAggregateColumns(rows [][]any, cols []aggregateBatchColumn, numbers []aggregateBatchNumbers) bool {
 	for c := range cols {
 		col := &cols[c]
 		clear(col.valid[:])
-		clear(col.isInt[:])
-		col.hasInt, col.hasFloat = false, false
+		var typed *aggregateBatchNumbers
+		if col.numberSlot != 0 {
+			typed = &numbers[col.numberSlot-1]
+			clear(typed.isInt[:])
+			typed.hasInt, typed.hasFloat = false, false
+		}
 		for i, row := range rows {
 			if col.column >= len(row) {
 				return false // scalar evaluation reports the usual column error
@@ -302,21 +327,21 @@ func extractAggregateColumns(rows [][]any, cols []aggregateBatchColumn) bool {
 			}
 			bit := uint64(1) << uint(i%64)
 			col.valid[i/64] |= bit
-			if !col.numeric {
+			if typed == nil {
 				continue
 			}
 			switch x := v.(type) {
 			case int:
-				col.ints[i] = int64(x)
-				col.isInt[i/64] |= bit
-				col.hasInt = true
+				typed.ints[i] = int64(x)
+				typed.isInt[i/64] |= bit
+				typed.hasInt = true
 			case int64:
-				col.ints[i] = x
-				col.isInt[i/64] |= bit
-				col.hasInt = true
+				typed.ints[i] = x
+				typed.isInt[i/64] |= bit
+				typed.hasInt = true
 			case float64:
-				col.values[i] = x
-				col.hasFloat = true
+				typed.values[i] = x
+				typed.hasFloat = true
 			default:
 				return false
 			}
@@ -325,7 +350,7 @@ func extractAggregateColumns(rows [][]any, cols []aggregateBatchColumn) bool {
 	return true
 }
 
-func accumulateWholeBatch(state *simpleAggregateState, n int, cols []aggregateBatchColumn, op aggregateBatchOp) {
+func accumulateWholeBatch(state *simpleAggregateState, n int, cols []aggregateBatchColumn, numbers []aggregateBatchNumbers, op aggregateBatchOp) {
 	p := op.projection
 	if op.column < 0 {
 		state.counts[p] += n
@@ -341,15 +366,16 @@ func accumulateWholeBatch(state *simpleAggregateState, n int, cols []aggregateBa
 		}
 		return
 	}
+	typed := &numbers[col.numberSlot-1]
 	count, acc := state.counts[p], state.sumAt(p)
 	switch {
-	case !col.hasInt && !col.hasFloat:
+	case !typed.hasInt && !typed.hasFloat:
 		for i := 0; i < n; i++ {
 			if col.valid[i/64]&(uint64(1)<<uint(i%64)) != 0 {
 				count++
 			}
 		}
-	case !col.hasInt:
+	case !typed.hasInt:
 		// Keep the original addition order, including across batch boundaries.
 		// Partial batch sums would change floating-point rounding.
 		acc.addFloat(0) // switch to REAL; adding zero leaves the sum unchanged
@@ -359,7 +385,7 @@ func accumulateWholeBatch(state *simpleAggregateState, n int, cols []aggregateBa
 				continue
 			}
 			count++
-			sum += col.values[i]
+			sum += typed.values[i]
 		}
 		acc.floatSum = sum
 	default:
@@ -369,17 +395,17 @@ func accumulateWholeBatch(state *simpleAggregateState, n int, cols []aggregateBa
 				continue
 			}
 			count++
-			if col.isInt[i/64]&bit != 0 {
-				acc.addInt(col.ints[i])
+			if typed.isInt[i/64]&bit != 0 {
+				acc.addInt(typed.ints[i])
 			} else {
-				acc.addFloat(col.values[i])
+				acc.addFloat(typed.values[i])
 			}
 		}
 	}
 	state.counts[p] = count
 }
 
-func accumulateGroupedBatch(states []*simpleAggregateState, cols []aggregateBatchColumn, op aggregateBatchOp) {
+func accumulateGroupedBatch(states []*simpleAggregateState, cols []aggregateBatchColumn, numbers []aggregateBatchNumbers, op aggregateBatchOp) {
 	p := op.projection
 	if op.column < 0 {
 		for _, state := range states {
@@ -388,19 +414,23 @@ func accumulateGroupedBatch(states []*simpleAggregateState, cols []aggregateBatc
 		return
 	}
 	col := &cols[op.column]
+	var typed *aggregateBatchNumbers
+	if op.kind != aggCount {
+		typed = &numbers[col.numberSlot-1]
+	}
 	for i, state := range states {
 		bit := uint64(1) << uint(i%64)
 		if col.valid[i/64]&bit == 0 {
 			continue
 		}
 		state.counts[p]++
-		if op.kind == aggCount {
+		if typed == nil {
 			continue
 		}
-		if col.isInt[i/64]&bit != 0 {
-			state.sumAt(p).addInt(col.ints[i])
+		if typed.isInt[i/64]&bit != 0 {
+			state.sumAt(p).addInt(typed.ints[i])
 		} else {
-			state.sumAt(p).addFloat(col.values[i])
+			state.sumAt(p).addFloat(typed.values[i])
 		}
 	}
 }

@@ -32,7 +32,7 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	if len(args) != 0 {
 		if pq, _ := execPreparedFor(query); pq != nil && len(args) == pq.inputCount {
 			if exec, err := pq.acquire(); err == nil {
-				defer pq.release(exec)
+				defer exec.release()
 				pq.bind(exec, args)
 				return c.execStatement(ctx, exec.statement)
 			}
@@ -85,17 +85,15 @@ func (c *conn) queryPreparedAdHoc(ctx context.Context, pq *preparedQuery, args [
 		return nil, false, nil
 	}
 	if _, ok := exec.statement.(*engine.Select); !ok {
-		pq.release(exec)
+		exec.release()
 		return nil, false, nil
 	}
 	pq.bind(exec, args)
-	// queryStatementWithCleanup takes ownership of the borrowed execution and
+	// queryStatementWithExecution takes ownership of the borrowed execution and
 	// returns it only once the result stream has stopped. Releasing here would
 	// race a later QueryContext binding against the producer's WHERE/projection
 	// evaluation.
-	rows, err := c.queryStatementWithCleanup(ctx, exec.statement, func() {
-		pq.release(exec)
-	})
+	rows, err := c.queryStatementWithExecution(ctx, exec.statement, exec)
 	return rows, true, err
 }
 

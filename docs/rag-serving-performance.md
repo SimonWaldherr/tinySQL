@@ -500,3 +500,18 @@ Tests compare IVF centroid bits, partitions and query results with the previous
 builder for all four metrics. They also cover sparse/invalid vectors, list
 ownership, cancellation, immutable override views, norm transitions, unchanged
 warm statistics after row changes, and concurrent first use of the summary.
+
+## Fusion without text hits
+
+When text retrieval returns no hits, a nonnegative reciprocal-rank fusion
+constant leaves the vector rank order intact. Fusion constructs only the
+first `k` valid candidates. It keeps original rank numbers, including gaps
+from invalid row IDs.
+
+In the 256-candidate benchmark with no text hits, Go allocations dropped
+from 33,600 to 18,536 bytes per query.
+
+```sh
+go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkRAGFuseCandidates/candidate_k_256_no_text$' -benchmem
+```

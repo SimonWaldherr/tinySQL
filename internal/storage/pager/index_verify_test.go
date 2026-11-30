@@ -1,6 +1,7 @@
 package pager
 
 import (
+	"bytes"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -17,7 +18,11 @@ func TestVerifyUniqueIndexChecksExactRow(t *testing.T) {
 		if i%2 != 0 {
 			key = fmt.Sprintf("%04d", count-1-i/2)
 		}
-		rows[i] = []any{key}
+		payloadSize := 12
+		if i%50 == 0 {
+			payloadSize = 9_000 + i
+		}
+		rows[i] = []any{key, bytes.Repeat([]byte{byte(i)}, payloadSize)}
 		entries[i] = IndexEntry{Key: []byte(key), RowIDs: []int{i}}
 	}
 	pb, err := NewPageBackend(PageBackendConfig{Path: filepath.Join(t.TempDir(), "verify.pages"), MaxCachePages: 4})
@@ -25,7 +30,7 @@ func TestVerifyUniqueIndexChecksExactRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pb.Close() })
-	table := &TableData{Name: "tiles", Columns: []ColumnInfo{{Name: "key"}}, Rows: rows, Indexes: []IndexInfo{
+	table := &TableData{Name: "tiles", Columns: []ColumnInfo{{Name: "key"}, {Name: "payload"}}, Rows: rows, Indexes: []IndexInfo{
 		{Name: "by_key", Columns: []string{"key"}, Unique: true, Entries: entries},
 	}}
 	check := func() (int64, error) {
@@ -36,7 +41,12 @@ func TestVerifyUniqueIndexChecksExactRow(t *testing.T) {
 		if err != nil || meta == nil {
 			t.Fatalf("table entry: %v, %v", meta, err)
 		}
+		observed := 0
 		return pb.VerifyUniqueIndexByRoot(meta.RootPageID, meta.Indexes[0].RootPageID, "by_key", func(row []any) ([]byte, error) {
+			if !bytes.Equal(row[1].([]byte), rows[observed][1].([]byte)) {
+				return nil, fmt.Errorf("wrong payload for row %d", observed)
+			}
+			observed++
 			return []byte(row[0].(string)), nil
 		})
 	}

@@ -772,6 +772,12 @@ func (bt *BTree) scanRange(startKey, endKey []byte, fn func(key, value []byte, o
 // selector can accept the current key, stop, or supply a strictly greater
 // lower bound. It must keep that bound separate from the pinned page.
 func (bt *BTree) scanRangeSeeking(startKey, endKey []byte, selectKey func([]byte) (seek []byte, stop bool), fn func(key, value []byte, owned bool) bool) error {
+	return bt.scanRangeWithScratch(startKey, endKey, selectKey, nil, fn)
+}
+
+// When scratch is provided, the callback borrows all values, even overflow
+// values. It must consume them before returning.
+func (bt *BTree) scanRangeWithScratch(startKey, endKey []byte, selectKey func([]byte) (seek []byte, stop bool), scratch *overflowReadScratch, fn func(key, value []byte, owned bool) bool) error {
 	leafID, buf, err := bt.findLeafPinned(startKey)
 	if err != nil {
 		return err
@@ -825,13 +831,13 @@ leaves:
 			}
 			val, overflow, overflowPageID, totalSize := bp.leafValueAt(slot)
 			if overflow {
-				val, err = bt.readOverflow(overflowPageID, totalSize)
+				val, err = bt.readOverflowWithScratch(overflowPageID, totalSize, scratch)
 				if err != nil {
 					bt.pager.UnpinPage(leafID)
 					return err
 				}
 			}
-			if !fn(key, val, overflow) {
+			if !fn(key, val, overflow && scratch == nil) {
 				bt.pager.UnpinPage(leafID)
 				return nil
 			}
@@ -909,15 +915,40 @@ func (bt *BTree) writeOverflow(txID TxID, data []byte) (PageID, error) {
 	return headID, nil
 }
 
-const overflowReadBatchPages = 32
+const (
+	overflowReadBatchPages  = 32
+	overflowScratchMaxValue = 256 << 10
+)
+
+type overflowReadScratch struct {
+	value []byte
+	pages []byte
+}
 
 func (bt *BTree) readOverflow(headID PageID, totalSize uint32) ([]byte, error) {
+	return bt.readOverflowWithScratch(headID, totalSize, nil)
+}
+
+func (bt *BTree) readOverflowWithScratch(headID PageID, totalSize uint32, scratch *overflowReadScratch) ([]byte, error) {
 	maxInt := int(^uint(0) >> 1)
 	if uint64(totalSize) > uint64(maxInt) {
 		return nil, fmt.Errorf("overflow value size %d does not fit in memory", totalSize)
 	}
 	targetSize := int(totalSize)
-	result := make([]byte, 0, targetSize)
+	var result []byte
+	var pages []byte
+	if scratch != nil {
+		pages = scratch.pages
+	}
+	// Avoid retaining a large one-off BLOB for the rest of the scan.
+	if scratch != nil && targetSize <= overflowScratchMaxValue {
+		if cap(scratch.value) < targetSize {
+			scratch.value = make([]byte, 0, targetSize)
+		}
+		result = scratch.value[:0]
+	} else {
+		result = make([]byte, 0, targetSize)
+	}
 	pid := headID
 	// Only the first, cold overflow page needs the cache-affinity check. Once
 	// a chain is warm, retain the normal pager path without taking an extra
@@ -953,7 +984,10 @@ func (bt *BTree) readOverflow(headID PageID, totalSize uint32) ([]byte, error) {
 		// transaction/cache semantics, and warm tails stay on the existing LRU
 		// path. A non-contiguous chain cleanly falls back to one-page reads.
 		if coalesceColdTail && next == pid+1 {
-			pid, err = bt.readContiguousOverflowTail(next, targetSize, &result)
+			pid, err = bt.readContiguousOverflowTail(next, targetSize, &result, &pages)
+			if scratch != nil {
+				scratch.pages = pages
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -971,22 +1005,19 @@ func (bt *BTree) readOverflow(headID PageID, totalSize uint32) ([]byte, error) {
 // readContiguousOverflowTail advances through a physically adjacent overflow
 // run. It only validates pages actually reached by the logical next pointer;
 // a non-adjacent successor simply returns to the ordinary pager path.
-func (bt *BTree) readContiguousOverflowTail(pid PageID, targetSize int, result *[]byte) (PageID, error) {
+func (bt *BTree) readContiguousOverflowTail(pid PageID, targetSize int, result, scratch *[]byte) (PageID, error) {
 	capacity := OverflowCapacity(bt.pager.pageSize)
-	// One query-local buffer serves every batch. No global pool retains large
-	// buffers after a cold BLOB read, and concurrent readers never share it.
-	var scratch []byte
 	for pid != InvalidPageID && len(*result) < targetSize {
 		remainingPages := (targetSize - len(*result) + capacity - 1) / capacity
 		batchPages := min(remainingPages, overflowReadBatchPages)
-		buf, err := bt.pager.readContiguousPagesRaw(pid, batchPages, scratch)
+		buf, err := bt.pager.readContiguousPagesRaw(pid, batchPages, *scratch)
 		if err != nil {
 			// The physical read can reach EOF when a logically valid chain
 			// jumps elsewhere. Revert to the established one-page path, which
 			// remains the correctness fallback for every non-contiguous case.
 			return pid, nil
 		}
-		scratch = buf
+		*scratch = buf
 		batchStart := pid
 		for index := 0; index < batchPages; index++ {
 			pageID := PageID(uint64(batchStart) + uint64(index))

@@ -42,6 +42,7 @@ type preparedQuery struct {
 // every query. release restores markers so a pooled execution cannot retain
 // caller BLOBs or other large parameter values.
 type preparedExecution struct {
+	owner     *preparedQuery
 	statement engine.Statement
 	params    []*engine.Literal
 }
@@ -118,16 +119,14 @@ func (s *stmt) queryPrepared(ctx context.Context, args []driver.NamedValue) (dri
 	// SELECTs can be consumed incrementally. Ownership of exec transfers to
 	// the rows object, which releases it only after its stream has stopped.
 	if !isWriteStatement(exec.statement) {
-		return s.c.queryStatementWithCleanup(ctx, exec.statement, func() {
-			s.prepared.release(exec)
-		})
+		return s.c.queryStatementWithExecution(ctx, exec.statement, exec)
 	}
 
 	// Keep DML (including RETURNING) on its established writer/durability path.
 	// The resulting rows are deliberately materialized: a write must complete
 	// atomically and be persisted before database/sql observes any RETURNING
 	// row.
-	defer s.prepared.release(exec)
+	defer exec.release()
 	if statementReturnsRows(exec.statement) {
 		rs, err := s.c.executeWriteStatement(ctx, exec.statement)
 		if err != nil {
@@ -155,7 +154,7 @@ func (s *stmt) execPrepared(ctx context.Context, args []driver.NamedValue) (driv
 	if err != nil {
 		return nil, err
 	}
-	defer s.prepared.release(exec)
+	defer exec.release()
 	s.prepared.bind(exec, args)
 	return s.c.execStatement(ctx, exec.statement)
 }
@@ -231,7 +230,11 @@ func (p *preparedQuery) acquire() (*preparedExecution, error) {
 	return p.newExecution()
 }
 
-func (p *preparedQuery) release(exec *preparedExecution) {
+func (exec *preparedExecution) release() {
+	if exec == nil {
+		return
+	}
+	p := exec.owner
 	for i, literal := range exec.params {
 		literal.Val = p.markers[i]
 	}
@@ -269,7 +272,7 @@ func (p *preparedQuery) newExecution() (*preparedExecution, error) {
 		}
 		literal.Parameter = true
 	}
-	return &preparedExecution{statement: statement, params: params}, nil
+	return &preparedExecution{owner: p, statement: statement, params: params}, nil
 }
 
 func markerSQLForPositionalParams(sqlText string) (string, int, bool) {

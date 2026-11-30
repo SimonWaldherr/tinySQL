@@ -6,7 +6,6 @@ import (
 	"database/sql/driver"
 	"io"
 	"strconv"
-	"sync/atomic"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -40,17 +39,13 @@ func TestCompletedStreamReleasesResourcesBeforeConsumption(t *testing.T) {
 			}
 			payload := []byte{1, 2, 255}
 			prepared.bind(exec, []driver.NamedValue{{Ordinal: 1, Value: payload}})
-			var releases atomic.Int32
-			rawRows, err := c.queryStatementWithCleanup(context.Background(), exec.statement, func() {
-				prepared.release(exec)
-				releases.Add(1)
-			})
+			rawRows, err := c.queryStatementWithExecution(context.Background(), exec.statement, exec)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer rawRows.Close()
-			if got := releases.Load(); got != 1 {
-				t.Fatalf("cleanup calls before consuming rows = %d, want 1", got)
+			if got := exec.params[0].Val; got != prepared.markers[0] {
+				t.Fatalf("AST was still bound after query returned: %v", got)
 			}
 			if got := len(srv.readerPool); got != 0 {
 				t.Fatalf("reserved readers = %d, want 0", got)
@@ -61,8 +56,9 @@ func TestCompletedStreamReleasesResourcesBeforeConsumption(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer prepared.release(reused)
-			prepared.bind(reused, []driver.NamedValue{{Ordinal: 1, Value: []byte{9}}})
+			defer reused.release()
+			rebound := []byte{9}
+			prepared.bind(reused, []driver.NamedValue{{Ordinal: 1, Value: rebound}})
 			dest := make([]driver.Value, 3)
 			for i := 0; i < rowCount; i++ {
 				if err := rawRows.Next(dest); err != nil {
@@ -78,8 +74,8 @@ func TestCompletedStreamReleasesResourcesBeforeConsumption(t *testing.T) {
 			if err := rawRows.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if got := releases.Load(); got != 1 {
-				t.Fatalf("cleanup calls after Close = %d, want 1", got)
+			if got, ok := reused.params[0].Val.([]byte); !ok || !bytes.Equal(got, rebound) {
+				t.Fatalf("closing completed rows reset the borrowed AST: %v", reused.params[0].Val)
 			}
 		})
 	}

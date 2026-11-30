@@ -105,6 +105,26 @@ func TestRAGFuseSparseTextMatchesMapPath(t *testing.T) {
 	}
 }
 
+func TestRAGFuseVectorOnlyWindowMatchesGeneralPath(t *testing.T) {
+	table := benchmarkRAGFuseTable(100)
+	vec := []vecScoredRow{
+		{rowIdx: -1}, {rowIdx: 1, distance: 0.1}, {rowIdx: 100},
+		{rowIdx: 1, distance: 0.2}, {rowIdx: 2, distance: 0.4},
+	}
+	// This invalid text hit leaves scores unchanged but exercises the
+	// general path. Vector duplicates and skipped ranks remain visible.
+	text := []ftsScored{{rowIdx: -1}}
+	for _, rrfK := range []float64{-3, 0, 60, math.Inf(1)} {
+		for _, k := range []int{0, 1, 2, 5} {
+			got := ragFuseNativeCandidates(table, vec, nil, rrfK, k)
+			want := ragFuseNativeCandidates(table, vec, text, rrfK, k)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("rrf_k=%v k=%d: vector-only window differs from general fusion", rrfK, k)
+			}
+		}
+	}
+}
+
 // TestRAGContextHitSourceMatchesMaterializedHits keeps the compact
 // context-expansion input behaviorally identical to the prior path, which
 // first formatted full vector/RRF result rows and then used them only to read

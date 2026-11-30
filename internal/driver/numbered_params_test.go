@@ -41,7 +41,7 @@ func TestNumberedParameterPlan(t *testing.T) {
 					t.Fatalf("slot %d = %v", i, exec.params[i].Val)
 				}
 			}
-			p.release(exec)
+			exec.release()
 			for i, literal := range exec.params {
 				if literal.Val != p.markers[i] {
 					t.Fatal("release retained argument")

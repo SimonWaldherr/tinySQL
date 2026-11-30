@@ -153,6 +153,17 @@ go test ./internal/importer -run '^$' \
   -bench '^BenchmarkValidateTileArtifact$' -benchmem -cpu=2
 ```
 
+For a second 8,192-tile fixture, every fifth payload is 9,000 bytes and
+spans overflow pages. The audit reuses its assembly and page-read buffers
+within the scan. Four single-worker runs on the same host measured medians
+of 53.7 ms and 51.2 MB allocated before the change, and 39.8 ms and 22.3 MB
+after it. Point lookups still return caller-owned bytes.
+
+```sh
+GOMAXPROCS=1 go test ./internal/importer -run '^$' \
+  -bench '^BenchmarkValidateTileArtifactOverflow$' -benchmem -benchtime=250ms -count=4
+```
+
 Large TMS rectangles seek through the stored `(z,x,y)` keys. Empty X columns
 require no individual lookup. When the scan reaches a key outside the requested
 Y interval, it seeks to the next possible match before decoding a table row or

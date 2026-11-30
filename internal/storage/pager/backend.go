@@ -764,7 +764,8 @@ func (pb *PageBackend) VerifyUniqueIndexByRoot(tableRoot, indexRoot PageID, inde
 	var count int64
 	var rowErr error
 	var rowBuf [8]any
-	err := tableTree.scanRange(nil, nil, func(rowKey, encoded []byte, _ bool) bool {
+	var overflowScratch overflowReadScratch
+	err := tableTree.scanRangeWithScratch(nil, nil, nil, &overflowScratch, func(rowKey, encoded []byte, _ bool) bool {
 		row, err := unmarshalRowInto(encoded, false, rowBuf[:0])
 		if err != nil {
 			rowErr = err

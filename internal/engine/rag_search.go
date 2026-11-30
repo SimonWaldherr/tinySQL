@@ -453,6 +453,10 @@ func ragTopCandidates(candidates ragNativeCandidates, k int) ragNativeCandidates
 // placeholder to tell whether a row was retrieved by a given pass.
 // _rrf_score/_rrf_rank are always present on every output row.
 func ragFuseNativeCandidates(table *storage.Table, vecRows []vecScoredRow, ftsRows []ftsScored, rrfK float64, k int) ragNativeCandidates {
+	if len(ftsRows) == 0 && rrfK >= 0 && k > 0 {
+		return ragVectorOnlyCandidates(len(table.Rows), vecRows, rrfK, k)
+	}
+
 	// The two retrieval branches operate on the same immutable table snapshot,
 	// so a physical row index is a complete identity. Candidate count can never
 	// exceed the total input length, including any duplicate or invalid input
@@ -518,6 +522,29 @@ func ragFuseNativeCandidates(table *storage.Table, vecRows []vecScoredRow, ftsRo
 		}
 	}
 	ordered = ragTopCandidates(ordered, k)
+	return ordered
+}
+
+// With only vector hits and a nonnegative RRF constant, scores decrease
+// with rank. Equal scores retain retrieval order, so only the first k
+// valid hits need candidate storage.
+func ragVectorOnlyCandidates(rowCount int, vecRows []vecScoredRow, rrfK float64, k int) ragNativeCandidates {
+	candidates := make([]ragNativeCandidate, 0, min(k, len(vecRows)))
+	ordered := make(ragNativeCandidates, 0, cap(candidates))
+	for i, hit := range vecRows {
+		if hit.rowIdx < 0 || hit.rowIdx >= rowCount {
+			continue
+		}
+		rank := i + 1
+		candidates = append(candidates, ragNativeCandidate{
+			rowIdx: hit.rowIdx, vecRank: rank, distance: hit.distance,
+			order: len(ordered), rrfScore: 1.0 / (rrfK + float64(rank)),
+		})
+		ordered = append(ordered, &candidates[len(candidates)-1])
+		if len(ordered) == k {
+			break
+		}
+	}
 	return ordered
 }
 

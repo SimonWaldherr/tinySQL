@@ -71,37 +71,27 @@ func statementReturnsRows(st engine.Statement) bool {
 // deliberately shared by normal and prepared queries so locking, snapshots,
 // and database/sql row ownership remain identical.
 func (c *conn) queryStatement(ctx context.Context, st engine.Statement) (driver.Rows, error) {
-	return c.queryStatementWithCleanup(ctx, st, nil)
+	return c.queryStatementWithExecution(ctx, st, nil)
 }
 
-// queryStatementWithCleanup executes a read-shaped statement. Directly
-// streamable scans transfer ownership of the server reader reservation and
-// cleanup to the returned rows. Shapes which the engine must materialize
-// anyway execute synchronously and release both before returning, avoiding a
-// redundant producer goroutine and row channel.
+// queryStatementWithExecution executes a read-shaped statement. Directly
+// streamable scans transfer the reader reservation and borrowed execution to
+// the stream completion path. Materialized queries release both synchronously.
 //
-// The cleanup is primarily used by prepared statements: a direct stream keeps
-// evaluating the borrowed AST after QueryContext returns, so releasing it
-// before Rows reaches EOF or Close would let another execution overwrite
-// bound literals while the producer is still scanning. A materialized result
-// no longer refers to that AST and can release it immediately.
-//
-// onClose is always consumed by this function: immediately on a start error,
-// or later by rows.Close after the stream producer has stopped.
-func (c *conn) queryStatementWithCleanup(ctx context.Context, st engine.Statement, onClose func()) (driver.Rows, error) {
+// For prepared statements, exec owns the bound AST. Keeping exec until the
+// producer stops prevents another query from overwriting its literal slots.
+// Passing the execution directly lets short and materialized queries return
+// it to the pool without allocating a cleanup closure.
+func (c *conn) queryStatementWithExecution(ctx context.Context, st engine.Statement, exec *preparedExecution) (driver.Rows, error) {
 	c.freezeSavepoints()
 	if err := c.srv.acquireReader(ctx); err != nil {
-		if onClose != nil {
-			onClose()
-		}
+		exec.release()
 		return nil, err
 	}
 	if !engine.MayStreamIncrementally(st) {
 		rs, err := engine.ExecuteWithReadGuard(ctx, c.currentDB(), c.tenant, st, &c.srv.mu)
 		c.srv.releaseReader()
-		if onClose != nil {
-			onClose()
-		}
+		exec.release()
 		if err != nil {
 			return nil, err
 		}
@@ -121,9 +111,7 @@ func (c *conn) queryStatementWithCleanup(ctx context.Context, st engine.Statemen
 	c.srv.mu.RUnlock()
 	if err != nil {
 		c.srv.releaseReader()
-		if onClose != nil {
-			onClose()
-		}
+		exec.release()
 		return nil, err
 	}
 	// Small scans can finish inside ExecuteStream. Their buffered rows no
@@ -132,9 +120,7 @@ func (c *conn) queryStatementWithCleanup(ctx context.Context, st engine.Statemen
 	select {
 	case <-stream.Done():
 		c.srv.releaseReader()
-		if onClose != nil {
-			onClose()
-		}
+		exec.release()
 		return &rows{stream: stream, streamCols: stream.Columns()}, nil
 	default:
 	}
@@ -142,9 +128,7 @@ func (c *conn) queryStatementWithCleanup(ctx context.Context, st engine.Statemen
 	release := func() {
 		releaseOnce.Do(func() {
 			c.srv.releaseReader()
-			if onClose != nil {
-				onClose()
-			}
+			exec.release()
 		})
 	}
 	// Buffered rows no longer refer to the database or the prepared statement.
