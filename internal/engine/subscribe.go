@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"reflect"
 	"slices"
@@ -331,6 +332,9 @@ func (s *querySubscriptionState) evaluate(ctx context.Context) (*QueryChange, er
 	if !incremental {
 		candidateCount = len(table.Rows)
 	}
+	// A projected row is borrowed until it changes. Only the snapshot and
+	// the consumer's independently owned delta need fresh maps.
+	var projected Row
 	for candidate := 0; candidate < candidateCount; candidate++ {
 		i := candidate
 		if incremental {
@@ -354,14 +358,18 @@ func (s *querySubscriptionState) evaluate(ctx context.Context) (*QueryChange, er
 		}
 		var current Row
 		if match {
-			row, err := projectRawRow(template, table.Rows[i])
-			if err != nil {
+			if projected == nil {
+				projected = make(Row, template.rowMapCap)
+			}
+			if err := projectRawRowInto(template, table.Rows[i], projected); err != nil {
 				return nil, err
 			}
-			current = row
+			current = projected
 		}
 		previous := s.rows[i]
-		if reflect.DeepEqual(previous, current) {
+		// Nil means the row did not pass the filter. Compare map entries
+		// directly and use reflection only for the cell values.
+		if (previous == nil) == (current == nil) && maps.EqualFunc(previous, current, reflect.DeepEqual) {
 			// Keep the owned snapshot when the projection has not changed.
 			current = previous
 		} else {

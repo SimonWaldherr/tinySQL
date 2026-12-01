@@ -55,3 +55,19 @@ go test ./internal/engine ./internal/storage -run '^$' \
   -bench 'Benchmark(ExecuteStreamAllRows|SubscriptionGeneralUnchanged|SchedulerCatchUp)$' \
   -benchtime=1s -count=2
 ```
+
+## Physical-table subscription refreshes
+
+A refresh that projects directly from table rows reuses one projection map.
+The retained snapshot and the delivered delta each own a copy of every changed
+row. An unchanged projection keeps its existing snapshot.
+
+In the 20,000-row point-update fixture, the full scan dropped from 9.86 to
+1.20 MB and from about 160,181 to 180 allocations per refresh. The incremental
+path went from 41 to 36 allocations. These are medians of five paired 300 ms
+runs on an Apple M2 Max with Go 1.27.4 and one logical processor.
+
+```sh
+go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkSubscriptionPointUpdate$' -benchmem -benchtime=300ms -count=5 -cpu=1
+```

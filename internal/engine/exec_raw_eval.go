@@ -20,6 +20,15 @@ func rawEqual(a, b any) bool { return sqlval.RawEqual(a, b) }
 
 func projectRawRow(plan *simpleSelectPlan, raw []any) (Row, error) {
 	out := make(Row, plan.rowMapCap)
+	if err := projectRawRowInto(plan, raw, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// projectRawRowInto overwrites every key produced by plan. A caller reusing
+// out across rows must keep the same plan or clear it before projecting.
+func projectRawRowInto(plan *simpleSelectPlan, raw []any, out Row) error {
 	for _, p := range plan.projs {
 		var v any
 		if p.colIdx >= 0 {
@@ -29,7 +38,7 @@ func projectRawRow(plan *simpleSelectPlan, raw []any) (Row, error) {
 			var err error
 			v, err = evalRawProjection(plan, raw, p)
 			if err != nil {
-				return nil, err
+				return err
 			}
 		}
 		out[p.key] = v
@@ -37,7 +46,7 @@ func projectRawRow(plan *simpleSelectPlan, raw []any) (Row, error) {
 			out[p.altKey] = v
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // rawRowPool recycles the Row maps produced by projectRawRowPooled, used only
@@ -75,22 +84,9 @@ const rawRowPoolMaxKeys = 256
 // doc comment for the safety argument and ReleaseRow for the release side.
 func projectRawRowPooled(plan *simpleSelectPlan, raw []any) (Row, error) {
 	out := rawRowPool.Get().(Row)
-	for _, p := range plan.projs {
-		var v any
-		if p.colIdx >= 0 {
-			v = raw[p.colIdx]
-		} else {
-			var err error
-			v, err = evalRawProjection(plan, raw, p)
-			if err != nil {
-				releasePooledRow(out)
-				return nil, err
-			}
-		}
-		out[p.key] = v
-		if p.altKey != "" {
-			out[p.altKey] = v
-		}
+	if err := projectRawRowInto(plan, raw, out); err != nil {
+		releasePooledRow(out)
+		return nil, err
 	}
 	return out, nil
 }
