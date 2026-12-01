@@ -296,13 +296,29 @@ numeric scratch only for their input columns. In the 10,000-row
 60.8 to 48.5 KB per query. SQLite through the benchmark's Go driver used
 about 2.6 KB.
 
+Closing SQL rows releases their materialized data or stream buffer even
+when the caller retains the rows handle. The detached source pointers also
+serve as the close marker. Releasing a prepared execution clears its bound
+literal values before reuse.
+
+On Apple M2 Max with Go 1.27.4, `BenchmarkRowsNext` saved 16 bytes per
+1,024-row result. `BenchmarkPreparedStmtParallel` went from 920 to 888
+bytes and from 11 to 10 allocations per query. Five alternating samples
+used `-cpu=1 -benchtime=300ms`. The baseline restores the driver files
+from `72818e4` through a Go overlay and uses the same engine as the new
+driver.
+
 The prepared key-value benchmark reads 256-byte BLOBs through `database/sql`.
 It covers hits and a trace that misses every eighth request. Returning a
 completed stream with zero or one row inline removes two allocations from
 each trace. Passing the prepared execution directly to the result stream
-saves one more allocation per lookup. The SQLite comparison uses a text primary key and `WITHOUT ROWID`.
+saves one more allocation per lookup. The SQLite comparison uses a text
+primary key and `WITHOUT ROWID`.
 
 ```sh
+go test ./internal/driver -run '^$' \
+  -bench '^(BenchmarkRowsNext|BenchmarkPreparedStmtParallel)$' \
+  -benchmem -cpu=1 -benchtime=300ms -count=5
 go test ./benchmarks -run '^$' \
   -bench '^BenchmarkParity(Aggregate|KeyValueLookup)$' -benchmem -count=3
 ```

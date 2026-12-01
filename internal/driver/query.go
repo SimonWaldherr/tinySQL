@@ -35,7 +35,7 @@ func (c *conn) querySQL(ctx context.Context, sqlStr string) (driver.Rows, error)
 			if err != nil {
 				return nil, err
 			}
-			return &rows{rs: rs}, nil
+			return newResultRows(rs), nil
 		}
 		return c.queryStatement(ctx, st)
 	}
@@ -95,10 +95,7 @@ func (c *conn) queryStatementWithExecution(ctx context.Context, st engine.Statem
 		if err != nil {
 			return nil, err
 		}
-		if rs == nil {
-			rs = &engine.ResultSet{}
-		}
-		return &rows{rs: rs}, nil
+		return newResultRows(rs), nil
 	}
 	c.srv.mu.RLock()
 	stream, err := engine.ExecuteStream(ctx, c.currentDB(), c.tenant, st)
@@ -121,7 +118,7 @@ func (c *conn) queryStatementWithExecution(ctx context.Context, st engine.Statem
 	case <-stream.Done():
 		c.srv.releaseReader()
 		exec.release()
-		return &rows{stream: stream, streamCols: stream.Columns()}, nil
+		return newStreamRows(stream, nil), nil
 	default:
 	}
 	var releaseOnce sync.Once
@@ -138,11 +135,7 @@ func (c *conn) queryStatementWithExecution(ctx context.Context, st engine.Statem
 		<-stream.Done()
 		release()
 	}()
-	return &rows{
-		stream:     stream,
-		streamCols: stream.Columns(),
-		onClose:    release,
-	}, nil
+	return newStreamRows(stream, release), nil
 }
 
 // CheckNamedValue preserves tinySQL's vector/JSON extensions while honoring

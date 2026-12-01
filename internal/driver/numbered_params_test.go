@@ -42,8 +42,8 @@ func TestNumberedParameterPlan(t *testing.T) {
 				}
 			}
 			exec.release()
-			for i, literal := range exec.params {
-				if literal.Val != p.markers[i] {
+			for _, literal := range exec.params {
+				if literal.Val != nil {
 					t.Fatal("release retained argument")
 				}
 			}

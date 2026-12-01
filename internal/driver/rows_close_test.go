@@ -2,6 +2,8 @@ package driver
 
 import (
 	"context"
+	"database/sql/driver"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -9,6 +11,29 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/engine"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
+
+func TestRowsCloseDetachesMaterializedResult(t *testing.T) {
+	r := newResultRows(&engine.ResultSet{
+		Cols: []string{"payload"},
+		Rows: []engine.Row{{"payload": []byte{1}}, {"payload": []byte{2}}},
+	})
+	dest := make([]driver.Value, 1)
+	if err := r.Next(dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if r.rs.Load() != nil {
+		t.Fatal("Close retained the materialized rows")
+	}
+	if cols := r.Columns(); len(cols) != 1 || cols[0] != "payload" {
+		t.Fatalf("Close changed the column metadata: %v", cols)
+	}
+	if err := r.Next(dest); err != io.EOF {
+		t.Fatalf("Next after Close = %v, want EOF", err)
+	}
+}
 
 func TestRowsCloseReleasesCallback(t *testing.T) {
 	var calls int
@@ -24,8 +49,8 @@ func TestRowsCloseReleasesCallback(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if calls != 1 || r.onClose != nil || !r.closed.Load() {
-		t.Fatalf("cleanup calls = %d, retained callback = %v, closed = %v", calls, r.onClose != nil, r.closed.Load())
+	if calls != 1 || r.onClose != nil {
+		t.Fatalf("cleanup calls = %d, retained callback = %v", calls, r.onClose != nil)
 	}
 }
 
@@ -63,18 +88,21 @@ func TestRowsCloseJoinsStreamBeforeCleanup(t *testing.T) {
 		t.Fatal("unconsumed stream finished without a consumer")
 	default:
 	}
-	r := &rows{stream: stream, onClose: func() {
+	r := newStreamRows(stream, func() {
 		select {
 		case <-stream.Done():
 		default:
 			t.Error("cleanup ran before the stream producer stopped")
 		}
-	}}
+	})
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if r.onClose != nil {
 		t.Fatal("Close retained its callback")
+	}
+	if r.stream.Load() != nil {
+		t.Fatal("Close retained the stream buffer")
 	}
 }
 
@@ -88,7 +116,7 @@ func TestRowsConcurrentClosePreservesStreamError(t *testing.T) {
 		t.Fatal("malformed source row did not produce an error")
 	}
 	var calls atomic.Int32
-	r := &rows{stream: stream, onClose: func() { calls.Add(1) }}
+	r := newStreamRows(stream, func() { calls.Add(1) })
 	const closers = 32
 	start := make(chan struct{})
 	results := make(chan error, closers)

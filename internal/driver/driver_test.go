@@ -652,7 +652,7 @@ func TestRowsNext(t *testing.T) {
 			{"id": int64(7), "data": map[string]any{"k": "v"}},
 		},
 	}
-	r := &rows{rs: rs}
+	r := newResultRows(rs)
 	dest := make([]driver.Value, 2)
 	if err := r.Next(dest); err != nil {
 		t.Fatalf("Next returned error: %v", err)

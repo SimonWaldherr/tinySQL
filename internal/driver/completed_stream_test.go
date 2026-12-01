@@ -44,7 +44,7 @@ func TestCompletedStreamReleasesResourcesBeforeConsumption(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer rawRows.Close()
-			if got := exec.params[0].Val; got != prepared.markers[0] {
+			if got := exec.params[0].Val; got != nil {
 				t.Fatalf("AST was still bound after query returned: %v", got)
 			}
 			if got := len(srv.readerPool); got != 0 {

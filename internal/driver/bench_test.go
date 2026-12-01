@@ -102,7 +102,7 @@ func BenchmarkRowsNext(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		r := &rows{rs: rs}
+		r := newResultRows(rs)
 		for {
 			if err := r.Next(dest); err != nil {
 				break

@@ -39,7 +39,7 @@ type preparedQuery struct {
 // preparedExecution is intentionally owned by exactly one goroutine between
 // acquire and release. Keeping the bindable literals together with their AST
 // makes concurrent prepared statements race-free without cloning the AST for
-// every query. release restores markers so a pooled execution cannot retain
+// every query. release clears bound values so a pooled execution cannot retain
 // caller BLOBs or other large parameter values.
 type preparedExecution struct {
 	owner     *preparedQuery
@@ -132,7 +132,7 @@ func (s *stmt) queryPrepared(ctx context.Context, args []driver.NamedValue) (dri
 		if err != nil {
 			return nil, err
 		}
-		return &rows{rs: rs}, nil
+		return newResultRows(rs), nil
 	}
 	if _, err := s.c.execStatement(ctx, exec.statement); err != nil {
 		return nil, err
@@ -235,8 +235,8 @@ func (exec *preparedExecution) release() {
 		return
 	}
 	p := exec.owner
-	for i, literal := range exec.params {
-		literal.Val = p.markers[i]
+	for _, literal := range exec.params {
+		literal.Val = nil
 	}
 	p.pool.Put(exec)
 }

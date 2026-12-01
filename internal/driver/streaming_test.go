@@ -252,7 +252,7 @@ func TestDriverBlockingSelectSkipsResultStream(t *testing.T) {
 	if !ok {
 		t.Fatalf("rows type = %T, want *rows", rawRows)
 	}
-	if result.stream != nil {
+	if result.stream.Load() != nil {
 		t.Fatal("blocking ORDER BY query used a redundant ResultStream")
 	}
 
@@ -310,7 +310,7 @@ func TestPreparedSelectStreamRetainsBoundExecution(t *testing.T) {
 				t.Fatalf("first query: %v", err)
 			}
 			defer first.Close()
-			if streamed, ok := first.(*rows); !ok || streamed.stream == nil {
+			if streamed, ok := first.(*rows); !ok || streamed.stream.Load() == nil {
 				t.Fatalf("prepared SELECT did not return streamed rows: %T", first)
 			}
 			second, err := prepared.QueryContext(context.Background(), []stdDriver.NamedValue{{Ordinal: 1, Value: "right"}})
@@ -369,7 +369,7 @@ func TestPreparedReturningRemainsMaterialized(t *testing.T) {
 	if !ok {
 		t.Fatalf("rows type = %T, want *rows", rawRows)
 	}
-	if result.stream != nil {
+	if result.stream.Load() != nil {
 		t.Fatal("DML RETURNING must finish atomically before exposing rows")
 	}
 	dest := make([]stdDriver.Value, 2)

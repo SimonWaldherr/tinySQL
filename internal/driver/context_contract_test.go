@@ -83,7 +83,7 @@ func TestParseCacheWaiterDeadline(t *testing.T) {
 }
 
 func TestRowsEncodingError(t *testing.T) {
-	r := &rows{rs: &engine.ResultSet{Cols: []string{"payload"}, Rows: []engine.Row{{"payload": make(chan int)}}}}
+	r := newResultRows(&engine.ResultSet{Cols: []string{"payload"}, Rows: []engine.Row{{"payload": make(chan int)}}})
 	defer r.Close()
 	err := r.Next(make([]driver.Value, 1))
 	var unsupported *json.UnsupportedTypeError

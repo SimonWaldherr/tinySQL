@@ -17,12 +17,13 @@ import (
 )
 
 type rows struct {
-	rs         *engine.ResultSet
-	stream     *engine.ResultStream
-	streamCols []string
-	cachedRS   *engine.ResultSet
-	lowerCols  []string
-	i          int
+	// Close detaches the row storage even when the caller retains this handle.
+	// Next takes its own reference so Close can stop a producer while Next waits.
+	rs        atomic.Pointer[engine.ResultSet]
+	stream    atomic.Pointer[engine.ResultStream]
+	cols      []string
+	lowerCols []string
+	i         int
 
 	// onClose owns resources that must outlive a streamed result: the server's
 	// reader slot and, for a prepared SELECT, its borrowed AST. The server
@@ -33,21 +34,30 @@ type rows struct {
 	onClose   func()
 	closeOnce sync.Once
 	closeErr  error
-	closed    atomic.Bool
 }
 
-func (r *rows) Columns() []string {
-	if r.stream != nil {
-		return r.streamCols
+func newResultRows(rs *engine.ResultSet) *rows {
+	r := &rows{}
+	if rs != nil {
+		r.cols = rs.Cols
+		r.rs.Store(rs)
 	}
-	return r.rs.Cols
+	return r
 }
+
+func newStreamRows(stream *engine.ResultStream, onClose func()) *rows {
+	r := &rows{cols: stream.Columns(), onClose: onClose}
+	r.stream.Store(stream)
+	return r
+}
+
+func (r *rows) Columns() []string { return r.cols }
 
 func (r *rows) Close() error {
-	r.closed.Store(true)
 	r.closeOnce.Do(func() {
-		if r.stream != nil {
-			r.closeErr = r.stream.Close()
+		r.rs.Store(nil)
+		if stream := r.stream.Swap(nil); stream != nil {
+			r.closeErr = stream.Close()
 		}
 		onClose := r.onClose
 		r.onClose = nil
@@ -59,16 +69,9 @@ func (r *rows) Close() error {
 }
 
 func (r *rows) Next(dest []driver.Value) error {
-	if r.closed.Load() {
-		if err := r.Close(); err != nil {
-			return err
-		}
-		return io.EOF
-	}
-
-	if r.stream != nil {
-		if !r.stream.Next() {
-			err := r.stream.Err()
+	if stream := r.stream.Load(); stream != nil {
+		if !stream.Next() {
+			err := stream.Err()
 			if closeErr := r.Close(); err == nil {
 				err = closeErr
 			}
@@ -77,28 +80,31 @@ func (r *rows) Next(dest []driver.Value) error {
 			}
 			return io.EOF
 		}
-		if r.closed.Load() {
+		row := stream.Row()
+		if r.stream.Load() == nil {
+			// Close detached the source while Next was waiting for a row.
+			stream.ReleaseRow(row)
 			if err := r.Close(); err != nil {
 				return err
 			}
 			return io.EOF
 		}
-		row := r.stream.Row()
-		err := r.copyRow(row, r.streamCols, dest)
+		err := r.copyRow(row, r.cols, dest)
 		// copyRow has already read every value it needs out of row into dest;
 		// nothing else can still reference this specific map (see
 		// ResultStream.ReleaseRow's doc comment), so hand it back for reuse.
-		r.stream.ReleaseRow(row)
+		stream.ReleaseRow(row)
 		return err
 	}
 
-	if r.i >= len(r.rs.Rows) {
+	rs := r.rs.Load()
+	if rs == nil || r.i >= len(rs.Rows) {
 		if err := r.Close(); err != nil {
 			return err
 		}
 		return io.EOF
 	}
-	if err := r.copyRow(r.rs.Rows[r.i], r.rs.Cols, dest); err != nil {
+	if err := r.copyRow(rs.Rows[r.i], r.cols, dest); err != nil {
 		return err
 	}
 	r.i++
@@ -106,7 +112,7 @@ func (r *rows) Next(dest []driver.Value) error {
 }
 
 func (r *rows) copyRow(row engine.Row, cols []string, dest []driver.Value) error {
-	if r.cachedRS != r.rs || len(r.lowerCols) != len(cols) {
+	if len(r.lowerCols) != len(cols) {
 		// Parser-produced output names are overwhelmingly already lowercase.
 		// Reuse Cols itself in that common case and allocate a separate key slice
 		// only after encountering a name that actually needs case folding.
@@ -123,7 +129,6 @@ func (r *rows) copyRow(row engine.Row, cols []string, dest []driver.Value) error
 			}
 			r.lowerCols[i] = lower
 		}
-		r.cachedRS = r.rs
 	}
 	for i := range cols {
 		v := row[r.lowerCols[i]]
