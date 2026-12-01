@@ -355,9 +355,10 @@ func ragExpandContextFrom(source, hits ragSource, docCol, chunkCol, hitDocCol, h
 	}
 	ordered := make([]ragContextCandidate, 0, min(capacity, source.len()))
 	addHit := func(docID any, centerChunk, hitRank, hitIdx int) {
-		matches := contexts.find(docID, centerChunk, before, after)
+		document := ragContextDocumentKey(docID)
+		matches := contexts.findDocument(document, centerChunk, before, after)
 		for _, m := range matches {
-			key := ragContextIdentity(m.docID, m.chunkIndex)
+			key := ragContextKey{document: document, chunkIndex: m.chunkIndex}
 			offset := m.chunkIndex - centerChunk
 			if index, ok := candidates[key]; ok {
 				existing := &ordered[index]
@@ -372,6 +373,7 @@ func ragExpandContextFrom(source, hits ragSource, docCol, chunkCol, hitDocCol, h
 			candidates[key] = len(ordered)
 			ordered = append(ordered, ragContextCandidate{
 				context:  m,
+				docID:    docID,
 				hitRank:  hitRank,
 				offset:   offset,
 				hitIndex: hitIdx,
@@ -487,7 +489,6 @@ type ragCompactHits struct {
 
 type ragContextRow struct {
 	sourceRow  int
-	docID      any
 	chunkIndex int
 }
 
@@ -515,6 +516,7 @@ type ragContextKey struct {
 
 type ragContextCandidate struct {
 	context  ragContextRow
+	docID    any
 	hitRank  int
 	offset   int
 	hitIndex int
@@ -536,15 +538,11 @@ func (s ragContextCandidatesAsc) Less(i, j int) bool {
 	if left.offset != right.offset {
 		return left.offset < right.offset
 	}
-	return ragContextKeyLess(ragContextIdentity(left.context.docID, left.context.chunkIndex), ragContextIdentity(right.context.docID, right.context.chunkIndex))
+	return ragContextKeyLess(ragContextIdentity(left.docID, left.context.chunkIndex), ragContextIdentity(right.docID, right.context.chunkIndex))
 }
 func (s ragContextCandidatesAsc) Swap(i, j int) { s[i], s[j] = s[j], s[i] }
 
-// ragContextRowsAsc orders []ragContextRow by chunkIndex with a concrete
-// Swap, sidestepping reflect.Swapper the same way orderedRawRowsAsc does
-// (exec_fastpath_select.go): ragContextRow embeds an `any` (docID), so it
-// contains a pointer and misses reflect.Swapper's non-pointer fast paths
-// regardless of the struct's size.
+// ragContextRowsAsc orders []ragContextRow by chunkIndex with concrete swaps.
 //
 // This intentionally keeps sort.Stable rather than converting to sort.Sort
 // via an index tie-break (the pattern used for the larger ORDER BY sorts).
@@ -772,7 +770,7 @@ func ragFindContextRows(source ragSource, docCol, chunkCol string, docID any, ce
 			if err != nil || chunkIndex < minChunk || chunkIndex > maxChunk {
 				continue
 			}
-			matches = append(matches, ragContextRow{sourceRow: rowIndex, docID: docVal, chunkIndex: chunkIndex})
+			matches = append(matches, ragContextRow{sourceRow: rowIndex, chunkIndex: chunkIndex})
 		}
 		sortRagContextRows(matches)
 		return matches
@@ -791,7 +789,7 @@ func ragFindContextRows(source ragSource, docCol, chunkCol string, docID any, ce
 		if err != nil || chunkIndex < minChunk || chunkIndex > maxChunk {
 			continue
 		}
-		matches = append(matches, ragContextRow{sourceRow: rowIndex, docID: docVal, chunkIndex: chunkIndex})
+		matches = append(matches, ragContextRow{sourceRow: rowIndex, chunkIndex: chunkIndex})
 	}
 	sortRagContextRows(matches)
 	return matches
@@ -823,13 +821,7 @@ func ragBuildContextIndex(source ragSource, docCol, chunkCol string) ragContextI
 			if err != nil {
 				return
 			}
-			docVal := raw[docIdx]
-			key := ragContextDocumentKey(docVal)
-			contexts.byDocument[key] = append(contexts.byDocument[key], ragContextRow{
-				sourceRow:  rowIndex,
-				docID:      docVal,
-				chunkIndex: chunkIndex,
-			})
+			contexts.add(raw[docIdx], ragContextRow{sourceRow: rowIndex, chunkIndex: chunkIndex})
 		}
 		if source.rowFilter == nil {
 			for rowIndex := range source.rawRows {
@@ -857,12 +849,7 @@ func ragBuildContextIndex(source ragSource, docCol, chunkCol string) ragContextI
 		if err != nil {
 			continue
 		}
-		key := ragContextDocumentKey(docVal)
-		contexts.byDocument[key] = append(contexts.byDocument[key], ragContextRow{
-			sourceRow:  rowIndex,
-			docID:      docVal,
-			chunkIndex: chunkIndex,
-		})
+		contexts.add(docVal, ragContextRow{sourceRow: rowIndex, chunkIndex: chunkIndex})
 	}
 
 	ragSortContextIndex(contexts)
@@ -885,19 +872,39 @@ func ragExtendContextIndex(previous ragContextIndex, source ragSource, docCol, c
 	}
 	index := ragContextIndex{byDocument: maps.Clone(previous.byDocument)}
 	for key, added := range delta.byDocument {
-		existing := previous.byDocument[key]
-		chunks := make([]ragContextRow, len(existing)+len(added))
-		copy(chunks, existing)
-		for i, row := range added {
-			row.sourceRow += start
-			chunks[len(existing)+i] = row
+		for i := range added {
+			added[i].sourceRow += start
 		}
-		// Appends may arrive out of chunk order. Stable sorting keeps earlier
-		// physical rows first when chunk positions are duplicated.
-		sortRagContextRows(chunks)
-		index.byDocument[key] = chunks
+		index.byDocument[key] = mergeRAGContextRows(previous.byDocument[key], added)
 	}
 	return index
+}
+
+// Both inputs are already sorted. Keep older rows ahead of new rows at the
+// same chunk position and leave the published index's slices untouched.
+func mergeRAGContextRows(existing, added []ragContextRow) []ragContextRow {
+	if len(existing) == 0 {
+		return added
+	}
+	chunks := make([]ragContextRow, len(existing)+len(added))
+	prefix := len(existing)
+	if existing[prefix-1].chunkIndex > added[0].chunkIndex {
+		prefix = sort.Search(prefix, func(i int) bool { return existing[i].chunkIndex > added[0].chunkIndex })
+	}
+	copy(chunks, existing[:prefix])
+	out := chunks[prefix:]
+	existing = existing[prefix:]
+	for len(existing) > 0 && len(added) > 0 {
+		if existing[0].chunkIndex <= added[0].chunkIndex {
+			out[0], existing = existing[0], existing[1:]
+		} else {
+			out[0], added = added[0], added[1:]
+		}
+		out = out[1:]
+	}
+	n := copy(out, existing)
+	copy(out[n:], added)
+	return chunks
 }
 
 // ragSortContextIndex orders each document's chunks by chunk index, which is
@@ -924,33 +931,29 @@ func ragContextBounds(center, before, after int) (lower, upper int) {
 }
 
 func (idx ragContextIndex) find(docID any, centerChunk, before, after int) []ragContextRow {
-	chunks := idx.byDocument[ragContextDocumentKey(docID)]
+	return idx.findDocument(ragContextDocumentKey(docID), centerChunk, before, after)
+}
+
+func (idx ragContextIndex) findDocument(document ragDocumentKey, centerChunk, before, after int) []ragContextRow {
+	chunks := idx.byDocument[document]
 	if len(chunks) == 0 {
 		return nil
 	}
 	minChunk, maxChunk := ragContextBounds(centerChunk, before, after)
 	start := sort.Search(len(chunks), func(i int) bool { return chunks[i].chunkIndex >= minChunk })
 	end := sort.Search(len(chunks), func(i int) bool { return chunks[i].chunkIndex > maxChunk })
-	matches := chunks[start:end]
-
-	// Retain the final equality check for unsupported key types and NaN.
-	if len(matches) == 0 {
+	if start == end {
 		return nil
 	}
-	for i, match := range matches {
-		if ragContextDocumentsEqual(match.docID, docID) {
-			continue
-		}
-		filtered := make([]ragContextRow, 0, len(matches)-1)
-		filtered = append(filtered, matches[:i]...)
-		for _, remaining := range matches[i+1:] {
-			if ragContextDocumentsEqual(remaining.docID, docID) {
-				filtered = append(filtered, remaining)
-			}
-		}
-		return filtered
+	return chunks[start:end]
+}
+
+func (idx ragContextIndex) add(docID any, row ragContextRow) {
+	key := ragContextDocumentKey(docID)
+	// Unsupported values and NaN never match a document lookup.
+	if key.kind != 0 && !math.IsNaN(key.number) {
+		idx.byDocument[key] = append(idx.byDocument[key], row)
 	}
-	return matches
 }
 
 func ragContextDocumentKey(docID any) ragDocumentKey {
@@ -968,14 +971,14 @@ func ragContextDocumentKey(docID any) ragDocumentKey {
 		return ragDocumentKey{kind: 5, number: v}
 	case string:
 		return ragDocumentKey{kind: 3, text: v}
+	case []byte:
+		return ragDocumentKey{kind: 6, text: string(v)}
 	case bool:
 		if v {
 			return ragDocumentKey{kind: 4, integer: 1}
 		}
 		return ragDocumentKey{kind: 4}
 	default:
-		// rawEqual cannot match this type, so all unsupported values may share
-		// a key. The final rawEqual check in find filters them back out.
 		return ragDocumentKey{}
 	}
 }

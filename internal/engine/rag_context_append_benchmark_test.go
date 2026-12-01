@@ -2,7 +2,9 @@ package engine
 
 import (
 	"fmt"
+	"strconv"
 	"testing"
+	"unsafe"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -43,6 +45,65 @@ func BenchmarkRAGContextIndexAfterAppend(b *testing.B) {
 				index := getRAGContextIndex(source, "doc", "chunk")
 				if len(index.find("doc-0", 12, 0, 11)) != 12 {
 					b.Fatal("appended neighbors missing")
+				}
+			}
+		})
+	}
+}
+
+// Measure chunk-slice capacity separately from tables and directory maps.
+func BenchmarkRAGContextIndexMemory(b *testing.B) {
+	const docs, chunks = 4000, 5
+	table := storage.NewTable("context_index_memory", []storage.Column{
+		{Name: "doc", Type: storage.TextType},
+		{Name: "chunk", Type: storage.IntType},
+	}, false)
+	for d := range docs {
+		id := "doc-" + strconv.Itoa(d)
+		for c := range chunks {
+			table.Rows = append(table.Rows, []any{id, chunks - c - 1})
+		}
+	}
+	source := ragSourceFromTable("default", table)
+	b.ReportAllocs()
+	var index ragContextIndex
+	for b.Loop() {
+		index = ragBuildContextIndex(source, "doc", "chunk")
+	}
+	chunkBytes := 0
+	for _, group := range index.byDocument {
+		chunkBytes += cap(group) * int(unsafe.Sizeof(ragContextRow{}))
+	}
+	b.ReportMetric(float64(chunkBytes), "chunk_B")
+}
+
+func BenchmarkRAGContextIndexExtendLargeDocument(b *testing.B) {
+	const oldChunks, newChunks = 32768, 12
+	for _, sample := range []struct {
+		name  string
+		start int
+	}{
+		{"ordered", oldChunks},
+		{"overlap", oldChunks / 2},
+	} {
+		b.Run(sample.name, func(b *testing.B) {
+			table := storage.NewTable("large_document", []storage.Column{
+				{Name: "doc", Type: storage.TextType},
+				{Name: "chunk", Type: storage.IntType},
+			}, false)
+			for i := range oldChunks {
+				table.Rows = append(table.Rows, []any{"doc", i})
+			}
+			previous := ragBuildContextIndex(ragSourceFromTable("default", table), "doc", "chunk")
+			for i := range newChunks {
+				table.Rows = append(table.Rows, []any{"doc", sample.start + i})
+			}
+			source := ragSourceFromTable("default", table)
+			b.ReportAllocs()
+			for b.Loop() {
+				index := ragExtendContextIndex(previous, source, "doc", "chunk", oldChunks)
+				if got := len(index.find("doc", 0, 0, oldChunks+newChunks)); got != oldChunks+newChunks {
+					b.Fatalf("got %d chunks", got)
 				}
 			}
 		})

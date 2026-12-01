@@ -81,6 +81,82 @@ func TestRAGContextNumericIdentityColdAndWarm(t *testing.T) {
 	}
 }
 
+func TestRAGContextExpansionDeduplicatesMatchingRepresentations(t *testing.T) {
+	table := storage.NewTable("mixed_context_ids", []storage.Column{
+		{Name: "doc", Type: storage.TextType}, {Name: "chunk", Type: storage.IntType},
+	}, false)
+	table.Rows = [][]any{{int64(7), 0}, {float64(7), 1}, {"Doc", 0}, {"doc", 0}}
+	source := ragSourceFromTable("default", table)
+	t.Cleanup(func() { purgeRAGContextCachesFor("default", table.Name) })
+	hits := ragSource{cols: []string{"doc", "chunk"}, rows: []Row{
+		{"doc": int(7), "chunk": 1}, {"doc": float64(7), "chunk": 1},
+		{"doc": "Doc", "chunk": 0}, {"doc": "doc", "chunk": 0},
+	}}
+	rows := ragExpandContextFrom(source, hits, "doc", "chunk", "doc", "chunk", 1, 0).Rows
+	if len(rows) != len(table.Rows) {
+		t.Fatalf("got %d rows, want %d", len(rows), len(table.Rows))
+	}
+	for i, row := range rows {
+		count := 1
+		if i < 2 {
+			count = 2
+		}
+		if row["doc"] != table.Rows[i][0] || row["chunk"] != table.Rows[i][1] || row["_context_hits"] != count {
+			t.Errorf("context %d changed source values, identity, or provenance: %v", i, row)
+		}
+	}
+}
+
+func TestRAGContextBinaryIdentityColdAndWarm(t *testing.T) {
+	table := storage.NewTable("binary_context_ids", []storage.Column{
+		{Name: "doc", Type: storage.BlobType}, {Name: "chunk", Type: storage.IntType},
+	}, false)
+	table.Rows = [][]any{
+		{[]byte{0, 0xff}, 2}, {[]byte{0, 0xfe}, 1}, {[]byte{0, 0xff}, 0},
+		{string([]byte{0, 0xff}), 1}, {[]byte(nil), 0}, {[]byte{}, 1},
+	}
+	source := ragSourceFromTable("default", table)
+	t.Cleanup(func() { purgeRAGContextCachesFor("default", table.Name) })
+	for _, tc := range []struct {
+		id   []byte
+		rows []int
+	}{
+		{[]byte{0, 0xff}, []int{2, 0}}, {[]byte{0, 0xfe}, []int{1}}, {nil, []int{4, 5}},
+	} {
+		purgeRAGContextCachesFor("default", table.Name)
+		cold := ragFindContextRows(source, "doc", "chunk", tc.id, 1, 1, 1)
+		getRAGContextIndex(source, "doc", "chunk")
+		warm := ragFindContextRows(source, "doc", "chunk", tc.id, 1, 1, 1)
+		for _, matches := range [][]ragContextRow{cold, warm} {
+			actual := make([]int, len(matches))
+			for i, match := range matches {
+				actual[i] = match.sourceRow
+			}
+			if !reflect.DeepEqual(actual, tc.rows) {
+				t.Errorf("document %x: matched rows %v, want %v", tc.id, actual, tc.rows)
+			}
+		}
+	}
+}
+
+func TestRAGContextExpansionKeepsBinaryDocumentsSeparate(t *testing.T) {
+	first, second := []byte{0, 0xff}, []byte{0, 0xfe}
+	source := ragSource{cols: []string{"doc", "chunk"}, rows: []Row{
+		{"doc": first, "chunk": 1},
+		{"doc": second, "chunk": 1},
+	}}
+	hits := ragSource{cols: source.cols, rows: []Row{
+		{"doc": first, "chunk": 1},
+		{"doc": second, "chunk": 1},
+		{"doc": append([]byte(nil), first...), "chunk": 1},
+	}}
+	rows := ragExpandContextFrom(source, hits, "doc", "chunk", "doc", "chunk", 0, 0).Rows
+	if len(rows) != 2 || !reflect.DeepEqual(rows[0]["doc"], first) || rows[0]["_context_hits"] != 2 ||
+		!reflect.DeepEqual(rows[1]["doc"], second) || rows[1]["_context_hits"] != 1 {
+		t.Fatalf("binary document identity or hit count collapsed: %v", rows)
+	}
+}
+
 func TestRAGContextNumericIdentityOrdering(t *testing.T) {
 	ordered := []any{
 		math.Inf(-1), int64(math.MinInt64), -7.5, int64(-7), 0, 7, 7.5,

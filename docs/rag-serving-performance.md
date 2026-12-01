@@ -515,3 +515,37 @@ from 33,600 to 18,536 bytes per query.
 go test ./internal/engine -run '^$' \
   -bench '^BenchmarkRAGFuseCandidates/candidate_k_256_no_text$' -benchmem
 ```
+
+## Context index memory
+
+The context index stores document identity in its directory. Each chunk
+entry stores only the source row and chunk positions. In a fixture with
+20,000 chunks in 4,000 text-keyed documents, retained chunk-slice capacity
+fell from 1,024,000 to 512,000 bytes. This figure excludes the table and
+directory map. Total Go allocation volume during index construction fell
+from 3.20 to 2.24 MB per build. Binary document IDs use their contents for
+both lookup and candidate deduplication.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkRAGContextIndexMemory$' -benchmem -benchtime=250ms -count=5
+```
+
+### Extending a cached context index
+
+The append path merges sorted chunk lists for documents touched by new
+rows. An ordered append copies the existing list in bulk. For overlapping
+positions, the merge keeps older rows ahead of new rows at the same
+position. Previously published lists stay available to concurrent readers.
+
+The benchmark appends 12 chunks to a 32,768-chunk document. With the compact
+chunk representation in both versions, median extension time fell from
+231 to 134 µs for ordered appends and from 269 to 132 µs for overlapping
+positions. Five paired 200 ms runs used Go 1.27.4 and one logical processor on
+an Apple M2 Max. The timed operation includes copying the index for the
+touched document. It excludes ingestion and cache lookup.
+
+```sh
+go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkRAGContextIndexExtendLargeDocument$' -benchmem -benchtime=200ms -count=5 -cpu=1
+```
