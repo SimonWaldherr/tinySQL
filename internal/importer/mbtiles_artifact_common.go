@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -34,14 +35,27 @@ func hashMetadata(h io.Writer, name, value string) {
 	_, _ = io.WriteString(h, value)
 }
 
-func hashTile(h io.Writer, z, x, y int, data []byte) {
-	var header [32]byte
-	binary.BigEndian.PutUint64(header[0:8], uint64(int64(z)))
-	binary.BigEndian.PutUint64(header[8:16], uint64(int64(x)))
-	binary.BigEndian.PutUint64(header[16:24], uint64(int64(y)))
-	binary.BigEndian.PutUint64(header[24:32], uint64(len(data)))
-	_, _ = h.Write(header[:])
-	_, _ = h.Write(data)
+// artifactTileDigest reuses its coordinate and length header across a scan.
+type artifactTileDigest struct {
+	hash   hash.Hash
+	header [32]byte
+}
+
+func newArtifactTileDigest() *artifactTileDigest {
+	return &artifactTileDigest{hash: sha256.New()}
+}
+
+func (d *artifactTileDigest) add(z, x, y int, data []byte) {
+	binary.BigEndian.PutUint64(d.header[0:8], uint64(int64(z)))
+	binary.BigEndian.PutUint64(d.header[8:16], uint64(int64(x)))
+	binary.BigEndian.PutUint64(d.header[16:24], uint64(int64(y)))
+	binary.BigEndian.PutUint64(d.header[24:32], uint64(len(data)))
+	_, _ = d.hash.Write(d.header[:])
+	_, _ = d.hash.Write(data)
+}
+
+func (d *artifactTileDigest) sumHex() string {
+	return hex.EncodeToString(d.hash.Sum(nil))
 }
 
 func validateTileCoordinate(z, x, y int) error {

@@ -114,30 +114,35 @@ func unaryNumeric(op string, v any) (result any, ok bool) {
 // the accumulator to float64 for the rest of the input, in input order. A
 // REAL-only input therefore produces exactly the float64 it always did.
 type sumAccumulator struct {
-	intSum   int64
-	floatSum float64
-	isFloat  bool
+	// Only the active sum is stored. The word holds the signed integer
+	// bits until promotion, then the exact bits of the running REAL sum.
+	bits    uint64
+	isFloat bool
 }
 
 func (a *sumAccumulator) addInt(v int64) {
 	if a.isFloat {
-		a.floatSum += float64(v)
+		a.bits = math.Float64bits(math.Float64frombits(a.bits) + float64(v))
 		return
 	}
-	if sum, ok := addInt64(a.intSum, v); ok {
-		a.intSum = sum
+	current := int64(a.bits)
+	if sum, ok := addInt64(current, v); ok {
+		a.bits = uint64(sum)
 		return
 	}
 	a.isFloat = true
-	a.floatSum = float64(a.intSum) + float64(v)
+	a.bits = math.Float64bits(float64(current) + float64(v))
 }
 
 func (a *sumAccumulator) addFloat(f float64) {
+	var current float64
 	if !a.isFloat {
+		current = float64(int64(a.bits))
 		a.isFloat = true
-		a.floatSum = float64(a.intSum)
+	} else {
+		current = math.Float64frombits(a.bits)
 	}
-	a.floatSum += f
+	a.bits = math.Float64bits(current + f)
 }
 
 // add accumulates an int, int64 or float64 and reports whether v was one.
@@ -159,25 +164,25 @@ func (a *sumAccumulator) add(v any) bool {
 // and the total fits, otherwise float64.
 func (a *sumAccumulator) sum() any {
 	if a.isFloat {
-		return a.floatSum
+		return math.Float64frombits(a.bits)
 	}
-	return intResult(a.intSum)
+	return intResult(int64(a.bits))
 }
 
 // average returns AVG for n accumulated values; AVG is always REAL.
 func (a *sumAccumulator) average(n int) float64 {
 	if a.isFloat {
-		return a.floatSum / float64(n)
+		return math.Float64frombits(a.bits) / float64(n)
 	}
-	return float64(a.intSum) / float64(n)
+	return float64(int64(a.bits)) / float64(n)
 }
 
 // rat returns the exact accumulated total for promotion to DECIMAL.
 func (a *sumAccumulator) rat() *big.Rat {
 	if a.isFloat {
-		return new(big.Rat).SetFloat64(a.floatSum)
+		return new(big.Rat).SetFloat64(math.Float64frombits(a.bits))
 	}
-	return new(big.Rat).SetInt64(a.intSum)
+	return new(big.Rat).SetInt64(int64(a.bits))
 }
 
 // ratFromNumeric converts an int, int64 or float64 to an exact rational.

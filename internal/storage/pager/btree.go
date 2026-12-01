@@ -1010,22 +1010,35 @@ func (bt *BTree) readOverflowWithScratch(headID PageID, totalSize uint32, scratc
 // run. It only validates pages actually reached by the logical next pointer;
 // a non-adjacent successor simply returns to the ordinary pager path.
 func (bt *BTree) readContiguousOverflowTail(pid PageID, targetSize int, result, scratch *[]byte) (PageID, error) {
-	capacity := OverflowCapacity(bt.pager.pageSize)
+	pageSize := bt.pager.pageSize
+	capacity := OverflowCapacity(pageSize)
 	for pid != InvalidPageID && len(*result) < targetSize {
-		remainingPages := (targetSize - len(*result) + capacity - 1) / capacity
+		remaining := targetSize - len(*result)
+		remainingPages := 1 + (remaining-1)/capacity
 		batchPages := min(remainingPages, overflowReadBatchPages)
-		buf, err := bt.pager.readContiguousPagesRaw(pid, batchPages, *scratch)
+		readBuffer := *scratch
+		// Unfilled space in the owned output can also hold physical pages.
+		// Each append copies at most one page's payload into the compacted
+		// prefix, leaving the following page intact for verification.
+		inResult := remaining >= pageSize
+		if inResult {
+			batchPages = min(batchPages, remaining/pageSize)
+			readBuffer = (*result)[len(*result):targetSize:targetSize]
+		}
+		buf, err := bt.pager.readContiguousPagesRaw(pid, batchPages, readBuffer)
 		if err != nil {
 			// The physical read can reach EOF when a logically valid chain
 			// jumps elsewhere. Revert to the established one-page path, which
 			// remains the correctness fallback for every non-contiguous case.
 			return pid, nil
 		}
-		*scratch = buf
+		if !inResult {
+			*scratch = buf
+		}
 		batchStart := pid
 		for index := 0; index < batchPages; index++ {
 			pageID := PageID(uint64(batchStart) + uint64(index))
-			page := buf[index*bt.pager.pageSize : (index+1)*bt.pager.pageSize]
+			page := buf[index*pageSize : (index+1)*pageSize]
 			if err := VerifyPageCRC(page); err != nil {
 				return InvalidPageID, err
 			}

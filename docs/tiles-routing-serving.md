@@ -198,6 +198,16 @@ GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
   -bench '^BenchmarkValidateNormalizedMBTilesArtifact$' -benchmem -benchtime=3x -count=3
 ```
 
+Import and validation reuse the 32-byte tile digest header across a scan.
+On the 8,192-tile inline fixture, this reduced allocations from 46,458 to
+38,267 and Go allocation volume from 10.07 to 9.80 MB per audit. These are
+medians of three five-iteration runs with one Go worker on the same host.
+
+```sh
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+  -bench '^BenchmarkValidateTileArtifact$' -benchmem -benchtime=5x -count=3
+```
+
 Large TMS rectangles seek through the stored `(z,x,y)` keys. Empty X columns
 require no individual lookup. When the scan reaches a key outside the requested
 Y interval, it seeks to the next possible match before decoding a table row or

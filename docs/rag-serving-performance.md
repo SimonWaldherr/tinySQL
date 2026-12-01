@@ -526,9 +526,18 @@ directory map. Total Go allocation volume during index construction fell
 from 3.20 to 2.24 MB per build. Binary document IDs use their contents for
 both lookup and candidate deduplication.
 
+When consecutive chunks share a binary document ID, index construction
+compares the bytes with the last owned key and reuses it on a match. Stable
+chunk sorting uses typed slices to avoid one interface allocation per
+document. On the same 20,000-chunk fixture with 16-byte binary IDs grouped
+by document, build allocations fell from 2,560,520 to 2,208,520 bytes and
+from 40,048 to 20,048 allocations. With text IDs, they fell from 2,240,520
+to 2,144,520 bytes and from 20,048 to 16,048 allocations. Both cases
+retained 512,000 bytes for the chunk slices.
+
 ```sh
 GOMAXPROCS=1 go test ./internal/engine -run '^$' \
-  -bench '^BenchmarkRAGContextIndexMemory$' -benchmem -benchtime=250ms -count=5
+  -bench '^BenchmarkRAGContext(Binary)?IndexMemory$' -benchmem -benchtime=250ms -count=5
 ```
 
 ### Extending a cached context index

@@ -109,7 +109,7 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 		return nil, err
 	}
 	progress := &artifactProgress{opts: opts, total: info.TileCount, batchSize: opts.BatchSize}
-	tileDigest := sha256.New()
+	tileDigest := newArtifactTileDigest()
 	batch, err := newArtifactRowBatch(opts.BatchSize, 4)
 	if err != nil {
 		return nil, err
@@ -131,7 +131,7 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 		if size > actualMax {
 			actualMax = size
 		}
-		hashTile(tileDigest, tile.Z, tile.X, tile.Y, data)
+		tileDigest.add(tile.Z, tile.X, tile.Y, data)
 		progress.read++
 		progress.bytesRead += size
 		row := batch.row()
@@ -180,7 +180,7 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 	if err != nil {
 		return nil, err
 	}
-	manifest.IndexConfig["tile_digest_sha256"] = hex.EncodeToString(tileDigest.Sum(nil))
+	manifest.IndexConfig["tile_digest_sha256"] = tileDigest.sumHex()
 	manifest.IndexConfig["metadata_digest_sha256"] = metadataDigest
 	if err := writeJSONFile(filepath.Join(tmp, "manifest.json"), manifest); err != nil {
 		return nil, err

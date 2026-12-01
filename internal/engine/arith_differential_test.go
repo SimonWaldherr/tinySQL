@@ -191,6 +191,31 @@ func typedLiteral(v any) string {
 	return fmt.Sprint(v)
 }
 
+func TestSumAccumulatorSignedIntegerAndREAL(t *testing.T) {
+	const exact = int64(math.MinInt64 + 7)
+	var acc sumAccumulator
+	acc.addInt(exact - 6)
+	acc.addInt(6)
+	if got, ok := integerOperand(acc.sum()); !ok || got != exact {
+		t.Fatalf("signed integer sum = %v, want %d", acc.sum(), exact)
+	}
+	if got := acc.rat().RatString(); got != strconv.FormatInt(exact, 10) {
+		t.Fatalf("integer promotion lost precision: %s", got)
+	}
+	acc.addInt(-8)
+	if got, ok := acc.sum().(float64); !ok || got != float64(exact)-8 {
+		t.Fatalf("negative overflow sum = %v, want REAL %g", acc.sum(), float64(exact)-8)
+	}
+
+	acc = sumAccumulator{}
+	acc.addInt(4)
+	acc.addFloat(0.25)
+	acc.addInt(-2)
+	if acc.sum() != 2.25 || acc.average(3) != 0.75 || acc.rat().RatString() != "9/4" {
+		t.Fatalf("mixed sum=%v avg=%v rat=%v", acc.sum(), acc.average(3), acc.rat())
+	}
+}
+
 // The columnar batch aggregator engages at 2048+ rows and sums direct
 // columns in bulk. It must match the scalar accumulator exactly, including
 // the integer-to-REAL switch on overflow and mixed int/REAL columns.

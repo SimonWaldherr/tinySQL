@@ -139,6 +139,20 @@ func TestRAGContextBinaryIdentityColdAndWarm(t *testing.T) {
 	}
 }
 
+func TestRAGContextBinaryIndexOwnsKeys(t *testing.T) {
+	first, second := []byte{0, 0xff}, []byte{0, 0xff}
+	source := ragSource{cols: []string{"doc", "chunk"}, rows: []Row{
+		{"doc": first, "chunk": 1},
+		{"doc": second, "chunk": 0},
+	}}
+	index := ragBuildContextIndex(source, "doc", "chunk")
+	first[0], second[0] = 2, 1
+	want := []ragContextRow{{sourceRow: 1, chunkIndex: 0}, {sourceRow: 0, chunkIndex: 1}}
+	if got := index.find([]byte{0, 0xff}, 0, 0, 1); !reflect.DeepEqual(got, want) {
+		t.Fatalf("document key changed with the input buffers: got %v, want %v", got, want)
+	}
+}
+
 func TestRAGContextExpansionKeepsBinaryDocumentsSeparate(t *testing.T) {
 	first, second := []byte{0, 0xff}, []byte{0, 0xfe}
 	source := ragSource{cols: []string{"doc", "chunk"}, rows: []Row{

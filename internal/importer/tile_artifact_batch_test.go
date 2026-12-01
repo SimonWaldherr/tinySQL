@@ -5,8 +5,6 @@ package importer
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -90,16 +88,16 @@ func TestTileArtifactBatchReusePreservesPayloads(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = reader.Close() })
-			digest := sha256.New()
 			for i, size := range source.sizes {
 				want := bytes.Repeat([]byte{byte(i % 251)}, size)
 				got, found, err := reader.LookupTile(context.Background(), 8, 0, i)
 				if err != nil || !found || !bytes.Equal(got, want) {
 					t.Fatalf("tile %d: found=%v bytes=%d, want %d, err=%v", i, found, len(got), size, err)
 				}
-				hashTile(digest, 8, 0, i, want)
 			}
-			if got := result.Manifest.IndexConfig["tile_digest_sha256"]; got != hex.EncodeToString(digest.Sum(nil)) {
+			// Keep the published digest format independent of the importer's encoder.
+			const wantDigest = "e8176bd38d42bd3f4de1597f589225ae8ca2dd1f792e1bece3d4e1b3f4596209"
+			if got := result.Manifest.IndexConfig["tile_digest_sha256"]; got != wantDigest {
 				t.Fatalf("tile digest changed: %v", got)
 			}
 		})

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/binary"
 	"fmt"
 	"strconv"
 	"testing"
@@ -53,13 +54,32 @@ func BenchmarkRAGContextIndexAfterAppend(b *testing.B) {
 
 // Measure chunk-slice capacity separately from tables and directory maps.
 func BenchmarkRAGContextIndexMemory(b *testing.B) {
+	benchmarkRAGContextIndexMemory(b, false)
+}
+
+func BenchmarkRAGContextBinaryIndexMemory(b *testing.B) {
+	benchmarkRAGContextIndexMemory(b, true)
+}
+
+func benchmarkRAGContextIndexMemory(b *testing.B, binaryIDs bool) {
 	const docs, chunks = 4000, 5
+	idType := storage.TextType
+	if binaryIDs {
+		idType = storage.BlobType
+	}
 	table := storage.NewTable("context_index_memory", []storage.Column{
-		{Name: "doc", Type: storage.TextType},
+		{Name: "doc", Type: idType},
 		{Name: "chunk", Type: storage.IntType},
 	}, false)
 	for d := range docs {
-		id := "doc-" + strconv.Itoa(d)
+		var id any
+		if binaryIDs {
+			blob := make([]byte, 16)
+			binary.BigEndian.PutUint64(blob[8:], uint64(d))
+			id = blob
+		} else {
+			id = "doc-" + strconv.Itoa(d)
+		}
 		for c := range chunks {
 			table.Rows = append(table.Rows, []any{id, chunks - c - 1})
 		}

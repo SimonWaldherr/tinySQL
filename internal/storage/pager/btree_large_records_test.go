@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -211,36 +213,37 @@ func TestBTreeGetReturnsCallerOwnedValues(t *testing.T) {
 	}
 }
 
-func TestBTreeColdContiguousOverflowLeavesTailUncached(t *testing.T) {
-	dir := t.TempDir()
+func coldOverflowFixture(tb testing.TB, valueSize int) (*BTree, []byte, []byte) {
+	tb.Helper()
+	dir := tb.TempDir()
 	path := filepath.Join(dir, "overflow.pages")
 	p, err := OpenPager(PagerConfig{DBPath: path, PageSize: DefaultPageSize, MaxCachePages: 64})
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	txID, err := p.BeginTx()
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	bt, err := CreateBTree(p, txID)
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	key := []byte("large-contiguous-value")
 	capacity := OverflowCapacity(DefaultPageSize)
-	value := make([]byte, capacity*140+137)
+	value := make([]byte, valueSize)
 	for index := range value {
 		value[index] = byte(index * 31)
 	}
 	if err := bt.Insert(txID, key, value); err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	root := bt.Root()
 	if err := p.CommitTx(txID); err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	if err := p.Close(); err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 
 	overflowPages := (len(value) + capacity - 1) / capacity
@@ -251,17 +254,24 @@ func TestBTreeColdContiguousOverflowLeavesTailUncached(t *testing.T) {
 		ReadOnly:      true,
 	})
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
-	defer reader.Close()
-	readTree := NewBTree(reader, root)
+	tb.Cleanup(func() { _ = reader.Close() })
+	return NewBTree(reader, root), key, value
+}
+
+func TestBTreeColdContiguousOverflowLeavesTailUncached(t *testing.T) {
+	capacity := OverflowCapacity(DefaultPageSize)
+	readTree, key, value := coldOverflowFixture(t, capacity*140+137)
+	reader := readTree.pager
+	overflowPages := (len(value) + capacity - 1) / capacity
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	got, found, err := readTree.Get(key)
 	runtime.ReadMemStats(&after)
-	// A query owns the output plus one bounded batch buffer, not another
-	// output-sized sum of scratch allocations across all overflow batches.
-	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > uint64(len(value)*3/2+65536) {
+	// Allow up to 128 KiB beyond the result for cache pages, two pages of
+	// tail scratch, allocation rounding and the race detector's runtime.
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > uint64(len(value)+(128<<10)) {
 		t.Fatalf("cold overflow allocated %d bytes for %d-byte value", allocated, len(value))
 	}
 	if err != nil || !found {
@@ -285,6 +295,83 @@ func TestBTreeColdContiguousOverflowLeavesTailUncached(t *testing.T) {
 	second := reader.CacheStats()
 	if second.CachedPages <= first.CachedPages {
 		t.Fatalf("warm get did not use normal cache path: before=%d after=%d", first.CachedPages, second.CachedPages)
+	}
+}
+
+func BenchmarkBTreeColdOverflowRead(b *testing.B) {
+	for _, size := range []int{64 << 10, 1 << 20} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			readTree, key, value := coldOverflowFixture(b, size)
+			reader := readTree.pager
+			headID := fixtureOverflowHead(b, readTree, key)
+			b.ReportAllocs()
+			for b.Loop() {
+				got, found, err := readTree.Get(key)
+				if err != nil || !found || len(got) != len(value) || got[len(got)-1] != value[len(value)-1] {
+					b.Fatalf("cold get: found=%v err=%v returned=%d bytes", found, err, len(got))
+				}
+				// Retain the index leaf but force the overflow chain cold.
+				reader.pool.mu.Lock()
+				reader.pool.remove(headID)
+				reader.pool.mu.Unlock()
+			}
+		})
+	}
+}
+
+func fixtureOverflowHead(tb testing.TB, tree *BTree, key []byte) PageID {
+	tb.Helper()
+	leafID, buf, err := tree.findLeafPinned(key)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer tree.pager.UnpinPage(leafID)
+	leaf := WrapBTreePage(buf)
+	pos, found := leaf.FindLeafEntry(key)
+	if !found {
+		tb.Fatal("missing fixture key")
+	}
+	_, overflow, headID, _ := leaf.leafValueAt(pos)
+	if !overflow {
+		tb.Fatal("fixture did not overflow")
+	}
+	return headID
+}
+
+func TestBTreeColdContiguousOverflowRejectsCorruptTail(t *testing.T) {
+	readTree, key, _ := coldOverflowFixture(t, 64<<10)
+	reader := readTree.pager
+	head := fixtureOverflowHead(t, readTree, key)
+	corruptID := head + 2
+	path := reader.file.Name()
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	off := int64(corruptID)*DefaultPageSize + overflowDataOff
+	var changed [1]byte
+	if _, err := f.ReadAt(changed[:], off); err != nil {
+		t.Fatal(err)
+	}
+	changed[0] ^= 0xff
+	if _, err := f.WriteAt(changed[:], off); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := OpenPager(PagerConfig{DBPath: path, ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	got, _, err := NewBTree(p, readTree.Root()).Get(key)
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("CRC mismatch on page %d:", corruptID)) || got != nil {
+		t.Fatalf("corrupted overflow lookup returned %d bytes, err=%v", len(got), err)
 	}
 }
 

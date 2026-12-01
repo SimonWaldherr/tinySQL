@@ -389,14 +389,14 @@ func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesAr
 	if err != nil || !found {
 		return "", fmt.Errorf("validate tiles: locate %s index: found=%v err=%v", table, found, err)
 	}
-	h := sha256.New()
+	digest := newArtifactTileDigest()
 	var keyBuffer [64]byte
 	var imageKey []byte
 	var imageZ, imageX, imageY int
 	// Each image lookup invokes its visitor before returning. Reuse the
 	// visitor across rows so the audit does not allocate it per map entry.
 	hashImage := func(data []byte) error {
-		hashTile(h, imageZ, imageX, imageY, data)
+		digest.add(imageZ, imageX, imageY, data)
 		return nil
 	}
 	count, err := tileIndex.VerifyUniqueRows(func(row []any) ([]byte, error) {
@@ -420,7 +420,7 @@ func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesAr
 			if !ok {
 				return nil, errors.New("tile_data has wrong type")
 			}
-			hashTile(h, z, x, y, data)
+			digest.add(z, x, y, data)
 		} else {
 			id, ok := row[3].(string)
 			if !ok {
@@ -444,7 +444,7 @@ func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesAr
 	if count != expectedRows[table] {
 		return "", fmt.Errorf("validate %s: row count %d want %d", table, count, expectedRows[table])
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return digest.sumHex(), nil
 }
 
 func artifactInt(value any) (int, bool) {

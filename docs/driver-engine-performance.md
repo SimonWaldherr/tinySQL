@@ -322,3 +322,24 @@ go test ./internal/driver -run '^$' \
 go test ./benchmarks -run '^$' \
   -bench '^BenchmarkParity(Aggregate|KeyValueLookup)$' -benchmem -count=3
 ```
+
+## Cold paged BLOB reads
+
+For a cold, contiguous overflow chain in a read-only archive, the pager reads
+physical pages into the unused suffix of the BLOB result and compacts their
+verified payloads in place. The final partial batch can still use up to two
+physical pages of scratch. The pager checks each consumed page's CRC and
+follows the logical links, falling back to individual reads when the chain
+jumps.
+
+On Apple M2 Max with Go 1.27.4 and `GOMAXPROCS=1`, a 64 KiB BLOB lookup went
+from 139,556 to 82,212 bytes allocated and from 26.2 to 21.9 µs in the median
+of three runs. A 1 MiB lookup went from 1,319,688 to 1,065,733 bytes and from
+291 to 247 µs. The sample leaves the index leaf warm and evicts the overflow
+head between calls. It measures the B+Tree lookup with the OS file cache in
+use. The baseline uses `btree.go` from `ca680c2` through a Go overlay.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/storage/pager -run '^$' \
+  -bench '^BenchmarkBTreeColdOverflowRead$' -benchmem -benchtime=250ms -count=3
+```

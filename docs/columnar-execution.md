@@ -7,8 +7,9 @@ column segments, compression, or an Arrow API.
 
 ## Aggregate batching
 
-Eligible direct-column `SUM` and `AVG` queries use batches once their selected
-access path has at least 2,048 candidates. A batch contains at most 256 rows.
+Eligible `COUNT` and direct-column `SUM` and `AVG` queries use batches once
+their selected access path has at least 2,048 candidates. A batch contains at
+most 256 rows.
 Filters still run once per candidate before aggregate values are extracted.
 Repeated `SUM`, `AVG`, and `COUNT(column)` projections over one column share its
 numeric buffer, NULL bitmap, and running state. A type bitmap tells the
@@ -19,10 +20,14 @@ numeric inputs, allocated bytes fell from 10,488 to 5,880 per query.
 
 Grouped queries keep existing key semantics and first-seen group order. HAVING,
 sorting, LIMIT/OFFSET, decimal promotion, and floating-point accumulation order
-retain the ordinary executor's behavior. `EXPLAIN` identifies a batch aggregate
-and the possibility of a scalar fallback.
+retain the ordinary executor's behavior. Each `SUM` or `AVG` accumulator
+stores its active integer or REAL total in a single 64-bit word with a type
+flag. This reduces the space per accumulator from 24 to 16 bytes on arm64.
+For 20,000 groups with both `SUM` and `AVG`, allocated bytes fell from 14.80
+to 14.48 MB per query in `BenchmarkAggregateIntegerPairs/20000/Batch`.
+`EXPLAIN` identifies a batch aggregate and the possibility of a scalar fallback.
 
-Small candidate sets, COUNT-only queries, MIN/MAX, DISTINCT aggregates, and
+Small candidate sets, MIN/MAX, DISTINCT aggregates, and
 expression arguments keep the scalar implementation. Nonnumeric or exact-decimal
 runtime values move the current batch and the remainder of the query to that
 path without reevaluating predicates. Scratch space is bounded by referenced

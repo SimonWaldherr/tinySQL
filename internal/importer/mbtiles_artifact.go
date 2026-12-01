@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/url"
 	"os"
@@ -134,7 +133,7 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 		return nil, err
 	}
 
-	var tileDigest = sha256.New()
+	tileDigest := newArtifactTileDigest()
 	progress := &artifactProgress{opts: opts, total: estimate.TileCount, batchSize: opts.BatchSize}
 	switch {
 	case sourceSchema == artifactSourceFlat && destinationSchema == MBTilesSchemaFlat:
@@ -185,7 +184,7 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 	if err != nil {
 		return nil, err
 	}
-	manifest.IndexConfig["tile_digest_sha256"] = hex.EncodeToString(tileDigest.Sum(nil))
+	manifest.IndexConfig["tile_digest_sha256"] = tileDigest.sumHex()
 	manifest.IndexConfig["metadata_digest_sha256"] = metadataDigest
 	if err := writeJSONFile(filepath.Join(tmp, "manifest.json"), manifest); err != nil {
 		return nil, err
@@ -325,7 +324,7 @@ func readArtifactMetadata(ctx context.Context, db *sql.DB, metadataRows int64) (
 	return rows, hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func importFlatToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p *artifactProgress, digest io.Writer) (err error) {
+func importFlatToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p *artifactProgress, digest *artifactTileDigest) (err error) {
 	rows, err := src.QueryContext(ctx, "SELECT zoom_level,tile_column,tile_row,tile_data FROM tiles ORDER BY zoom_level,tile_column,tile_row")
 	if err != nil {
 		return fmt.Errorf("query flat MBTiles: %w", err)
@@ -344,7 +343,7 @@ func importFlatToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p *artif
 		if err := validateTileCoordinate(z, x, y); err != nil {
 			return err
 		}
-		hashTile(digest, z, x, y, data)
+		digest.add(z, x, y, data)
 		p.read++
 		p.bytesRead += int64(len(data))
 		row := batch.row()
@@ -361,7 +360,7 @@ func importFlatToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p *artif
 	return batch.flush(ctx, db, "tiles", p, nil)
 }
 
-func importFlatToNormalized(ctx context.Context, src *sql.DB, db *storage.DB, p *artifactProgress, digest io.Writer) (err error) {
+func importFlatToNormalized(ctx context.Context, src *sql.DB, db *storage.DB, p *artifactProgress, digest *artifactTileDigest) (err error) {
 	rows, err := src.QueryContext(ctx, "SELECT zoom_level,tile_column,tile_row,tile_data FROM tiles ORDER BY zoom_level,tile_column,tile_row")
 	if err != nil {
 		return fmt.Errorf("query flat MBTiles: %w", err)
@@ -385,7 +384,7 @@ func importFlatToNormalized(ctx context.Context, src *sql.DB, db *storage.DB, p 
 			return err
 		}
 		id := fmt.Sprintf("%d/%d/%d", z, x, y)
-		hashTile(digest, z, x, y, data)
+		digest.add(z, x, y, data)
 		p.read++
 		p.bytesRead += int64(len(data))
 		mapRow := mapRows.row()
@@ -410,7 +409,7 @@ func importFlatToNormalized(ctx context.Context, src *sql.DB, db *storage.DB, p 
 	return imageRows.flush(ctx, db, "images", nil, nil)
 }
 
-func importNormalizedToNormalized(ctx context.Context, src *sql.DB, db *storage.DB, p *artifactProgress, digest io.Writer) (err error) {
+func importNormalizedToNormalized(ctx context.Context, src *sql.DB, db *storage.DB, p *artifactProgress, digest *artifactTileDigest) (err error) {
 	rows, err := src.QueryContext(ctx, "SELECT m.zoom_level,m.tile_column,m.tile_row,m.tile_id,i.tile_data FROM map m JOIN images i ON i.tile_id=m.tile_id ORDER BY m.zoom_level,m.tile_column,m.tile_row")
 	if err != nil {
 		return fmt.Errorf("query normalized MBTiles: %w", err)
@@ -431,7 +430,7 @@ func importNormalizedToNormalized(ctx context.Context, src *sql.DB, db *storage.
 		if err := validateTileCoordinate(z, x, y); err != nil {
 			return err
 		}
-		hashTile(digest, z, x, y, data)
+		digest.add(z, x, y, data)
 		p.read++
 		p.bytesRead += int64(len(data))
 		row := batch.row()
@@ -451,7 +450,7 @@ func importNormalizedToNormalized(ctx context.Context, src *sql.DB, db *storage.
 	return importNormalizedImages(ctx, src, db, p)
 }
 
-func importNormalizedToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p *artifactProgress, digest io.Writer) (err error) {
+func importNormalizedToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p *artifactProgress, digest *artifactTileDigest) (err error) {
 	rows, err := src.QueryContext(ctx, "SELECT m.zoom_level,m.tile_column,m.tile_row,i.tile_data FROM map m JOIN images i ON i.tile_id=m.tile_id ORDER BY m.zoom_level,m.tile_column,m.tile_row")
 	if err != nil {
 		return fmt.Errorf("query normalized MBTiles: %w", err)
@@ -470,7 +469,7 @@ func importNormalizedToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p 
 		if err := validateTileCoordinate(z, x, y); err != nil {
 			return err
 		}
-		hashTile(digest, z, x, y, data)
+		digest.add(z, x, y, data)
 		p.read++
 		p.bytesRead += int64(len(data))
 		row := batch.row()

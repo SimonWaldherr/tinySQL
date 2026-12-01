@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -509,6 +511,8 @@ type ragDocumentKey struct {
 	integer int64
 }
 
+const ragDocumentBinaryKind = 6
+
 type ragContextKey struct {
 	document   ragDocumentKey
 	chunkIndex int
@@ -542,31 +546,15 @@ func (s ragContextCandidatesAsc) Less(i, j int) bool {
 }
 func (s ragContextCandidatesAsc) Swap(i, j int) { s[i], s[j] = s[j], s[i] }
 
-// ragContextRowsAsc orders []ragContextRow by chunkIndex with concrete swaps.
-//
-// This intentionally keeps sort.Stable rather than converting to sort.Sort
-// via an index tie-break (the pattern used for the larger ORDER BY sorts).
-// Measured on BenchmarkRAGContextSingle: the two callers here
-// (ragFindContextRows's per-hit matches, and each per-document group in
-// ragSortContextIndex) sort tens of elements at most, where symMerge's
-// O(n log² n) vs pdqsort's O(n log n) is not a measurable difference, but the
-// tie-break needs its own index slice — a real per-call heap allocation that
-// a sort this small never earns back. Avoiding reflect.Swapper is the whole
-// win at this size; sort.Stable's own algorithm needs no such slice.
-type ragContextRowsAsc []ragContextRow
-
-func (s ragContextRowsAsc) Len() int           { return len(s) }
-func (s ragContextRowsAsc) Less(i, j int) bool { return s[i].chunkIndex < s[j].chunkIndex }
-func (s ragContextRowsAsc) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }
-
-// sortRagContextRows sorts rows by chunkIndex in place, preserving relative
-// order among duplicate chunk indexes exactly like the sort.SliceStable call
-// it replaces.
+// sortRagContextRows keeps source order when chunk positions tie. The typed
+// sorter also avoids boxing each document's slice for sort.Interface.
 func sortRagContextRows(rows []ragContextRow) {
-	if len(rows) <= 1 {
+	if len(rows) < 2 {
 		return
 	}
-	sort.Stable(ragContextRowsAsc(rows))
+	slices.SortStableFunc(rows, func(a, b ragContextRow) int {
+		return cmp.Compare(a.chunkIndex, b.chunkIndex)
+	})
 }
 
 func ragStringArg(env ExecEnv, args []Expr, row Row, idx int, name string) (string, error) {
@@ -797,6 +785,24 @@ func ragFindContextRows(source ragSource, docCol, chunkCol string, docID any, ce
 
 func ragBuildContextIndex(source ragSource, docCol, chunkCol string) ragContextIndex {
 	contexts := ragContextIndex{byDocument: make(map[ragDocumentKey][]ragContextRow)}
+	var lastBinaryID string
+	addChunk := func(docID any, row ragContextRow) {
+		var key ragDocumentKey
+		if binaryID, ok := docID.([]byte); ok {
+			// Compare without copying when adjacent chunks share an ID.
+			// A new key owns its bytes independently of the source rows.
+			if lastBinaryID != string(binaryID) {
+				lastBinaryID = string(binaryID)
+			}
+			key = ragDocumentKey{kind: ragDocumentBinaryKind, text: lastBinaryID}
+		} else {
+			key = ragContextDocumentKey(docID)
+		}
+		// Unsupported values and NaN never match a document lookup.
+		if key.kind != 0 && !math.IsNaN(key.number) {
+			contexts.byDocument[key] = append(contexts.byDocument[key], row)
+		}
+	}
 
 	if source.tableSource {
 		// Resolve the two column positions once rather than per cell.
@@ -821,7 +827,7 @@ func ragBuildContextIndex(source ragSource, docCol, chunkCol string) ragContextI
 			if err != nil {
 				return
 			}
-			contexts.add(raw[docIdx], ragContextRow{sourceRow: rowIndex, chunkIndex: chunkIndex})
+			addChunk(raw[docIdx], ragContextRow{sourceRow: rowIndex, chunkIndex: chunkIndex})
 		}
 		if source.rowFilter == nil {
 			for rowIndex := range source.rawRows {
@@ -849,7 +855,7 @@ func ragBuildContextIndex(source ragSource, docCol, chunkCol string) ragContextI
 		if err != nil {
 			continue
 		}
-		contexts.add(docVal, ragContextRow{sourceRow: rowIndex, chunkIndex: chunkIndex})
+		addChunk(docVal, ragContextRow{sourceRow: rowIndex, chunkIndex: chunkIndex})
 	}
 
 	ragSortContextIndex(contexts)
@@ -948,14 +954,6 @@ func (idx ragContextIndex) findDocument(document ragDocumentKey, centerChunk, be
 	return chunks[start:end]
 }
 
-func (idx ragContextIndex) add(docID any, row ragContextRow) {
-	key := ragContextDocumentKey(docID)
-	// Unsupported values and NaN never match a document lookup.
-	if key.kind != 0 && !math.IsNaN(key.number) {
-		idx.byDocument[key] = append(idx.byDocument[key], row)
-	}
-}
-
 func ragContextDocumentKey(docID any) ragDocumentKey {
 	switch v := docID.(type) {
 	case nil:
@@ -972,7 +970,7 @@ func ragContextDocumentKey(docID any) ragDocumentKey {
 	case string:
 		return ragDocumentKey{kind: 3, text: v}
 	case []byte:
-		return ragDocumentKey{kind: 6, text: string(v)}
+		return ragDocumentKey{kind: ragDocumentBinaryKind, text: string(v)}
 	case bool:
 		if v {
 			return ragDocumentKey{kind: 4, integer: 1}

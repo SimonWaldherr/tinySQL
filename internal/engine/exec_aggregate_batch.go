@@ -377,7 +377,7 @@ func accumulateWholeBatch(state *simpleAggregateState, n int, cols []aggregateBa
 		// Keep the original addition order, including across batch boundaries.
 		// Partial batch sums would change floating-point rounding.
 		acc.addFloat(0) // switch to REAL; adding zero leaves the sum unchanged
-		sum := acc.floatSum
+		sum := math.Float64frombits(acc.bits)
 		for i := 0; i < n; i++ {
 			if col.valid[i/64]&(uint64(1)<<uint(i%64)) == 0 {
 				continue
@@ -385,7 +385,7 @@ func accumulateWholeBatch(state *simpleAggregateState, n int, cols []aggregateBa
 			count++
 			sum += math.Float64frombits(typed.values[i])
 		}
-		acc.floatSum = sum
+		acc.bits = math.Float64bits(sum)
 	default:
 		for i := 0; i < n; i++ {
 			bit := uint64(1) << uint(i%64)
