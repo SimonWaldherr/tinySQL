@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"math"
 	"math/bits"
 )
 
@@ -17,8 +18,9 @@ type aggregateBatchColumn struct {
 }
 
 type aggregateBatchNumbers struct {
-	values [aggregateBatchSize]float64 // REAL cells
-	ints   [aggregateBatchSize]int64   // integer cells, marked in isInt
+	// Each cell needs one word. isInt selects between int64 and the exact
+	// bit representation of a float64 for non-NULL input.
+	values [aggregateBatchSize]uint64
 	isInt  [aggregateBatchSize / 64]uint64
 	// These describe the current batch's non-NULL cells, so homogeneous
 	// batches can accumulate without testing each cell's numeric type.
@@ -332,15 +334,15 @@ func extractAggregateColumns(rows [][]any, cols []aggregateBatchColumn, numbers 
 			}
 			switch x := v.(type) {
 			case int:
-				typed.ints[i] = int64(x)
+				typed.values[i] = uint64(x)
 				typed.isInt[i/64] |= bit
 				typed.hasInt = true
 			case int64:
-				typed.ints[i] = x
+				typed.values[i] = uint64(x)
 				typed.isInt[i/64] |= bit
 				typed.hasInt = true
 			case float64:
-				typed.values[i] = x
+				typed.values[i] = math.Float64bits(x)
 				typed.hasFloat = true
 			default:
 				return false
@@ -370,11 +372,7 @@ func accumulateWholeBatch(state *simpleAggregateState, n int, cols []aggregateBa
 	count, acc := state.counts[p], state.sumAt(p)
 	switch {
 	case !typed.hasInt && !typed.hasFloat:
-		for i := 0; i < n; i++ {
-			if col.valid[i/64]&(uint64(1)<<uint(i%64)) != 0 {
-				count++
-			}
-		}
+		return // all cells are NULL
 	case !typed.hasInt:
 		// Keep the original addition order, including across batch boundaries.
 		// Partial batch sums would change floating-point rounding.
@@ -385,7 +383,7 @@ func accumulateWholeBatch(state *simpleAggregateState, n int, cols []aggregateBa
 				continue
 			}
 			count++
-			sum += typed.values[i]
+			sum += math.Float64frombits(typed.values[i])
 		}
 		acc.floatSum = sum
 	default:
@@ -396,9 +394,9 @@ func accumulateWholeBatch(state *simpleAggregateState, n int, cols []aggregateBa
 			}
 			count++
 			if typed.isInt[i/64]&bit != 0 {
-				acc.addInt(typed.ints[i])
+				acc.addInt(int64(typed.values[i]))
 			} else {
-				acc.addFloat(typed.values[i])
+				acc.addFloat(math.Float64frombits(typed.values[i]))
 			}
 		}
 	}
@@ -428,9 +426,9 @@ func accumulateGroupedBatch(states []*simpleAggregateState, cols []aggregateBatc
 			continue
 		}
 		if typed.isInt[i/64]&bit != 0 {
-			state.sumAt(p).addInt(typed.ints[i])
+			state.sumAt(p).addInt(int64(typed.values[i]))
 		} else {
-			state.sumAt(p).addFloat(typed.values[i])
+			state.sumAt(p).addFloat(math.Float64frombits(typed.values[i]))
 		}
 	}
 }

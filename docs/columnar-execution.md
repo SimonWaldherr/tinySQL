@@ -11,8 +11,11 @@ Eligible direct-column `SUM` and `AVG` queries use batches once their selected
 access path has at least 2,048 candidates. A batch contains at most 256 rows.
 Filters still run once per candidate before aggregate values are extracted.
 Repeated `SUM`, `AVG`, and `COUNT(column)` projections over one column share its
-typed `float64` buffer, NULL bitmap, and running state; repeated `COUNT(*)`
-shares its counter.
+numeric buffer, NULL bitmap, and running state. A type bitmap tells the
+executor how to read each 64-bit cell as an exact integer or a REAL.
+Repeated `COUNT(*)` shares its counter. In the 131,072-row
+`BenchmarkAggregateKernelAblation/multi/typed_batches` fixture with two
+numeric inputs, allocated bytes fell from 10,488 to 5,880 per query.
 
 Grouped queries keep existing key semantics and first-seen group order. HAVING,
 sorting, LIMIT/OFFSET, decimal promotion, and floating-point accumulation order

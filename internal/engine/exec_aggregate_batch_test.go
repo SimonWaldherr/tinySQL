@@ -10,7 +10,7 @@ import (
 )
 
 func TestAggregateBatchesMatchScalar(t *testing.T) {
-	for _, dataset := range []string{"numeric", "mixed", "decimal_first", "decimal_boundary", "decimal_late", "nonnumeric_late", "null"} {
+	for _, dataset := range []string{"numeric", "mixed_numeric", "mixed", "decimal_first", "decimal_boundary", "decimal_late", "nonnumeric_late", "null"} {
 		t.Run(dataset, func(t *testing.T) {
 			db := columnarFixture(t, 4099, 4)
 			table, _ := db.Get("default", "batch_facts")
@@ -24,6 +24,9 @@ func TestAggregateBatchesMatchScalar(t *testing.T) {
 				}
 				if i%13 == 0 {
 					row[1] = float64(i % 16)
+				}
+				if dataset == "mixed_numeric" {
+					row[2] = []any{nil, int(-3), int64(math.MinInt64 + 3073), int64(math.MaxInt64 - 17), 0.125, math.Copysign(0, -1)}[i%6]
 				}
 				if dataset == "mixed" {
 					row[2] = []any{nil, int(2), int64(-3), float64(0.1), "4.5", true, "bad"}[i%7]
