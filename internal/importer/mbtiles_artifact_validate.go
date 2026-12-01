@@ -376,15 +376,14 @@ func validateArtifactMetadata(ctx context.Context, db *storage.DB, expectedRows 
 
 func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesArtifactSchema, expectedRows map[string]int64) (string, error) {
 	table, index := "tiles", "tiles_zxy"
-	var imageIndex *storage.PagedIndexLocator
+	var lookupImage func([]byte, func([]byte) error) (bool, error)
 	if schema == MBTilesSchemaNormalized {
 		table, index = "map", "map_zxy"
-		var err error
-		var found bool
-		imageIndex, found, err = db.LocatePagedIndex("default", "images", "images_tile_id")
+		imageIndex, found, err := db.LocatePagedIndex("default", "images", "images_tile_id")
 		if err != nil || !found {
 			return "", fmt.Errorf("validate tiles: locate image index: found=%v err=%v", found, err)
 		}
+		lookupImage = imageIndex.NewBorrowedBytesLookup(1)
 	}
 	tileIndex, found, err := db.LocatePagedIndex("default", table, index)
 	if err != nil || !found {
@@ -393,6 +392,13 @@ func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesAr
 	h := sha256.New()
 	var keyBuffer [64]byte
 	var imageKey []byte
+	var imageZ, imageX, imageY int
+	// Each image lookup invokes its visitor before returning. Reuse the
+	// visitor across rows so the audit does not allocate it per map entry.
+	hashImage := func(data []byte) error {
+		hashTile(h, imageZ, imageX, imageY, data)
+		return nil
+	}
 	count, err := tileIndex.VerifyUniqueRows(func(row []any) ([]byte, error) {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
@@ -409,7 +415,7 @@ func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesAr
 		if err := validateTileCoordinate(z, x, y); err != nil {
 			return nil, err
 		}
-		if imageIndex == nil {
+		if lookupImage == nil {
 			data, ok := row[3].([]byte)
 			if !ok {
 				return nil, errors.New("tile_data has wrong type")
@@ -421,10 +427,8 @@ func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesAr
 				return nil, errors.New("tile_id has wrong type")
 			}
 			imageKey = storage.AppendCanonicalIndexValue(imageKey[:0], id)
-			found, err := imageIndex.LookupUniqueBytesColumn(imageKey, 1, func(data []byte) error {
-				hashTile(h, z, x, y, data)
-				return nil
-			})
+			imageZ, imageX, imageY = z, x, y
+			found, err := lookupImage(imageKey, hashImage)
 			if err != nil {
 				return nil, fmt.Errorf("look up tile_id %q: %w", id, err)
 			}

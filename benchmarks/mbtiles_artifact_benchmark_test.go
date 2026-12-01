@@ -24,8 +24,16 @@ import (
 // the importing process, including any validation the production APIs perform. Access p50/p95/p99
 // and parallel reader measurements live in BenchmarkPagedIndexMBTilesAccess.
 func BenchmarkMBTilesArtifactAgainstSQLite(b *testing.B) {
+	benchmarkMBTilesArtifactAgainstSQLite(b, 4_096)
+}
+
+func BenchmarkMBTilesArtifactAgainstSQLite32K(b *testing.B) {
+	benchmarkMBTilesArtifactAgainstSQLite(b, 32_768)
+}
+
+func benchmarkMBTilesArtifactAgainstSQLite(b *testing.B, tileCount int) {
 	source := filepath.Join(b.TempDir(), "source.mbtiles")
-	buildValidArtifactBenchmarkSource(b, source, 4096)
+	buildValidArtifactBenchmarkSource(b, source, tileCount)
 	ctx := context.Background()
 	wantTile := mbtilesBenchmarkPayload(7*256 + 7)
 
@@ -61,6 +69,9 @@ func BenchmarkMBTilesArtifactAgainstSQLite(b *testing.B) {
 		}
 		b.ReportMetric(float64(totalBytes)/float64(b.N), "artifact_B")
 		b.ReportMetric(float64(openPointTime.Nanoseconds())/float64(b.N)/1000, "open_point_us")
+		if peak := benchmarkPeakRSSBytes(); peak > 0 {
+			b.ReportMetric(float64(peak), "peak_rss_B")
+		}
 	})
 
 	b.Run("SQLite/mbtiles-copy", func(b *testing.B) {
@@ -93,6 +104,9 @@ func BenchmarkMBTilesArtifactAgainstSQLite(b *testing.B) {
 		}
 		b.ReportMetric(float64(totalBytes)/float64(b.N), "database_B")
 		b.ReportMetric(float64(openPointTime.Nanoseconds())/float64(b.N)/1000, "open_point_us")
+		if peak := benchmarkPeakRSSBytes(); peak > 0 {
+			b.ReportMetric(float64(peak), "peak_rss_B")
+		}
 	})
 }
 

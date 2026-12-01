@@ -3,6 +3,7 @@
 package importer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -155,6 +156,11 @@ func (p *artifactProgress) emit(phase string) {
 	p.lastEmit = now
 }
 
+const (
+	artifactPayloadChunkBytes = 64 << 10
+	artifactPayloadChunks     = 16
+)
+
 // artifactRowBatch owns reusable row cells for the paged artifact writer.
 // AppendRowsFast encodes them synchronously; reset must run only after it
 // succeeds. Generic importers cannot use this storage because their in-memory
@@ -163,6 +169,10 @@ type artifactRowBatch struct {
 	rows  [][]any
 	cells []any
 	width int
+
+	payloads [artifactPayloadChunks][]byte
+	chunk    int
+	offset   int
 }
 
 func newArtifactRowBatch(size, width int) (artifactRowBatch, error) {
@@ -181,10 +191,37 @@ func (b *artifactRowBatch) row() []any {
 	return row
 }
 
+// copyPayload keeps driver- or source-owned bytes valid until the batch
+// is written. Large tiles and batches that fill the reusable chunks get
+// independent copies, so outliers cannot grow the retained buffer.
+func (b *artifactRowBatch) copyPayload(data []byte) []byte {
+	if len(data) == 0 || len(data) > artifactPayloadChunkBytes/2 {
+		return bytes.Clone(data)
+	}
+	if b.offset+len(data) > artifactPayloadChunkBytes {
+		b.chunk++
+		b.offset = 0
+	}
+	if b.chunk >= len(b.payloads) {
+		return bytes.Clone(data)
+	}
+	chunk := b.payloads[b.chunk]
+	if chunk == nil {
+		chunk = make([]byte, artifactPayloadChunkBytes)
+		b.payloads[b.chunk] = chunk
+	}
+	end := b.offset + len(data)
+	payload := chunk[b.offset:end:end]
+	copy(payload, data)
+	b.offset = end
+	return payload
+}
+
 func (b *artifactRowBatch) reset() {
 	clear(b.cells[:len(b.rows)*b.width])
 	clear(b.rows)
 	b.rows = b.rows[:0]
+	b.chunk, b.offset = 0, 0
 }
 
 func (b *artifactRowBatch) flush(ctx context.Context, db *storage.DB, table string, progress *artifactProgress, opts *MBTilesArtifactOptions) error {

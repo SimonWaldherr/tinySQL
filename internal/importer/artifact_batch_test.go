@@ -50,3 +50,29 @@ func TestArtifactRowBatchRejectsInvalidSizes(t *testing.T) {
 		}
 	}
 }
+
+func TestArtifactPayloadBatchReusesBoundedStorage(t *testing.T) {
+	batch, err := newArtifactRowBatch(1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := artifactPayloadChunkBytes / 2
+	input := make([]byte, size)
+	for i := 1; i <= 2*artifactPayloadChunks+1; i++ {
+		input[0] = byte(i)
+		payload := batch.copyPayload(input)
+		input[0] = 0
+		if len(payload) != size || payload[0] != byte(i) {
+			t.Fatalf("payload %d aliases the source", i)
+		}
+		if i <= 2*artifactPayloadChunks && cap(payload) != size {
+			t.Fatalf("payload %d exposes other tiles in its chunk", i)
+		}
+	}
+	firstChunk := batch.payloads[0]
+	batch.reset()
+	payload := batch.copyPayload(input)
+	if &payload[0] != &firstChunk[0] {
+		t.Fatal("new batch did not reuse the first chunk")
+	}
+}

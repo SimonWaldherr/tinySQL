@@ -198,7 +198,15 @@ func TestMBTilesArtifactNormalizedSourcePreservesSharedImages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`CREATE TABLE metadata(name TEXT,value TEXT); CREATE TABLE map(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_id TEXT); CREATE TABLE images(tile_id TEXT,tile_data BLOB); INSERT INTO metadata VALUES('format','pbf'); INSERT INTO images VALUES('shared',X'010203'); INSERT INTO map VALUES(2,0,0,'shared'),(2,1,0,'shared');`); err != nil {
+	shared := bytes.Repeat([]byte{1, 2, 3}, 3000)
+	distinct := bytes.Repeat([]byte{4, 5, 6}, 300)
+	if _, err := db.Exec(`
+CREATE TABLE metadata(name TEXT,value TEXT);
+CREATE TABLE map(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_id TEXT);
+CREATE TABLE images(tile_id TEXT,tile_data BLOB);
+INSERT INTO metadata VALUES('format','pbf');
+INSERT INTO images VALUES('shared',?),('distinct',?);
+INSERT INTO map VALUES(2,0,0,'shared'),(2,1,0,'distinct'),(2,2,0,'shared');`, shared, distinct); err != nil {
 		t.Fatal(err)
 	}
 	_ = db.Close()
@@ -207,7 +215,7 @@ func TestMBTilesArtifactNormalizedSourcePreservesSharedImages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Manifest.Tables[1].Rows != 2 || result.Manifest.Tables[2].Rows != 1 {
+	if result.Manifest.Tables[1].Rows != 3 || result.Manifest.Tables[2].Rows != 2 {
 		t.Fatalf("shared image counts not preserved: %#v", result.Manifest.Tables)
 	}
 	reader, err := OpenMBTilesReader(context.Background(), target, 4<<20)
@@ -215,10 +223,42 @@ func TestMBTilesArtifactNormalizedSourcePreservesSharedImages(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reader.Close()
-	for _, x := range []int{0, 1} {
+	for x, want := range [][]byte{shared, distinct, shared} {
 		data, found, err := reader.LookupTile(context.Background(), 2, x, 0)
-		if err != nil || !found || !bytes.Equal(data, []byte{1, 2, 3}) {
-			t.Fatalf("normalized source lookup x=%d: data=%v found=%v err=%v", x, data, found, err)
+		if err != nil || !found || !bytes.Equal(data, want) {
+			t.Fatalf("normalized source lookup x=%d: length=%d found=%v err=%v", x, len(data), found, err)
+		}
+	}
+}
+
+func BenchmarkValidateNormalizedMBTilesArtifact(b *testing.B) {
+	dir := b.TempDir()
+	source := filepath.Join(dir, "source.mbtiles")
+	db, err := sql.Open("sqlite", source)
+	if err != nil {
+		b.Fatal(err)
+	}
+	_, seedErr := db.Exec(`
+CREATE TABLE tiles(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_data BLOB);
+WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<8191)
+INSERT INTO tiles
+SELECT 8,i/256,i%256,zeroblob(CASE WHEN i%5=0 THEN 9000 ELSE 900 END) FROM seq;`)
+	closeErr := db.Close()
+	if seedErr != nil {
+		b.Fatal(seedErr)
+	}
+	if closeErr != nil {
+		b.Fatal(closeErr)
+	}
+	artifact := filepath.Join(dir, "validation.ttiles")
+	opts := MBTilesArtifactOptions{Schema: MBTilesSchemaNormalized, MaxMemoryBytes: 32 << 20}
+	if _, err := ImportMBTilesArtifact(b.Context(), source, artifact, &opts); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := validateArtifact(b.Context(), artifact, false); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

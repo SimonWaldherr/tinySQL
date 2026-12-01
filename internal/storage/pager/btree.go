@@ -116,6 +116,10 @@ func (bt *BTree) GetValue(key []byte, visit func(value []byte) error) (bool, err
 // is true only for an assembled overflow value; inline values still point into
 // the pinned leaf page for the duration of visit.
 func (bt *BTree) getValue(key []byte, visit func(value []byte, owned bool) error) (bool, error) {
+	return bt.getValueWithScratch(key, nil, visit)
+}
+
+func (bt *BTree) getValueWithScratch(key []byte, scratch *overflowReadScratch, visit func(value []byte, owned bool) error) (bool, error) {
 	leafID, buf, err := bt.findLeafPinned(key)
 	if err != nil {
 		return false, err
@@ -129,12 +133,12 @@ func (bt *BTree) getValue(key []byte, visit func(value []byte, owned bool) error
 	}
 	value, overflow, overflowPageID, totalSize := bp.leafValueAt(pos)
 	if overflow {
-		value, err = bt.readOverflow(overflowPageID, totalSize)
+		value, err = bt.readOverflowWithScratch(overflowPageID, totalSize, scratch)
 		if err != nil {
 			return false, err
 		}
 	}
-	if err := visit(value, overflow); err != nil {
+	if err := visit(value, overflow && scratch == nil); err != nil {
 		return false, err
 	}
 	return true, nil

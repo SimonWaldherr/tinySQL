@@ -64,7 +64,11 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 	if err != nil {
 		return nil, fmt.Errorf("open MBTiles source: %w", err)
 	}
-	defer errutil.Close(src, &err, "close MBTiles source database")
+	defer func() {
+		if src != nil {
+			errutil.Close(src, &err, "close MBTiles source database")
+		}
+	}()
 	if err := src.PingContext(ctx); err != nil {
 		return nil, fmt.Errorf("ping MBTiles source: %w", err)
 	}
@@ -101,9 +105,8 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 	if err != nil {
 		return nil, fmt.Errorf("create paged-index database: %w", err)
 	}
-	closeDB := true
 	defer func() {
-		if closeDB {
+		if db != nil {
 			errutil.Close(db, &err, "close temporary artifact database")
 		}
 	}()
@@ -152,10 +155,13 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 	if err := db.Close(); err != nil {
 		return nil, fmt.Errorf("close imported database: %w", err)
 	}
-	closeDB = false
-	// The mutable writer cache is no longer useful once the database has been
-	// checkpointed. Return it before checksum and read-only validation allocate
-	// their own streaming buffers, keeping the phases from stacking in RSS.
+	db = nil
+	if err := src.Close(); err != nil {
+		return nil, fmt.Errorf("close MBTiles source database: %w", err)
+	}
+	src = nil
+
+	// Drop the writer and SQLite source caches before starting validation.
 	debug.FreeOSMemory()
 
 	indexConfig := artifactIndexConfig(destinationSchema)
@@ -330,7 +336,7 @@ func importFlatToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p *artif
 		return err
 	}
 	var z, x, y int
-	var data []byte
+	var data sql.RawBytes
 	for rows.Next() {
 		if err := rows.Scan(&z, &x, &y, &data); err != nil {
 			return err
@@ -342,7 +348,7 @@ func importFlatToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p *artif
 		p.read++
 		p.bytesRead += int64(len(data))
 		row := batch.row()
-		row[0], row[1], row[2], row[3] = z, x, y, data
+		row[0], row[1], row[2], row[3] = z, x, y, batch.copyPayload(data)
 		if len(batch.rows) == p.batchSize {
 			if err := batch.flush(ctx, db, "tiles", p, nil); err != nil {
 				return err
@@ -370,7 +376,7 @@ func importFlatToNormalized(ctx context.Context, src *sql.DB, db *storage.DB, p 
 		return err
 	}
 	var z, x, y int
-	var data []byte
+	var data sql.RawBytes
 	for rows.Next() {
 		if err := rows.Scan(&z, &x, &y, &data); err != nil {
 			return err
@@ -385,7 +391,7 @@ func importFlatToNormalized(ctx context.Context, src *sql.DB, db *storage.DB, p 
 		mapRow := mapRows.row()
 		mapRow[0], mapRow[1], mapRow[2], mapRow[3] = z, x, y, id
 		imageRow := imageRows.row()
-		imageRow[0], imageRow[1] = id, data
+		imageRow[0], imageRow[1] = id, imageRows.copyPayload(data)
 		if len(mapRows.rows) == p.batchSize {
 			if err := mapRows.flush(ctx, db, "map", p, nil); err != nil {
 				return err
@@ -456,7 +462,7 @@ func importNormalizedToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p 
 		return err
 	}
 	var z, x, y int
-	var data []byte
+	var data sql.RawBytes
 	for rows.Next() {
 		if err := rows.Scan(&z, &x, &y, &data); err != nil {
 			return err
@@ -468,7 +474,7 @@ func importNormalizedToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p 
 		p.read++
 		p.bytesRead += int64(len(data))
 		row := batch.row()
-		row[0], row[1], row[2], row[3] = z, x, y, data
+		row[0], row[1], row[2], row[3] = z, x, y, batch.copyPayload(data)
 		if len(batch.rows) == p.batchSize {
 			if err := batch.flush(ctx, db, "tiles", p, nil); err != nil {
 				return err
@@ -492,13 +498,13 @@ func importNormalizedImages(ctx context.Context, src *sql.DB, db *storage.DB, p 
 		return err
 	}
 	var id string
-	var data []byte
+	var data sql.RawBytes
 	for rows.Next() {
 		if err := rows.Scan(&id, &data); err != nil {
 			return err
 		}
 		row := batch.row()
-		row[0], row[1] = id, data
+		row[0], row[1] = id, batch.copyPayload(data)
 		if len(batch.rows) == p.batchSize {
 			if err := batch.flush(ctx, db, "images", nil, nil); err != nil {
 				return err

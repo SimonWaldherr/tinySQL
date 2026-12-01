@@ -132,6 +132,28 @@ GOMAXPROCS=1 go test -tags sqliteimport ./benchmarks -run '^$' \
   -bench '^BenchmarkMBTilesArtifactAgainstSQLite$' -benchmem -benchtime=5x -count=3
 ```
 
+The importer copies source-owned tile bytes into reusable batch chunks.
+The retained payload buffer is capped at 1 MiB per payload batch. Larger
+tiles and bytes beyond the buffer receive individual copies. The SQLite
+source and the paged writer release their caches before artifact validation.
+
+Compared with `72818e4`, median Go allocation volume fell from 424 to
+365 MB per import of 32,768 mixed-size tiles. Median peak RSS fell from
+175 to 157 MB across three fresh processes per version on an Apple M2 Max
+running Go 1.27.4 with `GOMAXPROCS=1`. Peak RSS includes SQLite fixture
+creation and archive validation. Import times varied across the runs.
+
+Compile the benchmark once, then run a fresh process for each RSS sample
+on macOS.
+
+```sh
+benchdir=$(mktemp -d)
+go test -c -tags sqliteimport -o "$benchdir/mbtiles.test" ./benchmarks
+GOMAXPROCS=1 /usr/bin/time -l "$benchdir/mbtiles.test" -test.run '^$' \
+  -test.bench '^BenchmarkMBTilesArtifactAgainstSQLite32K/tinySQL' \
+  -test.benchmem -test.benchtime=1x
+```
+
 ## Measured serving improvements
 
 The first validation of a tile archive checks that each scanned table row has
@@ -162,6 +184,18 @@ after it. Point lookups still return caller-owned bytes.
 ```sh
 GOMAXPROCS=1 go test ./internal/importer -run '^$' \
   -bench '^BenchmarkValidateTileArtifactOverflow$' -benchmem -benchtime=250ms -count=4
+```
+
+The normalized archive audit follows each map row to its image. It hashes
+inline payloads while their pages are pinned and reuses bounded overflow
+buffers and a single hash callback for the image lookups. With 8,192 mixed-size
+tiles in a normalized archive, median Go allocation volume fell from 73.4 to
+37.8 MB and allocations fell from 124,126 to 114,292 per audit across three
+single-worker runs on the same host.
+
+```sh
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+  -bench '^BenchmarkValidateNormalizedMBTilesArtifact$' -benchmem -benchtime=3x -count=3
 ```
 
 Large TMS rectangles seek through the stored `(z,x,y)` keys. Empty X columns

@@ -611,7 +611,7 @@ func (pb *PageBackend) LookupIndexRowsByRoot(tableRoot, indexRoot PageID, indexN
 // LookupUniqueIndexRowByRoot returns an owned row for a complete unique key.
 func (pb *PageBackend) LookupUniqueIndexRowByRoot(tableRoot, indexRoot PageID, indexName string, key []byte) ([]any, bool, error) {
 	var row []any
-	found, err := pb.visitUniqueIndexRow(tableRoot, indexRoot, indexName, key, func(encoded []byte, owned bool) error {
+	found, err := pb.visitUniqueIndexRow(tableRoot, indexRoot, indexName, key, nil, func(encoded []byte, owned bool) error {
 		var err error
 		row, err = unmarshalRow(encoded, !owned)
 		return err
@@ -623,7 +623,7 @@ func (pb *PageBackend) LookupUniqueIndexRowByRoot(tableRoot, indexRoot PageID, i
 // only the requested table column. It avoids allocating a row-ID slice, an
 // outer rows slice and values for columns the typed caller does not consume.
 func (pb *PageBackend) LookupUniqueIndexRowColumnByRoot(tableRoot, indexRoot PageID, indexName string, key []byte, column int, visit func(any) error) (bool, error) {
-	return pb.visitUniqueIndexRow(tableRoot, indexRoot, indexName, key, func(encoded []byte, owned bool) error {
+	return pb.visitUniqueIndexRow(tableRoot, indexRoot, indexName, key, nil, func(encoded []byte, owned bool) error {
 		value, err := unmarshalRowColumn(encoded, column, !owned)
 		if err != nil {
 			return err
@@ -637,8 +637,22 @@ func (pb *PageBackend) LookupUniqueIndexRowColumnByRoot(tableRoot, indexRoot Pag
 // read a BLOB column (notably immutable tile artifacts), avoiding interface
 // boxing and a type assertion per request.
 func (pb *PageBackend) LookupUniqueIndexRowBytesColumnByRoot(tableRoot, indexRoot PageID, indexName string, key []byte, column int, visit func([]byte) error) (bool, error) {
-	return pb.visitUniqueIndexRow(tableRoot, indexRoot, indexName, key, func(encoded []byte, owned bool) error {
-		value, err := unmarshalRowBytesColumn(encoded, column, !owned)
+	return pb.lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot, indexName, key, column, nil, visit)
+}
+
+// NewBorrowedUniqueIndexBytesLookup reuses overflow buffers for sequential
+// lookups. Each visitor receives read-only bytes valid for the call only.
+// The returned lookup must be used by one goroutine and cannot be reentered.
+func (pb *PageBackend) NewBorrowedUniqueIndexBytesLookup(tableRoot, indexRoot PageID, indexName string, column int) func([]byte, func([]byte) error) (bool, error) {
+	var scratch overflowReadScratch
+	return func(key []byte, visit func([]byte) error) (bool, error) {
+		return pb.lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot, indexName, key, column, &scratch, visit)
+	}
+}
+
+func (pb *PageBackend) lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot PageID, indexName string, key []byte, column int, scratch *overflowReadScratch, visit func([]byte) error) (bool, error) {
+	return pb.visitUniqueIndexRow(tableRoot, indexRoot, indexName, key, scratch, func(encoded []byte, owned bool) error {
+		value, err := unmarshalRowBytesColumn(encoded, column, scratch == nil && !owned)
 		if err != nil {
 			return err
 		}
@@ -646,7 +660,7 @@ func (pb *PageBackend) LookupUniqueIndexRowBytesColumnByRoot(tableRoot, indexRoo
 	})
 }
 
-func (pb *PageBackend) visitUniqueIndexRow(tableRoot, indexRoot PageID, indexName string, key []byte, visit func([]byte, bool) error) (bool, error) {
+func (pb *PageBackend) visitUniqueIndexRow(tableRoot, indexRoot PageID, indexName string, key []byte, scratch *overflowReadScratch, visit func([]byte, bool) error) (bool, error) {
 	pb.mu.RLock()
 	defer pb.mu.RUnlock()
 	if tableRoot == InvalidPageID || indexRoot == InvalidPageID {
@@ -665,7 +679,7 @@ func (pb *PageBackend) visitUniqueIndexRow(tableRoot, indexRoot PageID, indexNam
 	}
 	var rowKey [8]byte
 	binary.BigEndian.PutUint64(rowKey[:], uint64(rowID))
-	found, err = NewBTree(pb.pager, tableRoot).getValue(rowKey[:], visit)
+	found, err = NewBTree(pb.pager, tableRoot).getValueWithScratch(rowKey[:], scratch, visit)
 	if err != nil {
 		return false, err
 	}

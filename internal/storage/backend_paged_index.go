@@ -553,6 +553,13 @@ func (locator *PagedIndexLocator) LookupUniqueBytesColumn(key []byte, column int
 	return locator.page.LookupUniqueIndexRowBytesColumnByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, key, column, visit)
 }
 
+// NewBorrowedBytesLookup prepares sequential BLOB lookups that reuse overflow
+// buffers. Each callback can read the bytes only until it returns. Use the
+// returned lookup with one goroutine and avoid calling it from its callback.
+func (locator *PagedIndexLocator) NewBorrowedBytesLookup(column int) func([]byte, func([]byte) error) (bool, error) {
+	return locator.page.NewBorrowedUniqueIndexBytesLookup(locator.tableRoot, locator.indexRoot, locator.indexName, column)
+}
+
 // ContainsUnique proves that a unique index key resolves to an existing table
 // row without loading that row's value or any overflow BLOB pages.
 func (locator *PagedIndexLocator) ContainsUnique(key []byte) (bool, error) {

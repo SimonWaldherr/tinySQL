@@ -96,9 +96,8 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 	if err != nil {
 		return nil, fmt.Errorf("create paged-index database: %w", err)
 	}
-	closeDB := true
 	defer func() {
-		if closeDB {
+		if db != nil {
 			errutil.Close(db, &err, "close temporary artifact database")
 		}
 	}()
@@ -126,7 +125,7 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 		if progress.read >= info.TileCount {
 			return fmt.Errorf("tile source emitted more than declared %d tiles", info.TileCount)
 		}
-		data := append([]byte(nil), tile.Data...)
+		data := batch.copyPayload(tile.Data)
 		size := int64(len(data))
 		actualBytes += size
 		if size > actualMax {
@@ -154,7 +153,7 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 	if err := db.Close(); err != nil {
 		return nil, fmt.Errorf("close imported database: %w", err)
 	}
-	closeDB = false
+	db = nil
 	debug.FreeOSMemory()
 	indexConfig := artifactIndexConfig(MBTilesSchemaFlat)
 	if err := writeJSONFile(filepath.Join(tmp, "indexes", "config.json"), indexConfig); err != nil {
