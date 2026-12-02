@@ -5,6 +5,9 @@ package engine
 
 import (
 	"context"
+	"math/big"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -54,8 +57,14 @@ func TestJoinAggregateFastPathEligibility(t *testing.T) {
 		{"two column group by disqualifies", `SELECT o.cust_id, c.name, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id, c.name`, false},
 		{"non-equi join disqualifies", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id > c.id GROUP BY o.cust_id`, false},
 		{"extra join predicate disqualifies", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id AND c.id > 0 GROUP BY o.cust_id`, false},
-		{"order by disqualifies", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id ORDER BY n`, false},
-		{"limit disqualifies", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id LIMIT 1`, false},
+		{"order without limit disqualifies", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id ORDER BY n`, false},
+		{"limit without order disqualifies", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id LIMIT 1`, false},
+		{"projected order key", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id ORDER BY n LIMIT 1`, true},
+		{"unprojected order key disqualifies", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id ORDER BY c.id LIMIT 1`, false},
+		{"unqualified join key disqualifies", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON cust_id = c.id GROUP BY o.cust_id ORDER BY n LIMIT 1`, false},
+		{"unqualified aggregate key disqualifies", `SELECT o.cust_id, SUM(amount) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id ORDER BY n LIMIT 1`, false},
+		{"aggregate expression disqualifies", `SELECT o.cust_id, SUM(o.amount+1) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id ORDER BY n LIMIT 1`, false},
+		{"duplicate output name disqualifies", `SELECT o.cust_id AS n, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id ORDER BY n LIMIT 1`, false},
 		{"distinct disqualifies", `SELECT DISTINCT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id`, false},
 		{"bare column not matching group key disqualifies", `SELECT o.id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id`, false},
 		{"count distinct disqualifies", `SELECT o.cust_id, COUNT(DISTINCT o.id) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id`, false},
@@ -74,6 +83,104 @@ func TestJoinAggregateFastPathEligibility(t *testing.T) {
 				t.Fatalf("eligibility = %v, want %v for %s", ok, tc.wantOK, tc.sql)
 			}
 		})
+	}
+}
+
+func TestRankedJoinAggregatePageMatchesGeneric(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	orders := storage.NewTable("orders", []storage.Column{
+		{Name: "cust_id", Type: storage.IntType}, {Name: "amount", Type: storage.Float64Type},
+	}, false)
+	custs := storage.NewTable("custs", []storage.Column{
+		{Name: "id", Type: storage.IntType}, {Name: "label", Type: storage.IntType},
+	}, false)
+	const groups = 132
+	for i := range groups {
+		key := (i * 73) % groups
+		var label any = key
+		if key == 3 {
+			label = nil
+		}
+		// Duplicated right keys exercise match chaining. The int64 key
+		// shares a numeric value with one of the int keys.
+		custs.Rows = append(custs.Rows, []any{key, label}, []any{key, label})
+	}
+	custs.Rows = append(custs.Rows, []any{int64(1), -1}, []any{nil, -2})
+	for i := range groups * 4 {
+		key := (i * 53) % groups
+		var amount any = [4]float64{1e16, -1e16, 1, 1}[i/groups]
+		if key%19 == 0 {
+			amount = nil
+		}
+		orders.Rows = append(orders.Rows, []any{key, amount})
+	}
+	orders.Rows = append(orders.Rows, []any{int64(1), 7.0}, []any{nil, 12.0})
+	for _, table := range []*storage.Table{orders, custs} {
+		if err := db.Put("default", table); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	env := ExecEnv{ctx: t.Context(), tenant: "default", db: db}
+	const query = `SELECT c.label AS label, COUNT(*) AS n, COUNT(o.amount) AS present,
+		SUM(o.amount) AS total, AVG(o.amount) AS mean, MAX(o.amount) AS largest
+		FROM orders AS o JOIN custs AS c ON c.id = o.cust_id GROUP BY c.label ORDER BY `
+	for _, tail := range []string{
+		"n DESC LIMIT 10 OFFSET 1",
+		"total DESC NULLS FIRST, label LIMIT 10 OFFSET 2",
+		"total DESC NULLS LAST, label DESC LIMIT 5 OFFSET 120",
+		"label NULLS FIRST LIMIT 10 OFFSET 200",
+	} {
+		t.Run(tail, func(t *testing.T) {
+			sql := query + tail
+			page, used, err := executeSimpleJoinAggregateFastPath(env, mustParse(sql).(*Select))
+			if err != nil || !used {
+				t.Fatalf("ranked join page handled=%t, err=%v", used, err)
+			}
+			generic := execSQL(t, db, strings.Replace(sql, "GROUP BY", "WHERE 1=1 GROUP BY", 1))
+			actual := execSQL(t, db, sql)
+			if !reflect.DeepEqual(page, generic) || !reflect.DeepEqual(actual, generic) {
+				t.Fatalf("ranked page = %#v, actual = %#v, generic = %#v", page, actual, generic)
+			}
+		})
+	}
+
+	for _, tt := range []struct {
+		name string
+		sql  string
+	}{
+		{"right larger", strings.Replace(query, "orders AS o JOIN custs AS c", "custs AS c JOIN orders AS o", 1) + "n LIMIT 2"},
+		{"small inputs", query + "n LIMIT 2"},
+		{"non-native key", query + "n LIMIT 2"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			before := orders.Rows
+			t.Cleanup(func() { orders.Rows = before })
+			switch tt.name {
+			case "small inputs":
+				orders.Rows = orders.Rows[:hashJoinThreshold]
+			case "non-native key":
+				orders.Rows = append(orders.Rows, []any{big.NewRat(1, 1), 5.0})
+			}
+			if _, used, err := executeSimpleJoinAggregateFastPath(env, mustParse(tt.sql).(*Select)); used || err != nil {
+				t.Fatalf("ineligible ranked join page handled=%t, err=%v", used, err)
+			}
+		})
+	}
+
+	// Reuse a parsed statement after in-place schema changes to check that
+	// the qualified column bindings are resolved against the new schema.
+	s := mustParse(query + "n LIMIT 2").(*Select)
+	if _, used, err := executeSimpleJoinAggregateFastPath(env, s); !used || err != nil {
+		t.Fatalf("initial ranked join page handled=%t, err=%v", used, err)
+	}
+	execSQL(t, db, "ALTER TABLE orders RENAME COLUMN amount TO price")
+	if _, used, err := executeSimpleJoinAggregateFastPath(env, s); used || err != nil {
+		t.Fatalf("renamed column ranked join page handled=%t, err=%v", used, err)
+	}
+	if _, err := Execute(t.Context(), db, "default", s); err == nil || !strings.Contains(err.Error(), "o.amount") {
+		t.Fatalf("renamed column error = %v, want unknown o.amount", err)
 	}
 }
 

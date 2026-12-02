@@ -561,21 +561,7 @@ func BenchmarkParityJoin(b *testing.B) {
 		b.Run(e.name, func(b *testing.B) {
 			db := e.open(b)
 			seedRows(b, db, e, parityRows)
-			// A small dimension table to join against, one row per bucket.
-			mustExec(b, db, e.createBuckets)
-			tx, err := db.Begin()
-			if err != nil {
-				b.Fatal(err)
-			}
-			for i := 0; i < 64; i++ {
-				if _, err := tx.Exec(`INSERT INTO buckets (bucket, label) VALUES (?, ?)`, i, fmt.Sprintf("b%d", i)); err != nil {
-					_ = tx.Rollback()
-					b.Fatal(err)
-				}
-			}
-			if err := tx.Commit(); err != nil {
-				b.Fatal(err)
-			}
+			seedJoinBuckets(b, db, e)
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				rows, err := db.Query(`SELECT k.label AS label, COUNT(*) AS n
@@ -597,6 +583,81 @@ func BenchmarkParityJoin(b *testing.B) {
 				_ = rows.Close()
 				if groups != 64 {
 					b.Fatalf("join returned %d groups, want 64", groups)
+				}
+			}
+		})
+	}
+}
+
+func seedJoinBuckets(b *testing.B, db *sql.DB, e parityEngine) {
+	b.Helper()
+	mustExec(b, db, e.createBuckets)
+	tx, err := db.Begin()
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i := 0; i < 64; i++ {
+		if _, err := tx.Exec(`INSERT INTO buckets (bucket, label) VALUES (?, ?)`, i, fmt.Sprintf("b%d", i)); err != nil {
+			_ = tx.Rollback()
+			b.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		b.Fatal(err)
+	}
+}
+
+func BenchmarkParityJoinAggregatePage(b *testing.B) {
+	const limit, offset = 10, 5
+	type group struct {
+		label string
+		count int
+		total float64
+	}
+	want := make([]group, 64)
+	for bucket := range want {
+		count := (parityRows-1-bucket)/64 + 1
+		total := 1.5 * float64(count*bucket+64*count*(count-1)/2)
+		want[bucket] = group{label: fmt.Sprintf("b%d", bucket), count: count, total: total}
+	}
+	sort.Slice(want, func(i, j int) bool {
+		if want[i].total == want[j].total {
+			return want[i].label < want[j].label
+		}
+		return want[i].total > want[j].total
+	})
+	want = want[offset : offset+limit]
+	for _, e := range parityEngines() {
+		b.Run(e.name, func(b *testing.B) {
+			db := e.open(b)
+			seedRows(b, db, e, parityRows)
+			seedJoinBuckets(b, db, e)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				rows, err := db.Query(`SELECT k.label AS label, COUNT(*) AS n, SUM(v.score) AS total
+					FROM bench AS v JOIN buckets AS k ON v.bucket = k.bucket
+					GROUP BY k.label ORDER BY total DESC, label LIMIT 10 OFFSET 5`)
+				if err != nil {
+					b.Fatal(err)
+				}
+				n := 0
+				for rows.Next() {
+					var got group
+					if err := rows.Scan(&got.label, &got.count, &got.total); err != nil {
+						_ = rows.Close()
+						b.Fatal(err)
+					}
+					if n >= len(want) || got != want[n] {
+						_ = rows.Close()
+						b.Fatalf("unexpected group %d: %+v, want page %+v", n, got, want)
+					}
+					n++
+				}
+				if err := rows.Err(); err != nil {
+					b.Fatal(err)
+				}
+				if n != len(want) {
+					b.Fatalf("join aggregate page returned %d groups, want %d", n, len(want))
 				}
 			}
 		})

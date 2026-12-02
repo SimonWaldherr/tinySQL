@@ -128,6 +128,8 @@ func processJoins(env ExecEnv, joins []JoinClause, cur []Row) ([]Row, error) {
 // millions of rows to exercise the cap.
 var maxJoinRows int64 = 5_000_000
 
+const hashJoinThreshold = 500
+
 func processInnerJoin(env ExecEnv, leftRows, rightRows []Row, onCondition Expr) ([]Row, error) {
 	// A missing ON condition means every row pair is kept unconditionally, so
 	// the worst-case output size is known up front: guard against it before
@@ -138,7 +140,7 @@ func processInnerJoin(env ExecEnv, leftRows, rightRows []Row, onCondition Expr) 
 	}
 
 	// Use hash join optimization for large datasets
-	if len(leftRows) > 500 || len(rightRows) > 500 {
+	if len(leftRows) > hashJoinThreshold || len(rightRows) > hashJoinThreshold {
 		optimizer := &HashJoinOptimizer{env: env}
 		return optimizer.ProcessOptimizedJoin(leftRows, rightRows, onCondition, OptimizedJoinTypeInner)
 	}
@@ -181,7 +183,7 @@ func processInnerJoin(env ExecEnv, leftRows, rightRows []Row, onCondition Expr) 
 
 func processLeftJoin(env ExecEnv, leftRows, rightRows []Row, onCondition Expr, rightAlias string, rightTable *storage.Table) ([]Row, error) {
 	// Use hash join optimization for large datasets
-	if len(leftRows) > 500 || len(rightRows) > 500 {
+	if len(leftRows) > hashJoinThreshold || len(rightRows) > hashJoinThreshold {
 		optimizer := &HashJoinOptimizer{env: env}
 		result, err := optimizer.ProcessOptimizedJoin(leftRows, rightRows, onCondition, OptimizedJoinTypeLeft)
 		if err != nil {

@@ -1,45 +1,38 @@
-// Fast path for the single most common join+aggregate shape: a two-table
-// equi-join (one "ON left.col = right.col" condition, no other join
-// predicates) combined with a single-column GROUP BY whose key is a column
-// from either input table. Without this, that shape falls through the plain
-// join fast path (exec_fastpath_join.go excludes any GroupBy) and the plain
-// aggregate fast path (exec_fastpath_aggregate.go excludes any Joins), so it
-// always takes the generic Row-map join (exec_join.go) followed by
-// processAggregateQuery (exec_group.go), which buffers every joined row per
-// group and re-scans each group's buffer once per aggregate expression.
-//
-// This file adds a new, separate, narrowly-scoped fast path rather than
-// loosening either existing eligibility check: it reuses the join mechanics
-// (simpleJoinPlan, evalJoinRawExpr et al.) from exec_fastpath_join.go and the
-// per-group accumulator (simpleAggregateState, accumulate/finalize helpers)
-// from exec_fastpath_aggregate.go, mirroring executeSimpleAggregateFastPath's
-// one-column strategy of using the grouped value itself as a map key. Any
-// query shape outside this narrow case -- multi-column GROUP BY, non-equi
-// joins, multiple join conditions, HAVING, more than two tables, ORDER BY,
-// LIMIT/OFFSET, DISTINCT -- is rejected by simpleJoinAggregateEligibleSelect
-// and falls through unchanged to the two existing fast paths (which already
-// reject it) and ultimately the generic path.
+// Accumulate single-column groups over a two-table equi-join directly from
+// stored rows. Ranked pages can use the same path when the probe order and
+// key equality agree with the materialized hash join.
 package engine
 
 import (
 	"strings"
+
+	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
 // simpleJoinAggregatePlan combines a two-table equi-join plan with a single
 // group-by column (resolved to a side+index, exactly like a direct-column
 // simpleProjection) and the aggregate projections to accumulate per group.
 type simpleJoinAggregatePlan struct {
-	join       *simpleJoinPlan
-	groupSide  int // 0 = left table column, 1 = right table column
-	groupCol   int // column index within that side
-	projs      []simpleAggregateProjection
-	outputCols []string
+	join               *simpleJoinPlan
+	leftStructVersion  int
+	rightStructVersion int
+	groupSide          int // 0 = left table column, 1 = right table column
+	groupCol           int // column index within that side
+	projs              []simpleAggregateProjection
+	outputCols         []string
 }
 
 func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select) (*ResultSet, bool, error) {
 	plan, ok, err := buildSimpleJoinAggregatePlan(env, s)
 	if !ok || err != nil {
 		return nil, ok, err
+	}
+	ranked := len(s.OrderBy) > 0
+	if ranked {
+		ok, err := canRankSimpleJoinAggregate(env, plan.join)
+		if !ok || err != nil {
+			return nil, ok, err
+		}
 	}
 
 	var lookupPhase *queryPhase
@@ -52,7 +45,7 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select) (*ResultSet, boo
 		return nil, true, err
 	}
 	lookupPhase.finish(int64(len(rightByKey.byKey)))
-	if simpleJoinAggregateCountStarOnly(plan) {
+	if !ranked && simpleJoinAggregateCountStarOnly(plan) {
 		return executeSimpleJoinCountStarFastPath(env, plan, rightByKey)
 	}
 
@@ -105,6 +98,16 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select) (*ResultSet, boo
 	}
 
 	probePhase.finish(int64(len(groups.order)))
+	if ranked {
+		result, err := finalizeSimpleAggregateResultSet(env, &simpleAggregatePlan{
+			projs:      plan.projs,
+			outputCols: plan.outputCols,
+			orderBy:    s.OrderBy,
+			limit:      s.Limit,
+			offset:     s.Offset,
+		}, groups.order)
+		return result, true, err
+	}
 	var projectPhase *queryPhase
 	if env.profile != nil {
 		_, projectPhase = startQueryPhase(env, "PROJECT", "materialize join aggregate results")
@@ -112,6 +115,37 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select) (*ResultSet, boo
 	result := simpleAggregateResultSet(plan.projs, plan.outputCols, groups.order)
 	projectPhase.finish(int64(len(result.Rows)))
 	return result, true, nil
+}
+
+func canRankSimpleJoinAggregate(env ExecEnv, join *simpleJoinPlan) (bool, error) {
+	// Tie order and floating-point accumulation depend on probe order. The
+	// generic inner hash join probes the left input only when it is larger.
+	if len(join.left.Rows) <= hashJoinThreshold || len(join.left.Rows) <= len(join.right.Rows) {
+		return false, nil
+	}
+	ok, err := nativeHashJoinKeys(env, join.left.Rows, join.leftKey)
+	if !ok || err != nil {
+		return ok, err
+	}
+	return nativeHashJoinKeys(env, join.right.Rows, join.rightKey)
+}
+
+func nativeHashJoinKeys(env ExecEnv, rows [][]any, col int) (bool, error) {
+	// comparableKeyPart preserves these interface values, so both hash
+	// tables match exactly the same keys even for mixed runtime types.
+	for i, row := range rows {
+		if i&63 == 0 {
+			if err := checkCtx(env.ctx); err != nil {
+				return true, err
+			}
+		}
+		switch row[col].(type) {
+		case nil, int, int64, float64, bool, string:
+		default:
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // simpleJoinAggregateCountStarOnly identifies the particularly common
@@ -288,6 +322,10 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 	if !simpleJoinAggregateEligibleSelect(s) {
 		return nil, false, nil
 	}
+	ranked := len(s.OrderBy) > 0
+	if ranked && (env.triggerRow != nil || isCatalogOrSysTableRef(s.From.Table) || isCatalogOrSysTableRef(s.Joins[0].Right.Table)) {
+		return nil, false, nil
+	}
 	if isCatalogViewSource(env, s.From.Table) || isCatalogViewSource(env, s.Joins[0].Right.Table) {
 		return nil, false, nil
 	}
@@ -301,6 +339,9 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 
 	left, right, err := loadSimpleJoinTables(env, s)
 	if err != nil {
+		if ranked {
+			return nil, false, nil
+		}
 		return nil, true, err
 	}
 	cache := s.simpleJoinAggregatePlanCache
@@ -311,13 +352,28 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 	if cacheable {
 		cache.mu.Lock()
 		defer cache.mu.Unlock()
-		if cache.plan != nil && cache.left == left && cache.right == right {
+		if cache.plan != nil && cache.left == left && cache.right == right &&
+			cache.plan.leftStructVersion == left.StructVersion() &&
+			cache.plan.rightStructVersion == right.StructVersion() {
 			return cache.plan, true, nil
 		}
 	}
 
-	leftIndex := simpleColumnIndex(left, aliasOr(s.From))
-	rightIndex := simpleColumnIndex(right, aliasOr(s.Joins[0].Right))
+	leftAlias, rightAlias := aliasOr(s.From), aliasOr(s.Joins[0].Right)
+	var leftIndex, rightIndex map[string]int
+	if ranked {
+		if strings.ToLower(leftAlias) == strings.ToLower(rightAlias) {
+			return nil, false, nil
+		}
+		leftIndex = rankedJoinColumnIndex(left, leftAlias)
+		rightIndex = rankedJoinColumnIndex(right, rightAlias)
+		if leftIndex == nil || rightIndex == nil {
+			return nil, false, nil
+		}
+	} else {
+		leftIndex = simpleColumnIndex(left, leftAlias)
+		rightIndex = simpleColumnIndex(right, rightAlias)
+	}
 	leftKey, rightKey, ok := simpleJoinKeys(s.Joins[0].On, leftIndex, rightIndex)
 	if !ok {
 		return nil, false, nil
@@ -335,6 +391,9 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 	if !eligible || !hasAgg {
 		return nil, false, nil
 	}
+	if ranked && !rankedJoinAggregateProjections(s.OrderBy, projs) {
+		return nil, false, nil
+	}
 
 	joinPlan := &simpleJoinPlan{
 		left:       left,
@@ -348,11 +407,13 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 	joinPlan.leftFilter, joinPlan.rightFilter, joinPlan.where = buildSimpleJoinFilters(s.Where, leftIndex, rightIndex)
 
 	plan := &simpleJoinAggregatePlan{
-		join:       joinPlan,
-		groupSide:  groupSide,
-		groupCol:   groupCol,
-		projs:      projs,
-		outputCols: outputCols,
+		join:               joinPlan,
+		leftStructVersion:  left.StructVersion(),
+		rightStructVersion: right.StructVersion(),
+		groupSide:          groupSide,
+		groupCol:           groupCol,
+		projs:              projs,
+		outputCols:         outputCols,
 	}
 	if cacheable {
 		cache.left = left
@@ -362,15 +423,55 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 	return plan, true, nil
 }
 
-// simpleJoinAggregateEligibleSelect mirrors simpleJoinSelectEligible exactly,
-// except it requires exactly one GROUP BY column instead of none. It does not
-// touch simpleJoinSelectEligible (which continues to require zero GROUP BY
-// columns) or simpleAggregateEligibleSelect (which continues to require zero
-// joins) -- this is an additional, separate eligibility gate for the one
-// shape both of those deliberately exclude.
+// Use the alias-qualified names present in the materialized join. A column
+// name containing a dot could overwrite a qualified key when rows merge.
+func rankedJoinColumnIndex(table *storage.Table, alias string) map[string]int {
+	index := make(map[string]int, len(table.Cols))
+	prefix := strings.ToLower(alias) + "."
+	for i, col := range table.Cols {
+		if strings.Contains(col.Name, ".") {
+			return nil
+		}
+		name := prefix + strings.ToLower(col.Name)
+		if _, exists := index[name]; exists {
+			return nil
+		}
+		index[name] = i
+	}
+	return index
+}
+
+func rankedJoinAggregateProjections(order []OrderItem, projs []simpleAggregateProjection) bool {
+	if !uniqueAggregateNames(projs) {
+		return false
+	}
+	// Match the materialized aggregate path's direct argument and sort
+	// lookups, including aliases on computed aggregate values.
+	for _, proj := range projs {
+		switch arg := proj.arg.(type) {
+		case nil, *VarRef:
+		case *Literal:
+			if arg.Parameter {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	plan := simpleAggregatePlan{projs: projs}
+	for _, item := range order {
+		if aggregateOrderProjection(&plan, item) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func simpleJoinAggregateEligibleSelect(s *Select) bool {
+	unpaged := len(s.OrderBy) == 0 && s.Limit == nil && s.Offset == nil
+	ranked := len(s.OrderBy) > 0 && s.Limit != nil && *s.Limit > 0 && s.Where == nil
 	return !s.Distinct && len(s.DistinctOn) <= 0 && len(s.CTEs) <= 0 &&
-		s.Having == nil && s.Union == nil && len(s.OrderBy) <= 0 && s.Limit == nil && s.Offset == nil &&
+		s.Having == nil && s.Union == nil && (unpaged || ranked) &&
 		s.From.Table != "" && s.From.Subquery == nil && s.From.TableFunc == nil && len(s.Joins) == 1 &&
 		s.Joins[0].Type == JoinInner && s.Joins[0].Right.Table != "" && s.Pivot == nil &&
 		s.Joins[0].Right.Subquery == nil && s.Joins[0].Right.TableFunc == nil &&

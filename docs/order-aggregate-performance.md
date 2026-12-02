@@ -329,3 +329,35 @@ GOMAXPROCS=1 go test ./internal/engine -run '^$' \
   -bench '^Benchmark(OrderByWithLimit|OrderBySingleColumnNoLimit|OrderMultiKeyFullSort)$' \
   -benchmem -benchtime=250ms -count=3
 ```
+
+## Ranked JOIN aggregate pages
+
+The executor can aggregate matching pairs directly from two stored tables
+and materialize only the requested page. The path accepts an unfiltered
+inner equi-join with qualified columns, one grouping column, direct
+aggregate arguments and ordering by projected values with a positive
+`LIMIT`. It applies when the left input exceeds 500 rows and is larger than
+the right, which preserves the generic hash join's probe order, duplicate
+match order and native scalar key equality. The page retains aggregate
+evaluation order, NULL placement and stable ties. Other shapes and
+unsupported key representations fall back to the generic executor.
+
+`BenchmarkParityJoinAggregatePage` joins 10,000 fact rows to 64 dimension
+rows, groups by dimension label, and verifies the returned counts and sums
+for `ORDER BY total DESC, label LIMIT 10 OFFSET 5` through `database/sql`.
+The table gives medians of three 250 ms runs on an Apple M2 Max with Go
+1.27.4 and one Go worker. The baseline uses the same benchmark fixture with
+the engine from `369841f`. Allocation figures measure Go heap allocation
+per query.
+
+| Engine | Time per query | B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| tinySQL before | 9.084 ms | 10,464,384 | 60,429 |
+| tinySQL after | 0.714 ms | 23,947 | 165 |
+| SQLite | 3.226 ms | 1,184 | 63 |
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityJoin(AggregatePage)?$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```
