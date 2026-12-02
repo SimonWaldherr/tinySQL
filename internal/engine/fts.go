@@ -2564,35 +2564,42 @@ func (f *FTSSearchTableFunc) Execute(ctx context.Context, args []Expr, env ExecE
 	if err := f.ValidateArgs(args); err != nil {
 		return nil, err
 	}
+	table, results, err := ftsSearchTableCandidates(ctx, args, env, row)
+	if err != nil {
+		return nil, err
+	}
+	return materializeFTSCandidates(table, results), nil
+}
 
+func ftsSearchTableCandidates(ctx context.Context, args []Expr, env ExecEnv, row Row) (*storage.Table, []ftsScored, error) {
 	tableVal, err := evalExpr(env, args[0], row)
 	if err != nil {
-		return nil, fmt.Errorf("FTS_SEARCH table: %w", err)
+		return nil, nil, fmt.Errorf("FTS_SEARCH table: %w", err)
 	}
 	tableName, ok := tableVal.(string)
 	if !ok {
-		return nil, fmt.Errorf("FTS_SEARCH: table name must be a string")
+		return nil, nil, fmt.Errorf("FTS_SEARCH: table name must be a string")
 	}
 
 	queryVal, err := evalExpr(env, args[1], row)
 	if err != nil {
-		return nil, fmt.Errorf("FTS_SEARCH query: %w", err)
+		return nil, nil, fmt.Errorf("FTS_SEARCH query: %w", err)
 	}
 	query, ok := queryVal.(string)
 	if !ok {
-		return nil, fmt.Errorf("FTS_SEARCH: query must be a string")
+		return nil, nil, fmt.Errorf("FTS_SEARCH: query must be a string")
 	}
 
 	kVal, err := evalExpr(env, args[2], row)
 	if err != nil {
-		return nil, fmt.Errorf("FTS_SEARCH k: %w", err)
+		return nil, nil, fmt.Errorf("FTS_SEARCH k: %w", err)
 	}
 	k, err := toInt(kVal)
 	if err != nil {
-		return nil, fmt.Errorf("FTS_SEARCH k: %w", err)
+		return nil, nil, fmt.Errorf("FTS_SEARCH k: %w", err)
 	}
 	if k <= 0 {
-		return nil, fmt.Errorf("FTS_SEARCH: k must be > 0")
+		return nil, nil, fmt.Errorf("FTS_SEARCH: k must be > 0")
 	}
 
 	tenant := env.tenant
@@ -2601,7 +2608,7 @@ func (f *FTSSearchTableFunc) Execute(ctx context.Context, args []Expr, env ExecE
 	}
 	table, err := env.db.Get(tenant, tableName)
 	if err != nil {
-		return nil, fmt.Errorf("FTS_SEARCH: table %q not found: %w", tableName, err)
+		return nil, nil, fmt.Errorf("FTS_SEARCH: table %q not found: %w", tableName, err)
 	}
 
 	// Determine which columns to search: optional 4th+ args list column names.
@@ -2632,10 +2639,7 @@ func (f *FTSSearchTableFunc) Execute(ctx context.Context, args []Expr, env ExecE
 		}
 	}
 	results, err := ftsSearchCandidates(ctx, tenant, table, query, k, searchCols)
-	if err != nil {
-		return nil, err
-	}
-	return materializeFTSCandidates(table, results), nil
+	return table, results, err
 }
 
 // ftsSearchCandidates performs lexical matching and BM25 ranking without
@@ -2664,6 +2668,49 @@ func ftsSearchCandidates(ctx context.Context, tenant string, table *storage.Tabl
 		return nil, fmt.Errorf("FTS_SEARCH: %w", err)
 	}
 	return results, nil
+}
+
+func resolveProjectedFTSSearch(env ExecEnv, s *Select, fn TableFunction) ([]Row, error) {
+	table, hits, err := ftsSearchTableCandidates(env.ctx, s.From.TableFunc.Args, env, nil)
+	if err != nil {
+		return nil, err
+	}
+	if rows := projectFTSSource(table, hits, s); rows != nil {
+		return rows, nil
+	}
+	return aliasRetrievalRows(fn, materializeFTSCandidates(table, hits), s.From.Alias), nil
+}
+
+func projectFTSSource(table *storage.Table, hits []ftsScored, s *Select) []Row {
+	const (
+		scoreColumn = -1 - iota
+		rankColumn
+	)
+	var scratch [8]retrievalSourceColumn
+	cols := bindRetrievalSourceColumns(table, s, scratch[:0], []string{"_fts_score", "_fts_rank"}, true)
+	if cols == nil {
+		return nil
+	}
+	rows := make([]Row, 0, len(hits))
+	for rank, hit := range hits {
+		source := table.Rows[hit.rowIdx]
+		row := make(Row, len(cols))
+		for _, col := range cols {
+			switch col.index {
+			case scoreColumn:
+				row[col.key] = hit.score
+			case rankColumn:
+				row[col.key] = rank + 1
+			default:
+				if col.index >= len(source) {
+					return nil
+				}
+				row[col.key] = source[col.index]
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 func materializeFTSCandidates(table *storage.Table, results []ftsScored) *ResultSet {

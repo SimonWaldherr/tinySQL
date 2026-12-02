@@ -666,3 +666,28 @@ includes statement execution, index build and commit.
 GOMAXPROCS=1 go test ./internal/engine -run '^$' \
   -bench '^BenchmarkFTSPersistent(Sparse)?Build$' -benchmem -benchtime=250ms -count=5
 ```
+
+## FTS hit projection
+
+For eligible column-list SELECTs over `FTS_SEARCH`, the resolver fetches only
+the fields requested by SELECT and ORDER BY after ranking. Queries that
+require complete rows use the full materializer on the same candidates.
+
+On Apple M2 Max with Go 1.27.4 and one Go worker, warm SQL queries used these
+median times and Go allocation volumes.
+
+| Fixture | Time before → after | Go B/op before → after |
+| --- | ---: | ---: |
+| 4 columns, 20 hits | 30.7 → 20.7 µs | 28,833 → 15,984 |
+| 36 columns, 200 hits | 1,099 → 117 µs | 1,543,220 → 150,355 |
+
+The selective ten-hit SQLite parity workload used 8.02 µs and 9,216 B/op in
+tinySQL. SQLite FTS5 used 136 µs and 1,280 B/op. These measurements cover the
+warm query through the public SQL driver, including result consumption.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkFTSSearchSQLProjection$' -benchmem
+GOMAXPROCS=1 go test ./benchmarks -run '^TestFTSSQLiteParityFixture$' \
+  -bench '^BenchmarkParityFTSWarm$' -benchmem
+```

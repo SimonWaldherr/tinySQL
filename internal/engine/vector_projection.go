@@ -1,14 +1,15 @@
 package engine
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-func canProjectVecSearch(env ExecEnv, s *Select, fn TableFunction) bool {
+func canProjectRetrievalSearch(env ExecEnv, s *Select, fn TableFunction) bool {
 	switch fn.(type) {
-	case *VecSearchTableFunc, *VecTopKTableFunc:
+	case *VecSearchTableFunc, *VecTopKTableFunc, *FTSSearchTableFunc:
 	default:
 		return false
 	}
@@ -51,7 +52,7 @@ func resolveProjectedVecSearch(env ExecEnv, s *Select, fn TableFunction) ([]Row,
 	return aliasRetrievalRows(fn, materializeVecCandidates(table, hits, args.metric), s.From.Alias), nil
 }
 
-type vecSourceColumn struct {
+type retrievalSourceColumn struct {
 	key   string
 	index int
 }
@@ -63,68 +64,11 @@ const (
 )
 
 func projectVecSource(table *storage.Table, hits []vecScoredRow, metric string, s *Select) []Row {
-	// A stored dotted column can collide with a name supplied by source
-	// qualification. Use the general resolver for those schemas.
-	for _, col := range table.Cols {
-		if strings.Contains(col.Name, ".") {
-			return nil
-		}
+	var scratch [8]retrievalSourceColumn
+	cols := bindRetrievalSourceColumns(table, s, scratch[:0], []string{"_vec_distance", "_vec_similarity", "_vec_rank"}, false)
+	if cols == nil {
+		return nil
 	}
-	var qualifier string
-	if s.From.Alias != "" {
-		qualifier = strings.ToLower(s.From.Alias) + "."
-	}
-	var scratch [8]vecSourceColumn
-	cols := scratch[:0]
-	bind := func(key string) bool {
-		for _, col := range cols {
-			if col.key == key {
-				return true
-			}
-		}
-		name := strings.TrimPrefix(key, qualifier)
-		var index int
-		switch name {
-		case "_vec_distance":
-			index = vecSourceDistance
-		case "_vec_similarity":
-			index = vecSourceSimilarity
-		case "_vec_rank":
-			index = vecSourceRank
-		default:
-			var err error
-			index, err = table.ColIndex(name)
-			if err != nil || index >= len(table.Cols) || strings.ToLower(table.Cols[index].Name) != name {
-				return false
-			}
-		}
-		cols = append(cols, vecSourceColumn{key: key, index: index})
-		return true
-	}
-	for _, item := range s.Projs {
-		ref := item.Expr.(*VarRef)
-		key := ref.Lower
-		if key == "" {
-			key = strings.ToLower(ref.Name)
-		}
-		if !bind(key) {
-			return nil
-		}
-	}
-	// Output names take precedence over ORDER BY keys from the source.
-orderKeys:
-	for _, item := range s.OrderBy {
-		key := strings.ToLower(item.Col)
-		for i, projection := range s.Projs {
-			if strings.ToLower(projName(projection, i)) == key {
-				continue orderKeys
-			}
-		}
-		if !bind(key) {
-			return nil
-		}
-	}
-
 	rows := make([]Row, 0, len(hits))
 	for _, hit := range hits {
 		if hit.rowIdx < 0 || hit.rowIdx >= len(table.Rows) {
@@ -151,4 +95,61 @@ orderKeys:
 		rows = append(rows, row)
 	}
 	return rows
+}
+
+func bindRetrievalSourceColumns(table *storage.Table, s *Select, cols []retrievalSourceColumn, metadata []string, requireLowercase bool) []retrievalSourceColumn {
+	// A stored dotted column can collide with a name supplied by source
+	// qualification. FTS materialization also retains original column case,
+	// so it needs the general resolver for case-folded name collisions.
+	for _, col := range table.Cols {
+		if strings.Contains(col.Name, ".") || requireLowercase && strings.ToLower(col.Name) != col.Name {
+			return nil
+		}
+	}
+	var qualifier string
+	if s.From.Alias != "" {
+		qualifier = strings.ToLower(s.From.Alias) + "."
+	}
+	bind := func(key string) bool {
+		for _, col := range cols {
+			if col.key == key {
+				return true
+			}
+		}
+		name := strings.TrimPrefix(key, qualifier)
+		index := -1 - slices.Index(metadata, name)
+		if index == 0 {
+			var err error
+			index, err = table.ColIndex(name)
+			if err != nil || index >= len(table.Cols) || strings.ToLower(table.Cols[index].Name) != name {
+				return false
+			}
+		}
+		cols = append(cols, retrievalSourceColumn{key: key, index: index})
+		return true
+	}
+	for _, item := range s.Projs {
+		ref := item.Expr.(*VarRef)
+		key := ref.Lower
+		if key == "" {
+			key = strings.ToLower(ref.Name)
+		}
+		if !bind(key) {
+			return nil
+		}
+	}
+	// Output names take precedence over ORDER BY keys from the source.
+orderKeys:
+	for _, item := range s.OrderBy {
+		key := strings.ToLower(item.Col)
+		for i, projection := range s.Projs {
+			if strings.ToLower(projName(projection, i)) == key {
+				continue orderKeys
+			}
+		}
+		if !bind(key) {
+			return nil
+		}
+	}
+	return cols
 }
