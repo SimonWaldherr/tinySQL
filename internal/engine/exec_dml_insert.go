@@ -176,7 +176,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, tmp Row, 
 		returningRows = make([]Row, 0, rowCount)
 	}
 	var keys tableRowKeys
-	if needsInsertRow || canUpdate {
+	if needsInsertRow || beforeUpdateRunner != nil || afterUpdateRunner != nil || (canUpdate && !onConflictPrep.directExcluded) {
 		keys = newTableRowKeys(t.Cols, strings.ToLower(s.Table)+".")
 	}
 	// Triggers and cascading conflict updates can change the FK target
@@ -369,7 +369,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, tmp 
 		returningRows = make([]Row, 0, rowCount)
 	}
 	var keys tableRowKeys
-	if needsInsertRow || canUpdate {
+	if needsInsertRow || beforeUpdateRunner != nil || afterUpdateRunner != nil || (canUpdate && !onConflictPrep.directExcluded) {
 		keys = newTableRowKeys(t.Cols, strings.ToLower(s.Table)+".")
 	}
 	// Triggers and cascading conflict updates can change the FK target

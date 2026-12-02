@@ -418,6 +418,16 @@ GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -bench '^BenchmarkParityKeyValueUpsert$' -benchmem -benchtime=300ms -count=5
 ```
 
+Unconditional assignments such as `SET value = excluded.value` read the
+proposed row's resolved column directly. Assigning a native BLOB back to
+the same column can reuse the owned input copy. Assignments between
+different columns still apply destination coercion and constraints.
+
+On the same fixture, seven alternating 300 ms samples against `0936078`
+gave medians of 3.58 → 2.93 µs, 2,540 → 1,780 B/op, and 35 → 23
+allocations per UPSERT. SQLite used 2.34 µs, 236 B/op and nine
+allocations in the current runs.
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

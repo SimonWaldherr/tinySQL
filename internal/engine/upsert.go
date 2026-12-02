@@ -1,8 +1,9 @@
 package engine
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -14,18 +15,20 @@ type conflictTarget struct {
 }
 
 type preparedOnConflict struct {
-	clause       *OnConflictClause
-	target       conflictTarget
-	assignments  []upsertAssign
-	changedCols  []int
-	excludedKeys []string
-	evalRow      Row
-	pointRow     [1]int
+	clause         *OnConflictClause
+	target         conflictTarget
+	assignments    []upsertAssign
+	changedCols    []int
+	directExcluded bool
+	excludedKeys   []string
+	evalRow        Row
+	pointRow       [1]int
 }
 
 type upsertAssign struct {
-	colIdx int
-	expr   Expr
+	colIdx      int
+	expr        Expr
+	excludedCol int // used only when every assignment is a direct excluded reference
 }
 
 func prepareInsertOnConflict(env ExecEnv, s *Insert, t *storage.Table) (*preparedOnConflict, *triggerListRunner, *triggerListRunner, error) {
@@ -63,16 +66,21 @@ func prepareOnConflict(t *storage.Table, oc *OnConflictClause) (*preparedOnConfl
 		target: target,
 	}
 	if !oc.DoNothing {
+		prep.directExcluded = oc.Where == nil
 		assigns := make([]upsertAssign, 0, len(oc.DoUpdate))
 		for colName, expr := range oc.DoUpdate {
 			colIdx, err := t.ColIndex(colName)
 			if err != nil {
 				return nil, fmt.Errorf("column %q does not exist in table %q", colName, t.Name)
 			}
-			assigns = append(assigns, upsertAssign{colIdx: colIdx, expr: expr})
+			assign := upsertAssign{colIdx: colIdx, expr: expr}
+			if prep.directExcluded {
+				assign.excludedCol, prep.directExcluded = upsertExcludedColumn(t, expr)
+			}
+			assigns = append(assigns, assign)
 		}
-		sort.Slice(assigns, func(i, j int) bool {
-			return assigns[i].colIdx < assigns[j].colIdx
+		slices.SortFunc(assigns, func(a, b upsertAssign) int {
+			return cmp.Compare(a.colIdx, b.colIdx)
 		})
 		changedCols := make([]int, len(assigns))
 		for i, a := range assigns {
@@ -82,6 +90,25 @@ func prepareOnConflict(t *storage.Table, oc *OnConflictClause) (*preparedOnConfl
 		prep.changedCols = changedCols
 	}
 	return prep, nil
+}
+
+func upsertExcludedColumn(t *storage.Table, expr Expr) (int, bool) {
+	ref, ok := expr.(*VarRef)
+	if !ok || ref == nil {
+		return 0, false
+	}
+	name := ref.Lower
+	if name == "" {
+		name = strings.ToLower(ref.Name)
+	}
+	column, ok := strings.CutPrefix(name, "excluded.")
+	if !ok {
+		return 0, false
+	}
+	pos, err := t.ColIndex(column)
+	// Match the exact key evalVarRef would look up. A missing column must
+	// reach ordinary evaluation, which reports its error only on conflict.
+	return pos, err == nil && column == strings.ToLower(t.Cols[pos].Name)
 }
 
 func resolveConflictTarget(t *storage.Table, targetCols []string) (conflictTarget, error) {
@@ -177,20 +204,21 @@ func applyOnConflictUpdate(
 	before := t.Rows[conflictRowID]
 	// WHERE and SET consume the bindings synchronously. RETURNING and triggers
 	// get their own row maps below.
-	if prep.evalRow == nil {
-		prep.evalRow = make(Row, len(keys.key)*3)
-		prep.excludedKeys = make([]string, len(keys.key))
-		for i, name := range keys.key {
-			prep.excludedKeys[i] = "excluded." + name
+	if !prep.directExcluded {
+		if prep.evalRow == nil {
+			prep.evalRow = make(Row, len(keys.key)*3)
+			prep.excludedKeys = make([]string, len(keys.key))
+			for i, name := range keys.key {
+				prep.excludedKeys[i] = "excluded." + name
+			}
+		}
+		fillTableRow(prep.evalRow, keys, before)
+		for i, key := range prep.excludedKeys {
+			prep.evalRow[key] = proposedRow[i]
 		}
 	}
-	evalRow := prep.evalRow
-	fillTableRow(evalRow, keys, before)
-	for i, key := range prep.excludedKeys {
-		evalRow[key] = proposedRow[i]
-	}
 	if prep.clause.Where != nil {
-		v, err := evalExpr(env, prep.clause.Where, evalRow)
+		v, err := evalExpr(env, prep.clause.Where, prep.evalRow)
 		if err != nil {
 			return false, nil, err
 		}
@@ -201,13 +229,26 @@ func applyOnConflictUpdate(
 	nextRow := make([]any, len(t.Cols))
 	copy(nextRow, before)
 	for _, a := range prep.assignments {
-		v, err := evalExpr(env, a.expr, evalRow)
-		if err != nil {
-			return false, nil, err
+		column := t.Cols[a.colIdx]
+		var v any
+		if prep.directExcluded {
+			v = proposedRow[a.excludedCol]
+			if a.excludedCol == a.colIdx && s.stagedRows == nil && column.Type == storage.BlobType && column.Affinity == storage.AffinityDefault && !column.StrictJSON {
+				// Building the proposed row already checked this native BLOB
+				// and took an owned copy. The conflict path consumes it once.
+				nextRow[a.colIdx] = v
+				continue
+			}
+		} else {
+			var err error
+			v, err = evalExpr(env, a.expr, prep.evalRow)
+			if err != nil {
+				return false, nil, err
+			}
 		}
-		cv, err := coerceColumnValue(v, t.Cols[a.colIdx])
+		cv, err := coerceColumnValue(v, column)
 		if err != nil {
-			return false, nil, fmt.Errorf("column %q: %w", t.Cols[a.colIdx].Name, err)
+			return false, nil, fmt.Errorf("column %q: %w", column.Name, err)
 		}
 		nextRow[a.colIdx] = cv
 	}

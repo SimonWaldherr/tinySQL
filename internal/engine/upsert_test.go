@@ -1,13 +1,67 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
+
+func TestOnConflictDirectExcludedColumns(t *testing.T) {
+	db := storage.NewDB()
+	defer db.Close()
+	ctx := t.Context()
+	mustExec(t, db, ctx, `CREATE TABLE stock (id INT PRIMARY KEY, qty INT CHECK (qty <= 100), incoming TEXT, label TEXT DEFAULT 'default')`)
+	mustExec(t, db, ctx, `INSERT INTO stock VALUES (1, 2, 'old', 'old')`)
+	const upsert = `INSERT INTO stock (id, qty, incoming) VALUES (1, 0, %s)
+		ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.incoming, label = excluded.label`
+	rs := mustExec(t, db, ctx, fmt.Sprintf(upsert, "'12'")+` RETURNING qty, label`)
+	want := []Row{{"qty": 12, "label": "default"}}
+	if !reflect.DeepEqual(rs.Rows, want) {
+		t.Fatalf("RETURNING rows = %v, want %v", rs.Rows, want)
+	}
+	if _, err := Execute(ctx, db, "default", mustParse(fmt.Sprintf(upsert, "'101'"))); err == nil || !strings.Contains(err.Error(), "CHECK constraint failed") {
+		t.Fatalf("expected destination CHECK error, got %v", err)
+	}
+	const missing = `INSERT INTO stock (id, qty, incoming) VALUES (2, 0, 'new')
+		ON CONFLICT (id) DO UPDATE SET qty = excluded.missing`
+	mustExec(t, db, ctx, missing)
+	if _, err := Execute(ctx, db, "default", mustParse(missing)); err == nil || !strings.Contains(err.Error(), "excluded.missing") {
+		t.Fatalf("expected an unknown column error on conflict, got %v", err)
+	}
+	rs = mustExec(t, db, ctx, `SELECT qty, label FROM stock WHERE id = 1`)
+	if !reflect.DeepEqual(rs.Rows, want) {
+		t.Fatalf("rows after failed UPSERT = %v, want %v", rs.Rows, want)
+	}
+}
+
+func TestOnConflictKeepsOwnedExcludedBlob(t *testing.T) {
+	db := storage.NewDB()
+	defer db.Close()
+	ctx := t.Context()
+	mustExec(t, db, ctx, `CREATE VIRTUAL TABLE kv USING keyvalue`)
+	mustExec(t, db, ctx, `INSERT INTO kv VALUES ('a', X'00')`)
+	upsert := mustParse(`INSERT INTO kv VALUES ('a', X'01ff')
+		ON CONFLICT (key) DO UPDATE SET value = excluded.value`).(*Insert)
+	payload := upsert.Rows[0][1].(*Literal).Val.([]byte)
+	if _, err := Execute(ctx, db, "default", upsert); err != nil {
+		t.Fatal(err)
+	}
+	clear(payload)
+	invalid := mustParse(`INSERT INTO kv VALUES ('a', X'00')
+		ON CONFLICT (key) DO UPDATE SET value = excluded.key`)
+	if _, err := Execute(ctx, db, "default", invalid); err == nil || !strings.Contains(err.Error(), "cannot convert string to BLOB") {
+		t.Fatalf("expected destination BLOB coercion error, got %v", err)
+	}
+	rs := mustExec(t, db, ctx, `SELECT value FROM kv WHERE key = 'a'`)
+	if got := rs.Rows[0]["value"].([]byte); !bytes.Equal(got, []byte{1, 255}) {
+		t.Fatalf("stored BLOB after clearing the input = %x, want 01ff", got)
+	}
+}
 
 func TestUpsertBatchReturningOwnsEachVersion(t *testing.T) {
 	db := storage.NewDB()
