@@ -36,19 +36,19 @@ type pagedSimpleSelectSource struct {
 // buildStreamingSimpleSelectPlanInto is the direct-stream counterpart of
 // buildSimpleSelectPlanInto. Read-only paged artifacts use schema metadata plus a
 // cursor description, avoiding LoadTable/PagedIndexRows before the first row.
-// Mutable paged databases deliberately retain the regular locked path: their
+// The caller has already checked streamableSimpleSelect. Mutable paged
+// databases deliberately retain the regular locked path: their
 // pager roots can change between cursor batches, so pretending that a long
 // stream were an immutable snapshot would weaken query consistency.
 func buildStreamingSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (bool, error) {
-	if !simpleSelectEligible(s) {
-		return false, nil
-	}
-
 	metadata, paged, err := env.db.PagedIndexMetadata(env.tenant, s.From.Table)
 	if err != nil {
 		return true, err
 	}
-	if !paged || !env.db.IsReadOnly() {
+	if !paged {
+		return buildLoadedSimpleSelectPlanInto(plan, env, s)
+	}
+	if !env.db.IsReadOnly() {
 		return buildSimpleSelectPlanInto(plan, env, s)
 	}
 

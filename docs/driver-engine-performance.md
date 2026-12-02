@@ -366,6 +366,20 @@ with `exec_plan.go` from `9f797d4`. SQLite values are from the current runs.
 | All hits | 2,241 → 2,051 | 1,024 → 992 | 17 → 15 | 1,935 | 1,112 | 21 |
 | One miss in eight | 2,222 → 2,013 | 957 → 925 | 16 → 14 | 1,877 | 1,045 | 20 |
 
+Stream startup now goes straight to the loaded-table planner when the source
+lacks paged metadata. Subquery caching is initialized on demand if startup
+refreshes a materialized view. The ordinary and paged stream paths share
+their existing output and ownership rules.
+
+Five alternating 250 ms samples against `7af5234` produced these medians.
+The current latency difference between engines was smaller than the timing
+variation between runs.
+
+| Workload | tinySQL ns/op | tinySQL B/op | tinySQL allocs/op | SQLite ns/op | SQLite B/op | SQLite allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All hits | 1,957 → 1,769 | 992 → 984 | 15 → 14 | 1,746 | 1,112 | 21 |
+| One miss in eight | 1,957 → 1,798 | 925 → 917 | 14 → 13 | 1,777 | 1,045 | 20 |
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

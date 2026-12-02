@@ -85,11 +85,22 @@ func buildSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (
 			}
 		}
 	}
+	return buildLoadedSimpleSelectPlanInto(plan, env, s)
+}
 
+// buildLoadedSimpleSelectPlanInto plans an already-eligible SELECT once any
+// paged index source has been handled.
+func buildLoadedSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (bool, error) {
 	table, err := env.db.Get(env.tenant, s.From.Table)
 	if err != nil {
 		schema, name := splitObjectName(s.From.Table)
 		if mv, ok := env.db.Catalog().GetMaterializedView(schema, name); ok {
+			// Streamed table scans never evaluate subqueries during raw
+			// projection. A source view refresh may run a full SELECT.
+			if env.subqueryCache == nil {
+				env.subqueryCache = newSubqueryResultCache()
+				defer releaseSubqueryResultCache(env.subqueryCache)
+			}
 			table, err = ensureMaterializedViewCache(env, s.From.Table, mv)
 			if err != nil {
 				return true, err

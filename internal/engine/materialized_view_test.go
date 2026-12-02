@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -101,6 +102,34 @@ func TestMaterializedViewLazyStaleRefresh(t *testing.T) {
 	rs = mvQuerySQL(t, ctx, db, "SELECT cnt FROM metric_count")
 	if len(rs.Rows) != 1 || rs.Rows[0]["cnt"] != 2 {
 		t.Fatalf("stale cache should refresh to count 2: %#v", rs.Rows)
+	}
+}
+
+func TestStreamRefreshesMaterializedViewWithSubquery(t *testing.T) {
+	for _, buffer := range []int{0, DefaultResultStreamBuffer} {
+		t.Run(strconv.Itoa(buffer), func(t *testing.T) {
+			db := storage.NewDB()
+			defer db.Close()
+			ctx := t.Context()
+			mvExecSQL(t, ctx, db, "CREATE TABLE events (id INT)")
+			mvExecSQL(t, ctx, db, "CREATE TABLE allowed (id INT)")
+			mvExecSQL(t, ctx, db, "INSERT INTO events VALUES (1), (2)")
+			mvExecSQL(t, ctx, db, "INSERT INTO allowed VALUES (2)")
+			mvExecSQL(t, ctx, db, `CREATE MATERIALIZED VIEW filtered AS
+				SELECT id FROM events WHERE id IN (SELECT id FROM allowed)
+				REFRESH ON STALE AFTER 1 MINUTES WITH NO DATA`)
+			stream, err := ExecuteStreamWithOptions(ctx, db, "default", mustParse("SELECT id FROM filtered"), StreamOptions{Buffer: buffer})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			if !stream.Next() || stream.Row()["id"] != 2 {
+				t.Fatalf("refreshed materialized row = %#v, error: %v", stream.Row(), stream.Err())
+			}
+			if stream.Next() || stream.Err() != nil {
+				t.Fatalf("unexpected stream continuation: %#v, error: %v", stream.Row(), stream.Err())
+			}
+		})
 	}
 }
 

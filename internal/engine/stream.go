@@ -380,11 +380,10 @@ func streamSmallSelect(ctx context.Context, db *storage.DB, tenant string, sel *
 		}
 	}()
 	env := ExecEnv{
-		ctx:           ctx,
-		tenant:        tenant,
-		db:            db,
-		now:           time.Now(),
-		subqueryCache: newSubqueryResultCache(),
+		ctx:    ctx,
+		tenant: tenant,
+		db:     db,
+		now:    time.Now(),
 	}
 	plan := streamPlanPool.Get().(*simpleSelectPlan)
 	defer func() {
@@ -690,11 +689,10 @@ func produceResultStream(stream *ResultStream, header chan<- resultStreamHeader,
 		db.LockContentForRead()
 		locked = true
 		env := ExecEnv{
-			ctx:           stream.ctx,
-			tenant:        tenant,
-			db:            db,
-			now:           time.Now(),
-			subqueryCache: newSubqueryResultCache(),
+			ctx:    stream.ctx,
+			tenant: tenant,
+			db:     db,
+			now:    time.Now(),
 		}
 		plan := streamPlanPool.Get().(*simpleSelectPlan)
 		defer releaseStreamPlan(plan)
