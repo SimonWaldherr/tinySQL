@@ -126,6 +126,9 @@ func buildSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (
 // candidate, and sorted row IDs preserve scan-order accumulation semantics.
 func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr) error {
 	table := plan.table
+	if idx, key := simpleTextPointIndex(table, plan.colIndex, where); idx != nil {
+		return seekSimplePlanSecondaryIndex(plan, idx, []any{key}, false)
+	}
 	idx, values, residual := selectSecondaryIndex(table, plan.colIndex, where)
 	rangePlan, haveRange := selectRangeIndex(table, plan.colIndex, where)
 	// A range plan is preferred only when it matches at least as many equality
@@ -141,24 +144,7 @@ func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr) error {
 		idx = nil
 	}
 	if idx != nil {
-		var rowIDs []int
-		var seekErr error
-		if len(values) == len(idx.Columns) {
-			rowIDs, seekErr = table.LookupSecondaryIndexPoint(idx, values)
-		} else {
-			rowIDs, seekErr = table.LookupSecondaryIndexPrefix(idx, values)
-		}
-		if seekErr != nil {
-			return seekErr
-		}
-		plan.rowIDs = rowIDs
-		plan.scanType = "INDEX " + seekKind(len(values), len(idx.Columns))
-		plan.indexName = idx.Name
-		plan.indexPredicates = idx.Columns[:len(values)]
-		plan.indexPredicatesAreColumns = true
-		plan.residualFilter = residual
-		plan.coveringIndex = projectionsCoveredByIndex(plan.projs, idx, table)
-		plan.estimatedRows = len(rowIDs)
+		return seekSimplePlanSecondaryIndex(plan, idx, values, residual)
 	} else if haveRange {
 		// Equality prefix plus one range column. The range does not constrain
 		// trailing index columns, so the result is a superset and the residual
@@ -208,6 +194,58 @@ func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr) error {
 	if plan.scanType != "TABLE SCAN" && plan.rowIDs == nil {
 		plan.rowIDs = []int{}
 	}
+	return nil
+}
+
+// A single text equality against the only index has no competing range or
+// compound seek. Keep fresh ANALYZE statistics on the cost-based path.
+func simpleTextPointIndex(table *storage.Table, colIndex map[string]int, where Expr) (*storage.SecondaryIndex, any) {
+	if len(table.Indexes) != 1 || table.Stats != nil && !table.Stats.Stale {
+		return nil, nil
+	}
+	b, ok := where.(*Binary)
+	if !ok || b.Op != "=" {
+		return nil, nil
+	}
+	pos, value, found := literalEqualityTerm(b, colIndex)
+	if _, text := value.(string); !found || !text {
+		return nil, nil
+	}
+	for _, idx := range table.Indexes {
+		if idx == nil || !idx.Unique || len(idx.Columns) != 1 {
+			break
+		}
+		indexedPos, err := table.ColIndex(idx.Columns[0])
+		if err == nil && indexedPos == pos {
+			return idx, value
+		}
+	}
+	return nil, nil
+}
+
+func seekSimplePlanSecondaryIndex(plan *simpleSelectPlan, idx *storage.SecondaryIndex, values []any, residual bool) error {
+	var rowIDs []int
+	var err error
+	if len(values) == len(idx.Columns) {
+		plan.scanType = "INDEX POINT SEEK"
+		rowIDs, err = plan.table.LookupSecondaryIndexPoint(idx, values)
+	} else {
+		plan.scanType = "INDEX PREFIX SEEK"
+		rowIDs, err = plan.table.LookupSecondaryIndexPrefix(idx, values)
+	}
+	if err != nil {
+		return err
+	}
+	if rowIDs == nil {
+		rowIDs = emptyRowIDs
+	}
+	plan.rowIDs = rowIDs
+	plan.indexName = idx.Name
+	plan.indexPredicates = idx.Columns[:len(values)]
+	plan.indexPredicatesAreColumns = true
+	plan.residualFilter = residual
+	plan.coveringIndex = projectionsCoveredByIndex(plan.projs, idx, plan.table)
+	plan.estimatedRows = len(rowIDs)
 	return nil
 }
 
@@ -398,13 +436,6 @@ func exprContainsBoundParameter(expr Expr) bool {
 		}
 	}
 	return false
-}
-
-func seekKind(prefixCols, allCols int) string {
-	if prefixCols == allCols {
-		return "POINT SEEK"
-	}
-	return "PREFIX SEEK"
 }
 
 // selectSecondaryIndex extracts equality terms from a simple WHERE tree and
@@ -833,23 +864,25 @@ func collectEqualityTerms(expr Expr, colIndex map[string]int, out map[int]any) i
 	if b.Op != "=" {
 		return 0
 	}
-	if ref, ok := b.Left.(*VarRef); ok {
-		if lit, ok := b.Right.(*Literal); ok {
-			if pos, found := colIndex[ref.Lower]; found {
-				out[pos] = lit.Val
-				return 1
-			}
-		}
-	}
-	if ref, ok := b.Right.(*VarRef); ok {
-		if lit, ok := b.Left.(*Literal); ok {
-			if pos, found := colIndex[ref.Lower]; found {
-				out[pos] = lit.Val
-				return 1
-			}
-		}
+	if pos, value, found := literalEqualityTerm(b, colIndex); found {
+		out[pos] = value
+		return 1
 	}
 	return 0
+}
+
+func literalEqualityTerm(b *Binary, colIndex map[string]int) (int, any, bool) {
+	ref, _ := b.Left.(*VarRef)
+	literal, _ := b.Right.(*Literal)
+	if ref == nil || literal == nil {
+		ref, _ = b.Right.(*VarRef)
+		literal, _ = b.Left.(*Literal)
+		if ref == nil || literal == nil {
+			return 0, nil, false
+		}
+	}
+	pos, found := colIndex[ref.Lower]
+	return pos, literal.Val, found
 }
 
 // signedNumericLiteral returns the value unary evaluation produces for a

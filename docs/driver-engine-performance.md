@@ -353,6 +353,19 @@ GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -bench '^BenchmarkParityKeyValueLookup$' -benchmem -benchtime=250ms -count=4
 ```
 
+For a string equality matching the table's sole secondary index, a unique
+single-column index, the planner now goes straight to the point seek.
+Tables with fresh `ANALYZE` statistics use cost-based planning. The seek
+retains the ordinary filter and an absent key produces an empty candidate set.
+
+Five alternating 250 ms samples on the same host used a baseline overlay
+with `exec_plan.go` from `9f797d4`. SQLite values are from the current runs.
+
+| Workload | tinySQL ns/op | tinySQL B/op | tinySQL allocs/op | SQLite ns/op | SQLite B/op | SQLite allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All hits | 2,241 → 2,051 | 1,024 → 992 | 17 → 15 | 1,935 | 1,112 | 21 |
+| One miss in eight | 2,222 → 2,013 | 957 → 925 | 16 → 14 | 1,877 | 1,045 | 20 |
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

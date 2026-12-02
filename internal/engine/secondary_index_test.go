@@ -22,6 +22,33 @@ func executeIndexSQL(t *testing.T, db *storage.DB, sql string) *ResultSet {
 	return rs
 }
 
+func TestSingleTextIndexPointSeekRespectsStatistics(t *testing.T) {
+	db := storage.NewDB()
+	defer db.Close()
+	executeIndexSQL(t, db, `CREATE TABLE text_lookup (key TEXT, payload TEXT)`)
+	executeIndexSQL(t, db, `CREATE UNIQUE INDEX text_lookup_key ON text_lookup(key)`)
+	executeIndexSQL(t, db, `INSERT INTO text_lookup VALUES ('a', 'hit')`)
+	const reversed = `SELECT payload FROM text_lookup AS src WHERE 'a' = src.key`
+
+	plan, ok, err := buildSimpleSelectPlan(ExecEnv{ctx: t.Context(), tenant: "default", db: db}, mustParse(reversed).(*Select))
+	if err != nil || !ok || plan.scanType != "INDEX POINT SEEK" || plan.indexName != "text_lookup_key" {
+		t.Fatalf("point plan = %+v, handled=%v error=%v", plan, ok, err)
+	}
+	if hit := executeIndexSQL(t, db, reversed); len(hit.Rows) != 1 || hit.Rows[0]["payload"] != "hit" {
+		t.Fatalf("reversed point lookup = %#v", hit.Rows)
+	}
+	if miss := executeIndexSQL(t, db, `SELECT payload FROM text_lookup WHERE key = 'missing'`); len(miss.Rows) != 0 {
+		t.Fatalf("missing key lookup = %#v", miss.Rows)
+	}
+
+	// With fresh statistics this singleton is cheaper to scan than to seek.
+	executeIndexSQL(t, db, `ANALYZE text_lookup`)
+	plan, ok, err = buildSimpleSelectPlan(ExecEnv{ctx: t.Context(), tenant: "default", db: db}, mustParse(reversed).(*Select))
+	if err != nil || !ok || plan.scanType != "TABLE SCAN" {
+		t.Fatalf("analyzed point plan = %+v, handled=%v error=%v", plan, ok, err)
+	}
+}
+
 func TestCompositeSecondaryIndexPointAndPrefixSeek(t *testing.T) {
 	db := storage.NewDB()
 	executeIndexSQL(t, db, `CREATE TABLE map (zoom_level INT, tile_column INT, tile_row INT, tile_id TEXT)`)
