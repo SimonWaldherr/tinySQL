@@ -1,8 +1,8 @@
 package engine
 
 import (
+	"container/heap"
 	"context"
-	"sort"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -46,13 +46,11 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 		defer scanPhase.finish(-1)
 	}
 	positions := aggregateOrderProjections(plan)
-	heap := orderedValueRowHeap{orderBy: plan.orderBy, items: make([]orderedValueRow, 0, keep)}
-	keysArena := make([]any, 0, min(keep+1, rawKeyArenaChunkRows)*len(positions))
-	// Each key slice is a unique slot. Its accumulator can be reset only
-	// when the heap returns the discarded slot to the caller.
-	states := make(map[*any]*simpleAggregateState, keep+1)
+	top := aggregatePageHeap{orderBy: plan.orderBy, entries: make([]*aggregatePageEntry, 0, keep)}
+	var freeEntries []aggregatePageEntry
+	var freeKeys []aggregatePageValue
 	groups := newAggregateGroups(plan.projs, 1)
-	var keys []any
+	var candidate *aggregatePageEntry
 	accumulated := 0
 	for start := 0; start < len(rows); {
 		key := rows[start][groupCol]
@@ -60,19 +58,26 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 			start++
 			continue
 		}
-		if keys == nil {
-			keysArena, keys = reserveKeySlots(keysArena, len(positions))
-		}
-		state := states[&keys[0]]
-		if state == nil {
-			state = groups.arena.next()
-			states[&keys[0]] = state
+		if candidate == nil {
+			if len(freeEntries) == 0 {
+				block := min(keep+1-len(top.entries), rawKeyArenaChunkRows)
+				freeEntries = make([]aggregatePageEntry, block)
+				freeKeys = make([]aggregatePageValue, block*len(positions))
+			}
+			candidate = &freeEntries[0]
+			freeEntries = freeEntries[1:]
+			candidate.keys = freeKeys[:len(positions):len(positions)]
+			freeKeys = freeKeys[len(positions):]
+			candidate.state = groups.arena.next()
 		} else {
+			// Only a candidate returned by the heap is safe to overwrite.
+			state := candidate.state
 			clear(state.counts)
 			clear(state.sums)
 			clear(state.groupValues[:cap(state.groupValues)])
 			state.optional = nil
 		}
+		state := candidate.state
 		state.groupValues[0] = key
 		nextStart := start + 1
 		if dense == nil {
@@ -103,8 +108,11 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 				accumulated++
 			}
 		}
-		setAggregateOrderKeys(keys, plan.projs, positions, state)
-		keys = heap.pushBounded(orderedValueRow{keys: keys, idx: start}, keep)
+		candidate.position = start
+		for i, projection := range positions {
+			candidate.keys[i] = aggregatePageKey(state, plan.projs, projection)
+		}
+		candidate = top.retain(candidate, keep)
 		start = nextStart
 	}
 	scanPhase.finish(int64(groupCount))
@@ -113,16 +121,15 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 	if env.profile != nil {
 		_, sortPhase = startQueryPhase(env, "SORT", "order retained aggregate states")
 	}
-	sort.Sort(orderedValueRowsAsc{orderBy: plan.orderBy, items: heap.items})
-	sortPhase.finish(int64(keep))
 	start := 0
 	if plan.offset != nil {
 		start = max(*plan.offset, 0)
 	}
 	page := make([]*simpleAggregateState, keep-start)
-	for i, item := range heap.items[start:] {
-		page[i] = states[&item.keys[0]]
+	for i := len(page) - 1; i >= 0; i-- {
+		page[i] = heap.Pop(&top).(*aggregatePageEntry).state
 	}
+	sortPhase.finish(int64(keep))
 	var projectPhase *queryPhase
 	if env.profile != nil {
 		_, projectPhase = startQueryPhase(env, "PROJECT", "materialize aggregate results")

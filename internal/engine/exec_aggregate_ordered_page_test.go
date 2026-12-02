@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"math"
 	"math/big"
 	"reflect"
 	"slices"
@@ -88,6 +89,49 @@ func TestOrderedIntegerGroupPageChecksLateAggregateErrors(t *testing.T) {
 	_, profile, err := ExecuteWithProfile(t.Context(), db, "default", stmt)
 	if err == nil || !profiledOrderedIntegerGroupPage(profile) {
 		t.Fatalf("ordered group page profile = %v, error = %v", profile.Stages, err)
+	}
+}
+
+func TestOrderedIntegerGroupPageMixedNumericRanking(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	table := storage.NewTable("mixed_group_keys", []storage.Column{
+		{Name: "g", Type: storage.IntType}, {Name: "v", Type: storage.Float64Type},
+	}, false)
+	special := []any{
+		nil, math.NaN(), math.Inf(-1), math.Inf(1), math.Copysign(0, -1), 0.0,
+		int64(math.MinInt64), float64(math.MinInt64), int64(math.MaxInt64), float64(math.MaxInt64),
+		int64(1<<53) + 1, float64(1 << 53), big.NewRat(1<<53, 1),
+		big.NewRat(-1, 3), big.NewRat(1, 3),
+	}
+	for group := range aggregateBatchMinRows {
+		var value any = 0.25
+		if group < len(special) {
+			value = special[group]
+		}
+		table.Rows = append(table.Rows, []any{group, value})
+	}
+	if err := db.Put("default", table); err != nil {
+		t.Fatal(err)
+	}
+	for _, order := range []string{"total", "mean DESC NULLS FIRST, g DESC", "n, lo DESC NULLS LAST, g"} {
+		const offset, limit = 1, 20
+		query := `SELECT g, SUM(v) AS total, AVG(v) AS mean, COUNT(v) AS n, MIN(v) AS lo
+			FROM mixed_group_keys GROUP BY g ORDER BY ` + order
+		full := execSQL(t, db, query)
+		page, profile, err := ExecuteWithProfile(t.Context(), db, "default", mustParse(query+" LIMIT 20 OFFSET 1"))
+		if err != nil || !profiledOrderedIntegerGroupPage(profile) {
+			t.Fatalf("order %s: ordered page profile = %v, error = %v", order, profile.Stages, err)
+		}
+		if len(page.Rows) != limit {
+			t.Fatalf("order %s: %d rows, want %d", order, len(page.Rows), limit)
+		}
+		for i, row := range page.Rows {
+			// Compare group identities instead of NaN result cells.
+			if want := full.Rows[i+offset]["g"]; row["g"] != want {
+				t.Fatalf("order %s: group %v at position %d, want %v", order, row["g"], i, want)
+			}
+		}
 	}
 }
 

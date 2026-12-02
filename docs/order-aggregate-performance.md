@@ -256,6 +256,26 @@ GOMAXPROCS=1 go test ./benchmarks -run '^$' \
   -benchmem -benchtime=250ms -count=3
 ```
 
+The group page heap keeps integer and float ranking keys inline with each
+reusable aggregate state. This avoids boxing SUM, AVG and COUNT results for
+groups that never reach the page. It uses the same mixed-number comparison,
+NULL placement and tie break as the full sort. Decimal results use the
+general comparator.
+
+Three matched 250 ms samples against `621e703` on an Apple M2 Max with Go
+1.27.4 and one Go worker gave these medians for the 10,000-row fixtures.
+
+| Input | tinySQL time | tinySQL B/op | tinySQL allocs/op | SQLite time | SQLite B/op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ordered | 3.61 → 2.32 ms | 125,178 → 47,445 | 10,184 → 183 | 6.47 ms | 1,504 |
+| Shuffled | 716 → 540 µs | 122,580 → 104,851 | 2,686 → 185 | 5.57 ms | 1,513 |
+
+```sh
+GOMAXPROCS=1 go test ./benchmarks -run '^$' \
+  -bench '^BenchmarkParity(Shuffled)?AggregatePage$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```
+
 ### Exact numeric ordering
 
 Full sorts, bounded pages and window peers share the numeric key order.
