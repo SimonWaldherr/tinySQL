@@ -158,6 +158,23 @@ an `equals` restriction. Omitting the ID list still permits a metadata-only
 filter; `[]` explicitly authorizes no rows. A null ID list must not silently
 discard part of an application's authorization boundary.
 
+Repeated retrieval calls reuse successfully decoded JSON options and their
+canonical pre-filter keys. The cache keeps up to 64 exact options strings,
+each at most 1,024 bytes. Resolving allowed rows still uses the source table's
+identity and version.
+
+On Apple M2 Max with Go 1.27.4 and one Go worker, median warm filtered FTS
+went from 21,504 to 20,008 B/op and from 166 to 146 allocations per request.
+Selective hybrid search went from 36,256 to 34,632 B/op and from 159 to 138
+allocations, with a median of 186 µs in both versions. These are three
+150 ms samples per variant against `617e42b`.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^(BenchmarkRAGFTSFilteredBranch|BenchmarkRAGHybridSearchPreFilterSelective)$' \
+  -benchmem -benchtime=150ms -count=3
+```
+
 ## Measurements
 
 Measured locally on Apple M2 Max, darwin/arm64, Go 1.27.3, GOMAXPROCS=12.

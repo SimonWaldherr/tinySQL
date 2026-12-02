@@ -45,6 +45,9 @@ type ragPreFilterOptions struct {
 	Equals        map[string]any `json:"equals"`
 	// Spatial restricts georeferenced documents before vector and lexical ranking.
 	Spatial *ragSpatialFilterOptions `json:"spatial"`
+
+	// Set only for immutable options published by the JSON options cache.
+	cacheSpec ragPreFilterCacheSpec
 }
 
 // BBox matches overlapping geometry extents. Radius and Polygon match
@@ -102,9 +105,13 @@ func (f *ragRowFilter) int32Rows() []int32 {
 const ragRowFilterCacheMaxEntries = 256
 
 type ragRowFilterCacheKey struct {
-	table       *storage.Table
-	version     int
-	spec        string
+	table   *storage.Table
+	version int
+	ragPreFilterCacheSpec
+}
+
+type ragPreFilterCacheSpec struct {
+	canonical   string
 	polygonSpec [sha256.Size]byte
 }
 
@@ -119,14 +126,54 @@ type ragEqualityPredicate struct {
 	value  any
 }
 
+const (
+	ragOptionsCacheMaxEntries = 64
+	ragOptionsCacheMaxBytes   = 1024 // bytes per JSON options string
+)
+
+var ragOptionsCache = struct {
+	sync.RWMutex
+	entries map[string]ragSearchOptions
+}{entries: make(map[string]ragSearchOptions)}
+
 // ragParseSearchOptions decodes the JSON option object shared by RAG_SEARCH,
-// HYBRID_SEARCH, and the standalone filtered retrievers. Keeping parsing in
-// one place makes `pre_filter` identical across package and SQL-tool callers.
+// HYBRID_SEARCH, and standalone filtered retrievers. Short, successfully
+// decoded options are shared across queries. Callers may change fields in
+// their returned copy but must treat referenced maps, slices and pointers
+// as read-only.
 func ragParseSearchOptions(raw string) (ragSearchOptions, error) {
-	var opts ragSearchOptions
 	if strings.TrimSpace(raw) == "" {
-		return opts, nil
+		return ragSearchOptions{}, nil
 	}
+	if len(raw) > ragOptionsCacheMaxBytes {
+		return ragDecodeSearchOptions(raw)
+	}
+	ragOptionsCache.RLock()
+	options, found := ragOptionsCache.entries[raw]
+	ragOptionsCache.RUnlock()
+	if found {
+		return options, nil
+	}
+	options, err := ragDecodeSearchOptions(raw)
+	if err != nil {
+		return options, err
+	}
+	if options.PreFilter != nil {
+		options.PreFilter.cacheSpec, _ = ragPreFilterCacheSpecFor(options.PreFilter)
+	}
+	ragOptionsCache.Lock()
+	defer ragOptionsCache.Unlock()
+	if existing, found := ragOptionsCache.entries[raw]; found {
+		return existing, nil
+	}
+	evictOverCap(ragOptionsCache.entries, ragOptionsCacheMaxEntries)
+	// A literal may be a substring of a much larger SQL statement.
+	ragOptionsCache.entries[strings.Clone(raw)] = options
+	return options, nil
+}
+
+func ragDecodeSearchOptions(raw string) (ragSearchOptions, error) {
+	var opts ragSearchOptions
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	// Authorization IDs are often 64-bit database IDs. json.Unmarshal turns
 	// numbers inside []any/map[string]any into float64 and would silently round
@@ -498,11 +545,23 @@ func ragParseSpatialPolygon(raw json.RawMessage) (*geoPolygonEntry, error) {
 }
 
 func ragRowFilterCacheKeyFor(table *storage.Table, opts *ragPreFilterOptions) (ragRowFilterCacheKey, bool) {
-	key := ragRowFilterCacheKey{table: table, version: table.Version}
+	spec := opts.cacheSpec
+	if spec.canonical == "" {
+		var ok bool
+		spec, ok = ragPreFilterCacheSpecFor(opts)
+		if !ok {
+			return ragRowFilterCacheKey{}, false
+		}
+	}
+	return ragRowFilterCacheKey{table: table, version: table.Version, ragPreFilterCacheSpec: spec}, true
+}
+
+func ragPreFilterCacheSpecFor(opts *ragPreFilterOptions) (ragPreFilterCacheSpec, bool) {
+	var spec ragPreFilterCacheSpec
 	if opts.Spatial != nil && opts.Spatial.Polygon != nil {
 		// Hash the geometry as supplied. Cache keys stay small and a warm
 		// query avoids marshaling the border into a second JSON document.
-		key.polygonSpec = sha256.Sum256(opts.Spatial.Polygon)
+		spec.polygonSpec = sha256.Sum256(opts.Spatial.Polygon)
 		spatial := *opts.Spatial
 		spatial.Polygon = nil
 		filter := *opts
@@ -515,10 +574,10 @@ func ragRowFilterCacheKeyFor(table *storage.Table, opts *ragPreFilterOptions) (r
 	// and let validation return its usual error rather than inventing a key.
 	raw, err := json.Marshal(opts)
 	if err != nil {
-		return ragRowFilterCacheKey{}, false
+		return ragPreFilterCacheSpec{}, false
 	}
-	key.spec = string(raw)
-	return key, true
+	spec.canonical = string(raw)
+	return spec, true
 }
 
 func ragAllowedIDColumn(table *storage.Table, requested string) (string, int, error) {
