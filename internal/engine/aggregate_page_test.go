@@ -45,6 +45,9 @@ func TestGroupedAggregatePagesMatchCompleteResult(t *testing.T) {
 		"SELECT grp, SUM(val) AS total FROM group_pages GROUP BY grp HAVING SUM(val) > 0 ORDER BY total DESC",
 		"SELECT id, SUM(val) AS total FROM group_pages WHERE id < 55 GROUP BY id ORDER BY total DESC NULLS FIRST",
 		"SELECT grp, MIN(val) AS SCORE, COUNT(*) AS score FROM group_pages GROUP BY grp ORDER BY SCORE DESC",
+		"SELECT id, SUM(val) AS total FROM group_pages WHERE id < 55 GROUP BY id ORDER BY total DESC NULLS FIRST, id DESC",
+		"SELECT id, COUNT(*) AS n, SUM(val) AS total FROM group_pages WHERE id < 55 GROUP BY id ORDER BY n, total DESC NULLS FIRST",
+		"SELECT id, MIN(val) AS SCORE, COUNT(*) AS score FROM group_pages WHERE id < 55 GROUP BY id ORDER BY SCORE DESC, id DESC",
 		"SELECT COUNT(*) AS n FROM group_pages WHERE id < 0",
 		"SELECT grp, COUNT(*) AS n FROM group_pages WHERE id < 0 GROUP BY grp",
 	} {

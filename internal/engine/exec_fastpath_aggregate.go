@@ -605,7 +605,7 @@ func finalizeSimpleAggregateResultSet(env ExecEnv, plan *simpleAggregatePlan, or
 		return result, nil
 	}
 	orderBy := plan.orderBy
-	if len(orderBy) == 1 && plan.limit != nil && *plan.limit > 0 {
+	if len(orderBy) > 0 && plan.limit != nil && *plan.limit > 0 {
 		keep := boundedLimitRows(plan.limit, plan.offset, len(order))
 		// Match the regular top-N path's cutoff so large pages still sort
 		// once rather than building a heap of nearly all groups.
@@ -662,23 +662,41 @@ func finalizeSimpleAggregateResultSet(env ExecEnv, plan *simpleAggregatePlan, or
 	return result, nil
 }
 
-// selectAggregatePage sorts on a single result column before allocating row
-// maps. Its heap stores positions in encounter order, which also break ties.
+// selectAggregatePage orders projected keys before allocating row maps. The
+// heaps store encounter positions so ties match the ordinary result sort.
 func selectAggregatePage(env ExecEnv, plan *simpleAggregatePlan, order []*simpleAggregateState, keep int) []*simpleAggregateState {
 	var phase *queryPhase
 	if env.profile != nil {
 		_, phase = startQueryPhase(env, "SORT", "order aggregate states")
 	}
-	sortBy := plan.orderBy[0]
-	column := strings.ToLower(sortBy.Col)
-	projection := -1
+	start := 0
+	if plan.offset != nil {
+		start = max(*plan.offset, 0)
+	}
+	var page []*simpleAggregateState
+	if len(plan.orderBy) == 1 {
+		page = selectAggregatePageSingle(plan, order, start, keep)
+	} else {
+		page = selectAggregatePageMulti(plan, order, start, keep)
+	}
+	phase.finish(int64(keep))
+	return page
+}
+
+func aggregateOrderProjection(plan *simpleAggregatePlan, item OrderItem) int {
+	column := strings.ToLower(item.Col)
 	// As when writing a Row, the last occurrence of a duplicate alias wins.
 	for i := len(plan.projs) - 1; i >= 0; i-- {
 		if strings.ToLower(plan.projs[i].name) == column {
-			projection = i
-			break
+			return i
 		}
 	}
+	return -1
+}
+
+func selectAggregatePageSingle(plan *simpleAggregatePlan, order []*simpleAggregateState, start, keep int) []*simpleAggregateState {
+	sortBy := plan.orderBy[0]
+	projection := aggregateOrderProjection(plan, sortBy)
 	heap := orderedValueRowSingleHeap{desc: sortBy.Desc, nulls: sortBy.Nulls, items: make([]orderedValueRowSingle, 0, keep)}
 	for i, state := range order {
 		var key any
@@ -688,11 +706,34 @@ func selectAggregatePage(env ExecEnv, plan *simpleAggregatePlan, order []*simple
 		heap.pushBounded(orderedValueRowSingle{key: key, idx: i}, keep)
 	}
 	sort.Sort(orderedValueRowsSingleAsc{desc: sortBy.Desc, nulls: sortBy.Nulls, items: heap.items})
-	phase.finish(int64(keep))
-	start := 0
-	if plan.offset != nil {
-		start = max(*plan.offset, 0)
+	page := make([]*simpleAggregateState, keep-start)
+	for i, item := range heap.items[start:] {
+		page[i] = order[item.idx]
 	}
+	return page
+}
+
+func selectAggregatePageMulti(plan *simpleAggregatePlan, order []*simpleAggregateState, start, keep int) []*simpleAggregateState {
+	projections := make([]int, len(plan.orderBy))
+	for i, item := range plan.orderBy {
+		projections[i] = aggregateOrderProjection(plan, item)
+	}
+	heap := orderedValueRowHeap{orderBy: plan.orderBy, items: make([]orderedValueRow, 0, keep)}
+	arena := make([]any, 0, min(keep+1, rawKeyArenaChunkRows)*len(projections))
+	var reusableKeys []any
+	for i, state := range order {
+		keys := reusableKeys
+		if keys == nil {
+			arena, keys = reserveKeySlots(arena, len(projections))
+		}
+		for j, projection := range projections {
+			if projection >= 0 {
+				keys[j] = simpleAggregateProjectionValue(state, plan.projs[projection], projection)
+			}
+		}
+		reusableKeys = heap.pushBounded(orderedValueRow{keys: keys, idx: i}, keep)
+	}
+	sort.Sort(orderedValueRowsAsc{orderBy: plan.orderBy, items: heap.items})
 	page := make([]*simpleAggregateState, keep-start)
 	for i, item := range heap.items[start:] {
 		page[i] = order[item.idx]

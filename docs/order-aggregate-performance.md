@@ -192,3 +192,24 @@ decimal fallback before, at and after batch boundaries.
 go test ./internal/engine -run 'TestBatchTextGroupsMatchScalar' -count=1
 GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkBatchTextGroups$' -benchmem -benchtime=250ms -count=3 -cpu=1
 ```
+
+## Grouped pages with multiple sort keys
+
+For a small `LIMIT` after `GROUP BY`, the executor now builds its bounded heap
+from the projected sort keys for every `ORDER BY` column. It keeps at most
+`LIMIT + OFFSET` aggregate states in the heap and builds result row maps only
+for the requested page. The comparison uses the same NULL positioning and
+encounter-order tie break as the ordinary sort.
+
+`BenchmarkParityAggregatePage` compares results through `database/sql`.
+It sorts 10,000 groups by count, sum, and ID, then returns 20 rows after
+skipping 100. On the in-memory fixture, tinySQL went from 5,986,050 to
+2,550,218 B/op and from 30,844 to 10,902 allocations. SQLite used 1,506 B/op
+and 113 Go allocations. The figures are medians of three runs. Timing varied
+with host load, including the SQLite control.
+
+```sh
+GOMAXPROCS=1 go test ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityAggregatePage$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```
