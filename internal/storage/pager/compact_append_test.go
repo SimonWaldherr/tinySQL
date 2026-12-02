@@ -8,6 +8,108 @@ import (
 	"testing"
 )
 
+func TestPackedArchiveOverflowTailRoundTrip(t *testing.T) {
+	capacity := OverflowCapacity(DefaultPageSize)
+	tests := []struct {
+		size   int
+		packed bool
+	}{
+		{3_000, false},
+		{5_000, false},
+		{capacity + 800, true},
+		{capacity + 5_000, false},
+		{3*capacity + 200, true},
+	}
+	path := filepath.Join(t.TempDir(), "overflow.pages")
+	writer, err := NewPageBackend(PageBackendConfig{
+		Path: path, CompactAppendRows: true, ArtifactBuild: true, MaxCachePages: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+	if err := writer.SaveTable("default", &TableData{Name: "tiles", Columns: []ColumnInfo{{Name: "payload"}}}); err != nil {
+		t.Fatal(err)
+	}
+	rows := make([][]any, len(tests))
+	for i, tt := range tests {
+		payload := make([]byte, tt.size)
+		for j := range payload {
+			payload[j] = byte(i + j*13)
+		}
+		rows[i] = []any{payload}
+	}
+	if _, err := writer.AppendRows("default", "tiles", rows, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reader, err := NewPageBackend(PageBackendConfig{Path: path, ReadOnly: true, MaxCachePages: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if reader.pager.Superblock().FeatureFlags&FeatureOverflowTail == 0 {
+		t.Fatal("packed archive lacks the overflow-tail feature marker")
+	}
+	entry, err := reader.catalog.GetEntry("default", "tiles")
+	if err != nil || entry == nil {
+		t.Fatalf("read catalog: %v, %v", entry, err)
+	}
+	tree := NewBTree(reader.pager, entry.RootPageID)
+	for i, tt := range tests {
+		key := RowKey(int64(i))
+		want := MarshalRow(rows[i], nil)
+		leafID, buf, err := tree.findLeafPinned(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf := WrapBTreePage(buf)
+		slot, found := leaf.FindLeafEntry(key)
+		if !found {
+			reader.pager.UnpinPage(leafID)
+			t.Fatalf("missing row %d", i)
+		}
+		tail, overflow, _, _ := leaf.leafValueAt(slot)
+		packed := overflow && len(tail) > 0
+		reader.pager.UnpinPage(leafID)
+		if packed != tt.packed {
+			t.Fatalf("value %d (%d bytes) packed = %t, want %t", i, len(want), packed, tt.packed)
+		}
+		got, found, err := tree.Get(key)
+		if err != nil || !found || !bytes.Equal(got, want) {
+			t.Fatalf("read row %d: found=%t err=%v, got %d bytes, want %d", i, found, err, len(got), len(want))
+		}
+		got[len(got)-1] ^= 0xff
+		found, err = tree.GetValue(key, func(value []byte) error {
+			if !bytes.Equal(value, want) {
+				t.Errorf("borrowed read of row %d disagrees with source", i)
+			}
+			return nil
+		})
+		if err != nil || !found {
+			t.Fatalf("borrow row %d: found=%t err=%v", i, found, err)
+		}
+	}
+
+	var scratch overflowReadScratch
+	next := 0
+	err = tree.scanRangeWithScratch(nil, nil, nil, &scratch, func(key, value []byte, owned bool) bool {
+		if next >= len(rows) || owned || !bytes.Equal(key, RowKey(int64(next))) ||
+			!bytes.Equal(value, MarshalRow(rows[next], nil)) {
+			t.Errorf("unexpected borrowed scan row %d", next)
+			return false
+		}
+		next++
+		return true
+	})
+	if err != nil || next != len(rows) {
+		t.Fatalf("scan: read %d of %d rows: %v", next, len(rows), err)
+	}
+}
+
 func TestCompactAppendRowsReopenWithDefaultReader(t *testing.T) {
 	rows := make([][]any, 49)
 	for i := range rows {
@@ -67,6 +169,9 @@ func TestCompactAppendRowsReopenWithDefaultReader(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reader.Close()
+	if reader.pager.Superblock().FeatureFlags != 0 {
+		t.Fatal("archive with only old-format records advertised a new feature")
+	}
 	got := 0
 	err = reader.ScanTableRows("default", "tiles", func(row []any) bool {
 		if got >= len(rows) || len(row) != 2 || row[0] != float64(got) {

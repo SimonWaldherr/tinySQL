@@ -24,10 +24,11 @@ import (
 // Leaf record layout (per slot):
 //   [0:2]   KeyLen       (uint16 LE)
 //   [2:2+K] Key          (K bytes)
-//   [K+2:K+4] Flags      (uint16 LE) — bit 0: overflow flag
+//   [K+2:K+4] Flags      (uint16 LE) — bit 0: overflow, bit 1: inline tail
 //   If overflow:
 //     [K+4:K+8] OverflowPageID (uint32 LE)
 //     [K+8:K+12] TotalSize    (uint32 LE) — full value size
+//     [K+12:]    Inline tail, when bit 1 is set
 //   Else:
 //     [K+4:K+6] ValLen   (uint16 LE)
 //     [K+6:K+6+V] Value  (V bytes)
@@ -57,7 +58,8 @@ const (
 
 // Leaf record flags.
 const (
-	leafFlagOverflow uint16 = 1 << 0
+	leafFlagOverflow     uint16 = 1 << 0
+	leafFlagOverflowTail uint16 = 1 << 1
 )
 
 // BTreePage wraps a page buffer as a B+Tree node.
@@ -311,7 +313,7 @@ func (bp *BTreePage) GetAllInternalEntries() []InternalEntry {
 // LeafEntry represents a key-value pair stored in a leaf page.
 type LeafEntry struct {
 	Key            []byte
-	Value          []byte // inline value (empty when overflow)
+	Value          []byte // inline value, or the inline tail of an overflow value
 	Overflow       bool
 	OverflowPageID PageID
 	TotalSize      uint32
@@ -320,7 +322,7 @@ type LeafEntry struct {
 func leafRecordSize(entry LeafEntry) int {
 	size := 2 + len(entry.Key) + 2 // key length, key, flags
 	if entry.Overflow {
-		return size + 4 + 4 // overflow page ID and total value size
+		return size + 4 + 4 + len(entry.Value)
 	}
 	return size + 2 + len(entry.Value) // inline value length and bytes
 }
@@ -338,9 +340,14 @@ func encodeLeafRecord(rec []byte, entry LeafEntry) {
 	copy(rec[2:2+kl], entry.Key)
 	off := 2 + kl
 	if entry.Overflow {
-		binary.LittleEndian.PutUint16(rec[off:off+2], leafFlagOverflow)
+		flags := leafFlagOverflow
+		if len(entry.Value) != 0 {
+			flags |= leafFlagOverflowTail
+		}
+		binary.LittleEndian.PutUint16(rec[off:off+2], flags)
 		binary.LittleEndian.PutUint32(rec[off+2:off+6], uint32(entry.OverflowPageID))
 		binary.LittleEndian.PutUint32(rec[off+6:off+10], entry.TotalSize)
+		copy(rec[off+10:], entry.Value)
 		return
 	}
 	binary.LittleEndian.PutUint16(rec[off:off+2], 0)
@@ -356,9 +363,7 @@ func leafRecordFootprint(entry LeafEntry) int {
 func unmarshalLeafRecord(rec []byte) LeafEntry {
 	entry := viewLeafRecord(rec)
 	entry.Key = bytes.Clone(entry.Key)
-	if !entry.Overflow {
-		entry.Value = bytes.Clone(entry.Value)
-	}
+	entry.Value = bytes.Clone(entry.Value)
 	return entry
 }
 
@@ -371,7 +376,11 @@ func viewLeafRecord(rec []byte) LeafEntry {
 	if flags&leafFlagOverflow != 0 {
 		opid := PageID(binary.LittleEndian.Uint32(rec[off+2 : off+6]))
 		ts := binary.LittleEndian.Uint32(rec[off+6 : off+10])
-		return LeafEntry{Key: key, Overflow: true, OverflowPageID: opid, TotalSize: ts}
+		var tail []byte
+		if flags&leafFlagOverflowTail != 0 {
+			tail = rec[off+10:]
+		}
+		return LeafEntry{Key: key, Value: tail, Overflow: true, OverflowPageID: opid, TotalSize: ts}
 	}
 	vl := int(binary.LittleEndian.Uint16(rec[off+2 : off+4]))
 	return LeafEntry{Key: key, Value: rec[off+4 : off+4+vl]}
@@ -482,7 +491,7 @@ func (bp *BTreePage) leafKeyAt(i int) []byte {
 	return rec[2 : 2+kl]
 }
 
-// leafValueAt returns a view into an inline leaf value, or overflow metadata.
+// leafValueAt returns an inline value, or overflow metadata and its inline tail.
 // The returned view becomes invalid when the caller unpins the page.
 func (bp *BTreePage) leafValueAt(i int) (value []byte, overflow bool, overflowPageID PageID, totalSize uint32) {
 	rec := bp.getRecord(i)
@@ -490,7 +499,11 @@ func (bp *BTreePage) leafValueAt(i int) (value []byte, overflow bool, overflowPa
 	off := 2 + kl
 	flags := binary.LittleEndian.Uint16(rec[off : off+2])
 	if flags&leafFlagOverflow != 0 {
-		return nil, true, PageID(binary.LittleEndian.Uint32(rec[off+2 : off+6])), binary.LittleEndian.Uint32(rec[off+6 : off+10])
+		var tail []byte
+		if flags&leafFlagOverflowTail != 0 {
+			tail = rec[off+10:]
+		}
+		return tail, true, PageID(binary.LittleEndian.Uint32(rec[off+2 : off+6])), binary.LittleEndian.Uint32(rec[off+6 : off+10])
 	}
 	vl := int(binary.LittleEndian.Uint16(rec[off+2 : off+4]))
 	return rec[off+4 : off+4+vl], false, InvalidPageID, 0

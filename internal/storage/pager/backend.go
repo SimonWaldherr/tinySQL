@@ -461,6 +461,7 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 	if pb.config.CompactAppendRows {
 		bt.overflowThresh = btreeRecordCapacity(pb.pager.pageSize) / 2
 		bt.packRightEdge = true
+		bt.compactOverflowTail = pb.config.ArtifactBuild
 	}
 	// Unique secondary indexes must reject duplicates before any row or index
 	// page is changed. BTree.Insert is an upsert primitive, so silently letting
@@ -559,6 +560,9 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 	}
 	pb.pager.UpdateSuperblock(func(sb *Superblock) {
 		sb.CatalogRoot = pb.catalog.Root()
+		if bt.usedOverflowTail {
+			sb.FeatureFlags |= FeatureOverflowTail
+		}
 	})
 	if err := pb.pager.CommitTx(txID); err != nil {
 		return 0, err
@@ -773,7 +777,7 @@ func (pb *PageBackend) VerifyUniqueIndexByRoot(tableRoot, indexRoot PageID, inde
 		nextSlot = slot + 1
 		value, overflow, id, size := leaf.leafValueAt(slot)
 		if overflow {
-			return indexTree.readOverflow(id, size)
+			return indexTree.readOverflow(id, size, value, nil)
 		}
 		return value, nil
 	}

@@ -341,6 +341,37 @@ benchmark's byte-for-byte checks for all 341 tiles and all nine metadata
 entries. The current reader also opened demo artifacts built before inline
 packing.
 
+For a tile record spanning multiple overflow pages, a short final chunk can
+now fit in the leaf's overflow reference. The archive keeps at least one
+overflow page and uses the same leaf footprint limit as its inline records.
+Page checksums and the publication audit cover the complete payload.
+
+The pager sets the overflow-tail feature flag only when it writes a packed
+record. A reader that predates the flag rejects such an archive during open.
+Current readers accept existing archives and both packed destination schemas.
+The CLI verified all 1,024 tiles and two metadata entries in a compatibility
+fixture imported by the old writer and by the new flat and normalized writers.
+
+Matched tests against `7af5234` used an Apple M2 Max with Go 1.27.4 and one Go
+worker. The following numbers include publication and validation.
+
+| Tiles | tinySQL size before → after | SQLite size | tinySQL import time before → after |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 15.81 → 12.41 MB | 13.14 MB | 95 → 81 ms |
+| 32,768 | 125.22 → 97.89 MB | 104.97 MB | 555 → 507 ms |
+
+The 4,096-tile runs had three samples of three imports. The 32,768-tile runs
+had three fresh one-import samples per tinySQL variant and one SQLite copy.
+Median peak process RSS rose from 52.5 to 55.5 MB for the smaller fixture and
+from 154.9 to 159.8 MB for the larger fixture. These peaks include SQLite
+fixture creation. Go allocation volume declined from 46.6 to 43.9 MB and
+from 361.9 to 341.0 MB per import, respectively.
+
+```sh
+GOMAXPROCS=1 go test -tags sqliteimport ./benchmarks -run '^$' \
+  -bench '^BenchmarkMBTilesArtifactAgainstSQLite(32K)?$' -benchmem -benchtime=1x
+```
+
 For a read-only `paged_index` database, a prepared point lookup on a complete
 unique key seeks directly to its row in the B-tree. This covers both steps
 in a normalized MBTiles read, from `(zoom_level, tile_column, tile_row)` in

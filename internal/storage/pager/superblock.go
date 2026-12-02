@@ -50,12 +50,13 @@ const (
 	// Remaining bytes up to end of page are reserved.
 )
 
-// FeatureFlag bits (bitmask). Version 1 has no flags set.
+// FeatureFlag bits (bitmask).
 const (
-	FeatureCompression FeatureFlag = 1 << iota // reserved: page-level compression
-	FeatureEncryption                          // reserved: page-level encryption
-	FeatureMVCC                                // reserved: multi-version concurrency
-	FeaturePartitions                          // reserved: range partitioning
+	FeatureCompression  FeatureFlag = 1 << iota // reserved: page-level compression
+	FeatureEncryption                           // reserved: page-level encryption
+	FeatureMVCC                                 // reserved: multi-version concurrency
+	FeaturePartitions                           // reserved: range partitioning
+	FeatureOverflowTail                         // overflow values may end inside the leaf record
 )
 
 // FeatureFlag is a bitmask of optional format features.
@@ -63,7 +64,7 @@ type FeatureFlag uint64
 
 // SupportedFeatures is the set of features understood by this build.
 // Any flag outside of this set causes the file to be rejected.
-const SupportedFeatures FeatureFlag = 0 // v1: none
+const SupportedFeatures FeatureFlag = FeatureOverflowTail
 
 // Superblock holds the parsed contents of page 0.
 type Superblock struct {

@@ -16,11 +16,13 @@ import (
 
 // BTree represents a B+Tree stored in the pager.
 type BTree struct {
-	pager          *Pager
-	root           PageID
-	overflowThresh int // preferred maximum encoded inline leaf record footprint
-	packRightEdge  bool
-	appendLeaf     PageID // last leaf written by an exclusive sequential builder
+	pager               *Pager
+	root                PageID
+	overflowThresh      int // preferred maximum encoded inline leaf record footprint
+	packRightEdge       bool
+	appendLeaf          PageID // last leaf written by an exclusive sequential builder
+	compactOverflowTail bool
+	usedOverflowTail    bool
 }
 
 // NewBTree creates a handle to an existing B+Tree with the given root.
@@ -80,7 +82,7 @@ func (bt *BTree) Get(key []byte) ([]byte, bool, error) {
 	if overflow {
 		// readOverflow already returns query-owned memory. Returning it directly
 		// avoids the second full-value copy formerly made through GetValue.
-		value, err = bt.readOverflow(overflowPageID, totalSize)
+		value, err = bt.readOverflow(overflowPageID, totalSize, value, nil)
 		return value, true, err
 	}
 	// Inline values point into the pinned page cache and therefore still need
@@ -133,7 +135,7 @@ func (bt *BTree) getValueWithScratch(key []byte, scratch *overflowReadScratch, v
 	}
 	value, overflow, overflowPageID, totalSize := bp.leafValueAt(pos)
 	if overflow {
-		value, err = bt.readOverflowWithScratch(overflowPageID, totalSize, scratch)
+		value, err = bt.readOverflow(overflowPageID, totalSize, value, scratch)
 		if err != nil {
 			return false, err
 		}
@@ -256,13 +258,28 @@ func (bt *BTree) makeLeafEntry(txID TxID, key, value []byte) (LeafEntry, error) 
 	capacity := btreeRecordCapacity(bt.pager.pageSize)
 
 	if leafEntryNeedsOverflow(bt.pager.pageSize, bt.overflowThresh, key, value) {
+		if uint64(len(value)) > uint64(^uint32(0)) {
+			return LeafEntry{}, fmt.Errorf("overflow value too large: %d bytes", len(value))
+		}
 		overflow := LeafEntry{Key: key, Overflow: true, TotalSize: uint32(len(value))}
 		if overflowSize := leafRecordFootprint(overflow); overflowSize <= capacity {
-			head, err := bt.writeOverflow(txID, value)
+			body := value
+			if bt.compactOverflowTail {
+				pageCapacity := OverflowCapacity(bt.pager.pageSize)
+				remainder := len(value) % pageCapacity
+				// Move a short final chunk into the leaf, keeping at least one
+				// overflow page and the same footprint limit as an inline row.
+				if len(value) > pageCapacity && remainder > 0 && overflowSize+remainder <= bt.overflowThresh {
+					body = value[:len(value)-remainder]
+					overflow.Value = value[len(body):]
+				}
+			}
+			head, err := bt.writeOverflow(txID, body)
 			if err != nil {
 				return LeafEntry{}, err
 			}
 			overflow.OverflowPageID = head
+			bt.usedOverflowTail = bt.usedOverflowTail || len(overflow.Value) > 0
 			return overflow, nil
 		}
 		// The overflow reference itself does not fit -- only possible with an
@@ -835,7 +852,7 @@ leaves:
 			}
 			val, overflow, overflowPageID, totalSize := bp.leafValueAt(slot)
 			if overflow {
-				val, err = bt.readOverflowWithScratch(overflowPageID, totalSize, scratch)
+				val, err = bt.readOverflow(overflowPageID, totalSize, val, scratch)
 				if err != nil {
 					bt.pager.UnpinPage(leafID)
 					return err
@@ -929,35 +946,39 @@ type overflowReadScratch struct {
 	pages []byte
 }
 
-func (bt *BTree) readOverflow(headID PageID, totalSize uint32) ([]byte, error) {
-	return bt.readOverflowWithScratch(headID, totalSize, nil)
-}
-
-func (bt *BTree) readOverflowWithScratch(headID PageID, totalSize uint32, scratch *overflowReadScratch) ([]byte, error) {
+func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scratch *overflowReadScratch) ([]byte, error) {
 	maxInt := int(^uint(0) >> 1)
 	if uint64(totalSize) > uint64(maxInt) {
 		return nil, fmt.Errorf("overflow value size %d does not fit in memory", totalSize)
 	}
-	targetSize := int(totalSize)
+	if tail != nil {
+		if len(tail) == 0 || uint64(len(tail)) >= uint64(totalSize) {
+			return nil, fmt.Errorf("overflow chain %d has invalid tail size %d for value of %d bytes", headID, len(tail), totalSize)
+		}
+		if bt.pager.Superblock().FeatureFlags&FeatureOverflowTail == 0 {
+			return nil, fmt.Errorf("overflow chain %d has a tail without the overflow-tail feature", headID)
+		}
+	}
+	targetSize := int(totalSize) - len(tail)
 	var result []byte
 	var pages []byte
 	if scratch != nil {
 		pages = scratch.pages
 	}
 	// Avoid retaining a large one-off BLOB for the rest of the scan.
-	if scratch != nil && targetSize <= overflowScratchMaxValue {
-		if cap(scratch.value) < targetSize {
-			scratch.value = make([]byte, 0, targetSize)
+	if scratch != nil && totalSize <= overflowScratchMaxValue {
+		if cap(scratch.value) < int(totalSize) {
+			scratch.value = make([]byte, 0, int(totalSize))
 		}
 		result = scratch.value[:0]
 	} else {
-		result = make([]byte, 0, targetSize)
+		result = make([]byte, 0, int(totalSize))
 	}
 	pid := headID
 	// Only the first, cold overflow page needs the cache-affinity check. Once
 	// a chain is warm, retain the normal pager path without taking an extra
 	// buffer-pool lock for every following overflow page.
-	coalesceColdTail := bt.pager.readOnly && !bt.pager.pageCached(headID)
+	coalesceColdTail := targetSize > OverflowCapacity(bt.pager.pageSize) && bt.pager.readOnly && !bt.pager.pageCached(headID)
 	for pid != InvalidPageID {
 		// Do the first page through the normal pager so it is available to a
 		// following warm lookup. A physically contiguous cold tail can then be
@@ -968,19 +989,21 @@ func (bt *BTree) readOverflowWithScratch(headID PageID, totalSize uint32, scratc
 			return nil, err
 		}
 		data, next, err := overflowPageContents(pid, buf)
-		bt.pager.UnpinPage(pid)
 		if err != nil {
+			bt.pager.UnpinPage(pid)
 			return nil, err
 		}
 		if len(data) > targetSize-len(result) {
-			return nil, fmt.Errorf("overflow chain %d exceeds declared size %d", headID, totalSize)
+			bt.pager.UnpinPage(pid)
+			return nil, fmt.Errorf("overflow chain %d exceeds declared body size %d", headID, targetSize)
 		}
 		result = append(result, data...)
+		bt.pager.UnpinPage(pid)
 		if len(result) == targetSize {
 			if next != InvalidPageID {
-				return nil, fmt.Errorf("overflow chain %d exceeds declared size %d", headID, totalSize)
+				return nil, fmt.Errorf("overflow chain %d exceeds declared body size %d", headID, targetSize)
 			}
-			return result, nil
+			return append(result, tail...), nil
 		}
 
 		// Immutable artifacts commonly allocate BLOB overflow pages in one
@@ -1001,9 +1024,9 @@ func (bt *BTree) readOverflowWithScratch(headID PageID, totalSize uint32, scratc
 		pid = next
 	}
 	if len(result) != targetSize {
-		return nil, fmt.Errorf("overflow chain %d has %d bytes, want %d", headID, len(result), totalSize)
+		return nil, fmt.Errorf("overflow chain %d has %d bytes, want %d", headID, len(result), targetSize)
 	}
-	return result, nil
+	return append(result, tail...), nil
 }
 
 // readContiguousOverflowTail advances through a physically adjacent overflow
