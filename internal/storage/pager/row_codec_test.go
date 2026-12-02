@@ -230,6 +230,27 @@ func TestUnmarshalRowBytesColumn(t *testing.T) {
 	}
 }
 
+func TestRowColumnPayloadText(t *testing.T) {
+	short := "a\x00ä"
+	long := string(bytes.Repeat([]byte{0xff, 0}, 33_000))
+	encoded := MarshalRow([]any{int64(42), short, []byte("blob"), long}, nil)
+	for _, tt := range []struct {
+		column int
+		want   string
+	}{{1, short}, {3, long}} {
+		got, err := rowColumnPayload(encoded, tt.column, tagString, tagLongString)
+		if err != nil || string(got) != tt.want || cap(got) != len(got) {
+			t.Fatalf("column %d: size=%d capacity=%d error=%v", tt.column, len(got), cap(got), err)
+		}
+	}
+	if _, err := rowColumnPayload(encoded, 2, tagString, tagLongString); err == nil {
+		t.Fatal("BLOB accepted as text")
+	}
+	if _, err := rowColumnPayload(encoded[:len(encoded)-1], 3, tagString, tagLongString); err == nil {
+		t.Fatal("truncated text accepted")
+	}
+}
+
 func TestUnmarshalOwnedRowCanAliasOwnedBlobs(t *testing.T) {
 	encoded := MarshalRow([]any{[]byte("short"), bytes.Repeat([]byte("L"), 70_000)}, nil)
 	row, err := unmarshalRow(encoded, false)

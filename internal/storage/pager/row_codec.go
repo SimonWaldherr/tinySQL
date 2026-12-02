@@ -332,6 +332,16 @@ func unmarshalOwnedRowColumn(data []byte, column int) (any, error) {
 // in the direct tile-serving path. As with unmarshalRowColumn, copyBytes is
 // required when data aliases a pinned cache page.
 func unmarshalRowBytesColumn(data []byte, column int, copyBytes bool) ([]byte, error) {
+	payload, err := rowColumnPayload(data, column, tagBytes, tagLongBytes)
+	if err != nil || !copyBytes {
+		return payload, err
+	}
+	return append([]byte(nil), payload...), nil
+}
+
+// rowColumnPayload borrows a text or BLOB payload from the encoded row.
+// The caller must consume it before releasing the row's backing storage.
+func rowColumnPayload(data []byte, column int, shortTag, longTag byte) ([]byte, error) {
 	if len(data) < 2 {
 		return nil, fmt.Errorf("row data too short")
 	}
@@ -347,11 +357,11 @@ func unmarshalRowBytesColumn(data []byte, column int, copyBytes bool) ([]byte, e
 		tag := data[off]
 		off++
 		want := i == column
+		if want && tag != shortTag && tag != longTag {
+			return nil, fmt.Errorf("row column %d has unexpected tag 0x%02x", column, tag)
+		}
 		switch tag {
 		case tagNil:
-			if want {
-				return nil, fmt.Errorf("row column %d is not bytes", column)
-			}
 		case tagBool:
 			if off+1 > len(data) {
 				return nil, fmt.Errorf("truncated bool at column %d", i)
@@ -368,20 +378,13 @@ func unmarshalRowBytesColumn(data []byte, column int, copyBytes bool) ([]byte, e
 			}
 			length := int(binary.LittleEndian.Uint16(data[off : off+2]))
 			off += 2
-			if off+length > len(data) {
+			if length > len(data)-off {
 				return nil, fmt.Errorf("truncated value data at column %d", i)
 			}
-			payload := data[off : off+length]
-			off += length
 			if want {
-				if tag != tagBytes {
-					return nil, fmt.Errorf("row column %d is not bytes", column)
-				}
-				if copyBytes {
-					return append([]byte(nil), payload...), nil
-				}
-				return payload, nil
+				return data[off : off+length : off+length], nil
 			}
+			off += length
 		case tagVecF64:
 			if off+4 > len(data) {
 				return nil, fmt.Errorf("truncated vector len at column %d", i)
@@ -398,20 +401,13 @@ func unmarshalRowBytesColumn(data []byte, column int, copyBytes bool) ([]byte, e
 			}
 			length := int(binary.LittleEndian.Uint32(data[off : off+4]))
 			off += 4
-			if length < 0 || length > MaxValueBytes || off+length > len(data) {
+			if length < 0 || length > MaxValueBytes || length > len(data)-off {
 				return nil, fmt.Errorf("truncated long value data at column %d", i)
 			}
-			payload := data[off : off+length]
-			off += length
 			if want {
-				if tag != tagLongBytes {
-					return nil, fmt.Errorf("row column %d is not bytes", column)
-				}
-				if copyBytes {
-					return append([]byte(nil), payload...), nil
-				}
-				return payload, nil
+				return data[off : off+length : off+length], nil
 			}
+			off += length
 		default:
 			return nil, fmt.Errorf("unknown tag 0x%02x at column %d", tag, i)
 		}

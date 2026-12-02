@@ -544,6 +544,18 @@ func (locator *PagedIndexLocator) LookupUniqueColumn(key []byte, column int, vis
 	return locator.page.LookupUniqueIndexRowColumnByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, key, column, visit)
 }
 
+// LookupUniqueTextKey appends the stored text column as a canonical index
+// component. The result belongs to the caller, independent of pager pages.
+func (locator *PagedIndexLocator) LookupUniqueTextKey(dst, key []byte, column int) ([]byte, bool, error) {
+	if locator == nil || locator.page == nil {
+		return dst, false, errors.New("paged index locator is unavailable")
+	}
+	found, err := locator.page.VisitUniqueIndexRowTextByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, key, column, func(text []byte) {
+		dst = appendIndexPayload(dst, canonicalIndexTextTag, text)
+	})
+	return dst, found, err
+}
+
 // LookupUniqueBytesColumn performs an exact unique seek and decodes one BLOB
 // column without converting it through any. It is the low-allocation route for
 // immutable artifact payloads.

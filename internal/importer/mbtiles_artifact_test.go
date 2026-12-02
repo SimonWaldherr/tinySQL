@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -200,13 +201,18 @@ func TestMBTilesArtifactNormalizedSourcePreservesSharedImages(t *testing.T) {
 	}
 	shared := bytes.Repeat([]byte{1, 2, 3}, 3000)
 	distinct := bytes.Repeat([]byte{4, 5, 6}, 300)
+	sharedID := strings.Repeat("Kärtchen", 24)
 	if _, err := db.Exec(`
 CREATE TABLE metadata(name TEXT,value TEXT);
 CREATE TABLE map(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_id TEXT);
 CREATE TABLE images(tile_id TEXT PRIMARY KEY,tile_data BLOB);
-INSERT INTO metadata VALUES('format','pbf');
-INSERT INTO images VALUES('shared',?),('distinct',?);
-INSERT INTO map VALUES(2,2,0,'shared'),(2,0,0,'shared'),(2,1,0,'distinct');`, shared, distinct); err != nil {
+INSERT INTO metadata VALUES('format','pbf');`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO images VALUES(?,?),('distinct',?)", sharedID, shared, distinct); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO map VALUES(2,2,0,?),(2,0,0,?),(2,1,0,'distinct')", sharedID, sharedID); err != nil {
 		t.Fatal(err)
 	}
 	_ = db.Close()

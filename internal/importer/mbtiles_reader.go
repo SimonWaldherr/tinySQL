@@ -212,20 +212,11 @@ func (r *MBTilesReader) LookupTileFunc(ctx context.Context, z, x, y int, fn func
 	if r.manifest.Schema == MBTilesSchemaFlat {
 		return r.tileIndex.LookupUniqueBytesColumn(key, 3, fn)
 	}
-	var id string
-	found, err := r.tileIndex.LookupUniqueColumn(key, 3, func(raw any) error {
-		var ok bool
-		id, ok = raw.(string)
-		if !ok {
-			return errors.New("tile_id has invalid type")
-		}
-		return nil
-	})
+	var imageKeyBuffer [128]byte
+	imageKey, found, err := r.tileIndex.LookupUniqueTextKey(imageKeyBuffer[:0], key, 3)
 	if err != nil || !found {
 		return found, err
 	}
-	var imageKeyBuffer [128]byte
-	imageKey := storage.AppendCanonicalIndexValue(imageKeyBuffer[:0], id)
 	return r.imageIndex.LookupUniqueBytesColumn(imageKey, 1, fn)
 }
 

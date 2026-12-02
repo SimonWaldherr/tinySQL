@@ -661,7 +661,10 @@ func AppendCanonicalIndexValue(dst []byte, value any) []byte {
 	return appendCanonicalIndexValue(dst, value)
 }
 
-const canonicalIndexIntTag = 0x02
+const (
+	canonicalIndexIntTag  = 0x02
+	canonicalIndexTextTag = 0x04
+)
 
 // ReadCanonicalIndexInt consumes the next component of an ordered index key
 // if it was encoded as int or int64.
@@ -748,7 +751,7 @@ func appendCanonicalIndexValue(dst []byte, value any) []byte {
 		binary.BigEndian.PutUint64(buf[:], bits)
 		return appendIndexPayload(dst, 0x03, buf[:])
 	case string:
-		return appendIndexPayload(dst, 0x04, []byte(v))
+		return appendIndexPayload(dst, canonicalIndexTextTag, []byte(v))
 	case []byte:
 		return appendIndexPayload(dst, 0x05, v)
 	default:

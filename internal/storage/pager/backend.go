@@ -638,6 +638,19 @@ func (pb *PageBackend) LookupUniqueIndexRowColumnByRoot(tableRoot, indexRoot Pag
 	})
 }
 
+// VisitUniqueIndexRowTextByRoot exposes the encoded text bytes from one column.
+// The bytes are read-only and valid only during the callback.
+func (pb *PageBackend) VisitUniqueIndexRowTextByRoot(tableRoot, indexRoot PageID, indexName string, key []byte, column int, visit func([]byte)) (bool, error) {
+	return pb.visitUniqueIndexRow(tableRoot, indexRoot, indexName, key, nil, func(encoded []byte, _ bool) error {
+		text, err := rowColumnPayload(encoded, column, tagString, tagLongString)
+		if err != nil {
+			return err
+		}
+		visit(text)
+		return nil
+	})
+}
+
 // LookupUniqueIndexRowBytesColumnByRoot is the concrete-BLOB variant of
 // LookupUniqueIndexRowColumnByRoot. It is for typed serving paths that always
 // read a BLOB column (notably immutable tile artifacts), avoiding interface

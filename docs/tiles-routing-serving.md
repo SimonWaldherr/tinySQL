@@ -347,6 +347,27 @@ On the sparse fixture above, five alternating 250 ms samples against
 Allocation volume stayed near 68.3 KB per scan. SQLite took 148.2 µs and
 allocated 135.9 KB in the current runs.
 
+For normalized point reads, the reader builds the image lookup key from the
+text bytes in the pinned map row. Those bytes are copied into the key buffer
+before the row is released. Returned tile bytes still belong to the caller.
+
+The fixture has 4,096 coordinates and 512 shared images of 900 or 9,000
+bytes. Both readers verify each tile against the same payload. SQLite uses
+one prepared join over `WITHOUT ROWID` tables. Five alternating 200 ms
+samples against `0936078` on Apple M2 Max with Go 1.27.4 and one Go worker
+gave these medians.
+
+| Reader | Time per lookup | B/op | Allocations per lookup |
+| --- | ---: | ---: | ---: |
+| tinySQL before | 1.67 µs | 2,157 | 4 |
+| tinySQL after | 1.63 µs | 2,093 | 1 |
+| SQLite | 7.61 µs | 5,401 | 28 |
+
+```sh
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+  -bench '^BenchmarkNormalizedTilePoint$' -benchmem -benchtime=200ms -count=5
+```
+
 Ordered imports can leave a nearly full rightmost B-tree leaf intact when
 starting a new one.
 Importing the repository's `cmd/query_files_wasm/demo.mbtiles` (341 PNG tiles,
