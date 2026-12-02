@@ -391,6 +391,33 @@ Compared with SQLite in the same processes, the paired differences were
 +1 ns and −47 ns, respectively. Allocation volume and counts were
 unchanged from the preceding revision.
 
+## Prepared single-row UPSERT
+
+A triggerless single-row `INSERT ... ON CONFLICT ... DO UPDATE` on a tenant
+without foreign keys records the original row count and metadata. If it finds
+a conflict, it saves the old row just before replacing it. On a subsequent
+error the rollback restores that row and its secondary indexes, or truncates
+an appended row. Multi-row statements and computed `RETURNING` expressions
+use the general snapshot.
+
+The benchmark replaces 256-byte BLOBs at 4,096 existing keys using a prepared
+statement and verifies the last write. Five alternating 300 ms runs against
+`617e42b` on Apple M2 Max with Go 1.27.4 and one Go worker gave these medians.
+
+| Engine | Time per write | B/op | Allocations per write |
+| --- | ---: | ---: | ---: |
+| tinySQL before | 1.10 ms | 2,098,412 | 24,658 |
+| tinySQL after | 3.42 µs | 2,541 | 35 |
+| SQLite | 2.26 µs | 236 | 9 |
+
+The plain INSERT control took 1.46 µs and nine allocations per row in both
+variants.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityKeyValueUpsert$' -benchmem -benchtime=300ms -count=5
+```
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

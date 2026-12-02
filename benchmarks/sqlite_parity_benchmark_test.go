@@ -362,6 +362,68 @@ func BenchmarkParityKeyValueLookup(b *testing.B) {
 	}
 }
 
+// BenchmarkParityKeyValueUpsert measures prepared replacements of 256-byte
+// BLOBs at existing text keys. The working set stays fixed during timing.
+func BenchmarkParityKeyValueUpsert(b *testing.B) {
+	const rowCount = 4096
+	keys := make([]string, rowCount)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("key-%06d", i)
+	}
+	for _, e := range []struct{ name, driver, dsn, ddl string }{
+		{"tinySQL", "tinysql", "mem://?tenant=default", "CREATE VIRTUAL TABLE kv USING keyvalue"},
+		{"SQLite", "sqlite", ":memory:", "CREATE TABLE kv (key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID"},
+	} {
+		b.Run(e.name, func(b *testing.B) {
+			db := openParity(b, e.driver, e.dsn)
+			mustExec(b, db, e.ddl)
+			tx, err := db.Begin()
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer tx.Rollback()
+			seed, err := tx.Prepare(`INSERT INTO kv (key, value) VALUES (?, ?)`)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer seed.Close()
+			payload := make([]byte, 256)
+			for _, key := range keys {
+				if _, err := seed.Exec(key, payload); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				b.Fatal(err)
+			}
+			upsert, err := db.Prepare(`INSERT INTO kv (key, value) VALUES (?, ?)
+				ON CONFLICT (key) DO UPDATE SET value = excluded.value`)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer upsert.Close()
+			if _, err := upsert.Exec(keys[rowCount-1], payload); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				key := keys[(i*73)%rowCount]
+				i++
+				binary.LittleEndian.PutUint64(payload, uint64(i))
+				if _, err := upsert.Exec(key, payload); err != nil {
+					b.Fatal(err)
+				}
+			}
+			var got []byte
+			key := keys[((i-1)*73)%rowCount]
+			if err := db.QueryRow(`SELECT value FROM kv WHERE key = ?`, key).Scan(&got); err != nil || len(got) != len(payload) || binary.LittleEndian.Uint64(got) != uint64(i) {
+				b.Fatalf("read last upsert for %q: got %d bytes, err %v", key, len(got), err)
+			}
+		})
+	}
+}
+
 func BenchmarkParityRangeScan(b *testing.B) {
 	for _, e := range parityEngines() {
 		b.Run(e.name, func(b *testing.B) {

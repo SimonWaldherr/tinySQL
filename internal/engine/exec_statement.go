@@ -173,8 +173,13 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 		} else if table, rowIDs, ok := rowDeleteSnapshotTarget(plan); ok {
 			snapshot, snapshotErr = db.SnapshotForRowDeleteStatement(tenant, table, rowIDs)
 		} else if canSnapshotAppendOnly(plan) {
-			db.CaptureAppendOnlyTableStatement(&appendOnlySnapshot, tenant, plan.table)
+			db.CaptureInsertTableStatement(&appendOnlySnapshot, tenant, plan.table)
 			snapshot = &appendOnlySnapshot
+		} else if canSnapshotSingleUpsert(plan) {
+			upsertSnapshot := new(storage.StatementSnapshot)
+			db.CaptureInsertTableStatement(upsertSnapshot, tenant, plan.table)
+			plan.singleUpsertSnapshot = upsertSnapshot
+			snapshot = upsertSnapshot
 		} else if table, ok := rowsOnlySnapshotTarget(plan); ok {
 			snapshot, snapshotErr = db.SnapshotForRowsOnlyStatement(tenant, table)
 		} else if table, ok := tableScopedSnapshotTarget(plan); ok {
@@ -391,27 +396,29 @@ type dmlPlan struct {
 	stmt Statement
 	// table is the statement's target table, or nil when it does not resolve.
 	// The handler reports that lookup error itself, with its own wording.
-	table *storage.Table
-	// tenantFK records whether this statement's tenant has foreign keys.
-	// Checking it can load schemas from a persistent backend. tenantFKKnown is
-	// false when the statement shape never asks for it, so a future consumer
-	// that does cannot silently read the zero value as "no foreign keys".
-	tenantFK             bool
-	tenantFKKnown        bool
-	upsertUpdateTriggers bool
-	before, after        []*storage.CatalogTrigger
+	table         *storage.Table
+	before, after []*storage.CatalogTrigger
 	// colIndex and rowIDs are populated only for the statement shapes whose
 	// handler is going to need them again; a nil colIndex means "not
 	// precomputed". rowIDsFound mirrors the seek's own found result, which is
 	// distinct from an empty candidate set (an indexed negative lookup).
-	colIndex    map[string]int
-	rowIDs      []int
-	rowIDsFound bool
+	colIndex map[string]int
+	rowIDs   []int
 	// updateSets resolves and sorts UPDATE assignments once. The same compact
 	// list feeds snapshot selection, the simple fast path and the general path.
 	updateSets       []simpleUpdateSet
-	updateSetsKnown  bool
 	updateIndexNames []string
+	// A triggerless single-row UPSERT can append or replace one row. The
+	// conflict handler records the old row once it knows which was chosen.
+	singleUpsertSnapshot *storage.StatementSnapshot
+
+	// Checking tenantFK can load schemas from a persistent backend.
+	// tenantFKKnown is false when the statement shape never asks for it.
+	tenantFK             bool
+	tenantFKKnown        bool
+	upsertUpdateTriggers bool
+	rowIDsFound          bool
+	updateSetsKnown      bool
 }
 
 func (p *dmlPlan) hasTriggers() bool {
@@ -550,7 +557,7 @@ func newDMLPlan(out *dmlPlan, db *storage.DB, tenant string, stmt Statement) *dm
 // canSnapshotAppendOnly identifies the narrow INSERT fast path whose
 // failed execution can be rolled back by truncating appended rows and, when
 // the table carries secondary indexes, removing exactly those rows' entries
-// from each one (see restoreAppendOnlyTable). A table with any OTHER
+// from each one (see restoreInsertTable). A table with any OTHER
 // mutating side effect a plain row-truncate cannot undo — a trigger, most
 // prominently, which can write to arbitrary other tables — still needs the
 // full cloned-table snapshot; that is the only remaining disqualifier here.
@@ -562,7 +569,7 @@ func newDMLPlan(out *dmlPlan, db *storage.DB, tenant string, stmt Statement) *dm
 // cloneTable/cloneRows copy of the table's ENTIRE current row set on every
 // single statement, independent of how many rows that statement actually
 // inserted -- turning bulk ingestion into an indexed table quadratic in the
-// table's final size. restoreAppendOnlyTable now undoes the index inserts
+// table's final size. restoreInsertTable now undoes the index inserts
 // too, so that cost is gone on the (overwhelmingly common) successful path;
 // only an actual rollback pays a now much smaller O(rows this statement
 // appended) price instead of the old O(table size) one.
@@ -572,6 +579,17 @@ func canSnapshotAppendOnly(plan *dmlPlan) bool {
 	}
 	s, ok := plan.stmt.(*Insert)
 	return ok && (s.OnConflict == nil || s.OnConflict.DoNothing)
+}
+
+func canSnapshotSingleUpsert(plan *dmlPlan) bool {
+	if plan == nil || plan.table == nil || plan.tenantFK || plan.hasTriggers() {
+		return false
+	}
+	s, ok := plan.stmt.(*Insert)
+	// RETURNING runs after the write. Expressions that may evaluate a
+	// subquery or rebuild a derived search index retain the general snapshot.
+	return ok && s.OnConflict != nil && !s.OnConflict.DoNothing &&
+		s.Select == nil && s.stagedRows == nil && len(s.Rows) == 1 && directInsertProjections(s.Returning)
 }
 
 // rowUpdateSnapshotTarget identifies an UPDATE whose index candidate set

@@ -100,14 +100,16 @@ func TestOnConflictDoUpdateAndTargetedDoNothing(t *testing.T) {
 		t.Fatalf("unexpected row after UNIQUE conflict update: %+v", rs.Rows)
 	}
 
-	// DO UPDATE violating CHECK constraint fails and rolls back the statement.
-	if _, err := exec(`INSERT INTO inventory VALUES (1, 'A1', -100, 'bad'), (3, 'C3', 1, 'good')
-		ON CONFLICT (id) DO UPDATE SET qty = excluded.qty`); err == nil || !strings.Contains(err.Error(), "CHECK constraint failed") {
-		t.Fatalf("expected CHECK constraint failure on DO UPDATE, got %v", err)
+	// The proposed rows pass CHECK, then a later conflict update fails it.
+	// The statement must undo the earlier replacement as well.
+	if _, err := exec(`INSERT INTO inventory VALUES (1, 'A1', 17, 'good'), (2, 'B2', 0, 'bad')
+		ON CONFLICT (id) DO UPDATE SET qty = excluded.qty - 1`); err == nil || !strings.Contains(err.Error(), "CHECK constraint failed") {
+		t.Fatalf("expected CHECK constraint failure on second DO UPDATE, got %v", err)
 	}
-	rs = mustExec(`SELECT COUNT(*) AS c FROM inventory`)
-	if rs.Rows[0]["c"] != 2 {
-		t.Fatalf("expected rollback leaving 2 rows, got %v", rs.Rows[0]["c"])
+	rs = mustExec(`SELECT id, qty FROM inventory ORDER BY id`)
+	want := []Row{{"id": 1, "qty": 15}, {"id": 2, "qty": 23}}
+	if !reflect.DeepEqual(rs.Rows, want) {
+		t.Fatalf("rows after failed batch = %v, want %v", rs.Rows, want)
 	}
 
 	// Invalid conflict target (non-unique column) is rejected.

@@ -57,6 +57,7 @@ func TestUpsertAndCheckConstraintsSurviveRestart(t *testing.T) {
 				note TEXT
 			)`)
 			mustExec(`INSERT INTO inv VALUES (1, 'A1', 10, 'init'), (2, 'B2', 20, 'second')`)
+			mustExec(`CREATE INDEX inv_note ON inv(note)`)
 
 			// Updates only: no row is inserted, so only the dirty-row bookkeeping
 			// tells the WAL that anything changed.
@@ -69,6 +70,34 @@ func TestUpsertAndCheckConstraintsSurviveRestart(t *testing.T) {
 			mustExec(`INSERT INTO inv VALUES (3, 'C3', 999, 'ignored') ON CONFLICT (id) DO NOTHING`)
 
 			want := []string{"1:15:restock", "2:21:bump", "3:7:new"}
+			failReturning, err := db.Prepare(`INSERT INTO inv VALUES (?, ?, 1, 'bad')
+				ON CONFLICT (id) DO UPDATE SET note = excluded.note RETURNING missing`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer failReturning.Close()
+			for _, id := range []int{1, 4} {
+				var value any
+				if err := failReturning.QueryRow(id, fmt.Sprintf("%d-rejected", id)).Scan(&value); err == nil || !strings.Contains(err.Error(), "missing") {
+					t.Fatalf("expected RETURNING error for id %d, got %v", id, err)
+				}
+			}
+			tx, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			var value any
+			if err := tx.Stmt(failReturning).QueryRow(1, "A1").Scan(&value); err == nil || !strings.Contains(err.Error(), "missing") {
+				t.Fatalf("expected RETURNING error in transaction, got %v", err)
+			}
+			if got := inventoryRows(t, tx); !reflect.DeepEqual(got, want) {
+				t.Fatalf("transaction rows after failed UPSERT = %v, want %v", got, want)
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			assertInventoryNotes(t, db)
 			if live := inventoryRows(t, db); !reflect.DeepEqual(live, want) {
 				t.Fatalf("live rows = %v, want %v", live, want)
 			}
@@ -89,6 +118,7 @@ func TestUpsertAndCheckConstraintsSurviveRestart(t *testing.T) {
 			if got := inventoryRows(t, crashed); !reflect.DeepEqual(got, want) {
 				t.Fatalf("rows replayed from the WAL = %v, want %v", got, want)
 			}
+			assertInventoryNotes(t, crashed)
 			assertInventoryChecksEnforced(t, crashed, want)
 
 			reopened, err := sql.Open("tinysql", dsn)
@@ -101,6 +131,17 @@ func TestUpsertAndCheckConstraintsSurviveRestart(t *testing.T) {
 			}
 			assertInventoryChecksEnforced(t, reopened, want)
 		})
+	}
+}
+
+func assertInventoryNotes(t *testing.T, db *sql.DB) {
+	t.Helper()
+	var id int
+	if err := db.QueryRow(`SELECT id FROM inv WHERE note = 'restock'`).Scan(&id); err != nil || id != 1 {
+		t.Fatalf("lookup original note = %d, %v", id, err)
+	}
+	if err := db.QueryRow(`SELECT id FROM inv WHERE note = 'bad'`).Scan(&id); err != sql.ErrNoRows {
+		t.Fatalf("lookup failed UPSERT note: got %v, want no rows", err)
 	}
 }
 

@@ -43,7 +43,7 @@ func executeInsert(env ExecEnv, s *Insert) (*ResultSet, error) {
 }
 
 func executeInsertSource(env ExecEnv, sel *Select) (insertRowSource, error) {
-	if env.applyOuter == nil && !selectReferencesCTE(env, sel) && directInsertSourceProjections(sel.Projs) {
+	if env.applyOuter == nil && !selectReferencesCTE(env, sel) && directInsertProjections(sel.Projs) {
 		// Materialize the complete source before mutating the destination, which
 		// may be the source table itself. Simple projections can keep positional
 		// values instead of allocating a Row map per source row.
@@ -65,7 +65,7 @@ func executeInsertSource(env ExecEnv, sel *Select) (insertRowSource, error) {
 	return insertRowsFromResultSet(rs), nil
 }
 
-func directInsertSourceProjections(projs []SelectItem) bool {
+func directInsertProjections(projs []SelectItem) bool {
 	for _, p := range projs {
 		if _, column := p.Expr.(*VarRef); !column && !p.Star {
 			return false

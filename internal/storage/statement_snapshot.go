@@ -25,12 +25,10 @@ type StatementSnapshot struct {
 	// map-shaped forms carry it as their key instead. See RestoredTables.
 	tenant  string
 	catalog *catalogRollback
-	// appendOnly is the compact rollback state for a triggerless INSERT that
-	// can only append rows (secondary indexes included -- see
-	// restoreAppendOnlyTable). Keeping it outside tables avoids allocating two
-	// small maps for every ordinary INSERT while preserving the same in-place
-	// restore path.
-	appendOnly appendOnlyTableState
+	// insert is the compact rollback state for a triggerless INSERT that can
+	// only append rows or for a single-row UPSERT that can also replace a row.
+	// Keeping it outside tables avoids allocating maps on the successful path.
+	insert insertTableState
 	// rowUpdate is the compact rollback state for a triggerless UPDATE whose
 	// constraint-index seek bounds the only rows it can replace.
 	rowUpdate *rowUpdateTableState
@@ -77,8 +75,8 @@ func (s *StatementSnapshot) RestoredTables() ([]TableRef, bool) {
 		return nil, true
 	}
 	switch {
-	case s.appendOnly.table != nil:
-		return []TableRef{{Tenant: s.tenant, Table: s.appendOnly.table.Name}}, true
+	case s.insert.table != nil:
+		return []TableRef{{Tenant: s.tenant, Table: s.insert.table.Name}}, true
 	case s.rowUpdate != nil:
 		return []TableRef{{Tenant: s.tenant, Table: s.rowUpdate.table.Name}}, true
 	case s.rowDelete != nil:
@@ -201,13 +199,14 @@ func (db *DB) ReleaseStatementSnapshot(snapshot *StatementSnapshot) {
 // UPDATEs against the same table quadratic.
 func captureDirtyRows(t *Table) []int { return t.dirtyRows }
 
-// appendOnlyTableState is the minimal rollback point for an INSERT that can
-// only append rows. It avoids copying existing rows and uses the old row
-// count to identify the appended index entries to remove on rollback.
-type appendOnlyTableState struct {
+// insertTableState uses the original row count to undo appends. Single-row
+// UPSERT may save a pre-update row header instead, using RecordUpsertRow.
+type insertTableState struct {
 	table          *Table
 	rowCount       int
 	emptyRows      [][]any // releases an adopted staging array on rollback
+	updatedRow     []any   // UPSERT replaces the row slice, so the old header suffices
+	updatedRowID   int
 	version        int
 	stats          *TableStats
 	dirtyFrom      int
@@ -379,16 +378,15 @@ func (db *DB) SnapshotForRowsOnlyStatement(tenant, name string) (*StatementSnaps
 	}, nil
 }
 
-// CaptureAppendOnlyTableStatement fills caller-owned snapshot storage for a
-// statement that can only append rows to one table. The executor supplies the
-// table held by its triggerless INSERT plan, which may be the only reference
-// after a rejected cache admission. Rollback removes the appended secondary
-// index entries before truncating the rows. The caller must release the
-// snapshot before the end of the statement.
-func (db *DB) CaptureAppendOnlyTableStatement(snap *StatementSnapshot, tenant string, table *Table) {
+// CaptureInsertTableStatement fills caller-owned snapshot storage for a
+// statement that can only append to one table or replace one row as recorded by
+// RecordUpsertRow. The executor supplies the table held by its INSERT plan,
+// which may be the only reference after a rejected cache admission. The caller
+// must release the snapshot before the end of the statement.
+func (db *DB) CaptureInsertTableStatement(snap *StatementSnapshot, tenant string, table *Table) {
 	*snap = StatementSnapshot{
 		tenant: tenant,
-		appendOnly: appendOnlyTableState{
+		insert: insertTableState{
 			table:          table,
 			rowCount:       len(table.Rows),
 			version:        table.Version,
@@ -400,8 +398,15 @@ func (db *DB) CaptureAppendOnlyTableStatement(snap *StatementSnapshot, tenant st
 		catalog: armCatalogRollback(db.Catalog()),
 	}
 	if len(table.Rows) == 0 {
-		snap.appendOnly.emptyRows = table.Rows
+		snap.insert.emptyRows = table.Rows
 	}
+}
+
+// RecordUpsertRow saves the conflict row just before a single-row UPSERT
+// replaces it. The statement must not have appended or replaced other rows.
+func (s *StatementSnapshot) RecordUpsertRow(rowID int) {
+	s.insert.updatedRow = s.insert.table.Rows[rowID]
+	s.insert.updatedRowID = rowID
 }
 
 // SnapshotForRowUpdateStatement captures a lightweight rollback point for an
@@ -502,8 +507,8 @@ func (db *DB) RestoreStatementSnapshot(snapshot *StatementSnapshot) {
 	}
 
 	db.mu.Lock()
-	if snapshot.appendOnly.table != nil {
-		state := &snapshot.appendOnly
+	if snapshot.insert.table != nil {
+		state := &snapshot.insert
 		if db.IsTablePinnedForStream(state.table) {
 			// A stream can still read state.table after a statement detached it
 			// through copy-on-write. Restore into a fresh copy instead of
@@ -511,10 +516,13 @@ func (db *DB) RestoreStatementSnapshot(snapshot *StatementSnapshot) {
 			restored := cloneTable(state.table)
 			copyState := *state
 			copyState.table = restored
-			restoreAppendOnlyTable(&copyState)
+			if state.updatedRow != nil {
+				copyState.updatedRow = cloneRows([][]any{state.updatedRow})[0]
+			}
+			restoreInsertTable(&copyState)
 			db.getTenant(snapshot.tenant).tables[strings.ToLower(restored.Name)] = restored
 		} else {
-			restoreAppendOnlyTable(state)
+			restoreInsertTable(state)
 		}
 	} else if snapshot.rowUpdate != nil {
 		state := snapshot.rowUpdate
@@ -608,17 +616,21 @@ func restoreStatementTable(saved tableState) {
 	restoreTable(saved.table, saved.state)
 }
 
-func restoreAppendOnlyTable(state *appendOnlyTableState) {
+func restoreInsertTable(state *insertTableState) {
 	if state == nil || state.table == nil {
 		return
 	}
 	table := state.table
-	removeAppendedIndexEntries(table, state.rowCount)
 	table.dropDerivedExclusive()
-	if state.rowCount == 0 {
-		table.Rows = state.emptyRows[:0:0]
+	if state.updatedRow != nil {
+		restoreUpdatedRow(table, state.updatedRowID, state.updatedRow, table.SortedIndexNames())
 	} else {
-		table.Rows = table.Rows[:state.rowCount:state.rowCount]
+		removeAppendedIndexEntries(table, state.rowCount)
+		if state.rowCount == 0 {
+			table.Rows = state.emptyRows[:0:0]
+		} else {
+			table.Rows = table.Rows[:state.rowCount:state.rowCount]
+		}
 	}
 	table.Version = state.version
 	table.Stats = cloneTableStats(state.stats)
@@ -675,16 +687,20 @@ func restoreRowUpdateTable(state *rowUpdateTableState) {
 	table.dropDerivedExclusive()
 	indexNames := table.SortedIndexNames()
 	for i, rowID := range state.rowIDs {
-		if len(indexNames) > 0 {
-			_ = table.UpdateSecondaryIndexRow(rowID, table.Rows[rowID], state.rows[i], indexNames)
-		}
-		table.Rows[rowID] = state.rows[i]
+		restoreUpdatedRow(table, rowID, state.rows[i], indexNames)
 	}
 	table.Version = state.version
 	table.Stats = cloneTableStats(state.stats)
 	table.dirtyFrom = state.dirtyFrom
 	table.dirtyRows = state.dirtyRows
 	table.dirtyRowsState = state.dirtyRowsState
+}
+
+func restoreUpdatedRow(table *Table, rowID int, row []any, indexNames []string) {
+	if len(indexNames) > 0 {
+		_ = table.UpdateSecondaryIndexRow(rowID, table.Rows[rowID], row, indexNames)
+	}
+	table.Rows[rowID] = row
 }
 
 func restoreRowsOnlyTable(state *rowsOnlyTableState) {

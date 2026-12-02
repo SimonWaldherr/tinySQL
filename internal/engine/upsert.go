@@ -229,6 +229,9 @@ func applyOnConflictUpdate(
 			return false, nil, err
 		}
 	}
+	if plan := env.planFor(s); plan != nil && plan.singleUpsertSnapshot != nil {
+		plan.singleUpsertSnapshot.RecordUpsertRow(conflictRowID)
+	}
 	t.Rows[conflictRowID] = nextRow
 	t.MarkRowUpdated(conflictRowID)
 	patchConstraintIndexRow(t, conflictRowID, before, nextRow)

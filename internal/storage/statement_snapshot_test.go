@@ -51,7 +51,7 @@ func TestAppendOnlyStatementSnapshotTruncatesRowsAndRestoresMetadata(t *testing.
 
 	db.LockContentForWrite()
 	var snapshot StatementSnapshot
-	db.CaptureAppendOnlyTableStatement(&snapshot, "default", table)
+	db.CaptureInsertTableStatement(&snapshot, "default", table)
 	table.Rows = append(table.Rows, []any{2})
 	table.Version++
 	table.dirtyFrom = 0
