@@ -22,7 +22,8 @@ func TestRAGContextAppendPreservesPriorIndex(t *testing.T) {
 		{{doc, 1}, {doc, 0}, {doc + 1, -1}, {int64(8), 4}, {doc, "invalid"}, {}, {nil, 1}},
 		{{doc, 3}, {int64(8), 2}, {doc + 1, 0}},
 	} {
-		before := ragContextIndex{byDocument: maps.Clone(index.byDocument)}
+		before := index
+		before.byDocument = maps.Clone(index.byDocument)
 		for key, rows := range before.byDocument {
 			before.byDocument[key] = append([]ragContextRow(nil), rows...)
 		}
@@ -33,7 +34,7 @@ func TestRAGContextAppendPreservesPriorIndex(t *testing.T) {
 		table.Version++
 		source = ragSourceFromTable("default", table)
 		index = getRAGContextIndex(source, "DOC", "CHUNK")
-		if want := ragBuildContextIndex(source, "doc", "chunk"); !reflect.DeepEqual(index, want) {
+		if want := ragBuildContextIndex(source, "doc", "chunk"); !reflect.DeepEqual(index.byDocument, want.byDocument) {
 			t.Fatalf("incremental index differs from full rebuild: got %v, want %v", index, want)
 		}
 		if !reflect.DeepEqual(old, before) {
@@ -68,7 +69,7 @@ func TestRAGContextAppendRebuildsAfterStructuralChanges(t *testing.T) {
 		table, _ := db.Get("default", "append_mutations")
 		source := ragSourceFromTable("default", table)
 		got := getRAGContextIndex(source, "doc", "chunk")
-		if want := ragBuildContextIndex(source, "doc", "chunk"); !reflect.DeepEqual(got, want) {
+		if want := ragBuildContextIndex(source, "doc", "chunk"); !reflect.DeepEqual(got.byDocument, want.byDocument) {
 			t.Fatalf("cached context differs from source: got %v, want %v", got, want)
 		}
 	}
@@ -84,6 +85,54 @@ func TestRAGContextAppendRebuildsAfterStructuralChanges(t *testing.T) {
 	} {
 		execSQL(t, db, mutation)
 		check()
+	}
+}
+
+func TestRAGContextIndexRetainedChargeFollowsAppends(t *testing.T) {
+	table := storage.NewTable("context_charge", []storage.Column{
+		{Name: "doc", Type: storage.TextType}, {Name: "chunk", Type: storage.IntType},
+	}, false)
+	const textID = "old document"
+	binaryID := []byte{0, 0xff, 1}
+	table.Rows = [][]any{{textID, 1}, {int64(7), 0}}
+	source := ragSourceFromTable("default", table)
+	old := ragBuildContextIndex(source, "doc", "chunk")
+	key := ragContextDocumentKey(textID)
+	// Give one existing document spare capacity to exercise an append that
+	// replaces its chunk slice with a smaller backing array.
+	spare := make([]ragContextRow, 1, 32)
+	copy(spare, old.byDocument[key])
+	old.byDocument[key] = spare
+	old.retainedBytes = ragContextDirectoryBytes
+	old.finishBuild()
+	allBytes := func(index ragContextIndex) uint64 {
+		estimate := uint64(ragContextDirectoryBytes)
+		for document, chunks := range index.byDocument {
+			estimate += ragContextDocumentSlotBytes + uint64(len(document.text)) + uint64(cap(chunks))*ragContextChunkBytes
+		}
+		return estimate
+	}
+	oldBytes := allBytes(old)
+	if old.retainedBytes != oldBytes {
+		t.Fatalf("build charge = %d, want %d", old.retainedBytes, oldBytes)
+	}
+
+	table.Rows = append(table.Rows, []any{textID, 2}, []any{binaryID, 0}, []any{"ignored", "invalid"})
+	source = ragSourceFromTable("default", table)
+	updated := ragExtendContextIndex(old, source, "doc", "chunk", 2)
+	if updated.retainedBytes != allBytes(updated) || updated.retainedBytes >= oldBytes || old.retainedBytes != oldBytes {
+		t.Fatalf("append charges = %d and %d, former %d, want %d and %d", updated.retainedBytes, old.retainedBytes, oldBytes, allBytes(updated), oldBytes)
+	}
+	if restamped := ragExtendContextIndex(updated, source, "doc", "chunk", len(table.Rows)); restamped.retainedBytes != updated.retainedBytes {
+		t.Fatalf("restamp changed charge from %d to %d", updated.retainedBytes, restamped.retainedBytes)
+	}
+	// A filter-local index counts only the authorized document and chunks.
+	source.rowFilter = &ragRowFilter{rows: []int{3}}
+	filtered := ragBuildContextIndex(source, "doc", "chunk")
+	chunks := filtered.byDocument[ragContextDocumentKey(binaryID)]
+	want := uint64(ragContextDirectoryBytes) + ragContextDocumentSlotBytes + uint64(len(binaryID)) + uint64(cap(chunks))*ragContextChunkBytes
+	if len(filtered.byDocument) != 1 || filtered.retainedBytes != want {
+		t.Fatalf("filtered charge = %d for %d documents, want %d for one", filtered.retainedBytes, len(filtered.byDocument), want)
 	}
 }
 
@@ -109,7 +158,7 @@ func TestRAGContextIndexRetainsIndependentDatabases(t *testing.T) {
 	// Make room for both entries so a legitimate capacity eviction cannot
 	// masquerade as a database-identity collision.
 	ragContextIndexCacheMu.Lock()
-	evictOverCap(ragContextIndexCache, ragContextIndexCacheMaxEntries-2)
+	trimRAGContextCacheLocked(ragContextIndexCacheMaxEntries-2, ragContextIndexCacheMaxBytes/2)
 	ragContextIndexCacheMu.Unlock()
 	var indexes []ragContextIndex
 	var tables []*storage.Table

@@ -79,6 +79,77 @@ func fmtInts(v []int) string {
 	return "[" + strings.Join(parts, " ") + "]"
 }
 
+func TestRAGContextIndexCacheByteLimit(t *testing.T) {
+	ragContextIndexCacheMu.Lock()
+	savedEntries, savedBytes, savedLimit := ragContextIndexCache, ragContextIndexCacheBytes, ragContextIndexCacheMaxBytes
+	ragContextIndexCache = make(map[ragContextIndexCacheKey]ragContextIndexCacheEntry)
+	ragContextIndexCacheBytes, ragContextIndexCacheMaxBytes = 0, ragContextIndexCacheDefaultBytes
+	ragContextIndexCacheMu.Unlock()
+	t.Cleanup(func() {
+		ragContextIndexCacheMu.Lock()
+		ragContextIndexCache, ragContextIndexCacheBytes, ragContextIndexCacheMaxBytes = savedEntries, savedBytes, savedLimit
+		ragContextIndexCacheMu.Unlock()
+	})
+
+	newTable := func(name string, chunks int) *storage.Table {
+		table := storage.NewTable(name, []storage.Column{
+			{Name: "doc", Type: storage.TextType},
+			{Name: "chunk", Type: storage.IntType},
+		}, false)
+		for i := range chunks {
+			table.Rows = append(table.Rows, []any{"doc", i})
+		}
+		return table
+	}
+	get := func(table *storage.Table) ragContextIndex {
+		return getRAGContextIndex(ragSourceFromTable("default", table), "doc", "chunk")
+	}
+	state := func() (int, uint64) {
+		ragContextIndexCacheMu.RLock()
+		defer ragContextIndexCacheMu.RUnlock()
+		return len(ragContextIndexCache), ragContextIndexCacheBytes
+	}
+
+	first, second, third := newTable("cache_a", 1), newTable("cache_b", 1), newTable("cache_c", 1)
+	get(first)
+	get(second)
+	_, twoEntries := state()
+	if twoEntries == 0 {
+		t.Fatal("index entries were not charged")
+	}
+	ragContextIndexCacheMu.Lock()
+	ragContextIndexCacheMaxBytes = twoEntries
+	ragContextIndexCacheMu.Unlock()
+	get(third)
+	if entries, bytes := state(); entries != 2 || bytes != twoEntries {
+		t.Fatalf("admission above byte limit left %d entries with %d bytes", entries, bytes)
+	}
+
+	large := newTable("cache_d", 128)
+	if got := get(large).find("doc", 0, 0, 128); len(got) != 128 {
+		t.Fatalf("oversized result returned %d chunks", len(got))
+	}
+	if entries, bytes := state(); entries != 2 || bytes != twoEntries {
+		t.Fatalf("oversized admission displaced existing entries: %d entries with %d bytes", entries, bytes)
+	}
+
+	third.Rows = large.Rows
+	third.Version++
+	if got := get(third).find("doc", 0, 0, 128); len(got) != 128 {
+		t.Fatalf("oversized replacement returned %d chunks", len(got))
+	}
+	if entries, bytes := state(); entries != 1 || bytes != twoEntries/2 {
+		t.Fatalf("oversized replacement left %d entries with %d bytes", entries, bytes)
+	}
+
+	for _, table := range []*storage.Table{first, second, third, large} {
+		purgeRAGContextCachesFor("default", table.Name)
+	}
+	if entries, bytes := state(); entries != 0 || bytes != 0 {
+		t.Fatalf("purge left %d entries with %d bytes", entries, bytes)
+	}
+}
+
 // TestRAGContextIndexInvalidatesOnInsert is the core invalidation case: a chunk
 // inserted after the index was cached must appear as a neighbor.
 func TestRAGContextIndexInvalidatesOnInsert(t *testing.T) {

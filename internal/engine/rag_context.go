@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -46,18 +49,31 @@ type ragContextIndexCacheEntry struct {
 	structVersion int
 	rows          int
 	index         ragContextIndex
+	bytes         uint64
 }
 
 // ragContextIndexCacheMaxEntries bounds the cache for the same reason the vector
 // and FTS caches are bounded: each entry pins its *storage.Table, so without a
 // cap a process that cycles through many tables or column pairs would retain one
 // table per orphaned key.
-const ragContextIndexCacheMaxEntries = 256
+const (
+	ragContextIndexCacheMaxEntries   = 256
+	ragContextIndexCacheDefaultBytes = 64 << 20
+)
 
 var (
-	ragContextIndexCacheMu sync.RWMutex
-	ragContextIndexCache   = make(map[ragContextIndexCacheKey]ragContextIndexCacheEntry)
+	ragContextIndexCacheMu       sync.RWMutex
+	ragContextIndexCache         = make(map[ragContextIndexCacheKey]ragContextIndexCacheEntry)
+	ragContextIndexCacheBytes    uint64
+	ragContextIndexCacheMaxBytes = ragContextCacheLimit()
 )
+
+func ragContextCacheLimit() uint64 {
+	if limit, err := strconv.ParseUint(os.Getenv("TINYSQL_RAG_CACHE_CONTEXT_BYTES"), 10, 64); err == nil {
+		return limit
+	}
+	return ragContextIndexCacheDefaultBytes
+}
 
 // purgeRAGContextCachesFor drops cached neighbor indexes for one table, called
 // from DROP TABLE. Purging is always safe: the index rebuilds lazily.
@@ -66,9 +82,9 @@ func purgeRAGContextCachesFor(tenant, table string) {
 		tenant = "default"
 	}
 	ragContextIndexCacheMu.Lock()
-	for k := range ragContextIndexCache {
+	for k, entry := range ragContextIndexCache {
 		if k.tenant == tenant && k.table == table {
-			delete(ragContextIndexCache, k)
+			deleteRAGContextCacheEntryLocked(k, entry)
 		}
 	}
 	ragContextIndexCacheMu.Unlock()
@@ -91,18 +107,56 @@ func getRAGContextIndex(source ragSource, docCol, chunkCol string) ragContextInd
 }
 
 func cacheRAGContextIndex(source ragSource, key ragContextIndexCacheKey, index ragContextIndex) {
-	ragContextIndexCacheMu.Lock()
-	if _, exists := ragContextIndexCache[key]; !exists {
-		evictOverCap(ragContextIndexCache, ragContextIndexCacheMaxEntries)
-	}
-	ragContextIndexCache[key] = ragContextIndexCacheEntry{
+	entry := ragContextIndexCacheEntry{
 		table:         source.table,
 		version:       source.table.Version,
 		structVersion: source.table.StructVersion(),
 		rows:          len(source.rawRows),
 		index:         index,
 	}
+	// Account for the map slot, key strings and the referenced filter. Charge
+	// the possible lazy int32 view without reading its mutable slice header.
+	overhead := uint64(unsafe.Sizeof(key)+unsafe.Sizeof(entry)) + 32 +
+		uint64(len(key.tenant)) + uint64(len(key.table)) + uint64(len(key.docCol)) + uint64(len(key.chunkCol))
+	if filter := key.filter; filter != nil {
+		overhead += uint64(unsafe.Sizeof(*filter)) + uint64(cap(filter.rows))*uint64(unsafe.Sizeof(int(0))) +
+			uint64(len(filter.rows))*uint64(unsafe.Sizeof(int32(0)))
+	}
+	entry.bytes = overhead + min(index.retainedBytes, math.MaxUint64-overhead)
+	ragContextIndexCacheMu.Lock()
+	putRAGContextCacheEntryLocked(key, entry)
 	ragContextIndexCacheMu.Unlock()
+}
+
+func putRAGContextCacheEntryLocked(key ragContextIndexCacheKey, entry ragContextIndexCacheEntry) {
+	if previous, ok := ragContextIndexCache[key]; ok {
+		deleteRAGContextCacheEntryLocked(key, previous)
+	}
+	// The caller can still use an oversized index for this query. An index of
+	// this size cannot fit even if every unrelated entry were evicted.
+	if entry.bytes > ragContextIndexCacheMaxBytes {
+		return
+	}
+	trimRAGContextCacheLocked(ragContextIndexCacheMaxEntries-1, ragContextIndexCacheMaxBytes-entry.bytes)
+	ragContextIndexCache[key] = entry
+	ragContextIndexCacheBytes += entry.bytes
+}
+
+func deleteRAGContextCacheEntryLocked(key ragContextIndexCacheKey, entry ragContextIndexCacheEntry) {
+	delete(ragContextIndexCache, key)
+	ragContextIndexCacheBytes -= entry.bytes
+}
+
+func trimRAGContextCacheLocked(maxEntries int, maxBytes uint64) {
+	if len(ragContextIndexCache) <= maxEntries && ragContextIndexCacheBytes <= maxBytes {
+		return
+	}
+	for key, entry := range ragContextIndexCache {
+		deleteRAGContextCacheEntryLocked(key, entry)
+		if len(ragContextIndexCache) <= maxEntries && ragContextIndexCacheBytes <= maxBytes {
+			break
+		}
+	}
 }
 
 func ragContextCacheKey(source ragSource, docCol, chunkCol string) ragContextIndexCacheKey {
@@ -505,7 +559,8 @@ type ragContextRow struct {
 // order. RAG_CONTEXT_FROM builds it once per source instead of scanning the
 // entire source for every retrieval hit.
 type ragContextIndex struct {
-	byDocument map[ragDocumentKey][]ragContextRow
+	byDocument    map[ragDocumentKey][]ragContextRow
+	retainedBytes uint64 // estimated directory, document identifiers and chunk storage
 }
 
 // ragDocumentKey is comparable without allocating for the text document IDs
@@ -519,6 +574,27 @@ type ragDocumentKey struct {
 }
 
 const ragDocumentBinaryKind = 6
+
+const (
+	ragContextDirectoryBytes    = 64 // map header
+	ragContextDocumentSlotBytes = 2 * uint64(unsafe.Sizeof(ragDocumentKey{})+unsafe.Sizeof([]ragContextRow(nil))+8)
+	ragContextChunkBytes        = uint64(unsafe.Sizeof(ragContextRow{}))
+)
+
+// Approximate map slots and slack, strings reachable through document keys,
+// and the full backing capacity of the chunk slice. A text key may share
+// its bytes with a source row.
+func ragContextDocumentBytes(document ragDocumentKey, chunks []ragContextRow) uint64 {
+	return ragContextDocumentSlotBytes + uint64(len(document.text)) + uint64(cap(chunks))*ragContextChunkBytes
+}
+
+func (index *ragContextIndex) addRetainedBytes(bytes uint64) {
+	if bytes > math.MaxUint64-index.retainedBytes {
+		index.retainedBytes = math.MaxUint64
+		return
+	}
+	index.retainedBytes += bytes
+}
 
 type ragContextKey struct {
 	document   ragDocumentKey
@@ -791,7 +867,10 @@ func ragFindContextRows(source ragSource, docCol, chunkCol string, docID any, ce
 }
 
 func ragBuildContextIndex(source ragSource, docCol, chunkCol string) ragContextIndex {
-	contexts := ragContextIndex{byDocument: make(map[ragDocumentKey][]ragContextRow)}
+	contexts := ragContextIndex{
+		byDocument:    make(map[ragDocumentKey][]ragContextRow),
+		retainedBytes: ragContextDirectoryBytes,
+	}
 	var lastBinaryID string
 	addChunk := func(docID any, row ragContextRow) {
 		var key ragDocumentKey
@@ -845,7 +924,7 @@ func ragBuildContextIndex(source ragSource, docCol, chunkCol string) ragContextI
 				appendRow(rowIndex)
 			}
 		}
-		ragSortContextIndex(contexts)
+		contexts.finishBuild()
 		return contexts
 	}
 
@@ -865,7 +944,7 @@ func ragBuildContextIndex(source ragSource, docCol, chunkCol string) ragContextI
 		addChunk(docVal, ragContextRow{sourceRow: rowIndex, chunkIndex: chunkIndex})
 	}
 
-	ragSortContextIndex(contexts)
+	contexts.finishBuild()
 	return contexts
 }
 
@@ -883,12 +962,23 @@ func ragExtendContextIndex(previous ragContextIndex, source ragSource, docCol, c
 	if len(delta.byDocument) == 0 {
 		return previous
 	}
-	index := ragContextIndex{byDocument: maps.Clone(previous.byDocument)}
+	index := previous
+	index.byDocument = maps.Clone(previous.byDocument)
 	for key, added := range delta.byDocument {
 		for i := range added {
 			added[i].sourceRow += start
 		}
-		index.byDocument[key] = mergeRAGContextRows(previous.byDocument[key], added)
+		existing, found := previous.byDocument[key]
+		merged := mergeRAGContextRows(existing, added)
+		index.byDocument[key] = merged
+		// A saturated estimate cannot be decremented accurately. Keep it
+		// conservative until this index is rebuilt.
+		if index.retainedBytes != math.MaxUint64 {
+			if found {
+				index.retainedBytes -= ragContextDocumentBytes(key, existing)
+			}
+			index.addRetainedBytes(ragContextDocumentBytes(key, merged))
+		}
 	}
 	return index
 }
@@ -920,11 +1010,12 @@ func mergeRAGContextRows(existing, added []ragContextRow) []ragContextRow {
 	return chunks
 }
 
-// ragSortContextIndex orders each document's chunks by chunk index, which is
-// what lets find() binary-search a neighbor window.
-func ragSortContextIndex(contexts ragContextIndex) {
-	for _, chunks := range contexts.byDocument {
+// finishBuild orders chunks for binary search and counts the retained bytes
+// in the same pass over documents.
+func (index *ragContextIndex) finishBuild() {
+	for document, chunks := range index.byDocument {
 		sortRagContextRows(chunks)
+		index.addRetainedBytes(ragContextDocumentBytes(document, chunks))
 	}
 }
 

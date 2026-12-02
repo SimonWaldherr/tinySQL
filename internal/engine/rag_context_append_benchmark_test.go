@@ -40,7 +40,7 @@ func BenchmarkRAGContextIndexAfterAppend(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				b.StopTimer()
 				ragContextIndexCacheMu.Lock()
-				ragContextIndexCache[key] = entry
+				putRAGContextCacheEntryLocked(key, entry)
 				ragContextIndexCacheMu.Unlock()
 				b.StartTimer()
 				index := getRAGContextIndex(source, "doc", "chunk")

@@ -19,13 +19,44 @@ remain covered by cache invalidation tests.
 
 The caches are still process-wide and bounded: 256 vector-column entries,
 256 context-index entries, and 64 entries in each ANN cache. Old table instances
-can remain referenced until eviction; result-cache entries expire according to
-their configured TTL. These
-are entry limits, not byte budgets. Budget vector copies and ANN topology memory
-for every serving database, and warm each database separately with `RAG_WARM`.
+can remain referenced until eviction. The optional result cache has a
+configurable byte limit and TTL. Warm each serving database separately with
+`RAG_WARM`.
 
 A request waiting for a concurrent IVF/HNSW build can now leave when its context
 is canceled. This does not cancel another request's build or its waiters.
+
+### Context index retention
+
+The context index cache defaults to 64 MiB of estimated retained memory across
+all open databases, with at most 256 entries. Set
+`TINYSQL_RAG_CACHE_CONTEXT_BYTES` to an unsigned decimal byte count before
+starting the process. Zero disables retention. Invalid values use the default.
+A query can use an oversized index for its own expansion. If its entry cannot
+fit, the cache leaves unrelated entries resident.
+
+The estimate includes map slots, document identifiers, chunk slice capacities,
+and filter storage reachable through the cache key. Source table data and
+in-flight builds are outside the budget. The builder measures each document
+while sorting its chunks. Appends update the estimate for touched documents,
+and updates to unrelated columns reuse it.
+
+In a retention probe with 24 indexes of 20,000 chunks over preloaded rows,
+the default kept all 24 indexes and used an additional 25.2 MiB of Go heap
+after GC. A 2 MiB budget kept one index and used 1.1 MiB. A second full pass
+then took a median of 52 ms across three runs because it rebuilt indexes.
+
+On Apple M2 Max with Go 1.27.4 and one Go worker, five alternating benchmark
+samples against `621e703` put the median first lookup after an append to a
+12,000-row corpus at 47.4 → 48.2 µs and the first lookup after a metadata
+update to a 120,000-row corpus at 6.88 → 6.95 µs. Allocation counts were the
+same in both versions.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkRAGContextIndexAfter(Append|MetadataUpdate)$' \
+  -benchmem -benchtime=140ms -count=5
+```
 
 ## Selective vector filters
 

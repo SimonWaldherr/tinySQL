@@ -38,7 +38,7 @@ func BenchmarkRAGContextIndexAfterMetadataUpdate(b *testing.B) {
 			for b.Loop() {
 				b.StopTimer()
 				ragContextIndexCacheMu.Lock()
-				ragContextIndexCache[key] = oldEntry
+				putRAGContextCacheEntryLocked(key, oldEntry)
 				ragContextIndexCacheMu.Unlock()
 				b.StartTimer()
 				index := getRAGContextIndex(source, "doc", "chunk")
