@@ -255,12 +255,15 @@ func ExecuteStream(ctx context.Context, db *storage.DB, tenant string, stmt Stat
 	return ExecuteStreamWithOptions(ctx, db, tenant, stmt, StreamOptions{Buffer: DefaultResultStreamBuffer})
 }
 
-// ExecuteStreamOrRow runs a statement with the default stream buffer. On
+// ExecuteOrRow runs a classified SELECT with the default stream buffer. On
 // success a nil stream means the SELECT completed with at most one row. The
 // caller consumes that result and reports Err after any row it contains.
-func ExecuteStreamOrRow(ctx context.Context, db *storage.DB, tenant string, stmt Statement) (*ResultStream, CompletedSelectRow, error) {
+func (s StreamableSelect) ExecuteOrRow(ctx context.Context, db *storage.DB, tenant string) (*ResultStream, CompletedSelectRow, error) {
 	var result CompletedSelectRow
-	stream, err := executeStreamWithOptions(ctx, db, tenant, stmt, StreamOptions{Buffer: DefaultResultStreamBuffer}, &result)
+	if s.selectStmt == nil {
+		return nil, result, fmt.Errorf("cannot stream a non-streamable SELECT")
+	}
+	stream, err := executeStreamWithOptions(ctx, db, tenant, s.selectStmt, s.selectStmt, StreamOptions{Buffer: DefaultResultStreamBuffer}, &result)
 	return stream, result, err
 }
 
@@ -268,10 +271,10 @@ func ExecuteStreamOrRow(ctx context.Context, db *storage.DB, tenant string, stmt
 // backpressure settings. It otherwise has the same semantics as
 // ExecuteStream.
 func ExecuteStreamWithOptions(ctx context.Context, db *storage.DB, tenant string, stmt Statement, opts StreamOptions) (*ResultStream, error) {
-	return executeStreamWithOptions(ctx, db, tenant, stmt, opts, nil)
+	return executeStreamWithOptions(ctx, db, tenant, stmt, nil, opts, nil)
 }
 
-func executeStreamWithOptions(ctx context.Context, db *storage.DB, tenant string, stmt Statement, opts StreamOptions, result *CompletedSelectRow) (*ResultStream, error) {
+func executeStreamWithOptions(ctx context.Context, db *storage.DB, tenant string, stmt Statement, selectStmt *Select, opts StreamOptions, result *CompletedSelectRow) (*ResultStream, error) {
 	if db == nil {
 		return nil, fmt.Errorf("cannot stream with a nil database")
 	}
@@ -284,8 +287,11 @@ func executeStreamWithOptions(ctx context.Context, db *storage.DB, tenant string
 	if opts.Buffer < 0 {
 		return nil, fmt.Errorf("stream buffer must not be negative: %d", opts.Buffer)
 	}
-	if sel, ok := stmt.(*Select); ok && streamableSimpleSelect(sel) {
-		if stream, err := streamSmallSelect(ctx, db, tenant, sel, opts.Buffer, result); stream != nil || err != nil || (result != nil && result.ready) {
+	if selectStmt == nil {
+		selectStmt = SelectForStreaming(stmt).selectStmt
+	}
+	if selectStmt != nil {
+		if stream, err := streamSmallSelect(ctx, db, tenant, selectStmt, opts.Buffer, result); stream != nil || err != nil || (result != nil && result.ready) {
 			return stream, err
 		}
 	}
@@ -299,7 +305,7 @@ func executeStreamWithOptions(ctx context.Context, db *storage.DB, tenant string
 		bufferCapacity: opts.Buffer,
 	}
 	header := make(chan resultStreamHeader, 1)
-	go produceResultStream(stream, header, db, tenant, stmt)
+	go produceResultStream(stream, header, db, tenant, stmt, selectStmt)
 
 	select {
 	case h := <-header:
@@ -654,7 +660,7 @@ func completedResultStream(ctx context.Context, cols []string, rows []Row, scann
 	return stream
 }
 
-func produceResultStream(stream *ResultStream, header chan<- resultStreamHeader, db *storage.DB, tenant string, stmt Statement) {
+func produceResultStream(stream *ResultStream, header chan<- resultStreamHeader, db *storage.DB, tenant string, stmt Statement, selectStmt *Select) {
 	var (
 		err        error
 		headerSent bool
@@ -681,7 +687,7 @@ func produceResultStream(stream *ResultStream, header chan<- resultStreamHeader,
 		stream.finish(err)
 	}()
 
-	if selectStmt, ok := stmt.(*Select); ok && streamableSimpleSelect(selectStmt) {
+	if selectStmt != nil {
 		if err = checkPermission(stream.ctx, db, stmt); err != nil {
 			audit = true
 			return
@@ -763,21 +769,23 @@ func streamableSimpleSelect(s *Select) bool {
 	return s != nil && !s.Distinct && len(s.OrderBy) == 0 && simpleSelectEligible(s)
 }
 
-// MayStreamIncrementally reports whether stmt has a shape for which
-// ExecuteStream may produce rows directly from the source scan. It is a
-// deliberately conservative syntactic test: a true result can still fall
-// back to materialization when the runtime source is a view or another source
-// the simple plan cannot handle, while false guarantees that ExecuteStream
-// would only add a goroutine and channel around an already materialized
-// ResultSet.
-//
-// The database/sql adapter uses this distinction to keep genuine large-result
-// streaming while returning blocking shapes such as ORDER BY, GROUP BY,
-// DISTINCT, joins, CTEs and EXPLAIN synchronously.
-func MayStreamIncrementally(stmt Statement) bool {
+// StreamableSelect records a SELECT eligible for incremental streaming by
+// shape. Binding literal values preserves this classification. The zero value
+// represents a statement that requires materialized execution.
+type StreamableSelect struct{ selectStmt *Select }
+
+// SelectForStreaming classifies the statement without resolving its source.
+// Execution may still materialize the result when the source needs it.
+func SelectForStreaming(stmt Statement) StreamableSelect {
 	s, ok := stmt.(*Select)
-	return ok && streamableSimpleSelect(s)
+	if !ok || !streamableSimpleSelect(s) {
+		return StreamableSelect{}
+	}
+	return StreamableSelect{selectStmt: s}
 }
+
+// Valid reports whether the statement can stream by shape.
+func (s StreamableSelect) Valid() bool { return s.selectStmt != nil }
 
 func streamSimpleSelectPlan(stream *ResultStream, plan *simpleSelectPlan, db *storage.DB) error {
 	if plan.pagedSource != nil {

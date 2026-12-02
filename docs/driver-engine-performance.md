@@ -380,6 +380,17 @@ variation between runs.
 | All hits | 1,957 → 1,769 | 992 → 984 | 15 → 14 | 1,746 | 1,112 | 21 |
 | One miss in eight | 1,957 → 1,798 | 925 → 917 | 14 → 13 | 1,777 | 1,045 | 20 |
 
+Each pooled prepared SELECT now records whether its syntax supports
+incremental streaming. Rebinding literal values preserves that decision.
+The engine still plans the source at execution time, and blocking queries
+such as `ORDER BY` use the synchronous materialization path.
+
+Across 14 alternating samples against `621e703` on the same host, the
+median paired change was −122 ns for hits and −69 ns for the mixed trace.
+Compared with SQLite in the same processes, the paired differences were
++1 ns and −47 ns, respectively. Allocation volume and counts were
+unchanged from the preceding revision.
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

@@ -42,9 +42,10 @@ type preparedQuery struct {
 // every query. release clears bound values so a pooled execution cannot retain
 // caller BLOBs or other large parameter values.
 type preparedExecution struct {
-	owner     *preparedQuery
-	statement engine.Statement
-	params    []*engine.Literal
+	owner        *preparedQuery
+	statement    engine.Statement
+	streamSelect engine.StreamableSelect
+	params       []*engine.Literal
 }
 
 func (s *stmt) Close() error { return nil }
@@ -272,7 +273,7 @@ func (p *preparedQuery) newExecution() (*preparedExecution, error) {
 		}
 		literal.Parameter = true
 	}
-	return &preparedExecution{owner: p, statement: statement, params: params}, nil
+	return &preparedExecution{owner: p, statement: statement, streamSelect: engine.SelectForStreaming(statement), params: params}, nil
 }
 
 func markerSQLForPositionalParams(sqlText string) (string, int, bool) {

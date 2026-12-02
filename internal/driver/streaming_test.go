@@ -239,35 +239,52 @@ func TestDriverBlockingSelectSkipsResultStream(t *testing.T) {
 		t.Fatalf("seed rows: %v", err)
 	}
 
-	stmt, err := parseSQLCached(`SELECT id FROM blocking_rows ORDER BY id LIMIT 2`)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	rawRows, err := c.queryStatement(context.Background(), stmt)
-	if err != nil {
-		t.Fatalf("query: %v", err)
-	}
-	defer rawRows.Close()
-	result, ok := rawRows.(*rows)
-	if !ok {
-		t.Fatalf("rows type = %T, want *rows", rawRows)
-	}
-	if result.stream.Load() != nil {
-		t.Fatal("blocking ORDER BY query used a redundant ResultStream")
+	check := func(t *testing.T, rawRows stdDriver.Rows, want [2]int64) {
+		t.Helper()
+		defer rawRows.Close()
+		result, ok := rawRows.(*rows)
+		if !ok || result.stream.Load() != nil {
+			t.Fatalf("blocking ORDER BY query returned streamed rows: %T", rawRows)
+		}
+		var dest [1]stdDriver.Value
+		for i, id := range want {
+			if err := rawRows.Next(dest[:]); err != nil {
+				t.Fatalf("row %d: %v", i, err)
+			}
+			if got := dest[0]; got != id {
+				t.Fatalf("row %d = %v, want %d", i, got, id)
+			}
+		}
+		if err := rawRows.Next(dest[:]); !errors.Is(err, io.EOF) {
+			t.Fatalf("final Next = %v, want EOF", err)
+		}
 	}
 
-	dest := make([]stdDriver.Value, 1)
-	for i, want := range []int64{1, 2} {
-		if err := rawRows.Next(dest); err != nil {
-			t.Fatalf("row %d: %v", i, err)
+	t.Run("ad-hoc", func(t *testing.T) {
+		stmt, err := parseSQLCached(`SELECT id FROM blocking_rows ORDER BY id LIMIT 2`)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
 		}
-		if got := dest[0]; got != want {
-			t.Fatalf("row %d = %v, want %d", i, got, want)
+		rawRows, err := c.queryStatement(t.Context(), stmt)
+		if err != nil {
+			t.Fatalf("query: %v", err)
 		}
-	}
-	if err := rawRows.Next(dest); !errors.Is(err, io.EOF) {
-		t.Fatalf("final Next = %v, want EOF", err)
-	}
+		check(t, rawRows, [2]int64{1, 2})
+	})
+	t.Run("prepared", func(t *testing.T) {
+		prepared, err := c.Prepare(`SELECT id FROM blocking_rows WHERE id > ? ORDER BY id LIMIT 2`)
+		if err != nil {
+			t.Fatalf("prepare: %v", err)
+		}
+		defer prepared.Close()
+		for _, bound := range []int64{0, 1} {
+			rawRows, err := prepared.(stdDriver.StmtQueryContext).QueryContext(t.Context(), []stdDriver.NamedValue{{Ordinal: 1, Value: bound}})
+			if err != nil {
+				t.Fatalf("query: %v", err)
+			}
+			check(t, rawRows, [2]int64{1 + bound, 2 + bound})
+		}
+	})
 }
 
 // The prepared query pool contains mutable bound literals. Start a second

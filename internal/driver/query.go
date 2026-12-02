@@ -88,7 +88,13 @@ func (c *conn) queryStatementWithExecution(ctx context.Context, st engine.Statem
 		exec.release()
 		return nil, err
 	}
-	if !engine.MayStreamIncrementally(st) {
+	var streamSelect engine.StreamableSelect
+	if exec != nil {
+		streamSelect = exec.streamSelect
+	} else {
+		streamSelect = engine.SelectForStreaming(st)
+	}
+	if !streamSelect.Valid() {
 		var rs *engine.ResultSet
 		var columns *engine.ColumnarResultSet
 		var err error
@@ -108,7 +114,7 @@ func (c *conn) queryStatementWithExecution(ctx context.Context, st engine.Statem
 		return newResultRows(rs), nil
 	}
 	c.srv.mu.RLock()
-	stream, result, err := engine.ExecuteStreamOrRow(ctx, c.currentDB(), c.tenant, st)
+	stream, result, err := streamSelect.ExecuteOrRow(ctx, c.currentDB(), c.tenant)
 	// ExecuteStream does not return until its producer has either pinned an
 	// immutable table snapshot, opened a read-only paged cursor, retained the
 	// storage content read lock, or finished materializing. The server lock is
