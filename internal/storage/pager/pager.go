@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"sync"
@@ -223,7 +224,8 @@ type PagerConfig struct {
 	DBPath        string
 	WALPath       string
 	PageSize      int
-	MaxCachePages int // buffer pool capacity (0 = default 1024)
+	MaxCachePages int   // buffer pool capacity (0 = default 1024)
+	MaxCacheBytes int64 // when positive, use the stored page size to set capacity
 	ReadOnly      bool
 	// ArtifactBuild is only for a fresh, disposable database whose caller
 	// abandons it on error and syncs it before publishing it.
@@ -290,7 +292,6 @@ func OpenPager(cfg PagerConfig) (*Pager, error) {
 		path:     cfg.DBPath,
 		walPath:  cfg.WALPath,
 		readOnly: cfg.ReadOnly,
-		pool:     newPageBufferPool(cfg.MaxCachePages),
 		freeMgr:  NewFreeManager(),
 	}
 
@@ -325,6 +326,13 @@ func OpenPager(cfg PagerConfig) (*Pager, error) {
 			}
 		}
 	}
+
+	maxCachePages := cfg.MaxCachePages
+	if cfg.MaxCacheBytes > 0 {
+		pages := max(int64(1), cfg.MaxCacheBytes/int64(p.pageSize))
+		maxCachePages = int(min(pages, int64(^uint(0)>>1)))
+	}
+	p.pool = newPageBufferPool(maxCachePages)
 
 	// A published immutable artifact has no active WAL. Refuse a non-empty
 	// sidecar instead of opening recovery in writable mode or silently serving
@@ -365,10 +373,29 @@ func OpenPager(cfg PagerConfig) (*Pager, error) {
 
 func (p *Pager) readSuperblock() (*Superblock, error) {
 	buf := make([]byte, p.pageSize)
-	if _, err := p.file.ReadAt(buf, 0); err != nil {
+	n, err := p.file.ReadAt(buf, 0)
+	if err != nil && (n < MinPageSize || err != io.EOF) {
 		return nil, fmt.Errorf("read superblock: %w", err)
 	}
-	return UnmarshalSuperblock(buf)
+
+	// Bound the unverified size before reading the rest of page zero.
+	// UnmarshalSuperblock checks the CRC over the complete stored page.
+	size := int(binary.LittleEndian.Uint32(buf[sbPageSizeOff:]))
+	if size < MinPageSize || size > MaxPageSize || size&(size-1) != 0 {
+		return nil, fmt.Errorf("invalid stored page size %d", size)
+	}
+	if size <= n {
+		return UnmarshalSuperblock(buf[:size])
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read superblock: %w", err)
+	}
+	page := make([]byte, size)
+	copy(page, buf)
+	if _, err := p.file.ReadAt(page[n:], int64(n)); err != nil {
+		return nil, fmt.Errorf("read superblock: %w", err)
+	}
+	return UnmarshalSuperblock(page)
 }
 
 // readPageRaw reads a page directly from the database file (no cache).
@@ -776,6 +803,7 @@ func (p *Pager) Checkpoint() error {
 	// Artifact batches flush pages to bound memory. Sync the completed
 	// database at Close before the importer validates and publishes it.
 	if p.wal == nil {
+		p.trimArtifactCache()
 		return nil
 	}
 
@@ -786,6 +814,21 @@ func (p *Pager) Checkpoint() error {
 
 	// Truncate WAL.
 	return p.wal.Truncate()
+}
+
+// trimArtifactCache releases excess frames that had to stay resident while
+// dirty. Scan from the LRU end once so older pinned pages do not make a large
+// trim repeatedly scan the same frames. The caller holds p.mu.
+func (p *Pager) trimArtifactCache() {
+	p.pool.mu.Lock()
+	defer p.pool.mu.Unlock()
+	for frame := p.pool.tail; frame != nil && len(p.pool.pages) > p.pool.maxPages; {
+		prev := frame.prev
+		if frame.pinned == 0 && !frame.dirty {
+			p.pool.remove(frame.id)
+		}
+		frame = prev
+	}
 }
 
 // flushDirtyPages is called with p.mu held. Published mutable databases

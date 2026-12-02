@@ -35,6 +35,35 @@ func TestRowsCloseDetachesMaterializedResult(t *testing.T) {
 	}
 }
 
+func TestRowsCloseDetachesColumnarResult(t *testing.T) {
+	payload := []byte{1}
+	r := newColumnarRows(&engine.ColumnarResultSet{
+		Cols:     []string{"payload"},
+		Values:   [][]any{{payload, []byte{2}}},
+		RowCount: 2,
+	})
+	dest := make([]driver.Value, 1)
+	if err := r.Next(dest); err != nil {
+		t.Fatal(err)
+	}
+	dest[0].([]byte)[0] = 9
+	if payload[0] != 1 {
+		t.Fatal("Next exposed the source BLOB")
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if r.columnar.Load() != nil {
+		t.Fatal("Close retained the columnar result")
+	}
+	if cols := r.Columns(); len(cols) != 1 || cols[0] != "payload" {
+		t.Fatalf("Close changed the column metadata: %v", cols)
+	}
+	if err := r.Next(dest); err != io.EOF {
+		t.Fatalf("Next after Close = %v, want EOF", err)
+	}
+}
+
 func TestRowsCloseReleasesCallback(t *testing.T) {
 	var calls int
 	r := &rows{}

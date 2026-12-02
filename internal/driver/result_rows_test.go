@@ -114,3 +114,61 @@ func TestDriverInsertRowsAffected(t *testing.T) {
 		t.Fatalf("INSERT RowsAffected() = %d (err %v), want 2", got, err)
 	}
 }
+
+func TestDriverGroupedResultRows(t *testing.T) {
+	db, err := sql.Open("tinysql", "mem://?tenant=query_grouped_rows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, query := range []string{
+		`CREATE TABLE sales (id INT PRIMARY KEY, category TEXT, amount INT)`,
+		`INSERT INTO sales VALUES (1, 'a', 8), (2, 'b', NULL), (3, 'a', 2), (4, 'c', 5)`,
+	} {
+		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stmt, err := db.Prepare(`SELECT category AS "Category", SUM(amount) AS total, COUNT(*) AS n
+		FROM sales WHERE id >= ? GROUP BY category HAVING COUNT(*) >= 1 LIMIT 1 OFFSET 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	rows, err := stmt.Query(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"Category", "total", "n"}; !reflect.DeepEqual(columns, want) {
+		t.Fatalf("columns = %v, want %v", columns, want)
+	}
+	if !rows.Next() {
+		t.Fatalf("grouped query yielded no rows: %v", rows.Err())
+	}
+	var category string
+	var total sql.NullInt64
+	var count int64
+	if err := rows.Scan(&category, &total, &count); err != nil {
+		t.Fatal(err)
+	}
+	if category != "b" || total.Valid || count != 1 {
+		t.Fatalf("group = (%q, %+v, %d), want (b, NULL, 1)", category, total, count)
+	}
+	if rows.Next() || rows.Err() != nil {
+		t.Fatalf("grouped query did not stop at LIMIT 1: %v", rows.Err())
+	}
+
+	var first, second int64
+	if err := db.QueryRow(`SELECT SUM(amount) AS same, COUNT(*) AS same
+		FROM sales GROUP BY category LIMIT 1`).Scan(&first, &second); err != nil {
+		t.Fatal(err)
+	}
+	if first != 2 || second != 2 {
+		t.Fatalf("duplicate alias values = (%d, %d), want (2, 2)", first, second)
+	}
+}

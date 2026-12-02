@@ -25,7 +25,7 @@ func executeStatementWithColumns(ctx context.Context, db *storage.DB, tenant str
 }
 
 func executeStatementWithColumnsAndProfile(ctx context.Context, db *storage.DB, tenant string, stmt Statement, columns *ColumnarResultSet, profile *queryProfile) (rs *ResultSet, err error) {
-	return executeStatementGuarded(ctx, db, tenant, stmt, columns, profile, nil)
+	return executeStatementGuarded(ctx, db, tenant, stmt, columns, profile, nil, true)
 }
 
 // ExecuteWithReadGuard also holds the database/sql driver's read lock. Flat
@@ -33,10 +33,24 @@ func executeStatementWithColumnsAndProfile(ctx context.Context, db *storage.DB, 
 func ExecuteWithReadGuard(ctx context.Context, db *storage.DB, tenant string, stmt Statement, guard *sync.RWMutex) (*ResultSet, error) {
 	guard.RLock()
 	defer guard.RUnlock()
-	return executeStatementGuarded(ctx, db, tenant, stmt, nil, nil, guard)
+	return executeStatementGuarded(ctx, db, tenant, stmt, nil, nil, guard, false)
 }
 
-func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string, stmt Statement, columns *ColumnarResultSet, profile *queryProfile, guard *sync.RWMutex) (rs *ResultSet, err error) {
+// ExecuteGroupByWithReadGuard allows the SQL driver to consume grouped
+// aggregates directly as columns. Unsupported plans return their ordinary
+// row result without allocating a second, transposed representation.
+func ExecuteGroupByWithReadGuard(ctx context.Context, db *storage.DB, tenant string, stmt *Select, guard *sync.RWMutex) (*ResultSet, *ColumnarResultSet, error) {
+	guard.RLock()
+	defer guard.RUnlock()
+	var columns ColumnarResultSet
+	rs, err := executeStatementGuarded(ctx, db, tenant, stmt, &columns, nil, guard, false)
+	if err != nil || rs != nil {
+		return rs, nil, err
+	}
+	return nil, &columns, nil
+}
+
+func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string, stmt Statement, columns *ColumnarResultSet, profile *queryProfile, guard *sync.RWMutex, transposeFallback bool) (rs *ResultSet, err error) {
 	// ExecuteWithProfile starts the root as the collector's first stage.
 	const rootID = 1
 	var notifyTables []storage.TableRef
@@ -149,6 +163,7 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 		}
 	}
 
+	var appendOnlySnapshot storage.StatementSnapshot
 	var snapshot *storage.StatementSnapshot
 	switch {
 	case needsStatementRollbackWithProc(stmt, procedure):
@@ -158,7 +173,8 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 		} else if table, rowIDs, ok := rowDeleteSnapshotTarget(plan); ok {
 			snapshot, snapshotErr = db.SnapshotForRowDeleteStatement(tenant, table, rowIDs)
 		} else if canSnapshotAppendOnly(plan) {
-			snapshot = db.SnapshotForAppendOnlyTableStatement(tenant, plan.table)
+			db.CaptureAppendOnlyTableStatement(&appendOnlySnapshot, tenant, plan.table)
+			snapshot = &appendOnlySnapshot
 		} else if table, ok := rowsOnlySnapshotTarget(plan); ok {
 			snapshot, snapshotErr = db.SnapshotForRowsOnlyStatement(tenant, table)
 		} else if table, ok := tableScopedSnapshotTarget(plan); ok {
@@ -237,13 +253,17 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 	}
 	var columnarHandled bool
 	if columns != nil {
-		columnarHandled, err = executeSimpleColumnarSelect(env, stmt.(*Select), columns)
+		selectStmt := stmt.(*Select)
+		columnarHandled, err = executeSimpleColumnarSelect(env, selectStmt, columns)
+		if !columnarHandled && err == nil {
+			rs, columnarHandled, err = executeSimpleColumnarAggregate(env, selectStmt, columns)
+		}
 	}
 	if !columnarHandled && err == nil {
 		rs, err = execStmt(env, stmt)
-		if err == nil && columns != nil {
-			*columns = columnarFromRows(rs)
-		}
+	}
+	if err == nil && columns != nil && rs != nil && transposeFallback {
+		*columns = columnarFromRows(rs)
 	}
 	if runPhase != nil {
 		runPhase.finish(profileResultRows(rs))

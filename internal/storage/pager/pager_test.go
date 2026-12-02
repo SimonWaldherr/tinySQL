@@ -356,6 +356,35 @@ func TestPager_BasicTransactions(t *testing.T) {
 	}
 }
 
+func TestPagerReopensStoredPageSize(t *testing.T) {
+	for _, size := range []int{MinPageSize, 2 * DefaultPageSize, MaxPageSize} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "pages.db")
+			writer, err := OpenPager(PagerConfig{DBPath: path, PageSize: size, ArtifactBuild: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			const cacheBudget = 4 * DefaultPageSize
+			reader, err := OpenPager(PagerConfig{DBPath: path, ReadOnly: true, MaxCacheBytes: cacheBudget})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := reader.PageSize(); got != size {
+				t.Errorf("reopened page size %d, want %d", got, size)
+			}
+			if got, want := reader.CacheStats().MaxPages, max(1, cacheBudget/size); got != want {
+				t.Errorf("cache capacity %d pages, want %d", got, want)
+			}
+			if err := reader.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestPager_ReadOnlyConcurrentColdReadSingleflight(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "concurrent.db")

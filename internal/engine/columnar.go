@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -21,10 +22,10 @@ type ColumnarResultSet struct {
 }
 
 // ExecuteColumnar executes a SELECT with the usual authorization, statement
-// locking and SQL semantics. Simple unordered scans project directly into
-// columns without allocating Row maps. Other SELECT shapes use the existing
-// executor and transpose its final result, so their intermediate memory use is
-// unchanged. Non-SELECT statements are rejected without executing them.
+// locking and SQL semantics. Simple unordered scans and eligible grouped
+// aggregates project directly into columns. Other SELECT shapes transpose the
+// ordinary executor's final result. Non-SELECT statements are rejected without
+// executing them.
 func ExecuteColumnar(ctx context.Context, db *storage.DB, tenant string, stmt Statement) (*ColumnarResultSet, error) {
 	if _, ok := stmt.(*Select); !ok {
 		return nil, fmt.Errorf("columnar results require a SELECT statement")
@@ -54,6 +55,35 @@ func newColumnarResult(cols []string, capacity int) ColumnarResultSet {
 		result.Values[c] = make([]any, 0, capacity)
 	}
 	return result
+}
+
+// executeSimpleColumnarAggregate writes finalized groups directly to positional
+// result columns when their projections have unique names. Plans that need
+// expression projection or last-wins aliases retain the row finalizer.
+func executeSimpleColumnarAggregate(env ExecEnv, s *Select, out *ColumnarResultSet) (*ResultSet, bool, error) {
+	if len(s.GroupBy) == 0 || len(s.OrderBy) != 0 {
+		return nil, false, nil
+	}
+	plan, handled, err := buildSimpleAggregatePlan(env, s)
+	if !handled || err != nil {
+		return nil, handled, err
+	}
+	if plan.resultEvals == nil && uniqueAggregateNames(plan.projs) {
+		plan.columns = out
+	}
+	return executeSimpleAggregatePlan(env, plan)
+}
+
+func uniqueAggregateNames(projections []simpleAggregateProjection) bool {
+	seen := make(map[string]struct{}, len(projections))
+	for _, projection := range projections {
+		name := strings.ToLower(projection.name)
+		if _, exists := seen[name]; exists {
+			return false
+		}
+		seen[name] = struct{}{}
+	}
+	return true
 }
 
 func executeSimpleColumnarSelect(env ExecEnv, s *Select, out *ColumnarResultSet) (bool, error) {

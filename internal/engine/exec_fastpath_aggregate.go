@@ -41,6 +41,7 @@ type simpleAggregatePlan struct {
 	offset       *int
 	projs        []simpleAggregateProjection
 	outputCols   []string
+	columns      *ColumnarResultSet
 }
 
 // aggKind identifies which aggregate a simpleAggregateProjection computes in
@@ -81,11 +82,10 @@ type simpleAggregateProjection struct {
 // groups that never see a decimal value, avoiding the allocation entirely
 // for the common all-numeric case.
 type simpleAggregateState struct {
-	groupValues []any
+	groupValues []any // capacity beyond the keys holds MIN/MAX slots when needed
 	counts      []int // COUNT result, or non-null sample count for SUM/AVG
 	sums        []sumAccumulator
-	sumStart    int   // projection index of the first SUM/AVG in sums
-	minmax      []any // nil marks a projection with no non-NULL samples
+	sumStart    int // projection index of the first SUM/AVG in sums
 	optional    *aggregateOptionalState
 }
 
@@ -102,6 +102,10 @@ func executeSimpleAggregateFastPath(env ExecEnv, s *Select) (*ResultSet, bool, e
 	if !ok || err != nil {
 		return nil, ok, err
 	}
+	return executeSimpleAggregatePlan(env, plan)
+}
+
+func executeSimpleAggregatePlan(env ExecEnv, plan *simpleAggregatePlan) (*ResultSet, bool, error) {
 	if rs, used, err := executeUnfilteredCount(env, plan); used || err != nil {
 		return rs, used, err
 	}
@@ -199,7 +203,7 @@ func executeConstraintMaximum(env ExecEnv, plan *simpleAggregatePlan) (*ResultSe
 	}
 	cachePhase.finish(1)
 	state := newSimpleAggregateState(nil, 1)
-	state.minmax[0] = value
+	*state.minMaxAt(0) = value
 	rs, err := finalizeSimpleAggregateResultSet(env, plan, []*simpleAggregateState{state})
 	return rs, true, err
 }
@@ -401,16 +405,37 @@ func executeSimpleMultiGroupAggregate(env ExecEnv, plan *simpleAggregatePlan, ra
 }
 
 func newSimpleAggregateState(groupValues []any, projections int) *simpleAggregateState {
+	values := make([]any, len(groupValues), len(groupValues)+projections)
+	copy(values, groupValues)
 	return &simpleAggregateState{
-		groupValues: groupValues,
+		groupValues: values,
 		counts:      make([]int, projections),
 		sums:        make([]sumAccumulator, projections),
-		minmax:      make([]any, projections),
 	}
 }
 
 func (state *simpleAggregateState) sumAt(projection int) *sumAccumulator {
 	return &state.sums[projection-state.sumStart]
+}
+
+func (state *simpleAggregateState) minMaxAt(projection int) *any {
+	values := state.groupValues[:cap(state.groupValues)]
+	return &values[len(state.groupValues)+projection]
+}
+
+func (state *simpleAggregateState) addMinMax(projection int, kind aggKind, v any) {
+	if v == nil {
+		return
+	}
+	best := state.minMaxAt(projection)
+	if *best == nil {
+		*best = v
+		return
+	}
+	cmp, err := compare(v, *best)
+	if err == nil && ((kind == aggMin && cmp < 0) || (kind == aggMax && cmp > 0)) {
+		*best = v
+	}
 }
 
 // addSum accumulates one non-NULL SUM/AVG input for projection i. Integers
@@ -522,20 +547,7 @@ func accumulateSimpleAggregateState(env ExecEnv, rawPlan *simpleSelectPlan, raw 
 			if err != nil {
 				return err
 			}
-			if v == nil {
-				continue
-			}
-			if state.minmax[i] == nil {
-				state.minmax[i] = v
-				continue
-			}
-			cmp, err := compare(v, state.minmax[i])
-			if err != nil {
-				continue
-			}
-			if (proj.kind == aggMin && cmp < 0) || (proj.kind == aggMax && cmp > 0) {
-				state.minmax[i] = v
-			}
+			state.addMinMax(i, proj.kind, v)
 		}
 	}
 	return nil
@@ -621,6 +633,20 @@ func finalizeSimpleAggregateResultSet(env ExecEnv, plan *simpleAggregatePlan, or
 	var projectPhase *queryPhase
 	if env.profile != nil {
 		_, projectPhase = startQueryPhase(env, "PROJECT", "materialize aggregate results")
+	}
+	if plan.columns != nil {
+		result := newColumnarResult(plan.outputCols, len(order))
+		for i, proj := range plan.projs {
+			values := result.Values[i]
+			for _, state := range order {
+				values = append(values, simpleAggregateProjectionValue(state, proj, i))
+			}
+			result.Values[i] = values
+		}
+		result.RowCount = len(order)
+		*plan.columns = result
+		projectPhase.finish(int64(result.RowCount))
+		return nil, nil
 	}
 	result := simpleAggregateResultSet(plan.projs, plan.outputCols, order)
 	projectPhase.finish(int64(len(result.Rows)))
@@ -719,7 +745,7 @@ func simpleAggregateProjectionValue(state *simpleAggregateState, proj simpleAggr
 		}
 		return state.sumAt(i).average(state.counts[i])
 	case aggMin, aggMax:
-		return state.minmax[i]
+		return *state.minMaxAt(i)
 	}
 	return nil
 }

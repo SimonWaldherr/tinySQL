@@ -86,13 +86,9 @@ func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly, artifactBu
 	// the caller's budget here makes MaxMemoryBytes a backend-wide limit rather
 	// than allowing each cache to consume the full amount independently.
 	pageBudget, poolBudget := splitPagedIndexMemoryBudget(maxMemoryBytes)
-	maxPages := int(pageBudget / pager.DefaultPageSize)
-	if maxPages < 1 {
-		maxPages = 1
-	}
 	pb, err := pager.NewPageBackend(pager.PageBackendConfig{
 		Path:              path,
-		MaxCachePages:     maxPages,
+		MaxCacheBytes:     pageBudget,
 		ReadOnly:          readOnly,
 		CompactAppendRows: artifactBuild,
 		ArtifactBuild:     artifactBuild,
@@ -100,6 +96,8 @@ func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly, artifactBu
 	if err != nil {
 		return nil, err
 	}
+	// A larger on-disk page may raise the minimum for the pager's one frame.
+	maxMemoryBytes = max(maxMemoryBytes, int64(pb.Pager().PageSize())+poolBudget)
 	pool := NewBufferPool(&MemoryPolicy{
 		MaxMemoryBytes:      poolBudget,
 		Strategy:            StrategyLRU,
@@ -570,8 +568,9 @@ func (locator *PagedIndexLocator) ContainsUnique(key []byte) (bool, error) {
 }
 
 // VerifyUniqueRows checks the key and exact physical locator of each table row
-// against the resolved index. keyForRow may reuse its key buffer. It must not
-// modify or retain row values.
+// against the resolved index. Integer columns are decoded as int64.
+// keyForRow may reuse its key buffer. Its read-only row view is valid for the
+// duration of the callback.
 func (locator *PagedIndexLocator) VerifyUniqueRows(keyForRow func([]any) ([]byte, error)) (int64, error) {
 	if locator == nil || locator.page == nil {
 		return 0, errors.New("paged index locator is unavailable")
@@ -582,17 +581,19 @@ func (locator *PagedIndexLocator) VerifyUniqueRows(keyForRow func([]any) ([]byte
 	return locator.page.VerifyUniqueIndexByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, keyForRow)
 }
 
-// ScanSeeking streams rows from an inclusive encoded key interval. The
-// selector may accept a key, stop, or return a strictly greater lower bound.
-// It must not retain the key or return a bound backed by the key's page.
-func (locator *PagedIndexLocator) ScanSeeking(start, end []byte, selectKey func(key []byte) (seek []byte, stop bool), visit func([]any) bool) error {
+// ScanBorrowedRowsSeeking streams an inclusive encoded key interval, reusing
+// the row slice across calls to visit. Individual values can be retained.
+// Integer columns are returned as int64. The selector may accept a key, stop,
+// or return a strictly greater lower bound backed by its own memory.
+// The selector's input key is valid for the duration of the callback.
+func (locator *PagedIndexLocator) ScanBorrowedRowsSeeking(start, end []byte, selectKey func(key []byte) (seek []byte, stop bool), visit func([]any) bool) error {
 	if locator == nil || locator.page == nil {
 		return errors.New("paged index locator is unavailable")
 	}
 	if visit == nil {
 		return errors.New("paged index locator callback is nil")
 	}
-	return locator.page.ScanIndexRowsSeekingByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, start, end, selectKey, visit)
+	return locator.page.ScanIndexBorrowedRowsSeekingByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, start, end, selectKey, visit)
 }
 
 // ScanIndexRowsRange streams rows in an ordered composite-index interval.

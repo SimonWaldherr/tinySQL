@@ -21,6 +21,7 @@ type rows struct {
 	// Next takes its own reference so Close can stop a producer while Next waits.
 	rs        atomic.Pointer[engine.ResultSet]
 	stream    atomic.Pointer[engine.ResultStream]
+	columnar  atomic.Pointer[engine.ColumnarResultSet]
 	cols      []string
 	lowerCols []string
 	i         int
@@ -51,11 +52,18 @@ func newStreamRows(stream *engine.ResultStream, onClose func()) *rows {
 	return r
 }
 
+func newColumnarRows(result *engine.ColumnarResultSet) *rows {
+	r := &rows{cols: result.Cols}
+	r.columnar.Store(result)
+	return r
+}
+
 func (r *rows) Columns() []string { return r.cols }
 
 func (r *rows) Close() error {
 	r.closeOnce.Do(func() {
 		r.rs.Store(nil)
+		r.columnar.Store(nil)
 		if stream := r.stream.Swap(nil); stream != nil {
 			r.closeErr = stream.Close()
 		}
@@ -97,6 +105,24 @@ func (r *rows) Next(dest []driver.Value) error {
 		return err
 	}
 
+	if result := r.columnar.Load(); result != nil {
+		if r.i >= result.RowCount {
+			if err := r.Close(); err != nil {
+				return err
+			}
+			return io.EOF
+		}
+		for i, values := range result.Values {
+			var err error
+			dest[i], err = driverResultValue(values[r.i], r.cols[i])
+			if err != nil {
+				return err
+			}
+		}
+		r.i++
+		return nil
+	}
+
 	rs := r.rs.Load()
 	if rs == nil || r.i >= len(rs.Rows) {
 		if err := r.Close(); err != nil {
@@ -131,30 +157,37 @@ func (r *rows) copyRow(row engine.Row, cols []string, dest []driver.Value) error
 		}
 	}
 	for i := range cols {
-		v := row[r.lowerCols[i]]
-		switch vv := v.(type) {
-		case nil, int64, float64, bool, string, time.Time:
-			// These values already have a database/sql-supported dynamic type.
-			// Preserve the existing interface box: assigning the type-switch
-			// variable would box numeric values again and allocate per cell.
-			dest[i] = v
-		case int:
-			dest[i] = int64(vv)
-		case []byte:
-			// database/sql callers may retain Scan destinations; return an owned
-			// slice just as the standard drivers do for binary columns.
-			// A typed nil slice is still a BLOB here; SQL NULL arrived as a
-			// nil interface. Preserve that distinction for empty BLOB scans.
-			dest[i] = append([]byte{}, vv...)
-		default:
-			b, err := storage.JSONMarshal(vv)
-			if err != nil {
-				return fmt.Errorf("tinysql: encode column %q: %w", cols[i], err)
-			}
-			dest[i] = string(b)
+		var err error
+		dest[i], err = driverResultValue(row[r.lowerCols[i]], cols[i])
+		if err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func driverResultValue(v any, column string) (driver.Value, error) {
+	switch vv := v.(type) {
+	case nil, int64, float64, bool, string, time.Time:
+		// Preserve the existing database/sql-supported interface box.
+		return v, nil
+	case int:
+		return int64(vv), nil
+	case []byte:
+		// Return an owned BLOB, preserving the distinction between an
+		// empty or typed nil []byte and a SQL NULL.
+		return append([]byte{}, vv...), nil
+	default:
+		return encodeDriverResultValue(vv, column)
+	}
+}
+
+func encodeDriverResultValue(v any, column string) (driver.Value, error) {
+	b, err := storage.JSONMarshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("tinysql: encode column %q: %w", column, err)
+	}
+	return string(b), nil
 }
 
 // Optional ColumnType* (informativ)

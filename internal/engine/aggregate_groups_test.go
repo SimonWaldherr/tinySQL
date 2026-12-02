@@ -64,6 +64,7 @@ func TestAggregateGroupsBlockOwnershipAndPromotion(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	table := storage.NewTable("many_groups", []storage.Column{
 		{Name: "g", Type: storage.IntType}, {Name: "v", Type: storage.Float64Type},
+		{Name: "tag", Type: storage.TextType},
 	}, false)
 	for repeat := 0; repeat < 17; repeat++ {
 		for group := 0; group < 257; group++ {
@@ -73,7 +74,7 @@ func TestAggregateGroupsBlockOwnershipAndPromotion(t *testing.T) {
 			} else if repeat == 10 && group%3 == 0 {
 				v = big.NewRat(int64(group+1), 3)
 			}
-			table.Rows = append(table.Rows, []any{group, v})
+			table.Rows = append(table.Rows, []any{group, v, fmt.Sprint(group % 7)})
 		}
 	}
 	if err := db.Put("default", table); err != nil {
@@ -82,6 +83,7 @@ func TestAggregateGroupsBlockOwnershipAndPromotion(t *testing.T) {
 	for _, query := range []string{
 		`SELECT g,COUNT(*) AS n,SUM(v) AS s,AVG(v) AS a FROM many_groups GROUP BY g`,
 		`SELECT g,COUNT(DISTINCT v) AS n,SUM(v) AS s,MIN(v) AS lo,AVG(v) AS a,MAX(v) AS hi FROM many_groups GROUP BY g`,
+		`SELECT g,tag,COUNT(*) AS n,MIN(v) AS lo,MAX(v) AS hi FROM many_groups GROUP BY g,tag`,
 	} {
 		stmt := mustParse(query)
 		want := execSQL(t, db, strings.Replace(query, "FROM many_groups", "FROM (SELECT * FROM many_groups) AS many_groups", 1))

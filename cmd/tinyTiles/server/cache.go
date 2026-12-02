@@ -45,7 +45,7 @@ func (c *tileCache) get(key tiles.Key) (tilePayload, bool) {
 	defer c.mu.Unlock()
 	if elem := c.entries[key]; elem != nil {
 		c.order.MoveToFront(elem)
-		return elem.Value.(tileCacheEntry).payload, true
+		return elem.Value.(*tileCacheEntry).payload, true
 	}
 	return tilePayload{}, false
 }
@@ -63,14 +63,24 @@ func (c *tileCache) put(key tiles.Key, payload tilePayload) {
 		c.order.MoveToFront(elem)
 		return
 	}
+	// Reuse the last evicted element and entry for this insertion.
+	var elem *list.Element
 	for c.used > c.budget-size || len(c.entries) >= tileCacheMaxEntries {
-		oldest := c.order.Back()
-		entry := oldest.Value.(tileCacheEntry)
+		if elem != nil {
+			c.order.Remove(elem)
+		}
+		elem = c.order.Back()
+		entry := elem.Value.(*tileCacheEntry)
 		c.used -= int64(len(entry.payload.data) + len(entry.payload.checksum))
 		delete(c.entries, entry.key)
-		c.order.Remove(oldest)
 	}
-	c.entries[key] = c.order.PushFront(tileCacheEntry{key: key, payload: payload})
+	if elem == nil {
+		elem = c.order.PushFront(new(tileCacheEntry))
+	} else {
+		c.order.MoveToFront(elem)
+	}
+	*elem.Value.(*tileCacheEntry) = tileCacheEntry{key: key, payload: payload}
+	c.entries[key] = elem
 	c.used += size
 }
 

@@ -53,6 +53,18 @@ Revisioned URLs get immutable HTTP caching, while bare XYZ URLs revalidate.
 Requests naming an obsolete revision return 404. Cache hits do not avoid
 network transfer unless the client's ETag permits a 304 response.
 
+When admitting a tile requires eviction, the cache reuses the last evicted
+LRU entry. On an Apple M2 Max with Go 1.27.4, both the byte-limited and
+entry-limited benchmarks went from 128 bytes and two allocations per
+insertion to zero. The benchmark supplies the payload and starts with a
+full cache, so it measures the cache bookkeeping.
+
+```sh
+cd cmd/tinyTiles
+GOMAXPROCS=1 go test ./server -run '^$' \
+  -bench '^BenchmarkTileCacheEviction$' -benchmem -benchtime=250ms -count=5
+```
+
 ## Route over an explicit graph
 
 This minimal directed example uses metres as edge weights:
@@ -121,6 +133,10 @@ An immediate open in the importing process can reuse the audit if the file
 identities, sizes and modification times still match. A separate serving
 process runs its own first-open audit.
 
+When opening a paged file, the reader uses the stored page size to verify
+the complete superblock and convert the cache's byte budget into frames.
+The pager needs at least one frame at the stored size.
+
 The import benchmark uses 4,096 synthetic tiles with mixed BLOB sizes. On an
 Apple M2 Max with Go 1.27.4 and one Go worker, median import time over three
 samples (five imports each) fell from 271 ms with individual page writes to
@@ -130,6 +146,25 @@ file. The tinySQL archive was 15.8 MB and included the publication audit.
 ```sh
 GOMAXPROCS=1 go test -tags sqliteimport ./benchmarks -run '^$' \
   -bench '^BenchmarkMBTilesArtifactAgainstSQLite$' -benchmem -benchtime=5x -count=3
+```
+
+For an unindexed flat MBTiles table with an accessible SQLite row ID, the
+importer sorts coordinates and row IDs, then reads each BLOB by row ID. This
+keeps tile bytes out of the SQLite sort. Indexed tables and tables that
+require a different row key use the ordered scan.
+
+Three paired runs on the same host used a fresh benchmark process with one
+iteration per dataset and engine. tinySQL times include archive validation
+and publication. SQLite times include the transactional copy and index build.
+
+| Tiles | tinySQL before | tinySQL after | SQLite copy |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 175 ms | 93 ms | 52 ms |
+| 32,768 | 1,026 ms | 507 ms | 751 ms |
+
+```sh
+GOMAXPROCS=1 go test -tags sqliteimport ./benchmarks -run '^$' \
+  -bench '^BenchmarkMBTilesArtifactAgainstSQLite(32K)?$' -benchmem -benchtime=1x
 ```
 
 The importer copies source-owned tile bytes into reusable batch chunks.
@@ -202,6 +237,8 @@ Import and validation reuse the 32-byte tile digest header across a scan.
 On the 8,192-tile inline fixture, this reduced allocations from 46,458 to
 38,267 and Go allocation volume from 10.07 to 9.80 MB per audit. These are
 medians of three five-iteration runs with one Go worker on the same host.
+Decoding stored integer coordinates as integers subsequently cut the
+same audit to 13,972 allocations and 9.60 MB per run.
 
 ```sh
 GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
@@ -231,6 +268,17 @@ these medians for the range scan and ordered leaf packing changes.
 ```sh
 go test -tags sqliteimport ./internal/importer -run '^$' \
   -bench '^BenchmarkSparseTileRange(SQLite)?$' -benchmem -cpu=2
+```
+
+The range reader now reuses a row slice and decodes integer coordinates
+directly. Tile payloads still belong to the caller. On the same fixture,
+three 250 ms runs with `GOMAXPROCS=1` reduced tinySQL from 444 to 251
+allocations per scan. Medians were 45.0 µs and 68,292 B/op for tinySQL,
+and 152.2 µs, 135,816 B/op and 283 allocations for SQLite.
+
+```sh
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+  -bench '^BenchmarkSparseTileRange(SQLite)?$' -benchmem -benchtime=250ms -count=3
 ```
 
 Ordered imports can leave a nearly full rightmost B-tree leaf intact when

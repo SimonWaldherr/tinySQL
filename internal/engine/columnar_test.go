@@ -28,6 +28,13 @@ func TestColumnarMatchesRows(t *testing.T) {
 		`SELECT id+1,COALESCE(amount,quantity),CASE WHEN id<2050 THEN amount ELSE NULL END FROM batch_facts WHERE id>=17 LIMIT 2051 OFFSET 13`,
 		`SELECT id,amount FROM batch_facts WHERE quantity=0`,
 		`SELECT SUM(amount),AVG(amount),COUNT(*) FROM batch_facts`,
+		`SELECT grp,SUM(amount) AS total,AVG(quantity),COUNT(*) FROM batch_facts GROUP BY grp`,
+		`SELECT grp,SUM(amount) AS total FROM batch_facts GROUP BY grp HAVING SUM(amount)>100 LIMIT 3 OFFSET 2`,
+		`SELECT grp,MIN(amount),MAX(quantity) FROM batch_facts WHERE id<32 GROUP BY grp LIMIT 3 OFFSET 2`,
+		`SELECT grp,SUM(amount) AS total FROM batch_facts WHERE id<0 GROUP BY grp`,
+		`SELECT grp,SUM(amount) AS total FROM batch_facts GROUP BY grp LIMIT 0`,
+		`SELECT grp AS "Total",SUM(amount) AS total FROM batch_facts GROUP BY grp`,
+		`SELECT grp+1,SUM(amount)+1 AS total FROM batch_facts GROUP BY grp`,
 		`SELECT grp,SUM(amount) AS total FROM batch_facts GROUP BY grp HAVING SUM(amount)>100 ORDER BY total DESC LIMIT 3`,
 		`SELECT id,amount FROM batch_facts ORDER BY amount DESC LIMIT 7 OFFSET 2`,
 		`SELECT DISTINCT grp FROM batch_facts`,
@@ -181,7 +188,7 @@ func BenchmarkColumnarOutput(b *testing.B) {
 		{"all", `SELECT id,amount FROM batch_facts`},
 		{"half", `SELECT id,amount FROM batch_facts WHERE id>=65536`},
 		{"sparse", `SELECT id,amount FROM batch_facts WHERE id>=129761`},
-		{"aggregate_fallback", `SELECT grp,SUM(amount) FROM batch_facts GROUP BY grp`},
+		{"aggregate", `SELECT grp,SUM(amount) FROM batch_facts GROUP BY grp`},
 	} {
 		b.Run(q.name, func(b *testing.B) {
 			stmt := mustParse(q.sql)
@@ -198,6 +205,21 @@ func BenchmarkColumnarOutput(b *testing.B) {
 				}
 			})
 		})
+	}
+}
+
+func BenchmarkColumnarGroupBy(b *testing.B) {
+	db := columnarFixture(b, 20000, 4)
+	stmt := mustParse(`SELECT id, SUM(amount) AS total, COUNT(*) AS n FROM batch_facts GROUP BY id`)
+	b.ReportAllocs()
+	for b.Loop() {
+		result, err := ExecuteColumnar(b.Context(), db, "default", stmt)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if result.RowCount != 20000 {
+			b.Fatalf("expected 20000 groups, got %d", result.RowCount)
+		}
 	}
 }
 

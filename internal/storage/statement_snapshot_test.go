@@ -50,14 +50,23 @@ func TestAppendOnlyStatementSnapshotTruncatesRowsAndRestoresMetadata(t *testing.
 	}
 
 	db.LockContentForWrite()
-	snapshot := db.SnapshotForAppendOnlyTableStatement("default", table)
+	var snapshot StatementSnapshot
+	db.CaptureAppendOnlyTableStatement(&snapshot, "default", table)
 	table.Rows = append(table.Rows, []any{2})
 	table.Version++
 	table.dirtyFrom = 0
 	table.Stats = &TableStats{RowCount: 2}
-	db.RestoreStatementSnapshot(snapshot)
+	db.RestoreStatementSnapshot(&snapshot)
+	db.ReleaseStatementSnapshot(&snapshot)
 	db.UnlockContentForWrite()
 
+	refs, scoped := snapshot.RestoredTables()
+	if !scoped || len(refs) != 1 || refs[0] != (TableRef{Tenant: "default", Table: "items"}) {
+		t.Fatalf("restored tables = %v, scoped = %t", refs, scoped)
+	}
+	if db.Catalog().pending.Load() != nil {
+		t.Fatal("released snapshot left a catalog rollback armed")
+	}
 	if got := len(table.Rows); got != 1 {
 		t.Fatalf("rows after restore = %d, want 1", got)
 	}

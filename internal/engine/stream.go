@@ -231,6 +231,23 @@ type resultStreamHeader struct {
 	err  error
 }
 
+// CompletedSelectRow is a synchronous SELECT result with at most one row.
+// Cols is borrowed read-only metadata. The receiver owns Row and must release
+// it after consumption or when abandoning the result.
+type CompletedSelectRow struct {
+	Cols []string
+	Row  Row
+	Err  error
+
+	ready bool
+}
+
+// ReleaseRow returns the owned row map for reuse and clears the reference.
+func (r *CompletedSelectRow) ReleaseRow() {
+	releasePooledRow(r.Row)
+	r.Row = nil
+}
+
 // ExecuteStream starts a statement and returns as soon as its result columns
 // are known. See ResultStream for which SELECT shapes produce rows before the
 // full query has completed.
@@ -238,10 +255,23 @@ func ExecuteStream(ctx context.Context, db *storage.DB, tenant string, stmt Stat
 	return ExecuteStreamWithOptions(ctx, db, tenant, stmt, StreamOptions{Buffer: DefaultResultStreamBuffer})
 }
 
+// ExecuteStreamOrRow runs a statement with the default stream buffer. On
+// success a nil stream means the SELECT completed with at most one row. The
+// caller consumes that result and reports Err after any row it contains.
+func ExecuteStreamOrRow(ctx context.Context, db *storage.DB, tenant string, stmt Statement) (*ResultStream, CompletedSelectRow, error) {
+	var result CompletedSelectRow
+	stream, err := executeStreamWithOptions(ctx, db, tenant, stmt, StreamOptions{Buffer: DefaultResultStreamBuffer}, &result)
+	return stream, result, err
+}
+
 // ExecuteStreamWithOptions starts a statement with explicit producer/consumer
 // backpressure settings. It otherwise has the same semantics as
 // ExecuteStream.
 func ExecuteStreamWithOptions(ctx context.Context, db *storage.DB, tenant string, stmt Statement, opts StreamOptions) (*ResultStream, error) {
+	return executeStreamWithOptions(ctx, db, tenant, stmt, opts, nil)
+}
+
+func executeStreamWithOptions(ctx context.Context, db *storage.DB, tenant string, stmt Statement, opts StreamOptions, result *CompletedSelectRow) (*ResultStream, error) {
 	if db == nil {
 		return nil, fmt.Errorf("cannot stream with a nil database")
 	}
@@ -255,7 +285,7 @@ func ExecuteStreamWithOptions(ctx context.Context, db *storage.DB, tenant string
 		return nil, fmt.Errorf("stream buffer must not be negative: %d", opts.Buffer)
 	}
 	if sel, ok := stmt.(*Select); ok && streamableSimpleSelect(sel) {
-		if stream, err := streamSmallSelect(ctx, db, tenant, sel, opts.Buffer); stream != nil || err != nil {
+		if stream, err := streamSmallSelect(ctx, db, tenant, sel, opts.Buffer, result); stream != nil || err != nil || (result != nil && result.ready) {
 			return stream, err
 		}
 	}
@@ -327,11 +357,10 @@ type simpleScanState struct {
 // producer goroutine continues the scan from the first phase's position, so the
 // work is neither repeated nor reordered.
 //
-// It returns (nil, nil) when the statement does not qualify -- a caller that
-// asked for a small buffer (it asked for backpressure), ORDER BY, a paged source
-// -- and ExecuteStreamWithOptions then streams as before. Planning errors are
+// When the statement does not qualify, it returns (nil, nil) without marking
+// result ready, allowing the regular producer to start. Planning errors are
 // reported here exactly as the producer reports them.
-func streamSmallSelect(ctx context.Context, db *storage.DB, tenant string, sel *Select, buffer int) (*ResultStream, error) {
+func streamSmallSelect(ctx context.Context, db *storage.DB, tenant string, sel *Select, buffer int, result *CompletedSelectRow) (*ResultStream, error) {
 	// Rows are buffered before any consumer exists, so they must fit the
 	// requested buffer for the result to be indistinguishable from the
 	// producer's.
@@ -357,7 +386,13 @@ func streamSmallSelect(ctx context.Context, db *storage.DB, tenant string, sel *
 		now:           time.Now(),
 		subqueryCache: newSubqueryResultCache(),
 	}
-	plan, handled, err := buildStreamingSimpleSelectPlan(env, sel)
+	plan := streamPlanPool.Get().(*simpleSelectPlan)
+	defer func() {
+		if plan != nil {
+			releaseStreamPlan(plan)
+		}
+	}()
+	handled, err := buildStreamingSimpleSelectPlanInto(plan, env, sel)
 	if err != nil {
 		recordAudit(ctx, db, tenant, sel, err)
 		return nil, err
@@ -369,7 +404,7 @@ func streamSmallSelect(ctx context.Context, db *storage.DB, tenant string, sel *
 		if !plan.pagedSingleRow {
 			return nil, nil
 		}
-		return streamSmallPagedSelect(ctx, db, tenant, sel, plan, buffer)
+		return streamSmallPagedSelect(ctx, db, tenant, sel, plan, buffer, result)
 	}
 	if err := checkCtx(ctx); err != nil {
 		err = context.Cause(ctx)
@@ -462,7 +497,7 @@ func streamSmallSelect(ctx context.Context, db *storage.DB, tenant string, sel *
 	}
 	if evalErr != nil || finished || st.next >= candidates {
 		recordAudit(ctx, db, tenant, sel, evalErr)
-		return completedResultStream(ctx, plan.outputCols, out[:produced], st.scanned, evalErr, buffer), nil
+		return completedResultStream(ctx, plan.outputCols, out[:produced], st.scanned, evalErr, buffer, result), nil
 	}
 
 	// The scan outgrew the first phase: a producer continues it. Hand over what
@@ -496,6 +531,7 @@ func streamSmallSelect(ctx context.Context, db *storage.DB, tenant string, sel *
 		locked = false
 	}
 	go produceStreamTail(stream, plan, st, db, tenant, sel, releasePin, locked)
+	plan = nil     // The tail owns the plan until it finishes scanning.
 	locked = false // ownership of the read lock, if still held, moved to the producer
 	return stream, nil
 }
@@ -518,25 +554,26 @@ func produceStreamTail(stream *ResultStream, plan *simpleSelectPlan, st simpleSc
 		recordAudit(stream.ctx, db, tenant, stmt, err)
 		stream.finish(err)
 	}()
+	defer releaseStreamPlan(plan)
 	err = streamSimpleSelectPlanFrom(stream, plan, db, st)
 }
 
 // streamSmallPagedSelect resolves a complete unique key against the immutable
 // index roots. The synchronous stream has at most one row to buffer.
-func streamSmallPagedSelect(ctx context.Context, db *storage.DB, tenant string, sel *Select, plan *simpleSelectPlan, buffer int) (*ResultStream, error) {
+func streamSmallPagedSelect(ctx context.Context, db *storage.DB, tenant string, sel *Select, plan *simpleSelectPlan, buffer int, result *CompletedSelectRow) (*ResultStream, error) {
 	row, scanned, err := lookupPagedSelectRow(ctx, db, plan)
 	recordAudit(ctx, db, tenant, sel, err)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
-		return failedResultStream(ctx, plan.outputCols, err, buffer), nil
+		return completedResultStream(ctx, plan.outputCols, nil, 0, err, buffer, result), nil
 	}
 	var out []Row
 	if row != nil {
 		out = []Row{row}
 	}
-	return completedResultStream(ctx, plan.outputCols, out, scanned, nil, buffer), nil
+	return completedResultStream(ctx, plan.outputCols, out, scanned, nil, buffer, result), nil
 }
 
 func lookupPagedSelectRow(ctx context.Context, db *storage.DB, plan *simpleSelectPlan) (row Row, scanned uint64, err error) {
@@ -576,8 +613,16 @@ func lookupPagedSelectRow(ctx context.Context, db *storage.DB, plan *simpleSelec
 	return row, 1, err
 }
 
-// completedResultStream wraps already-produced rows in a finished ResultStream.
-func completedResultStream(ctx context.Context, cols []string, rows []Row, scanned uint64, err error, buffer int) *ResultStream {
+// completedResultStream gives an opted-in caller an inline zero- or one-row
+// result. Other callers get a finished ResultStream with its usual statistics.
+func completedResultStream(ctx context.Context, cols []string, rows []Row, scanned uint64, err error, buffer int, result *CompletedSelectRow) *ResultStream {
+	if result != nil && len(rows) <= 1 {
+		*result = CompletedSelectRow{Cols: cols, Err: err, ready: true}
+		if len(rows) == 1 {
+			result.Row = rows[0]
+		}
+		return nil
+	}
 	now := time.Now()
 	stream := &ResultStream{
 		Cols:           append([]string(nil), cols...),
@@ -608,10 +653,6 @@ func completedResultStream(ctx context.Context, cols []string, rows []Row, scann
 	stream.completedAt.Store(now.UnixNano())
 	stream.complete.Store(true)
 	return stream
-}
-
-func failedResultStream(ctx context.Context, cols []string, err error, buffer int) *ResultStream {
-	return completedResultStream(ctx, cols, nil, 0, err, buffer)
 }
 
 func produceResultStream(stream *ResultStream, header chan<- resultStreamHeader, db *storage.DB, tenant string, stmt Statement) {
@@ -655,7 +696,9 @@ func produceResultStream(stream *ResultStream, header chan<- resultStreamHeader,
 			now:           time.Now(),
 			subqueryCache: newSubqueryResultCache(),
 		}
-		plan, handled, planErr := buildStreamingSimpleSelectPlan(env, selectStmt)
+		plan := streamPlanPool.Get().(*simpleSelectPlan)
+		defer releaseStreamPlan(plan)
+		handled, planErr := buildStreamingSimpleSelectPlanInto(plan, env, selectStmt)
 		if planErr != nil {
 			err = planErr
 			audit = true

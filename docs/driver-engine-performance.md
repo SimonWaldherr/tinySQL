@@ -315,12 +315,42 @@ each trace. Passing the prepared execution directly to the result stream
 saves one more allocation per lookup. The SQLite comparison uses a text
 primary key and `WITHOUT ROWID`.
 
+Streaming SELECTs reuse their execution plans after the synchronous scan or
+the background producer finishes. Returning a plan to the pool clears the
+table, bound expressions, and candidate rows held by that execution.
+
+Four alternating 300 ms runs on Apple M2 Max with Go 1.27.4 and `GOMAXPROCS=1`
+gave the medians below. The baseline uses `stream.go` and `stream_plan.go` from
+`033f49e` through a Go overlay. SQLite timings come from the current runs.
+
+| Workload | tinySQL ns/op | tinySQL B/op | tinySQL allocs/op | SQLite ns/op | SQLite B/op | SQLite allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All hits | 2,646 → 2,520 | 1,776 → 1,328 | 21 → 20 | 1,931 | 1,112 | 21 |
+| One miss in eight | 2,576 → 2,358 | 1,709 → 1,261 | 20 → 19 | 1,901 | 1,045 | 20 |
+
+When a streamed SELECT completes with zero or one row, the SQL driver now
+stores the completed result directly. Column metadata and returned BLOBs remain
+driver-owned, and a terminal error follows any row already produced. Larger
+and ongoing results continue through the stream adapter.
+
+With plan reuse enabled in both variants, this saved 304 B and three
+allocations per lookup. Four 250 ms samples per variant on the same host gave
+these medians with `GOMAXPROCS=1`. The baseline overlay restores the prior
+stream handoff and driver adapter.
+
+| Workload | tinySQL ns/op | tinySQL B/op | tinySQL allocs/op | SQLite ns/op | SQLite B/op | SQLite allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All hits | 2,261 → 1,997 | 1,328 → 1,024 | 20 → 17 | 1,801 | 1,112 | 21 |
+| One miss in eight | 2,217 → 1,964 | 1,261 → 957 | 19 → 16 | 1,744 | 1,045 | 20 |
+
 ```sh
 go test ./internal/driver -run '^$' \
   -bench '^(BenchmarkRowsNext|BenchmarkPreparedStmtParallel)$' \
   -benchmem -cpu=1 -benchtime=300ms -count=5
 go test ./benchmarks -run '^$' \
   -bench '^BenchmarkParity(Aggregate|KeyValueLookup)$' -benchmem -count=3
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityKeyValueLookup$' -benchmem -benchtime=250ms -count=4
 ```
 
 ## Cold paged BLOB reads
@@ -342,4 +372,23 @@ use. The baseline uses `btree.go` from `ca680c2` through a Go overlay.
 ```sh
 GOMAXPROCS=1 go test -p 1 ./internal/storage/pager -run '^$' \
   -bench '^BenchmarkBTreeColdOverflowRead$' -benchmem -benchtime=250ms -count=3
+```
+
+## Page cache after artifact checkpoints
+
+Dirty pages can temporarily exceed the cache budget while the private archive
+builder writes a batch. Once the checkpoint finishes, the pager evicts excess
+clean frames in LRU order and skips pinned pages. This limits the memory kept
+between batches.
+
+With 256 dirty pages of 8 KiB and a 16-page cache budget, the benchmark retained
+2 MiB of cached page buffers before this change and 128 KiB afterward. The
+`cache-B/op` metric counts resident page buffers after checkpointing. Go bytes
+allocated during the checkpoint remained at 272,400 B/op. Three local runs on
+Apple M2 Max with Go 1.27.4 gave median checkpoint times of 0.642 ms and 0.650
+ms. The baseline uses `pager.go` from `033f49e` through a Go overlay.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/storage/pager -run '^$' \
+  -bench '^BenchmarkArtifactCheckpointRetainedPages$' -benchmem -benchtime=16x -count=3
 ```

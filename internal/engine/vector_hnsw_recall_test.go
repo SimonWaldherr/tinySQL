@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -58,6 +59,32 @@ func hnswRecallCorpus(rows, dims, queries int) (*storage.Table, [][]float64) {
 		qs[i] = sample()
 	}
 	return table, qs
+}
+
+// Measure reserved neighbor slots in a retained graph independently from the
+// source vectors, visited set, and temporary search buffers.
+func BenchmarkVecHNSWBuildMemory(b *testing.B) {
+	const rows, dims = 4096, 32
+	table, _ := hnswRecallCorpus(rows, dims, 0)
+	cache := buildVecColumnCache(table, 1, true)
+	b.ReportAllocs()
+	var index *vecHNSWIndex
+	for b.Loop() {
+		var err error
+		index, err = buildVecHNSWIndex(b.Context(), table, "cosine", dims, cache)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	slots, edges := 0, 0
+	for _, layers := range index.neighbors {
+		for _, neighbors := range layers {
+			slots += cap(neighbors)
+			edges += len(neighbors)
+		}
+	}
+	b.ReportMetric(float64(slots)*float64(unsafe.Sizeof(int(0))), "link_B")
+	b.ReportMetric(float64(edges), "links")
 }
 
 // TestVecHNSWRecallOnClusteredEmbeddings guards the graph's quality, not just

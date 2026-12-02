@@ -259,14 +259,14 @@ func (a *aggregateStateArena) next() *simpleAggregateState {
 		}
 		a.remaining = make([]simpleAggregateState, blockSize)
 		counts := make([]int, blockSize*a.projections)
-		values := make([]any, blockSize*a.groupCount)
+		valueSlots := a.groupCount
+		if a.needMinMax {
+			valueSlots += a.projections
+		}
+		values := make([]any, blockSize*valueSlots)
 		var sums []sumAccumulator
-		var minmax []any
 		if a.sumCount > 0 {
 			sums = make([]sumAccumulator, blockSize*a.sumCount)
-		}
-		if a.needMinMax {
-			minmax = make([]any, blockSize*a.projections)
 		}
 		for i := range a.remaining {
 			state := &a.remaining[i]
@@ -277,11 +277,8 @@ func (a *aggregateStateArena) next() *simpleAggregateState {
 				state.sums = sums[first:last:last]
 				state.sumStart = a.sumStart
 			}
-			if a.needMinMax {
-				state.minmax = minmax[start:end:end]
-			}
-			start, end = i*a.groupCount, (i+1)*a.groupCount
-			state.groupValues = values[start:end:end]
+			start, end = i*valueSlots, (i+1)*valueSlots
+			state.groupValues = values[start : start+a.groupCount : end]
 		}
 	}
 	state := &a.remaining[0]

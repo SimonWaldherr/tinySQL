@@ -73,6 +73,54 @@ func TestMBTilesArtifactBatchConversions(t *testing.T) {
 	}
 }
 
+func TestQueryFlatArtifactTilesPreservesOrderAndPayload(t *testing.T) {
+	const columns = "zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_data BLOB"
+	for _, tt := range []struct {
+		name string
+		ddl  string
+	}{
+		{"unindexed", "CREATE TABLE tiles(" + columns + ")"},
+		{"indexed", "CREATE TABLE tiles(" + columns + "); CREATE UNIQUE INDEX tiles_zxy ON tiles(zoom_level,tile_column,tile_row)"},
+		{"without_rowid", "CREATE TABLE tiles(" + columns + ",PRIMARY KEY(zoom_level,tile_column,tile_row)) WITHOUT ROWID"},
+		{"shadowed_rowid", "CREATE TABLE tiles(" + columns + ",_rowid_ TEXT DEFAULT 'duplicate')"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db, err := sql.Open("sqlite", ":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			if _, err := db.Exec(tt.ddl); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`INSERT INTO tiles(zoom_level,tile_column,tile_row,tile_data) VALUES
+				(2,2,1,X'02'),(2,0,2,X'00'),(2,1,1,X'01')`); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := queryFlatArtifactTiles(t.Context(), db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			count := 0
+			for rows.Next() {
+				var z, x, y int
+				var data []byte
+				if err := rows.Scan(&z, &x, &y, &data); err != nil {
+					t.Fatal(err)
+				}
+				if z != 2 || x != count || len(data) != 1 || data[0] != byte(x) {
+					t.Fatalf("row %d: unexpected tile %d/%d/%d with data %v", count, z, x, y, data)
+				}
+				count++
+			}
+			if err := rows.Err(); err != nil || count != 3 {
+				t.Fatalf("read %d tiles: %v", count, err)
+			}
+		})
+	}
+}
+
 func TestFlattenedMBTilesResourceEstimateCountsSharedPayloads(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {

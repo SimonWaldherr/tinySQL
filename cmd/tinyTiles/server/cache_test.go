@@ -71,6 +71,57 @@ func TestTileCacheBoundsAndLRU(t *testing.T) {
 	}
 }
 
+func TestTileCacheAdmissionEvictsMultipleEntries(t *testing.T) {
+	cache := newTileCache(12)
+	a, b, c, d := tiles.Key{Z: 2, X: 0}, tiles.Key{Z: 2, X: 1}, tiles.Key{Z: 2, X: 2}, tiles.Key{Z: 2, X: 3}
+	cache.put(a, tilePayload{data: []byte("aaaa")})
+	cache.put(b, tilePayload{data: []byte("bbb"), checksum: "b"})
+	cache.put(c, tilePayload{data: []byte("cccc")})
+	held, ok := cache.get(b)
+	if !ok {
+		t.Fatal("missing cached tile")
+	}
+	cache.get(c)
+	cache.put(d, tilePayload{data: []byte("dddddddd")})
+	for _, key := range []tiles.Key{a, b} {
+		if _, ok := cache.get(key); ok {
+			t.Errorf("evicted tile %v was still cached", key)
+		}
+	}
+	if got, ok := cache.get(c); !ok || string(got.data) != "cccc" {
+		t.Fatal("the most recently used tile was evicted")
+	}
+	if got, ok := cache.get(d); !ok || string(got.data) != "dddddddd" || cache.used != 12 || len(cache.entries) != 2 {
+		t.Fatalf("admission left an inconsistent cache: hit=%t used=%d entries=%d", ok, cache.used, len(cache.entries))
+	}
+	if string(held.data) != "bbb" || held.checksum != "b" {
+		t.Fatal("eviction changed a payload already returned to a caller")
+	}
+}
+
+func BenchmarkTileCacheEviction(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		budget  int64
+		limit   int
+		payload tilePayload
+	}{
+		{"byte_limit", 64 << 10, 256, tilePayload{data: make([]byte, 256)}},
+		{"entry_limit", 64 << 10, tileCacheMaxEntries, tilePayload{missing: true}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			cache := newTileCache(tc.budget)
+			for i := range tc.limit {
+				cache.put(tiles.Key{Z: 20, X: i}, tc.payload)
+			}
+			b.ReportAllocs()
+			for i := tc.limit; b.Loop(); i++ {
+				cache.put(tiles.Key{Z: 20, X: i % 65536}, tc.payload)
+			}
+		})
+	}
+}
+
 func TestCachedTilesHTTPAndConcurrentRequests(t *testing.T) {
 	ds, data := cacheDataset(t)
 	s, err := New(Config{Dataset: ds, DatasetID: "cache", TileCacheBytes: 1 << 20})

@@ -174,10 +174,10 @@ func UnmarshalRow(data []byte) ([]any, error) {
 // alias query-owned data; callers must never use that mode for an inline view
 // into a pinned pager page.
 func unmarshalRow(data []byte, copyBytes bool) ([]any, error) {
-	return unmarshalRowInto(data, copyBytes, nil)
+	return unmarshalRowInto(data, copyBytes, nil, false)
 }
 
-func unmarshalRowInto(data []byte, copyBytes bool, row []any) ([]any, error) {
+func unmarshalRowInto(data []byte, copyBytes bool, row []any, exactIntegers bool) ([]any, error) {
 	if len(data) < 2 {
 		return nil, fmt.Errorf("row data too short")
 	}
@@ -210,7 +210,12 @@ func unmarshalRowInto(data []byte, copyBytes bool, row []any) ([]any, error) {
 			if off+8 > len(data) {
 				return nil, fmt.Errorf("truncated int64 at column %d", i)
 			}
-			row[i] = float64(int64(binary.LittleEndian.Uint64(data[off : off+8])))
+			value := int64(binary.LittleEndian.Uint64(data[off : off+8]))
+			if exactIntegers {
+				row[i] = value
+			} else {
+				row[i] = float64(value)
+			}
 			off += 8
 		case tagFloat64:
 			if off+8 > len(data) {

@@ -27,6 +27,13 @@ For 20,000 groups with both `SUM` and `AVG`, allocated bytes fell from 14.80
 to 14.48 MB per query in `BenchmarkAggregateIntegerPairs/20000/Batch`.
 `EXPLAIN` identifies a batch aggregate and the possibility of a scalar fallback.
 
+The group arena stores keys and MIN/MAX accumulators in a shared slice.
+This saves one slice header per group and reserves MIN/MAX slots when a
+projection needs them. With direct column output already enabled, allocated
+bytes fell from 24,777 to 22,792 per query in the in-memory
+`BenchmarkParityAggregate` fixture and from 6.81 MB to 6.16 MB per query
+in the 20,000-group `BenchmarkColumnarGroupBy` fixture.
+
 Small candidate sets, MIN/MAX, DISTINCT aggregates, and
 expression arguments keep the scalar implementation. Nonnumeric or exact-decimal
 runtime values move the current batch and the remainder of the query to that
@@ -49,8 +56,17 @@ for row := 0; row < result.RowCount; row++ {
 `ExecuteColumnar` accepts a parsed SELECT. `ColumnarResultSet` contains `Cols`,
 `Values[column][row]`, and `RowCount`; each cell is `any` and SQL NULL is `nil`.
 Simple unordered physical-table scans write directly to column slices. Complex
-queries—including aggregates, joins, sorts, DISTINCT, CTEs, and alias
-collisions—first use the ordinary executor and transpose its final result.
+queries such as joins, sorts, DISTINCT, CTEs, and alias collisions transpose
+the ordinary executor's final result. Eligible single-table `GROUP BY` queries
+with direct projections and no `ORDER BY` write their final groups into the
+column slices after applying `HAVING`, `LIMIT`, and `OFFSET`.
+In the 20,000-group `BenchmarkColumnarGroupBy`, this reduced allocated bytes
+from 13.69 MB to 6.81 MB per query.
+
+`database/sql` also consumes these grouped results directly from their
+columns. In the in-memory `BenchmarkParityAggregate` fixture, tinySQL's
+allocated bytes per query fell from 43,193 to 24,776 and allocations fell
+from 374 to 250. SQLite used 2,616 Go-allocated bytes in the same fixture.
 
 The column API has the same authorization, locking, panic recovery, and audit
 behavior as ordinary execution. It rejects non-SELECT statements. Returned
@@ -70,5 +86,10 @@ go test ./internal/engine -run '^TestColumnar' -count=1
 go test ./internal/engine -run '^$' \
   -bench '^(BenchmarkColumnar|BenchmarkColumnarOutput|BenchmarkColumnarGrowth|BenchmarkAggregateKernelAblation)$' \
   -benchmem
+GOMAXPROCS=1 go test -p 1 ./internal/engine -run '^$' \
+  -bench '^BenchmarkColumnarGroupBy$' -benchmem -benchtime=500ms -count=3
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityAggregate$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
 go test -race ./internal/engine -run '^TestColumnar' -count=1
 ```

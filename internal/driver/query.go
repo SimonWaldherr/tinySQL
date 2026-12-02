@@ -89,16 +89,26 @@ func (c *conn) queryStatementWithExecution(ctx context.Context, st engine.Statem
 		return nil, err
 	}
 	if !engine.MayStreamIncrementally(st) {
-		rs, err := engine.ExecuteWithReadGuard(ctx, c.currentDB(), c.tenant, st, &c.srv.mu)
+		var rs *engine.ResultSet
+		var columns *engine.ColumnarResultSet
+		var err error
+		if sel, ok := st.(*engine.Select); ok && len(sel.GroupBy) > 0 && len(sel.OrderBy) == 0 && len(sel.Joins) == 0 && len(sel.CTEs) == 0 {
+			rs, columns, err = engine.ExecuteGroupByWithReadGuard(ctx, c.currentDB(), c.tenant, sel, &c.srv.mu)
+		} else {
+			rs, err = engine.ExecuteWithReadGuard(ctx, c.currentDB(), c.tenant, st, &c.srv.mu)
+		}
 		c.srv.releaseReader()
 		exec.release()
 		if err != nil {
 			return nil, err
 		}
+		if columns != nil {
+			return newColumnarRows(columns), nil
+		}
 		return newResultRows(rs), nil
 	}
 	c.srv.mu.RLock()
-	stream, err := engine.ExecuteStream(ctx, c.currentDB(), c.tenant, st)
+	stream, result, err := engine.ExecuteStreamOrRow(ctx, c.currentDB(), c.tenant, st)
 	// ExecuteStream does not return until its producer has either pinned an
 	// immutable table snapshot, opened a read-only paged cursor, retained the
 	// storage content read lock, or finished materializing. The server lock is
@@ -106,10 +116,13 @@ func (c *conn) queryStatementWithExecution(ctx context.Context, st engine.Statem
 	// lets a writer proceed concurrently with a slow client; storage's table
 	// copy-on-write keeps the stream's result snapshot stable.
 	c.srv.mu.RUnlock()
-	if err != nil {
+	if err != nil || stream == nil {
 		c.srv.releaseReader()
 		exec.release()
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		return newCompletedRows(result), nil
 	}
 	// Small scans can finish inside ExecuteStream. Their buffered rows no
 	// longer need the reader reservation or the borrowed prepared AST, so

@@ -1646,9 +1646,9 @@ func ftsColsCacheKey(cols []int) string {
 	return b.String()
 }
 
-// ftsArenaEstimateAfter is how many documents to tokenize before extrapolating
-// the arena sizes from their average length. Small enough to happen early,
-// large enough that one unusually short or long document does not skew it.
+// ftsArenaEstimateAfter is the sample size before extrapolating arena capacity.
+// The sequential builder waits for this many nonempty documents so sparse
+// columns also contribute enough token counts to the estimate.
 const ftsArenaEstimateAfter = 64
 
 // ftsReserve returns s with capacity for at least want elements, preserving its
@@ -1660,6 +1660,20 @@ func ftsReserve(s []int32, want int) []int32 {
 	grown := make([]int32, len(s), want)
 	copy(grown, s)
 	return grown
+}
+
+// ftsReserveDocArena projects the average number of entries per physical row,
+// including rows where the indexed columns produced no tokens. Round once for
+// the whole batch and keep 25% capacity for variation and later appends.
+func ftsReserveDocArena(s []int32, coveredRows, tableRows int) []int32 {
+	projected := int64(len(s)) * int64(tableRows) / int64(coveredRows)
+	want := projected + projected/4
+	if want > math.MaxInt32 {
+		// Index offsets are int32. Let appends grow naturally when a skewed
+		// sample predicts a size this index cannot represent.
+		return s
+	}
+	return ftsReserve(s, int(want))
 }
 
 // ftsWriteValue appends v's default formatting to sb.
@@ -2113,12 +2127,9 @@ func ftsExtendPersistent(table *storage.Table, cols []int, index *storage.FTSInd
 		index.TotalDocLen += float64(tokenCount)
 		index.NumDocs++
 		if index.NumDocs == ftsArenaEstimateAfter {
-			perDoc := len(index.DocTokenIDs)/index.NumDocs + 1
-			rows := len(table.Rows)
-			index.DocTokenIDs = ftsReserve(index.DocTokenIDs, perDoc*rows*5/4)
-			termsPerDoc := len(index.DocTermIDs)/index.NumDocs + 1
-			index.DocTermIDs = ftsReserve(index.DocTermIDs, termsPerDoc*rows*5/4)
-			index.DocTermCounts = ftsReserve(index.DocTermCounts, termsPerDoc*rows*5/4)
+			index.DocTokenIDs = ftsReserveDocArena(index.DocTokenIDs, ri+1, len(table.Rows))
+			index.DocTermIDs = ftsReserveDocArena(index.DocTermIDs, ri+1, len(table.Rows))
+			index.DocTermCounts = ftsReserveDocArena(index.DocTermCounts, ri+1, len(table.Rows))
 		}
 	}
 	if index.NumDocs > 0 {

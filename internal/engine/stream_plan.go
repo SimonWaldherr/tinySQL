@@ -2,9 +2,21 @@ package engine
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
+
+var streamPlanPool = sync.Pool{
+	New: func() any { return &simpleSelectPlan{} },
+}
+
+func releaseStreamPlan(plan *simpleSelectPlan) {
+	// Drop the loaded table, decoded keys and any filter that closes over this
+	// execution before the next owner borrows the plan.
+	*plan = simpleSelectPlan{}
+	streamPlanPool.Put(plan)
+}
 
 // pagedSimpleSelectSource is a query-private, bounded cursor description for
 // a read-only ModePagedIndex table. indexName empty selects the table B+Tree;
@@ -21,33 +33,33 @@ type pagedSimpleSelectSource struct {
 	endKey    []byte
 }
 
-// buildStreamingSimpleSelectPlan is the direct-stream counterpart of
-// buildSimpleSelectPlan. Read-only paged artifacts use schema metadata plus a
+// buildStreamingSimpleSelectPlanInto is the direct-stream counterpart of
+// buildSimpleSelectPlanInto. Read-only paged artifacts use schema metadata plus a
 // cursor description, avoiding LoadTable/PagedIndexRows before the first row.
 // Mutable paged databases deliberately retain the regular locked path: their
 // pager roots can change between cursor batches, so pretending that a long
 // stream were an immutable snapshot would weaken query consistency.
-func buildStreamingSimpleSelectPlan(env ExecEnv, s *Select) (*simpleSelectPlan, bool, error) {
+func buildStreamingSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (bool, error) {
 	if !simpleSelectEligible(s) {
-		return nil, false, nil
+		return false, nil
 	}
 
 	metadata, paged, err := env.db.PagedIndexMetadata(env.tenant, s.From.Table)
 	if err != nil {
-		return nil, true, err
+		return true, err
 	}
 	if !paged || !env.db.IsReadOnly() {
-		return buildSimpleSelectPlan(env, s)
+		return buildSimpleSelectPlanInto(plan, env, s)
 	}
 
 	template, ok, err := loadSimpleSelectPlanTemplate(metadata, s, true)
 	if !ok || err != nil {
-		return nil, ok, err
+		return ok, err
 	}
-	plan := *template
-	bindSimplePlanClock(&plan, env)
+	*plan = *template
+	bindSimplePlanClock(plan, env)
 	plan.table = metadata
-	resetSimplePlanAccess(&plan, 0)
+	resetSimplePlanAccess(plan, 0)
 	source := &pagedSimpleSelectSource{tenant: env.tenant, table: s.From.Table}
 
 	// A complete equality predicate on a unique index maps to one physical key.
@@ -94,7 +106,7 @@ func buildStreamingSimpleSelectPlan(env ExecEnv, s *Select) (*simpleSelectPlan, 
 		plan.scanType = "PAGED TABLE SCAN"
 	}
 	plan.pagedSource = source
-	return &plan, true, nil
+	return true, nil
 }
 
 // selectPagedStreamRangeIndex is the metadata-only counterpart of

@@ -590,20 +590,7 @@ func accumulateSimpleAggregateStateFromRow(r Row, state *simpleAggregateState, p
 			if err != nil {
 				return err
 			}
-			if v == nil {
-				continue
-			}
-			if state.minmax[i] == nil {
-				state.minmax[i] = v
-				continue
-			}
-			cmp, err := compare(v, state.minmax[i])
-			if err != nil {
-				continue
-			}
-			if (proj.kind == aggMin && cmp < 0) || (proj.kind == aggMax && cmp > 0) {
-				state.minmax[i] = v
-			}
+			state.addMinMax(i, proj.kind, v)
 		}
 	}
 	return nil

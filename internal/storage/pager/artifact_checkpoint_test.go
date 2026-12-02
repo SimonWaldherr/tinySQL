@@ -1,0 +1,106 @@
+package pager
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func stagePrivateArtifactPages(tb testing.TB, path string, cachePages, pageCount int) (*Pager, PageID) {
+	tb.Helper()
+	p, err := OpenPager(PagerConfig{DBPath: path, MaxCachePages: cachePages, ArtifactBuild: true})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	txID, err := p.BeginTx()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	var first PageID
+	for i := range pageCount {
+		id, buf := p.AllocPage()
+		page := InitOverflowPage(buf, id)
+		if err := page.SetData([]byte{byte(i), byte(i >> 8)}); err != nil {
+			tb.Fatal(err)
+		}
+		if err := p.writeTreePage(txID, id, buf); err != nil {
+			tb.Fatal(err)
+		}
+		if i == 0 {
+			first = id // Keep one frame pinned during checkpoint.
+		} else {
+			p.UnpinPage(id)
+		}
+	}
+	if err := p.CommitTx(txID); err != nil {
+		tb.Fatal(err)
+	}
+	return p, first
+}
+
+func TestArtifactCheckpointTrimsCleanPages(t *testing.T) {
+	const cachePages, pageCount = 4, 33
+	path := filepath.Join(t.TempDir(), "trim.pages")
+	p, first := stagePrivateArtifactPages(t, path, cachePages, pageCount)
+	t.Cleanup(func() { _ = p.Close() })
+	if got := p.CacheStats().CachedPages; got != pageCount {
+		t.Fatalf("cached dirty pages before checkpoint = %d, want %d", got, pageCount)
+	}
+	if err := p.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	stats := p.CacheStats()
+	if stats.CachedPages != cachePages || stats.PinnedPages != 1 || !p.pageCached(first) {
+		t.Fatalf("checkpoint failed to retain the pinned page within budget: %+v", stats)
+	}
+	if p.pageCached(first+1) || !p.pageCached(first+PageID(pageCount-1)) {
+		t.Fatal("checkpoint did not evict in LRU order")
+	}
+	p.UnpinPage(first)
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenPager(PagerConfig{DBPath: path, MaxCachePages: cachePages, ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	for i := range pageCount {
+		id := first + PageID(i)
+		buf, err := reader.ReadPage(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := WrapOverflowPage(buf).Data()
+		if len(data) != 2 || data[0] != byte(i) || data[1] != byte(i>>8) {
+			t.Fatalf("page %d data = %v", id, data)
+		}
+		reader.UnpinPage(id)
+	}
+}
+
+func BenchmarkArtifactCheckpointRetainedPages(b *testing.B) {
+	const cachePages, pageCount = 16, 256
+	path := filepath.Join(b.TempDir(), "checkpoint.pages")
+	var retainedBytes uint64
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		p, first := stagePrivateArtifactPages(b, path, cachePages, pageCount)
+		b.StartTimer()
+		if err := p.Checkpoint(); err != nil {
+			b.Fatal(err)
+		}
+		b.StopTimer()
+		retainedBytes += uint64(p.CacheStats().CachedPages) * uint64(p.PageSize())
+		p.UnpinPage(first)
+		if err := p.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.Remove(path); err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+	}
+	b.ReportMetric(float64(retainedBytes)/float64(b.N), "cache-B/op")
+}

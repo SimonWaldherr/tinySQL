@@ -324,8 +324,37 @@ func readArtifactMetadata(ctx context.Context, db *sql.DB, metadataRows int64) (
 	return rows, hex.EncodeToString(h.Sum(nil)), nil
 }
 
+func queryFlatArtifactTiles(ctx context.Context, src *sql.DB) (*sql.Rows, error) {
+	const ordered = `
+		SELECT zoom_level,tile_column,tile_row,tile_data FROM tiles
+		ORDER BY zoom_level,tile_column,tile_row`
+	var sortRowIDs bool
+	if err := src.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pragma_table_list
+			WHERE schema='main' AND name='tiles' AND type='table' AND wr=0
+		)
+		AND NOT EXISTS (SELECT 1 FROM pragma_index_list('tiles','main'))
+		AND NOT EXISTS (
+			SELECT 1 FROM pragma_table_xinfo('tiles','main') WHERE lower(name)='_rowid_'
+		)`).Scan(&sortRowIDs); err != nil {
+		return nil, fmt.Errorf("inspect flat MBTiles table: %w", err)
+	}
+	if !sortRowIDs {
+		return src.QueryContext(ctx, ordered)
+	}
+	// Keep tile_data out of SQLite's sorter. LIMIT -1 keeps the coordinate
+	// scan separate so the outer query fetches each payload by row ID.
+	return src.QueryContext(ctx, `
+		SELECT z,x,y,(SELECT tile_data FROM tiles WHERE tiles._rowid_=sorted.id)
+		FROM (
+			SELECT zoom_level AS z,tile_column AS x,tile_row AS y,_rowid_ AS id
+			FROM tiles ORDER BY zoom_level,tile_column,tile_row LIMIT -1
+		) AS sorted`)
+}
+
 func importFlatToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p *artifactProgress, digest *artifactTileDigest) (err error) {
-	rows, err := src.QueryContext(ctx, "SELECT zoom_level,tile_column,tile_row,tile_data FROM tiles ORDER BY zoom_level,tile_column,tile_row")
+	rows, err := queryFlatArtifactTiles(ctx, src)
 	if err != nil {
 		return fmt.Errorf("query flat MBTiles: %w", err)
 	}
@@ -361,7 +390,7 @@ func importFlatToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p *artif
 }
 
 func importFlatToNormalized(ctx context.Context, src *sql.DB, db *storage.DB, p *artifactProgress, digest *artifactTileDigest) (err error) {
-	rows, err := src.QueryContext(ctx, "SELECT zoom_level,tile_column,tile_row,tile_data FROM tiles ORDER BY zoom_level,tile_column,tile_row")
+	rows, err := queryFlatArtifactTiles(ctx, src)
 	if err != nil {
 		return fmt.Errorf("query flat MBTiles: %w", err)
 	}

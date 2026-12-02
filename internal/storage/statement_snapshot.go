@@ -30,8 +30,7 @@ type StatementSnapshot struct {
 	// restoreAppendOnlyTable). Keeping it outside tables avoids allocating two
 	// small maps for every ordinary INSERT while preserving the same in-place
 	// restore path.
-	appendOnly      *appendOnlyTableState
-	appendOnlyState appendOnlyTableState
+	appendOnly appendOnlyTableState
 	// rowUpdate is the compact rollback state for a triggerless UPDATE whose
 	// constraint-index seek bounds the only rows it can replace.
 	rowUpdate *rowUpdateTableState
@@ -78,7 +77,7 @@ func (s *StatementSnapshot) RestoredTables() ([]TableRef, bool) {
 		return nil, true
 	}
 	switch {
-	case s.appendOnly != nil:
+	case s.appendOnly.table != nil:
 		return []TableRef{{Tenant: s.tenant, Table: s.appendOnly.table.Name}}, true
 	case s.rowUpdate != nil:
 		return []TableRef{{Tenant: s.tenant, Table: s.rowUpdate.table.Name}}, true
@@ -203,8 +202,8 @@ func (db *DB) ReleaseStatementSnapshot(snapshot *StatementSnapshot) {
 func captureDirtyRows(t *Table) []int { return t.dirtyRows }
 
 // appendOnlyTableState is the minimal rollback point for an INSERT that can
-// only append rows. It deliberately avoids copying existing rows; callers
-// must ensure that no secondary index or other side effect is mutated.
+// only append rows. It avoids copying existing rows and uses the old row
+// count to identify the appended index entries to remove on rollback.
 type appendOnlyTableState struct {
 	table          *Table
 	rowCount       int
@@ -380,18 +379,16 @@ func (db *DB) SnapshotForRowsOnlyStatement(tenant, name string) (*StatementSnaps
 	}, nil
 }
 
-// SnapshotForAppendOnlyTableStatement captures the lightweight rollback state
-// for a statement that can only append rows to one table. It is intended for
-// the executor's triggerless INSERT fast path (see canSnapshotAppendOnly in
-// package engine) and works whether or not the table carries secondary
-// indexes -- restoreAppendOnlyTable removes an appended row's index entries
-// before truncating it away. Other callers must use SnapshotForTableStatement
-// or SnapshotForStatement. The table is the one resolved and held by the
-// write plan, which may be the only reference after a rejected cache admission.
-func (db *DB) SnapshotForAppendOnlyTableStatement(tenant string, table *Table) *StatementSnapshot {
-	snap := &StatementSnapshot{
+// CaptureAppendOnlyTableStatement fills caller-owned snapshot storage for a
+// statement that can only append rows to one table. The executor supplies the
+// table held by its triggerless INSERT plan, which may be the only reference
+// after a rejected cache admission. Rollback removes the appended secondary
+// index entries before truncating the rows. The caller must release the
+// snapshot before the end of the statement.
+func (db *DB) CaptureAppendOnlyTableStatement(snap *StatementSnapshot, tenant string, table *Table) {
+	*snap = StatementSnapshot{
 		tenant: tenant,
-		appendOnlyState: appendOnlyTableState{
+		appendOnly: appendOnlyTableState{
 			table:          table,
 			rowCount:       len(table.Rows),
 			version:        table.Version,
@@ -403,10 +400,8 @@ func (db *DB) SnapshotForAppendOnlyTableStatement(tenant string, table *Table) *
 		catalog: armCatalogRollback(db.Catalog()),
 	}
 	if len(table.Rows) == 0 {
-		snap.appendOnlyState.emptyRows = table.Rows
+		snap.appendOnly.emptyRows = table.Rows
 	}
-	snap.appendOnly = &snap.appendOnlyState
-	return snap
 }
 
 // SnapshotForRowUpdateStatement captures a lightweight rollback point for an
@@ -507,8 +502,8 @@ func (db *DB) RestoreStatementSnapshot(snapshot *StatementSnapshot) {
 	}
 
 	db.mu.Lock()
-	if snapshot.appendOnly != nil {
-		state := snapshot.appendOnly
+	if snapshot.appendOnly.table != nil {
+		state := &snapshot.appendOnly
 		if db.IsTablePinnedForStream(state.table) {
 			// A stream can still read state.table after a statement detached it
 			// through copy-on-write. Restore into a fresh copy instead of

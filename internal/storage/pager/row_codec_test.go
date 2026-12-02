@@ -121,6 +121,19 @@ func TestRowCodec_LongStringAndBytes(t *testing.T) {
 	}
 }
 
+func TestUnmarshalRowIntoExactIntegers(t *testing.T) {
+	const large = int64(1<<53 + 1)
+	encoded := MarshalRow([]any{large, 1.25}, nil)
+	var scratch [2]any
+	got, err := unmarshalRowInto(encoded, true, scratch[:0], true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0] != large || got[1] != 1.25 {
+		t.Fatalf("decoded row %v, want exact integer %d and REAL 1.25", got, large)
+	}
+}
+
 func TestUnmarshalRowColumn(t *testing.T) {
 	longText := string(bytes.Repeat([]byte("x"), 70_000))
 	longBytes := bytes.Repeat([]byte{0xAB}, 70_000)

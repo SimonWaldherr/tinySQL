@@ -21,6 +21,7 @@ type PageBackendConfig struct {
 	Path          string // database file path (.db)
 	PageSize      int    // 0 = DefaultPageSize (8 KiB)
 	MaxCachePages int    // buffer pool size (0 = default 1024)
+	MaxCacheBytes int64  // when positive, take precedence over MaxCachePages
 	ReadOnly      bool
 	// CompactAppendRows packs larger records inline when adding sequential
 	// row IDs to an artifact. The on-disk record encoding stays the same.
@@ -56,6 +57,7 @@ func NewPageBackend(cfg PageBackendConfig) (*PageBackend, error) {
 		WALPath:       walPath,
 		PageSize:      ps,
 		MaxCachePages: cfg.MaxCachePages,
+		MaxCacheBytes: cfg.MaxCacheBytes,
 		ReadOnly:      cfg.ReadOnly,
 		ArtifactBuild: cfg.ArtifactBuild,
 	})
@@ -724,7 +726,8 @@ func (pb *PageBackend) LookupUniqueIndexRowExistsByRoot(tableRoot, indexRoot Pag
 
 // VerifyUniqueIndexByRoot scans the table once and compares each unique
 // index locator with the physical key of the row already being visited.
-// keyForRow may reuse its key buffer. It must not modify or retain row values.
+// Integer columns are decoded as int64. keyForRow may reuse its key buffer.
+// Its read-only row view is valid for the duration of the callback.
 func (pb *PageBackend) VerifyUniqueIndexByRoot(tableRoot, indexRoot PageID, indexName string, keyForRow func([]any) ([]byte, error)) (int64, error) {
 	pb.mu.RLock()
 	defer pb.mu.RUnlock()
@@ -780,7 +783,7 @@ func (pb *PageBackend) VerifyUniqueIndexByRoot(tableRoot, indexRoot PageID, inde
 	var rowBuf [8]any
 	var overflowScratch overflowReadScratch
 	err := tableTree.scanRangeWithScratch(nil, nil, nil, &overflowScratch, func(rowKey, encoded []byte, _ bool) bool {
-		row, err := unmarshalRowInto(encoded, false, rowBuf[:0])
+		row, err := unmarshalRowInto(encoded, false, rowBuf[:0], true)
 		if err != nil {
 			rowErr = err
 			return false
@@ -832,20 +835,23 @@ func (pb *PageBackend) ScanIndexRowsRange(tenant, table, indexName string, start
 	if index == nil || index.RootPageID == InvalidPageID {
 		return fmt.Errorf("range index %s is missing", indexName)
 	}
-	return pb.scanIndexRowsByRoot(entry.RootPageID, index.RootPageID, indexName, startKey, endKey, nil, fn)
+	return pb.scanIndexRowsByRoot(entry.RootPageID, index.RootPageID, indexName, startKey, endKey, nil, nil, fn)
 }
 
-// ScanIndexRowsSeekingByRoot scans the interval through a resolved index.
-// selectKey can advance the lower bound before any referenced row is loaded.
-func (pb *PageBackend) ScanIndexRowsSeekingByRoot(tableRoot, indexRoot PageID, indexName string, startKey, endKey []byte, selectKey func([]byte) ([]byte, bool), fn func([]any) bool) error {
+// ScanIndexBorrowedRowsSeekingByRoot scans a resolved index and reuses the
+// row slice across callbacks. Decoded values can outlive the callback.
+// Integer columns are decoded as int64. selectKey can seek before row lookup.
+func (pb *PageBackend) ScanIndexBorrowedRowsSeekingByRoot(tableRoot, indexRoot PageID, indexName string, startKey, endKey []byte, selectKey func([]byte) ([]byte, bool), fn func([]any) bool) error {
 	pb.mu.RLock()
 	defer pb.mu.RUnlock()
-	return pb.scanIndexRowsByRoot(tableRoot, indexRoot, indexName, startKey, endKey, selectKey, fn)
+	var rowBuffer [8]any
+	return pb.scanIndexRowsByRoot(tableRoot, indexRoot, indexName, startKey, endKey, selectKey, rowBuffer[:0], fn)
 }
 
-func (pb *PageBackend) scanIndexRowsByRoot(tableRoot, indexRoot PageID, indexName string, startKey, endKey []byte, selectKey func([]byte) ([]byte, bool), fn func([]any) bool) error {
+func (pb *PageBackend) scanIndexRowsByRoot(tableRoot, indexRoot PageID, indexName string, startKey, endKey []byte, selectKey func([]byte) ([]byte, bool), rowBuffer []any, fn func([]any) bool) error {
 	indexTree := NewBTree(pb.pager, indexRoot)
 	tableTree := NewBTree(pb.pager, tableRoot)
+	borrowRow := rowBuffer != nil
 	var scanErr error
 	err := indexTree.scanRangeSeeking(startKey, endKey, selectKey, func(_ []byte, value []byte, _ bool) bool {
 		var single [1]int64
@@ -862,7 +868,7 @@ func (pb *PageBackend) scanIndexRowsByRoot(tableRoot, indexRoot PageID, indexNam
 			var row []any
 			found, getErr := tableTree.getValue(RowKey(id), func(encoded []byte, owned bool) error {
 				var err error
-				row, err = unmarshalRow(encoded, !owned)
+				row, err = unmarshalRowInto(encoded, !owned, rowBuffer, borrowRow)
 				return err
 			})
 			if getErr != nil {
@@ -875,6 +881,9 @@ func (pb *PageBackend) scanIndexRowsByRoot(tableRoot, indexRoot PageID, indexNam
 			}
 			if !fn(row) {
 				return false
+			}
+			if borrowRow {
+				rowBuffer = row
 			}
 		}
 		return true
@@ -1165,8 +1174,5 @@ func (pb *PageBackend) DBPath() string {
 
 // MaxCachePages reports the strict page-cache capacity used by this backend.
 func (pb *PageBackend) MaxCachePages() int {
-	if pb.config.MaxCachePages > 0 {
-		return pb.config.MaxCachePages
-	}
-	return 1024
+	return pb.pager.pool.maxPages
 }

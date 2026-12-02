@@ -112,7 +112,8 @@ func TestExecuteStreamPagedIndexRangeFirstRowDoesNotMaterialize(t *testing.T) {
 	// assertion below. This makes a regression from a range cursor to a table
 	// cursor visible even when a small test table happens to fit in cache.
 	db.LockContentForRead()
-	plan, handled, err := buildStreamingSimpleSelectPlan(ExecEnv{
+	var plan simpleSelectPlan
+	handled, err := buildStreamingSimpleSelectPlanInto(&plan, ExecEnv{
 		ctx:           context.Background(),
 		tenant:        "default",
 		db:            db,
@@ -123,7 +124,7 @@ func TestExecuteStreamPagedIndexRangeFirstRowDoesNotMaterialize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !handled || plan == nil || plan.pagedSource == nil || plan.pagedSource.indexName != "idx_paged_stream_rows_id" || plan.scanType != "PAGED INDEX RANGE SCAN" {
+	if !handled || plan.pagedSource == nil || plan.pagedSource.indexName != "idx_paged_stream_rows_id" || plan.scanType != "PAGED INDEX RANGE SCAN" {
 		t.Fatalf("range stream plan = %#v", plan)
 	}
 

@@ -282,7 +282,7 @@ func (r *MBTilesReader) ScanTileRange(ctx context.Context, z, xMin, xMax, yMin, 
 	end := appendTileIndexKey(endBuffer[:0], z, xMax, yMax)
 	var callbackErr error
 	var x, y int
-	err := r.tileIndex.ScanSeeking(start, end, func(key []byte) ([]byte, bool) {
+	err := r.tileIndex.ScanBorrowedRowsSeeking(start, end, func(key []byte) ([]byte, bool) {
 		if callbackErr = checkContext(ctx); callbackErr != nil {
 			return nil, true
 		}

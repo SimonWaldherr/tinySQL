@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/SimonWaldherr/tinySQL/internal/engine"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -78,6 +79,51 @@ func TestCompletedStreamReleasesResourcesBeforeConsumption(t *testing.T) {
 				t.Fatalf("closing completed rows reset the borrowed AST: %v", reused.params[0].Val)
 			}
 		})
+	}
+}
+
+func TestCompletedRowsPreservesTerminalError(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	table := storage.NewTable("completed_error", []storage.Column{{Name: "payload", Type: storage.BlobType}}, false)
+	payload := []byte{42}
+	table.Rows = [][]any{{payload}, {}} // The second row fails projection.
+	if err := db.Put("default", table); err != nil {
+		t.Fatal(err)
+	}
+	c := &conn{srv: newServer(db, cfg{tenant: "default"}), tenant: "default"}
+	stmt, err := engine.NewParser(`SELECT payload AS "Payload" FROM completed_error`).ParseStatement()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := c.queryStatement(context.Background(), stmt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	r, ok := raw.(*completedRows)
+	if !ok {
+		t.Fatalf("result type = %T, want completedRows", raw)
+	}
+	if cols := r.Columns(); len(cols) != 1 || cols[0] != "Payload" {
+		t.Fatalf("columns = %v", cols)
+	}
+	dest := make([]driver.Value, 1)
+	if err := r.Next(dest); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := dest[0].([]byte); !ok || !bytes.Equal(got, payload) {
+		t.Fatalf("first row = %v", dest)
+	} else {
+		got[0] = 9
+	}
+	if payload[0] != 42 {
+		t.Fatal("result exposed the source BLOB")
+	}
+	if err := r.Next(dest); err == nil || err == io.EOF {
+		t.Fatalf("next after first row = %v, want projection error", err)
+	} else if closeErr := r.Close(); closeErr != err {
+		t.Fatalf("Close = %v, want %v", closeErr, err)
 	}
 }
 

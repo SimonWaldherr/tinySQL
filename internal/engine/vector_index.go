@@ -1217,9 +1217,10 @@ func (idx *vecHNSWIndex) insertHNSWNode(rowIdx int, cache vecSearchColumnCacheEn
 		}
 		current, currentDist = candidates[0].rowIdx, candidates[0].distance
 		selected := selectHNSWNeighbors(&scorer, candidates, vecHNSWM, &scratch.selected)
-		// Reserve room for the reverse links later inserts add, so filling
-		// a list up to its cap never reallocates it.
-		links := make([]int, len(selected), hnswMaxNeighbors(layer)+1)
+		// Start at the forward-link limit. Layer 0 grows to its higher
+		// degree limit only if reverse links need the space. Pruning a
+		// full list stages its extra candidate in scratch.
+		links := make([]int, len(selected), vecHNSWM)
 		for i, nb := range selected {
 			links[i] = nb.rowIdx
 		}

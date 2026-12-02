@@ -366,6 +366,20 @@ embeddings. It can keep a packed column segment resident while cached. New
 publications remove obsolete versions of the same source-table object, and
 superseded in-flight builds are returned privately without being cached.
 
+New HNSW neighbor lists start with room for 16 links. A layer-zero list
+grows toward its 32-link limit only when reverse links need the space.
+On 4,096 clustered 32-dimensional cosine vectors, reserved link storage
+fell from 1,159,520 to 718,976 bytes with 55,984 links in both graphs.
+The link metric excludes slice headers, vectors, and allocator rounding.
+Median allocated bytes per build fell from 1,506,986 to 1,084,445, while
+allocation count rose from 8,786 to 9,729 because some lists grew.
+Median build time was about 96 ms in both versions.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkVecHNSWBuildMemory$' -benchmem -benchtime=3x -count=3
+```
+
 Append-only HNSW maintenance now publishes a persistent topology image after
 `min(1024, max(32, stored_rows/16))` new indexed rows. Refresh remains lazy:
 the next HNSW query or `VEC_WARM` first makes the runtime index current.
@@ -558,3 +572,48 @@ touched document. It excludes ingestion and cache lookup.
 go test ./internal/engine -run '^$' \
   -bench '^BenchmarkRAGContextIndexExtendLargeDocument$' -benchmem -benchtime=200ms -count=5 -cpu=1
 ```
+
+## Sequential FTS build memory
+
+The sequential builder reserves token and term storage from the number of
+entries per physical row in its sample. The sample ends at the 64th
+nonempty document and includes any rows that produced no searchable tokens.
+The estimate keeps 25% spare capacity for variation and later appends.
+
+With 1,000 physical rows and text in every tenth row,
+`BenchmarkFTSPersistentSparseBuild` reduced retained capacity across the
+three document arenas from 380,000 to 37,008 bytes. Total Go allocation
+volume fell from 545,113 to 192,856 bytes per build, with 218 allocations
+in both versions. The retained figure covers the token IDs, term IDs, and
+term counts.
+
+In `BenchmarkParityFTSIngest`, which indexes text in all 1,000 rows and
+includes prepared inserts and commit, tinySQL allocated 1,023,134 B/op
+before and 1,014,940 B/op after. SQLite FTS5 allocated 195,617 B/op in the
+same run. This benchmark reports Go allocation volume. The measurements
+are medians of five runs on an Apple M2 Max with Go 1.27.4 and one logical
+processor.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkFTSPersistentSparseBuild$' -benchmem -benchtime=250ms -count=5
+GOMAXPROCS=1 go test ./benchmarks -run '^TestFTSSQLiteParityFixture$' \
+  -bench '^BenchmarkParityFTSIngest$' -benchmem -benchtime=250ms -count=5
+```
+
+## Prepared INSERT rollback memory
+
+On the dense FTS ingest fixture, a separate phase measurement attributed
+686,030 B/op to tinySQL's 1,000 prepared INSERT calls, 323,347 B/op to
+`FTS_WARM`, 5,411 B/op to starting the transaction and preparing the
+statement, and 157 B/op to commit. SQLite FTS5 allocated 194,892 B/op in
+its INSERT calls, which also maintain its index. These are medians of
+three runs at 100 iterations per phase.
+
+For triggerless INSERTs that only append rows, the executor now keeps the
+rollback record in statement-local storage. The insert rollback still
+restores table metadata, removes appended secondary index entries, and
+tracks catalog changes. In five 250 ms runs of `BenchmarkParityFTSIngest`
+on the same machine, tinySQL went from 1,014,944 to 838,927 B/op and from
+11,458 to 10,457 allocations per ingest. SQLite FTS5 used 195,618 B/op
+and 8,502 allocations in the new run.

@@ -38,6 +38,29 @@ func BenchmarkFTSPersistentBuild(b *testing.B) {
 	}
 }
 
+func BenchmarkFTSPersistentSparseBuild(b *testing.B) {
+	const rows = 1000
+	table := storage.NewTable("sparse_build_bench", nil, false)
+	for i := 0; i < rows; i++ {
+		var body any
+		if i%10 == 0 {
+			body = strings.Repeat("document search index query retrieval vector context ", 8) + fmt.Sprintf("record%d", i)
+		}
+		table.Rows = append(table.Rows, []any{body})
+	}
+	b.ReportAllocs()
+	var arenaBytes int
+	for b.Loop() {
+		index := &storage.FTSIndex{}
+		ftsExtendPersistent(table, []int{0}, index)
+		if index.NumDocs != rows/10 {
+			b.Fatal(index.NumDocs)
+		}
+		arenaBytes = 4 * (cap(index.DocTokenIDs) + cap(index.DocTermIDs) + cap(index.DocTermCounts))
+	}
+	b.ReportMetric(float64(arenaBytes), "arena_B")
+}
+
 func TestFTSColumnStreamingMatchesJoinedText(t *testing.T) {
 	rows := [][]any{
 		{"running", "runner", "runs"},
@@ -166,12 +189,12 @@ func TestFTSBatchUpdateScratchIsolation(t *testing.T) {
 // Bulk and single-row construction must produce the same persisted format,
 // including term-ID assignment, phrase positions, counts, and block bounds.
 func TestFTSDensePostingBuildMatchesRowwiseExtension(t *testing.T) {
-	for _, n := range []int{63, 64, 65, 300} {
-		t.Run(fmt.Sprintf("rows=%d", n), func(t *testing.T) {
+	for _, fixture := range []struct{ rows, stride int }{{63, 1}, {64, 1}, {65, 1}, {300, 1}, {1000, 10}} {
+		t.Run(fmt.Sprintf("rows=%d/stride=%d", fixture.rows, fixture.stride), func(t *testing.T) {
 			bulkTable := storage.NewTable("fts_dense_compare", nil, false)
-			for i := 0; i < n; i++ {
+			for i := 0; i < fixture.rows; i++ {
 				row := []any{fmt.Sprintf("alpha %s café 漢字 unique%d", strings.Repeat("beta ", i%5), i%41), i % 7}
-				if i%19 == 0 {
+				if i%19 == 0 || i%fixture.stride != 0 {
 					row = []any{nil, "the and or"}
 				}
 				if i%23 == 0 {
@@ -180,7 +203,7 @@ func TestFTSDensePostingBuildMatchesRowwiseExtension(t *testing.T) {
 				bulkTable.Rows = append(bulkTable.Rows, row)
 			}
 			cols := []int{0, 1, 0} // Duplicate columns must still count twice.
-			bulkTable.Version = n
+			bulkTable.Version = fixture.rows
 			bulk := &storage.FTSIndex{}
 			ftsExtendPersistent(bulkTable, cols, bulk)
 			rowwiseTable := storage.NewTable(bulkTable.Name, nil, false)

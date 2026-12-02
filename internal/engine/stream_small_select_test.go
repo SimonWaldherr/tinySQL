@@ -305,6 +305,19 @@ func TestExecuteStreamHandoffKeepsSnapshot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Start a second stream while the first producer still owns its plan. The
+	// point lookup must see the latest table and leave the old scan's plan alone.
+	point, err := ExecuteStream(ctx, db, "default", mustParse(`SELECT name FROM s WHERE id = 42`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer point.Close()
+	if !streamDone(point) {
+		t.Fatal("point lookup left a producer running")
+	}
+	if got := drainStream(t, point); len(got) != 1 || got[0]["name"] != "changed" {
+		t.Fatalf("point lookup returned %v", got)
+	}
 	rows := 1
 	for stream.Next() {
 		rows++
