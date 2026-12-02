@@ -238,6 +238,24 @@ GOMAXPROCS=1 go test ./internal/engine -run '^$' \
   -bench '^BenchmarkOrderedIntegerGroupPageFallback$' -benchmem -benchtime=250ms -count=3
 ```
 
+Unordered input can use the same page heap when the integer key range is
+dense and the aggregates read direct columns. The executor links row
+positions in input order and visits each group at its first occurrence.
+This keeps per-group addition order and the sort tie break. The prepass
+checks the key range and row shapes before allocating the links. Sparse or
+mixed keys and aggregate expressions use the ordinary hash path.
+
+On 10,000 shuffled rows with 2,500 groups, three alternating 250 ms samples
+gave medians of 740 → 579 µs and 656,117 → 122,579 B/op. SQLite used 5.53 ms
+and 1,513 B/op in the current runs. The ordered and low-cardinality controls
+had the same allocation counts in both versions.
+
+```sh
+GOMAXPROCS=1 go test ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityShuffledAggregatePage$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```
+
 ### Exact numeric ordering
 
 Full sorts, bounded pages and window peers share the numeric key order.

@@ -7,11 +7,10 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-// A confirmed ordered integer input contains every group's rows in one run.
-// Accumulate each run once, holding state only for the page heap and the
-// current run. Check order before any aggregate expression is evaluated so a
-// mixed or unordered input can use the regular plan without repeating work.
-func executeOrderedIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *simpleSelectPlan) (*ResultSet, bool, error) {
+// A confirmed ordered input contains every group's rows in one run. A dense
+// integer input can also form runs by linking row positions. In both cases
+// accumulate a group at a time, keeping state for only the page and its heap.
+func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *simpleSelectPlan) (*ResultSet, bool, error) {
 	rows := plan.table.Rows
 	if len(rows) < aggregateBatchMinRows || len(plan.groupCols) != 1 || len(plan.groupExprs) != 0 ||
 		plan.where != nil || source.rowIDs != nil || plan.having != nil || plan.resultEvals != nil ||
@@ -31,13 +30,19 @@ func executeOrderedIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, sour
 	if err != nil {
 		return nil, true, err
 	}
+	scanDetail := "bounded page over ordered integer groups"
+	var dense *denseIntegerGroupRows
 	if groupCount < minGroups {
-		return nil, false, nil
+		dense, groupCount, err = buildDenseIntegerGroupRows(env.ctx, rows, groupCol, plan.projs, minGroups)
+		if err != nil || dense == nil {
+			return nil, err != nil, err
+		}
+		scanDetail = "bounded page over dense integer groups"
 	}
 
 	var scanPhase *queryPhase
 	if env.profile != nil {
-		_, scanPhase = startQueryPhase(env, "SCAN/FILTER/AGGREGATE", "bounded page over ordered integer groups")
+		_, scanPhase = startQueryPhase(env, "SCAN/FILTER/AGGREGATE", scanDetail)
 		defer scanPhase.finish(-1)
 	}
 	positions := aggregateOrderProjections(plan)
@@ -48,7 +53,13 @@ func executeOrderedIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, sour
 	states := make(map[*any]*simpleAggregateState, keep+1)
 	groups := newAggregateGroups(plan.projs, 1)
 	var keys []any
+	accumulated := 0
 	for start := 0; start < len(rows); {
+		key := rows[start][groupCol]
+		if dense != nil && dense.starts[int(uint(key.(int))-uint(dense.first))] != int32(start+1) {
+			start++
+			continue
+		}
 		if keys == nil {
 			keysArena, keys = reserveKeySlots(keysArena, len(positions))
 		}
@@ -62,23 +73,39 @@ func executeOrderedIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, sour
 			clear(state.groupValues[:cap(state.groupValues)])
 			state.optional = nil
 		}
-		key := rows[start][groupCol]
 		state.groupValues[0] = key
-		end := start
-		for end < len(rows) && rows[end][groupCol] == key {
-			if end&63 == 0 {
-				if err := checkCtx(env.ctx); err != nil {
+		nextStart := start + 1
+		if dense == nil {
+			nextStart = start
+			for nextStart < len(rows) && rows[nextStart][groupCol] == key {
+				if nextStart&63 == 0 {
+					if err := checkCtx(env.ctx); err != nil {
+						return nil, true, err
+					}
+				}
+				if err := accumulateSimpleAggregateState(env, source, rows[nextStart], state, plan.projs); err != nil {
 					return nil, true, err
 				}
+				nextStart++
 			}
-			if err := accumulateSimpleAggregateState(env, source, rows[end], state, plan.projs); err != nil {
-				return nil, true, err
+		} else {
+			// Links use one-based positions. Each chain preserves source row
+			// order, and the outer scan visits chain heads in encounter order.
+			for link := int32(start + 1); link != 0; link = dense.next[link-1] {
+				if accumulated&63 == 0 {
+					if err := checkCtx(env.ctx); err != nil {
+						return nil, true, err
+					}
+				}
+				if err := accumulateSimpleAggregateState(env, source, rows[link-1], state, plan.projs); err != nil {
+					return nil, true, err
+				}
+				accumulated++
 			}
-			end++
 		}
 		setAggregateOrderKeys(keys, plan.projs, positions, state)
 		keys = heap.pushBounded(orderedValueRow{keys: keys, idx: start}, keep)
-		start = end
+		start = nextStart
 	}
 	scanPhase.finish(int64(groupCount))
 

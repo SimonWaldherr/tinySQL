@@ -129,7 +129,7 @@ func executeSimpleAggregatePlan(env ExecEnv, plan *simpleAggregatePlan) (*Result
 			plan.projs[i].filterEval = buildRawClockFilter(rawPlan, plan.projs[i].filter)
 		}
 	}
-	if rs, used, err := executeOrderedIntegerGroupPage(env, plan, rawPlan); used || err != nil {
+	if rs, used, err := executeIntegerGroupPage(env, plan, rawPlan); used || err != nil {
 		return rs, used, err
 	}
 

@@ -177,14 +177,22 @@ func mustExec(b *testing.B, db *sql.DB, query string, args ...any) {
 // configurations.
 func seedRows(b *testing.B, db *sql.DB, e parityEngine, n int) {
 	b.Helper()
+	seedRowsWithValues(b, db, e, n, func(i int) (float64, int) {
+		return float64(i) * 1.5, i % 64
+	})
+}
+
+func seedRowsWithValues(b *testing.B, db *sql.DB, e parityEngine, n int, values func(int) (float64, int)) {
+	b.Helper()
 	mustExec(b, db, e.createRows)
 	tx, err := db.Begin()
 	if err != nil {
 		b.Fatalf("begin seed: %v", err)
 	}
 	for i := 0; i < n; i++ {
+		score, bucket := values(i)
 		if _, err := tx.Exec(`INSERT INTO bench (id, name, score, bucket) VALUES (?, ?, ?, ?)`,
-			i, fmt.Sprintf("row_%d", i), float64(i)*1.5, i%64); err != nil {
+			i, fmt.Sprintf("row_%d", i), score, bucket); err != nil {
 			_ = tx.Rollback()
 			b.Fatalf("seed insert %d: %v", i, err)
 		}
@@ -418,15 +426,37 @@ func BenchmarkParityAggregate(b *testing.B) {
 }
 
 func BenchmarkParityAggregatePage(b *testing.B) {
+	benchmarkParityAggregatePage(b,
+		`SELECT id, COUNT(*) AS n, SUM(score) AS total FROM bench
+			GROUP BY id ORDER BY n DESC, total DESC, id LIMIT 20 OFFSET 100`,
+		parityRows, 1, func(b *testing.B, db *sql.DB, e parityEngine) {
+			seedRows(b, db, e, parityRows)
+		})
+}
+
+func BenchmarkParityShuffledAggregatePage(b *testing.B) {
+	const groups, groupSize = parityRows / 4, 4
+	benchmarkParityAggregatePage(b,
+		`SELECT bucket, COUNT(*) AS n, SUM(score) AS total FROM bench
+			GROUP BY bucket ORDER BY n DESC, total DESC, bucket LIMIT 20 OFFSET 100`,
+		groups, groupSize, func(b *testing.B, db *sql.DB, e parityEngine) {
+			seedRowsWithValues(b, db, e, parityRows, func(i int) (float64, int) {
+				bucket := (i * 1723) % groups
+				return float64(bucket) * 1.5, bucket
+			})
+		})
+}
+
+func benchmarkParityAggregatePage(b *testing.B, query string, groupCount, groupSize int, seed func(*testing.B, *sql.DB, parityEngine)) {
+	b.Helper()
 	const limit, offset = 20, 100
 	for _, e := range parityEngines() {
 		b.Run(e.name, func(b *testing.B) {
 			db := e.open(b)
-			seedRows(b, db, e, parityRows)
+			seed(b, db, e)
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				rows, err := db.Query(`SELECT id, COUNT(*) AS n, SUM(score) AS total FROM bench
-					GROUP BY id ORDER BY n DESC, total DESC, id LIMIT 20 OFFSET 100`)
+				rows, err := db.Query(query)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -438,9 +468,9 @@ func BenchmarkParityAggregatePage(b *testing.B) {
 						_ = rows.Close()
 						b.Fatal(err)
 					}
-					if want := parityRows - 1 - offset - groups; id != want || n != 1 || total != float64(want)*1.5 {
+					if want := groupCount - 1 - offset - groups; id != want || n != groupSize || total != float64(want)*1.5*float64(groupSize) {
 						_ = rows.Close()
-						b.Fatalf("group %d = (%d, %d, %g), want (%d, 1, %g)", groups, id, n, total, want, float64(want)*1.5)
+						b.Fatalf("group %d = (%d, %d, %g), want (%d, %d, %g)", groups, id, n, total, want, groupSize, float64(want)*1.5*float64(groupSize))
 					}
 					groups++
 				}
