@@ -443,8 +443,43 @@ func importFlatToNormalized(ctx context.Context, src *sql.DB, db *storage.DB, p 
 	return imageRows.flush(ctx, db, "images", nil, nil)
 }
 
+func queryNormalizedArtifactTiles(ctx context.Context, src *sql.DB, includeTileID bool) (*sql.Rows, error) {
+	columns := "SELECT m.zoom_level,m.tile_column,m.tile_row,"
+	if includeTileID {
+		columns += "m.tile_id,"
+	}
+	columns += "i.tile_data"
+	const order = " ORDER BY m.zoom_level,m.tile_column,m.tile_row"
+	var sortMapFirst bool
+	if err := src.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pragma_index_list('images','main') AS i
+		JOIN pragma_index_xinfo(i.name,'main') AS c ON c.seqno=0
+		WHERE i.partial=0 AND lower(c.name)='tile_id'
+	) AND NOT EXISTS (
+		SELECT 1 FROM pragma_index_list('map','main') AS i
+		JOIN pragma_index_xinfo(i.name,'main') AS c ON lower(c.name)=CASE c.seqno
+			WHEN 0 THEN 'zoom_level' WHEN 1 THEN 'tile_column' WHEN 2 THEN 'tile_row' END
+		WHERE i.partial=0
+		GROUP BY i.name HAVING count(*)=3 AND min(c.desc)=max(c.desc)
+	)`).Scan(&sortMapFirst); err != nil {
+		return nil, fmt.Errorf("inspect normalized MBTiles indexes: %w", err)
+	}
+	if !sortMapFirst {
+		return src.QueryContext(ctx, columns+` FROM map m JOIN images i ON i.tile_id=m.tile_id`+order)
+	}
+	// Sort coordinates and IDs before joining payloads. LIMIT keeps SQLite
+	// from flattening the sort into the join, and CROSS JOIN lets the ordered
+	// map drive the indexed lookups. Keep the outer ORDER BY as the result
+	// contract even when SQLite can satisfy it from the inner scan.
+	return src.QueryContext(ctx, columns+`
+		FROM (
+			SELECT zoom_level,tile_column,tile_row,tile_id
+			FROM map ORDER BY zoom_level,tile_column,tile_row LIMIT -1
+		) AS m CROSS JOIN images AS i ON i.tile_id=m.tile_id`+order)
+}
+
 func importNormalizedToNormalized(ctx context.Context, src *sql.DB, db *storage.DB, p *artifactProgress, digest *artifactTileDigest) (err error) {
-	rows, err := src.QueryContext(ctx, "SELECT m.zoom_level,m.tile_column,m.tile_row,m.tile_id,i.tile_data FROM map m JOIN images i ON i.tile_id=m.tile_id ORDER BY m.zoom_level,m.tile_column,m.tile_row")
+	rows, err := queryNormalizedArtifactTiles(ctx, src, true)
 	if err != nil {
 		return fmt.Errorf("query normalized MBTiles: %w", err)
 	}
@@ -485,7 +520,7 @@ func importNormalizedToNormalized(ctx context.Context, src *sql.DB, db *storage.
 }
 
 func importNormalizedToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p *artifactProgress, digest *artifactTileDigest) (err error) {
-	rows, err := src.QueryContext(ctx, "SELECT m.zoom_level,m.tile_column,m.tile_row,i.tile_data FROM map m JOIN images i ON i.tile_id=m.tile_id ORDER BY m.zoom_level,m.tile_column,m.tile_row")
+	rows, err := queryNormalizedArtifactTiles(ctx, src, false)
 	if err != nil {
 		return fmt.Errorf("query normalized MBTiles: %w", err)
 	}

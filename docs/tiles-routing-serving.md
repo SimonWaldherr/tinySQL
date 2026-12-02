@@ -184,6 +184,30 @@ GOMAXPROCS=1 go test -tags sqliteimport ./benchmarks -run '^$' \
   -bench '^BenchmarkMBTilesArtifactWithXYIndexAgainstSQLite$' -benchmem -benchtime=3x -count=3
 ```
 
+For normalized input with a tile-ID index on the images table and no complete
+coordinate index on the map, the source query sorts coordinates and image IDs
+before looking up the payloads. SQLite's temporary-buffer spill counter fell
+from 20.8 MB to zero for 8,192 coordinates sharing 1,024 images. Both queries
+read the same tile bytes in the same coordinate order.
+
+Five alternating single-import processes per variant on the same host gave
+these medians. Time includes archive validation and publication. Peak RSS
+also includes fixture creation.
+
+| Destination | Import time before → after | Peak RSS before → after |
+| --- | ---: | ---: |
+| Flat | 204 → 139 ms | 79.0 → 75.1 MB |
+| Normalized | 149 → 82 ms | 39.0 → 34.9 MB |
+
+With a complete map coordinate index, the importer uses the existing ordered
+join. Indexed-map control imports were within about 4 ms of the baseline.
+
+```sh
+GOMAXPROCS=1 go test -tags sqliteimport ./benchmarks -run '^$' \
+  -bench '^BenchmarkMBTilesNormalizedSourceImport$/^unindexed-map$/^normalized$' \
+  -benchmem -benchtime=1x -count=1
+```
+
 The importer copies source-owned tile bytes into reusable batch chunks.
 The retained payload buffer is capped at 1 MiB per payload batch. Larger
 tiles and bytes beyond the buffer receive individual copies. The SQLite

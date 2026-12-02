@@ -203,31 +203,35 @@ func TestMBTilesArtifactNormalizedSourcePreservesSharedImages(t *testing.T) {
 	if _, err := db.Exec(`
 CREATE TABLE metadata(name TEXT,value TEXT);
 CREATE TABLE map(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_id TEXT);
-CREATE TABLE images(tile_id TEXT,tile_data BLOB);
+CREATE TABLE images(tile_id TEXT PRIMARY KEY,tile_data BLOB);
 INSERT INTO metadata VALUES('format','pbf');
 INSERT INTO images VALUES('shared',?),('distinct',?);
-INSERT INTO map VALUES(2,0,0,'shared'),(2,1,0,'distinct'),(2,2,0,'shared');`, shared, distinct); err != nil {
+INSERT INTO map VALUES(2,2,0,'shared'),(2,0,0,'shared'),(2,1,0,'distinct');`, shared, distinct); err != nil {
 		t.Fatal(err)
 	}
 	_ = db.Close()
-	target := filepath.Join(t.TempDir(), "dataset.tinysql")
-	result, err := ImportMBTilesArtifact(context.Background(), source, target, &MBTilesArtifactOptions{Schema: MBTilesSchemaNormalized, BatchSize: 1, MaxMemoryBytes: 16 << 20})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Manifest.Tables[1].Rows != 3 || result.Manifest.Tables[2].Rows != 2 {
-		t.Fatalf("shared image counts not preserved: %#v", result.Manifest.Tables)
-	}
-	reader, err := OpenMBTilesReader(context.Background(), target, 4<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reader.Close()
-	for x, want := range [][]byte{shared, distinct, shared} {
-		data, found, err := reader.LookupTile(context.Background(), 2, x, 0)
-		if err != nil || !found || !bytes.Equal(data, want) {
-			t.Fatalf("normalized source lookup x=%d: length=%d found=%v err=%v", x, len(data), found, err)
-		}
+	for _, schema := range []MBTilesArtifactSchema{MBTilesSchemaNormalized, MBTilesSchemaFlat} {
+		t.Run(string(schema), func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "dataset.tinysql")
+			result, err := ImportMBTilesArtifact(t.Context(), source, target, &MBTilesArtifactOptions{Schema: schema, BatchSize: 1, MaxMemoryBytes: 16 << 20})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Manifest.Tables[1].Rows != 3 || schema == MBTilesSchemaNormalized && result.Manifest.Tables[2].Rows != 2 {
+				t.Fatalf("shared image counts not preserved: %#v", result.Manifest.Tables)
+			}
+			reader, err := OpenMBTilesReader(t.Context(), target, 4<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			for x, want := range [][]byte{shared, distinct, shared} {
+				data, found, err := reader.LookupTile(t.Context(), 2, x, 0)
+				if err != nil || !found || !bytes.Equal(data, want) {
+					t.Fatalf("normalized source lookup x=%d: length=%d found=%v err=%v", x, len(data), found, err)
+				}
+			}
+		})
 	}
 }
 

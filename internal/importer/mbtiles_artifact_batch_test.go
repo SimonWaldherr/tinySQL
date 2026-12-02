@@ -124,6 +124,44 @@ func TestQueryFlatArtifactTilesPreservesOrderAndPayload(t *testing.T) {
 	}
 }
 
+func TestQueryNormalizedArtifactTilesPreservesJoinMultiplicity(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`
+		CREATE TABLE map(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_id TEXT);
+		CREATE TABLE images(tile_id TEXT COLLATE NOCASE,tile_data BLOB);
+		CREATE INDEX images_id ON images(tile_id);
+		INSERT INTO map VALUES (2,1,1,'missing'),(2,0,1,'shared');
+		INSERT INTO images VALUES ('Shared',X'00'),('shared',X'01');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := queryNormalizedArtifactTiles(t.Context(), db, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var seen [2]bool
+	for rows.Next() {
+		var z, x, y int
+		var id string
+		var data []byte
+		if err := rows.Scan(&z, &x, &y, &id, &data); err != nil {
+			t.Fatal(err)
+		}
+		if z != 2 || x != 0 || y != 1 || id != "shared" || len(data) != 1 || data[0] > 1 || seen[data[0]] {
+			t.Fatalf("unexpected join result %d/%d/%d tile_id %q: %x", z, x, y, id, data)
+		}
+		seen[data[0]] = true
+	}
+	if err := rows.Err(); err != nil || !seen[0] || !seen[1] {
+		t.Fatalf("joined payloads seen = %v, error: %v", seen, err)
+	}
+}
+
 func TestFlattenedMBTilesResourceEstimateCountsSharedPayloads(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {

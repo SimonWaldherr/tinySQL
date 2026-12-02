@@ -35,6 +35,68 @@ func BenchmarkMBTilesArtifactWithXYIndexAgainstSQLite(b *testing.B) {
 	benchmarkMBTilesArtifactAgainstSQLite(b, 4_096, true)
 }
 
+// BenchmarkMBTilesNormalizedSourceImport measures fully validated imports of
+// shared image payloads with and without a coordinate index on the source map.
+func BenchmarkMBTilesNormalizedSourceImport(b *testing.B) {
+	b.Run("unindexed-map", func(b *testing.B) { benchmarkMBTilesNormalizedSourceImport(b, false) })
+	b.Run("indexed-map", func(b *testing.B) { benchmarkMBTilesNormalizedSourceImport(b, true) })
+}
+
+func benchmarkMBTilesNormalizedSourceImport(b *testing.B, indexedMap bool) {
+	source := filepath.Join(b.TempDir(), "normalized.mbtiles")
+	src, err := sql.Open("sqlite", source)
+	if err != nil {
+		b.Fatal(err)
+	}
+	_, seedErr := src.Exec(`
+		CREATE TABLE map(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_id TEXT);
+		CREATE TABLE images(tile_id TEXT PRIMARY KEY,tile_data BLOB);
+		WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<1023)
+		INSERT INTO images SELECT printf('%04d',i),CAST(printf('%04d',i)||zeroblob(CASE WHEN i%5=0 THEN 9000 ELSE 900 END) AS BLOB) FROM seq;
+		WITH RECURSIVE seq(i) AS (SELECT 8191 UNION ALL SELECT i-1 FROM seq WHERE i>0)
+		INSERT INTO map SELECT 8,i%256,i/256,printf('%04d',i%1024) FROM seq;`)
+	if seedErr == nil && indexedMap {
+		_, seedErr = src.Exec("CREATE UNIQUE INDEX map_zxy ON map(zoom_level,tile_column,tile_row)")
+	}
+	if closeErr := src.Close(); seedErr != nil || closeErr != nil {
+		b.Fatalf("seed normalized source: %v, close: %v", seedErr, closeErr)
+	}
+
+	want := append([]byte("0775"), make([]byte, 9000)...)
+	for _, schema := range []importer.MBTilesArtifactSchema{importer.MBTilesSchemaFlat, importer.MBTilesSchemaNormalized} {
+		b.Run(string(schema), func(b *testing.B) {
+			target := filepath.Join(b.TempDir(), "dataset.tinysql")
+			opts := importer.MBTilesArtifactOptions{Schema: schema, BatchSize: 512, MaxMemoryBytes: 64 << 20}
+			b.ReportAllocs()
+			for b.Loop() {
+				result, err := importer.ImportMBTilesArtifact(b.Context(), source, target, &opts)
+				b.StopTimer()
+				if err != nil {
+					b.Fatal(err)
+				}
+				if result.Estimate.TileCount != 8192 {
+					b.Fatalf("unexpected estimate: %+v", result.Estimate)
+				}
+				reader, err := importer.OpenMBTilesReader(b.Context(), target, 16<<20)
+				if err != nil {
+					b.Fatal(err)
+				}
+				data, found, lookupErr := reader.LookupTile(b.Context(), 8, 7, 7)
+				if closeErr := reader.Close(); lookupErr != nil || closeErr != nil || !found || !bytes.Equal(data, want) {
+					b.Fatalf("normalized parity lookup: found=%v bytes=%d error=%v close=%v", found, len(data), lookupErr, closeErr)
+				}
+				if err := os.RemoveAll(target); err != nil {
+					b.Fatal(err)
+				}
+				b.StartTimer()
+			}
+			if peak := benchmarkPeakRSSBytes(); peak > 0 {
+				b.ReportMetric(float64(peak), "peak_rss_B")
+			}
+		})
+	}
+}
+
 func benchmarkMBTilesArtifactAgainstSQLite(b *testing.B, tileCount int, addXYIndex bool) {
 	source := filepath.Join(b.TempDir(), "source.mbtiles")
 	buildValidArtifactBenchmarkSource(b, source, tileCount)
