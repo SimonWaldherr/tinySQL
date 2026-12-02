@@ -55,11 +55,15 @@ import (
 
 // ─────────────────────────── Stop words ──────────────────────────────────────
 
-var ftsStopWords = map[string]bool{
-	"a": true, "an": true, "the": true, "and": true, "or": true,
-	"but": true, "in": true, "on": true, "at": true, "to": true,
-	"for": true, "of": true, "with": true, "by": true, "is": true,
-	"was": true, "are": true, "be": true, "it": true, "as": true,
+// Match the fixed tokenizer vocabulary without hashing each token.
+func ftsIsStopWord(token string) bool {
+	switch token {
+	case "a", "an", "the", "and", "or", "but", "in", "on", "at", "to",
+		"for", "of", "with", "by", "is", "was", "are", "be", "it", "as":
+		return true
+	default:
+		return false
+	}
 }
 
 // ─────────────────────────── Tokenizer ───────────────────────────────────────
@@ -969,7 +973,7 @@ func ftsForEachToken(text string, visit func(string) bool) {
 			}
 			token = string(buf)
 		}
-		if !ftsStopWords[token] && len(token) > 1 {
+		if len(token) > 1 && !ftsIsStopWord(token) {
 			token = ftsStem(token)
 			if !visit(token) {
 				return
@@ -2343,7 +2347,7 @@ func ftsIDFLookup(entry ftsDocCacheEntry) ftsIDFFunc {
 
 // ftsAutoOrExpandStopWords holds the natural-language stopword list used by
 // ftsAutoOrExpand. It intentionally duplicates (rather than reuses) the
-// smaller ftsStopWords map above: ftsStopWords is tuned for FTS_MATCH/
+// smaller ftsIsStopWord list above: it is tuned for FTS_MATCH/
 // FTS_RANK's own tokenizer (which already strips punctuation and applies
 // stemming), while this list targets raw natural-language questions/queries
 // coming from RAG_SEARCH callers and additionally covers question words

@@ -651,3 +651,18 @@ In `BenchmarkRAGContextFromHitColumns`, warm expansion with six table hits
 fell from 13,144 to 10,936 B/op and 64 hits from 35,864 to 30,712 B/op.
 CTE-backed hits saved the same 2,208 and 5,152 B/op. Allocation counts stayed
 the same. Host load made the latency measurements inconclusive.
+
+## FTS stop words during tokenization
+
+The tokenizer checks its fixed stop-word list with a switch, avoiding a hash
+lookup for each content token. Tokenization, stemming and persisted postings
+stay identical. Median cold FTS build time across five 250 ms samples fell
+from 2.90 to 2.09 ms for one dense column, from 6.36 to 5.29 ms for three
+columns, and from 266 to 211 µs for the sparse fixture. The full SQL ingest
+fixture remained around 1.84 ms and 839 KB/op for tinySQL. That fixture
+includes statement execution, index build and commit.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkFTSPersistent(Sparse)?Build$' -benchmem -benchtime=250ms -count=5
+```

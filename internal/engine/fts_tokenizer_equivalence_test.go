@@ -35,6 +35,13 @@ func ftsStemReference(w string) string {
 	return w
 }
 
+var ftsStopWordsReference = map[string]bool{
+	"a": true, "an": true, "the": true, "and": true, "or": true,
+	"but": true, "in": true, "on": true, "at": true, "to": true,
+	"for": true, "of": true, "with": true, "by": true, "is": true,
+	"was": true, "are": true, "be": true, "it": true, "as": true,
+}
+
 // ftsTokenizeReference is the pre-optimization ftsTokenize, using the reference
 // stemmer so this test stays independent of TestFTSStemMatchesReference.
 func ftsTokenizeReference(text string) []string {
@@ -53,7 +60,7 @@ func ftsTokenizeReference(text string) []string {
 	raw := strings.Fields(sb.String())
 	out := raw[:0]
 	for _, w := range raw {
-		if !ftsStopWords[w] && len(w) > 1 {
+		if !ftsStopWordsReference[w] && len(w) > 1 {
 			out = append(out, ftsStemReference(w))
 		}
 	}
@@ -139,6 +146,7 @@ func ftsTokenizeCorpus() []string {
 		// Stop words adjacent to content words.
 		"the vector and the index",
 		"IS IT AS BY",
+		"a an the and or but in on at to for of with by is was are be it as",
 		// Long-ish document to exercise the slice capacity estimate.
 		strings.Repeat("alpha beta gamma delta epsilon ", 40),
 		// Short-word text, where the capacity estimate under-reserves.
