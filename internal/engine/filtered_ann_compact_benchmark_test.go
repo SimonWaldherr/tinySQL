@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -74,4 +75,65 @@ func BenchmarkFilteredANNSelectiveSearch(b *testing.B) {
 			b.Fatalf("selection returned %d rows: %v", len(rows), err)
 		}
 	}
+}
+
+func BenchmarkFilteredANNSelectiveSQL(b *testing.B) {
+	const tenant, name = "default", "bench_selective_ann"
+	const dims = 64
+	db := storage.NewDB()
+	b.Cleanup(func() {
+		purgeVectorCachesFor(tenant, name)
+		_ = db.Close()
+	})
+	table := storage.NewTable(name, []storage.Column{
+		{Name: "id", Type: storage.IntType},
+		{Name: "scope", Type: storage.TextType},
+		{Name: "embedding", Type: storage.VectorType},
+	}, false)
+	table.Rows = make([][]any, 8*vecSearchParallelMinRows)
+	for id := range table.Rows {
+		scope, distance := "blocked", 0.0
+		if id%8 == 0 {
+			scope, distance = "allowed", float64(id/8+1)
+		}
+		vector := make([]float64, dims)
+		vector[0] = distance
+		table.Rows[id] = []any{id, scope, vector}
+	}
+	if err := db.Put(tenant, table); err != nil {
+		b.Fatal(err)
+	}
+	query := "[" + strings.Repeat("0,", dims-1) + "0]"
+	stmt, err := NewParser(`SELECT id,_vec_distance FROM VEC_SEARCH_FILTERED('bench_selective_ann','embedding','` + query + `',10,
+		'{"metric":"l2","index":"hnsw","pre_filter":{"equals":{"scope":"allowed"}}}')`).ParseStatement()
+	if err != nil {
+		b.Fatal(err)
+	}
+	execute := func(b *testing.B) {
+		b.Helper()
+		result, err := Execute(b.Context(), db, tenant, stmt)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(result.Rows) != 10 || result.Rows[0]["id"] != 0 || result.Rows[9]["id"] != 72 || result.Rows[0]["_vec_distance"] != float64(1) {
+			b.Fatalf("unexpected filtered ANN results: %v", result.Rows)
+		}
+	}
+	b.Run("ColdANN", func(b *testing.B) {
+		execute(b) // Warm the row filter and SQL options before isolating the vector build.
+		b.ReportAllocs()
+		for b.Loop() {
+			b.StopTimer()
+			purgeVectorCachesFor(tenant, name)
+			b.StartTimer()
+			execute(b)
+		}
+	})
+	b.Run("WarmANN", func(b *testing.B) {
+		execute(b)
+		b.ReportAllocs()
+		for b.Loop() {
+			execute(b)
+		}
+	})
 }

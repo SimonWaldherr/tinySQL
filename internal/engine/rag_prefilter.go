@@ -1066,10 +1066,21 @@ func ragVecSearchCandidatesFiltered(ctx context.Context, env ExecEnv, a vecSearc
 	index := "flat"
 	var rows []vecScoredRow
 	if a.indexMode == vecIndexHNSW && len(filter.rows) >= vecSearchParallelMinRows {
-		cache := getVecColumnCache(tenant, table, vecColIdx, needNorm)
+		var cache vecSearchColumnCacheEntry
+		if table.Cols[vecColIdx].Type == storage.VectorType && len(filter.rows) <= len(table.Rows)/ragFilteredANNCompactDivisor {
+			// A compact graph can borrow warm vectors or pack only the allowed
+			// rows on a cache miss. Its own compact cache also serves a warm hit.
+			key := vecSearchColumnCacheKey{source: table, tenant: tenant, table: table.Name, colIdx: vecColIdx}
+			cache, _ = currentVecColumnCache(key, false)
+		} else {
+			cache = getVecColumnCache(tenant, table, vecColIdx, needNorm)
+		}
 		idx, buildErr := getRAGFilteredANNIndex(searchCtx, tenant, table, vecColIdx, a.metric, len(a.queryVec), filter, cache)
 		if buildErr != nil {
 			return nil, buildErr
+		}
+		if idx.filteredCache == nil && cache.table == nil {
+			cache = getVecColumnCache(tenant, table, vecColIdx, needNorm)
 		}
 		index = "filter-hnsw"
 		rows, err = idx.searchFiltered(searchCtx, a.queryVec, queryNorm, a.k, cache, filter)

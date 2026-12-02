@@ -108,7 +108,7 @@ func TestFilteredANNCompactMatchesPhysicalGraph(t *testing.T) {
 func TestFilteredANNCompactEligibilityAndCancellation(t *testing.T) {
 	table, cache, _ := sparseFilteredANNFixture(16, 4, 2)
 	for _, rows := range [][]int{{0, 4, 8, 12, 15}, {4, 0}, {0, 0}, {-1}, {16}} {
-		local, _, err := compactRAGFilterCache(t.Context(), cache, rows, false)
+		local, err := compactRAGFilterCache(t.Context(), cache, rows, false)
 		if err != nil || local != nil {
 			t.Fatalf("non-selective or non-canonical filter %v used local IDs: %v", rows, err)
 		}
@@ -130,6 +130,90 @@ func TestFilteredANNCompactEligibilityAndCancellation(t *testing.T) {
 	}
 	if _, err := idx.searchFiltered(ctx, []float64{1, 2}, 0, 1, cache, &ragRowFilter{rows: []int{0}}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled compact search returned %v", err)
+	}
+}
+
+func TestFilteredANNColdCompactOwnedVectors(t *testing.T) {
+	const tenant = "compact-cold"
+	for _, metric := range []string{"cosine", "l2", "manhattan", "dot"} {
+		t.Run(metric, func(t *testing.T) {
+			table := storage.NewTable("compact_owned", []storage.Column{{Name: "embedding", Type: storage.VectorType}}, false)
+			filter := &ragRowFilter{}
+			table.Rows = make([][]any, 384)
+			for row := range table.Rows {
+				table.Rows[row] = []any{[]float64{1, 0}}
+				if row%4 != 0 {
+					continue
+				}
+				filter.rows = append(filter.rows, row)
+				table.Rows[row] = []any{[]float64{float64(row%11 + 2), 1}}
+			}
+			table.Rows[4][0] = []float64{1}
+			table.Rows[8][0] = []float64{0, 0}
+			table.Rows[12][0] = []float64{math.NaN(), 1}
+			table.Rows[16][0] = nil
+			table.Rows[20][0] = "[3,1]"
+			table.Rows[24][0] = "invalid"
+			table.Rows[28] = nil
+
+			// A privately packed full cache is the reference used before the
+			// compact graph could build directly from its allowed rows.
+			cache := buildVecColumnCache(table, 0, metricNeedsNorms(metric))
+			want, err := buildRAGFilteredANNIndex(t.Context(), table, metric, 2, cache, filter)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := buildColdRAGFilteredANNIndex(t.Context(), tenant, table, 0, metric, 2, filter)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.filteredCache == nil || got.filteredCache.rowCount() != len(filter.rows) || got.entry != want.entry ||
+				got.maxLevel != want.maxLevel || !slices.Equal(got.levels, want.levels) ||
+				!reflect.DeepEqual(got.neighbors, want.neighbors) {
+				t.Fatal("cold, owned graph differed from the graph built using a full column")
+			}
+			rawVector := table.Rows[0][0].([]float64)
+			rawVector[0] = -10000
+			if !slices.Equal(got.filteredCache.vector(0), []float64{2, 1}) {
+				t.Fatal("owned graph retained mutable table vector storage")
+			}
+			query := []float64{1, 0}
+			norm := vectorL2Norm(query)
+			for _, k := range []int{1, 20, len(filter.rows) + 1} {
+				rows, err := got.searchFiltered(t.Context(), query, norm, k, vecSearchColumnCacheEntry{}, filter)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var expected []vecScoredRow
+				if k > len(filter.rows) {
+					expected, err = ragVecTopKAllowed(t.Context(), filter.rows, len(query), k, cache, buildVecDistanceFunc(metric, query, norm), metricNeedsNorms(metric))
+				} else {
+					expected, err = want.searchFiltered(t.Context(), query, norm, k, cache, filter)
+				}
+				if err != nil || !reflect.DeepEqual(rows, expected) {
+					t.Fatalf("k=%d: cold graph returned %v, want %v (%v)", k, rows, expected, err)
+				}
+			}
+		})
+	}
+}
+
+func TestFilteredANNCompactCosineFromColumnWithoutNorms(t *testing.T) {
+	table, cache, filter := sparseFilteredANNFixture(64, 16, 2)
+	cache.normsReady = false
+	for row, value := range cache.overrides {
+		value.norm = 0
+		cache.overrides[row] = value
+	}
+	idx, err := buildRAGFilteredANNIndex(t.Context(), table, "cosine", 2, cache, filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for local, row := range filter.rows {
+		vec, norm, valid := idx.filteredCache.resolveRow(local, true)
+		if !valid || norm == 0 || norm != vectorL2Norm(cache.overrides[row].vector) || !slices.Equal(vec, cache.overrides[row].vector) {
+			t.Fatalf("row %d: compact norm = %v for %v", row, norm, vec)
+		}
 	}
 }
 
@@ -156,6 +240,10 @@ func TestFilteredANNCompactPublicPermissionsMutationAndConcurrency(t *testing.T)
 			t.Fatalf("compact ACL result = %v, want %v", got.Rows, want)
 		}
 		got.Rows[0]["id"] = -1
+	}
+	key := vecSearchColumnCacheKey{source: table, tenant: "default", table: table.Name, colIdx: 2}
+	if _, ok := currentVecColumnCache(key, false); ok {
+		t.Fatal("cold build or warm graph hit populated the full source vector column")
 	}
 	execSQL(t, db, `UPDATE compact_acl SET embedding='[10000,0]' WHERE id=0`)
 	want = []Row{{"id": 4, "_vec_rank": 1, "_vec_distance": float64(1)}, {"id": 8, "_vec_rank": 2, "_vec_distance": float64(2)}, {"id": 12, "_vec_rank": 3, "_vec_distance": float64(2)}}

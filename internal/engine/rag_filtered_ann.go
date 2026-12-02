@@ -11,7 +11,10 @@ import (
 // or tenant slice and must be built before searching, never by filtering a
 // global ANN frontier afterwards. That preserves both isolation and recall
 // within the allowed set.
-const maxRAGFilteredANNCaches = 64
+const (
+	maxRAGFilteredANNCaches      = 64
+	ragFilteredANNCompactDivisor = 4
+)
 
 type ragFilteredANNKey struct {
 	tenant  string
@@ -64,14 +67,17 @@ func getRAGFilteredANNIndex(ctx context.Context, tenant string, table *storage.T
 	ragFilteredANNCache.builds[key] = call
 	ragFilteredANNCache.Unlock()
 
-	call.idx, call.err = buildRAGFilteredANNIndex(ctx, table, metric, dims, cache, filter)
+	if cache.table == nil {
+		call.idx, call.err = buildColdRAGFilteredANNIndex(ctx, tenant, table, colIdx, metric, dims, filter)
+	} else {
+		call.idx, call.err = buildRAGFilteredANNIndex(ctx, table, metric, dims, cache, filter)
+	}
 
 	ragFilteredANNCache.Lock()
 	delete(ragFilteredANNCache.builds, key)
 	if call.err == nil && call.idx != nil && table.Version == key.version {
-		// Compact graphs borrow immutable vector payloads. Retire older
-		// generations before publishing so a busy ACL cache cannot pin many
-		// obsolete packed columns after updates or rebuilds.
+		// Compact graphs retain immutable packed vectors. Retire older
+		// generations so the ACL cache cannot pin obsolete payloads.
 		for stale := range ragFilteredANNCache.entries {
 			if stale.tenant == key.tenant && stale.table == key.table && stale.version != key.version {
 				delete(ragFilteredANNCache.entries, stale)
@@ -91,60 +97,101 @@ func getRAGFilteredANNIndex(ctx context.Context, tenant string, table *storage.T
 }
 
 func buildRAGFilteredANNIndex(ctx context.Context, table *storage.Table, metric string, dims int, cache vecSearchColumnCacheEntry, filter *ragRowFilter) (*vecHNSWIndex, error) {
-	version, structVersion := table.Version, table.StructVersion()
-	local, rowIDs, err := compactRAGFilterCache(ctx, cache, filter.rows, metricNeedsNorms(metric))
+	idx := newRAGFilteredANNIndex(table, metric, dims)
+	local, err := compactRAGFilterCache(ctx, cache, filter.rows, metricNeedsNorms(metric))
 	if err != nil {
 		return nil, err
 	}
-	buildCache := cache
-	if local != nil {
-		buildCache = *local
+	idx.filteredCache = local
+	return idx.buildFilteredGraph(ctx, cache, filter.rows)
+}
+
+func buildColdRAGFilteredANNIndex(ctx context.Context, tenant string, table *storage.Table, colIdx int, metric string, dims int, filter *ragRowFilter) (*vecHNSWIndex, error) {
+	idx := newRAGFilteredANNIndex(table, metric, dims)
+	compact, err := canCompactRAGFilter(ctx, filter.rows, len(table.Rows))
+	if err != nil {
+		return nil, err
 	}
-	idx := &vecHNSWIndex{
-		table: table, version: version, structVersion: structVersion,
+	needNorm := metricNeedsNorms(metric)
+	if !compact {
+		cache := getVecColumnCache(tenant, table, colIdx, needNorm)
+		return buildRAGFilteredANNIndex(ctx, table, metric, dims, cache, filter)
+	}
+	// Gather row headers only. The usual segment builder then owns its packed
+	// vector payloads and computes norms only for the allowed rows.
+	rows := make([][]any, len(filter.rows))
+	for i, row := range filter.rows {
+		rows[i] = table.Rows[row]
+	}
+	idx.filteredCache = &vecSearchColumnCacheEntry{
+		table: table, version: idx.version, structVersion: idx.structVersion,
+		rows: len(rows), segments: appendVecColumnSegments(nil, rows, colIdx, needNorm, 0), normsReady: needNorm,
+	}
+	return idx.buildFilteredGraph(ctx, vecSearchColumnCacheEntry{}, filter.rows)
+}
+
+func newRAGFilteredANNIndex(table *storage.Table, metric string, dims int) *vecHNSWIndex {
+	return &vecHNSWIndex{
+		table: table, version: table.Version, structVersion: table.StructVersion(),
 		metric: metric, dims: dims, entry: -1, maxLevel: -1,
-		levels: make([]int, buildCache.rowCount()), neighbors: make([][][]int, buildCache.rowCount()),
-		filteredRows: rowIDs, filteredCache: local,
 	}
+}
+
+func (idx *vecHNSWIndex) buildFilteredGraph(ctx context.Context, buildCache vecSearchColumnCacheEntry, rows []int) (*vecHNSWIndex, error) {
+	compact := idx.filteredCache != nil
+	if compact {
+		buildCache = *idx.filteredCache
+		idx.filteredRows = append([]int(nil), rows...)
+	}
+	idx.levels = make([]int, buildCache.rowCount())
+	idx.neighbors = make([][][]int, buildCache.rowCount())
 	visited := acquireVisited(buildCache.rowCount())
 	defer releaseVisited(visited)
 	scratch := acquireHNSWScratch()
 	defer releaseHNSWScratch(scratch)
-	for pos, rowIdx := range filter.rows {
+	for pos, rowIdx := range rows {
 		if pos&1023 == 0 {
 			if err := checkCtx(ctx); err != nil {
 				return nil, err
 			}
 		}
-		if local != nil {
+		if compact {
 			rowIdx = pos
 		}
-		if validCacheRow(buildCache, rowIdx, dims) {
+		if validCacheRow(buildCache, rowIdx, idx.dims) {
 			idx.insertHNSWNode(rowIdx, buildCache, visited, scratch)
 		}
 	}
 	return idx, nil
 }
 
-// A selective graph should scale with the allowed set, not with its source
-// corpus. This view copies vector headers and cached norms, never payloads.
-// For broad filters the extra headers would cost more than they save, so keep
-// the original physical-ID layout. Sorted IDs preserve every distance tie.
-func compactRAGFilterCache(ctx context.Context, cache vecSearchColumnCacheEntry, rows []int, needNorm bool) (*vecSearchColumnCacheEntry, []int, error) {
-	if len(rows) > cache.rowCount()/4 {
-		return nil, nil, nil
+// Broad filters keep the original physical-ID layout. A compact graph requires
+// sorted, unique physical IDs to preserve distance ties when it uses local IDs.
+func canCompactRAGFilter(ctx context.Context, rows []int, rowCount int) (bool, error) {
+	if len(rows) > rowCount/ragFilteredANNCompactDivisor {
+		return false, nil
 	}
 	previous := -1
 	for pos, row := range rows {
 		if pos&1023 == 0 {
 			if err := checkCtx(ctx); err != nil {
-				return nil, nil, err
+				return false, err
 			}
 		}
-		if row <= previous || row >= cache.rowCount() {
-			return nil, nil, nil
+		if row <= previous || row >= rowCount {
+			return false, nil
 		}
 		previous = row
+	}
+	return true, nil
+}
+
+// A warm column's immutable payloads can be reused by copying just the vector
+// headers and norms for the allowed rows.
+func compactRAGFilterCache(ctx context.Context, cache vecSearchColumnCacheEntry, rows []int, needNorm bool) (*vecSearchColumnCacheEntry, error) {
+	compact, err := canCompactRAGFilter(ctx, rows, cache.rowCount())
+	if !compact || err != nil {
+		return nil, err
 	}
 	segment := vecColumnSegment{vectors: make([][]float64, len(rows)), valid: make([]bool, len(rows))}
 	if needNorm {
@@ -153,12 +200,17 @@ func compactRAGFilterCache(ctx context.Context, cache vecSearchColumnCacheEntry,
 	for pos, row := range rows {
 		if pos&1023 == 0 {
 			if err := checkCtx(ctx); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 		}
-		vec, norm, valid := cache.resolveRow(row, needNorm)
+		vec, norm, valid := cache.resolveRow(row, needNorm && cache.normsReady)
 		segment.vectors[pos], segment.valid[pos] = vec, valid
 		if needNorm {
+			// A column warmed by a non-cosine query has no cached norms,
+			// including for rows represented by update overrides.
+			if valid && !cache.normsReady {
+				norm = vectorL2Norm(vec)
+			}
 			segment.norms[pos] = norm
 		}
 	}
@@ -166,7 +218,7 @@ func compactRAGFilterCache(ctx context.Context, cache vecSearchColumnCacheEntry,
 		table: cache.table, version: cache.version, structVersion: cache.structVersion,
 		rows: len(rows), segments: []vecColumnSegment{segment}, normsReady: needNorm,
 	}
-	return local, append([]int(nil), rows...), nil
+	return local, nil
 }
 
 // searchFiltered traverses a graph containing only allowed rows. The exact
@@ -191,19 +243,29 @@ func (idx *vecHNSWIndex) searchFiltered(ctx context.Context, query []float64, qu
 	if err != nil {
 		return nil, err
 	}
+	var result []vecScoredRow
 	if len(candidates) >= k {
 		// Filter-local graphs have no delta rows. The traversal already sorts
 		// candidates nearest first; copy the prefix out of pooled scratch.
-		result := append([]vecScoredRow(nil), candidates[:k]...)
-		if idx.filteredCache != nil {
-			for i := range result {
-				result[i].rowIdx = idx.filteredRows[result[i].rowIdx]
-			}
+		result = append([]vecScoredRow(nil), candidates[:k]...)
+	} else {
+		distFn := buildVecDistanceFunc(idx.metric, query, queryNorm)
+		needNorm := vecDistanceFuncNeedsNorm(idx.metric)
+		if idx.filteredCache == nil {
+			return ragVecTopKAllowed(ctx, allowed.rows, len(query), k, cache, distFn, needNorm)
 		}
-		return result, nil
+		scan := vecFlatScan{cache: searchCache, needNorm: needNorm, distance: distFn}
+		result, err = scan.topK(ctx, searchCache.rowCount(), len(query), k)
+		if err != nil {
+			return nil, err
+		}
 	}
-	distFn := buildVecDistanceFunc(idx.metric, query, queryNorm)
-	return ragVecTopKAllowed(ctx, allowed.rows, len(query), k, cache, distFn, vecDistanceFuncNeedsNorm(idx.metric))
+	if idx.filteredCache != nil {
+		for i := range result {
+			result[i].rowIdx = idx.filteredRows[result[i].rowIdx]
+		}
+	}
+	return result, nil
 }
 
 func purgeRAGFilteredANNCachesFor(tenant, table string) {

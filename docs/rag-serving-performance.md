@@ -425,10 +425,25 @@ back to physical rows, preserving physical-ID level seeds, topology, distance
 bits and tie order. Broad or noncanonical row sets retain the previous layout;
 an insufficient ANN frontier still falls back to exact allowed-row scoring.
 
-The compact view borrows immutable vector payloads rather than duplicating
-embeddings. It can keep a packed column segment resident while cached. New
-publications remove obsolete versions of the same source-table object, and
-superseded in-flight builds are returned privately without being cached.
+With a warm column, the compact graph borrows immutable vector payloads.
+A cold selective search on a native VECTOR column packs only the allowed
+rows. If the graph needs exact fallback, the compact vectors also serve
+that scan. A later full-column lookup can populate a separate cache for the
+whole corpus. New publications remove obsolete graph versions for the same
+source-table object.
+
+On the filtered SQL fixture with 4,096 allowed 64-dimensional vectors out
+of 32,768, cold median time fell from 24.75 to 19.74 ms and Go allocation
+volume from 18.58 to 3.18 MB per query. The warm control used 8,488 B/op
+and 61 allocations in both versions. These are medians of five matched
+200 ms runs against `5f535c3` on Apple M2 Max with Go 1.27.4 and one Go
+worker. The cold run retains the SQL and row-filter inputs and clears
+the graph and vector-column caches.
+
+```sh
+GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^BenchmarkFilteredANNSelectiveSQL$' -benchmem -benchtime=200ms -count=5
+```
 
 New HNSW neighbor lists start with room for 16 links. A layer-zero list
 grows toward its 32-link limit only when reverse links need the space.
