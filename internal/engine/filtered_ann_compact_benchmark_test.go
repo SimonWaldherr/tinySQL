@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"runtime"
 	"strings"
 	"testing"
@@ -26,6 +27,18 @@ func sparseFilteredANNFixture(rows, allowed, dims int) (*storage.Table, vecSearc
 		cache.overrides[row] = vecColumnOverride{vector: vector, norm: vectorL2Norm(vector), valid: true}
 	}
 	return table, cache, filter
+}
+
+func setUniformFilteredANNVectors(cache vecSearchColumnCacheEntry, filter *ragRowFilter) {
+	random := rand.New(rand.NewPCG(11, 97))
+	for _, row := range filter.rows {
+		value := cache.overrides[row]
+		for i := range value.vector {
+			value.vector[i] = 2*random.Float64() - 1
+		}
+		value.norm = vectorL2Norm(value.vector)
+		cache.overrides[row] = value
+	}
 }
 
 func BenchmarkFilteredANNSelectiveBuild(b *testing.B) {
@@ -74,6 +87,36 @@ func BenchmarkFilteredANNSelectiveSearch(b *testing.B) {
 		if err != nil || len(rows) != 20 {
 			b.Fatalf("selection returned %d rows: %v", len(rows), err)
 		}
+	}
+}
+
+func BenchmarkFilteredANNGraphBuild(b *testing.B) {
+	const allowed, dims = 4096, 32
+	for _, workload := range []string{"Clustered", "Uniform"} {
+		b.Run(workload, func(b *testing.B) {
+			table, cache, filter := sparseFilteredANNFixture(8*allowed, allowed, dims)
+			if workload == "Uniform" {
+				setUniformFilteredANNVectors(cache, filter)
+			}
+			b.ReportAllocs()
+			var idx *vecHNSWIndex
+			for b.Loop() {
+				var err error
+				idx, err = buildRAGFilteredANNIndex(b.Context(), table, "cosine", dims, cache, filter)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			links, allocated := 0, 0
+			for _, layers := range idx.neighbors {
+				for _, neighbors := range layers {
+					links += len(neighbors)
+					allocated += cap(neighbors)
+				}
+			}
+			b.ReportMetric(float64(links), "edges")
+			b.ReportMetric(float64(allocated), "edge_slots")
+		})
 	}
 }
 

@@ -139,9 +139,11 @@ func newRAGFilteredANNIndex(table *storage.Table, metric string, dims int) *vecH
 
 func (idx *vecHNSWIndex) buildFilteredGraph(ctx context.Context, buildCache vecSearchColumnCacheEntry, rows []int) (*vecHNSWIndex, error) {
 	compact := idx.filteredCache != nil
+	var arena *hnswBuildArena
 	if compact {
 		buildCache = *idx.filteredCache
 		idx.filteredRows = append([]int(nil), rows...)
+		arena = &hnswBuildArena{}
 	}
 	idx.levels = make([]int, buildCache.rowCount())
 	idx.neighbors = make([][][]int, buildCache.rowCount())
@@ -159,7 +161,7 @@ func (idx *vecHNSWIndex) buildFilteredGraph(ctx context.Context, buildCache vecS
 			rowIdx = pos
 		}
 		if validCacheRow(buildCache, rowIdx, idx.dims) {
-			idx.insertHNSWNode(rowIdx, buildCache, visited, scratch)
+			idx.insertHNSWNodeWithArena(rowIdx, buildCache, visited, scratch, arena)
 		}
 	}
 	return idx, nil

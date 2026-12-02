@@ -1178,6 +1178,43 @@ func extendVecHNSWIndex(ctx context.Context, idx *vecHNSWIndex, cache vecSearchC
 // layer whose result is thinned by the neighbor-selection heuristic
 // (selectHNSWNeighbors) before the node is linked in both directions.
 func (idx *vecHNSWIndex) insertHNSWNode(rowIdx int, cache vecSearchColumnCacheEntry, visited *vecVisitedSet, scratch *vecHNSWScratch) {
+	idx.insertHNSWNodeWithArena(rowIdx, cache, visited, scratch, nil)
+}
+
+const vecHNSWSmallForward = vecHNSWM / 4
+
+// hnswBuildArena is local to one unpublished filtered graph. It allocates
+// layer headers in batches and keeps one released link buffer of each forward
+// capacity for the next node. Mutable global graphs use standalone storage.
+type hnswBuildArena struct {
+	layers      [][]int
+	freeForward [vecHNSWM + 1][]int
+}
+
+func (a *hnswBuildArena) nodeLayers(count int) [][]int {
+	if a == nil {
+		return make([][]int, count)
+	}
+	if len(a.layers) < count {
+		a.layers = make([][]int, 256)
+	}
+	layers := a.layers[:count:count]
+	a.layers = a.layers[count:]
+	return layers
+}
+
+func (a *hnswBuildArena) forwardLinks(count, capacity int) []int {
+	if a != nil {
+		links := a.freeForward[capacity]
+		if links != nil {
+			a.freeForward[capacity] = nil
+			return links[:count]
+		}
+	}
+	return make([]int, count, capacity)
+}
+
+func (idx *vecHNSWIndex) insertHNSWNodeWithArena(rowIdx int, cache vecSearchColumnCacheEntry, visited *vecVisitedSet, scratch *vecHNSWScratch, arena *hnswBuildArena) {
 	levelRow := rowIdx
 	if idx.filteredCache != nil {
 		// Preserve the original graph's deterministic levels and topology.
@@ -1185,7 +1222,7 @@ func (idx *vecHNSWIndex) insertHNSWNode(rowIdx int, cache vecSearchColumnCacheEn
 	}
 	level := hnswLevel(levelRow)
 	idx.levels[rowIdx] = level
-	idx.neighbors[rowIdx] = make([][]int, level+1)
+	idx.neighbors[rowIdx] = arena.nodeLayers(level + 1)
 	rows := newVecRowResolver(&cache, metricNeedsNorms(idx.metric))
 	query, queryNorm, ok := rows.resolve(rowIdx)
 	if !ok || (rows.needNorm && queryNorm == 0) {
@@ -1220,13 +1257,19 @@ func (idx *vecHNSWIndex) insertHNSWNode(rowIdx int, cache vecSearchColumnCacheEn
 		// Start at the forward-link limit. Layer 0 grows to its higher
 		// degree limit only if reverse links need the space. Pruning a
 		// full list stages its extra candidate in scratch.
-		links := make([]int, len(selected), vecHNSWM)
+		capacity := vecHNSWM
+		if arena != nil && len(candidates) >= vecHNSWM && len(selected) <= vecHNSWSmallForward {
+			// A strongly clustered node can start with just a few neighbors.
+			// Reserve the other slots only when reverse links need them.
+			capacity = vecHNSWSmallForward
+		}
+		links := arena.forwardLinks(len(selected), capacity)
 		for i, nb := range selected {
 			links[i] = nb.rowIdx
 		}
 		idx.neighbors[rowIdx][layer] = links
 		for _, nb := range selected {
-			idx.addHNSWReverseLink(&scorer, nb.rowIdx, rowIdx, nb.distance, layer, scratch)
+			idx.addHNSWReverseLink(&scorer, nb.rowIdx, rowIdx, nb.distance, layer, scratch, arena)
 		}
 	}
 	if level > idx.maxLevel {
@@ -1239,7 +1282,7 @@ func (idx *vecHNSWIndex) insertHNSWNode(rowIdx int, cache vecSearchColumnCacheEn
 // (every supported metric is symmetric, so the inserting node's distance to
 // from is reused). A list already at its cap is re-thinned with the same
 // heuristic that selected it, over its current members plus the new one.
-func (idx *vecHNSWIndex) addHNSWReverseLink(s *vecRowScorer, from, to int, dist float64, layer int, scratch *vecHNSWScratch) {
+func (idx *vecHNSWIndex) addHNSWReverseLink(s *vecRowScorer, from, to int, dist float64, layer int, scratch *vecHNSWScratch, arena *hnswBuildArena) {
 	if from == to || !idx.hasLayer(from, layer) {
 		return
 	}
@@ -1247,6 +1290,12 @@ func (idx *vecHNSWIndex) addHNSWReverseLink(s *vecRowScorer, from, to int, dist 
 	maxNeighbors := hnswMaxNeighbors(layer)
 	if len(nbs) < maxNeighbors {
 		idx.neighbors[from][layer] = append(nbs, to)
+		capacity := cap(nbs)
+		if arena != nil && len(nbs) == capacity && (capacity == vecHNSWSmallForward || capacity == vecHNSWM) {
+			// The append grew the list. Only the new backing array belongs
+			// to the graph, so a later forward list can reuse the old one.
+			arena.freeForward[capacity] = nbs
+		}
 		return
 	}
 	fromVec, fromNorm, ok := s.rows.resolve(from)

@@ -40,7 +40,12 @@ func legacyPhysicalFilteredANN(ctx context.Context, table *storage.Table, metric
 func TestFilteredANNCompactMatchesPhysicalGraph(t *testing.T) {
 	for _, metric := range []string{"cosine", "l2", "manhattan", "dot"} {
 		t.Run(metric, func(t *testing.T) {
-			table, cache, filter := sparseFilteredANNFixture(10000, 96, 8)
+			// Cover graph builds that span multiple header batches, including
+			// a well-connected graph with many growing reverse-link lists.
+			table, cache, filter := sparseFilteredANNFixture(10000, 384, 8)
+			if metric == "l2" {
+				setUniformFilteredANNVectors(cache, filter)
+			}
 			for _, pos := range []int{3, 5, 7, 9, 11} {
 				row := filter.rows[pos]
 				value := cache.overrides[row]
@@ -93,7 +98,7 @@ func TestFilteredANNCompactMatchesPhysicalGraph(t *testing.T) {
 			}
 			queries := [][]float64{make([]float64, 8), {math.NaN(), 0, 0, 0, 0, 0, 0, 0}, {1, 2, 3, 4, 5, 6, 7, 8}, {-1, 2, -3, 4, -5, 6, -7, 8}}
 			for _, query := range queries {
-				for _, k := range []int{0, 1, 20, 80, 200} {
+				for _, k := range []int{0, 1, 20, 80, len(filter.rows) + 1} {
 					got, gotErr := idx.searchFiltered(t.Context(), query, vectorL2Norm(query), k, cache, filter)
 					want, wantErr := legacyFilteredANNSelection(t.Context(), legacy, query, vectorL2Norm(query), k, cache, filter)
 					if fmt.Sprint(gotErr) != fmt.Sprint(wantErr) || !reflect.DeepEqual(got, want) {

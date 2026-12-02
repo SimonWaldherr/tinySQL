@@ -515,6 +515,38 @@ prior snapshots, threshold crossings, actual close/reopen, hydration and
 current warm-up results. Segmented scans are compared bit-for-bit with the
 resolver path across partial ranges, invalid data and cancellation points.
 
+### Compact filtered HNSW graph memory
+
+Compact filtered builds allocate adjacency slice headers in batches and reuse
+link buffers released when reverse links grow. Nodes that select at most four
+neighbors from a frontier of at least sixteen start with four slots. The graph
+preserves its allowed row set, links and neighbor order.
+
+The graph benchmark uses 4,096 allowed 32-dimensional cosine vectors with
+clustered and uniformly distributed inputs. The SQL benchmark selects from
+4,096 allowed 64-dimensional vectors out of 32,768 and clears the graph and
+vector-column caches before each cold query.
+
+| Workload | Go B/op before → after | Allocs/op before → after | Median time before → after |
+| --- | ---: | ---: | ---: |
+| Clustered graph build | 1,019,993 → 742,560 | 8,831 → 5,644 | 35.56 → 35.15 ms |
+| Uniform graph build | 1,994,248 → 1,682,792 | 12,638 → 6,055 | 171.79 → 177.36 ms |
+| Cold filtered SQL | 3,181,972 → 2,750,254 | 8,857 → 4,775 | 19.90 → 20.44 ms |
+| Warm filtered SQL | 8,488 → 8,488 | 61 → 61 | 10.40 → 10.61 µs |
+
+Retained neighbor capacity fell from 75,336 to 32,156 slots in the clustered
+graph, which kept 21,432 links. The uniform graph kept 103,018 links and
+roughly 136,200 slots in both builds. A slot holds one neighbor ID.
+
+These are medians of five 200 ms runs on Apple M2 Max with Go 1.27.4. The
+baseline uses the same fixtures with a Go overlay supplying
+`rag_filtered_ann.go` and `vector_index.go` from `369841f`.
+
+```sh
+GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^BenchmarkFilteredANN(GraphBuild|SelectiveSQL)$' -benchmem -benchtime=200ms -count=5
+```
+
 ## Column summaries, override reuse and IVF storage
 
 Repeated warm-up calls reuse a small, synchronized column-shape summary rather
