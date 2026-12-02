@@ -48,3 +48,26 @@ func TestPagedIndexBackendUsesStoredPageSizeForCacheBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestPagedArtifactBuilderLimitsRetainedPageCache(t *testing.T) {
+	for _, tt := range []struct {
+		budget, expectedCache int64
+		artifactBuild         bool
+	}{
+		{64 << 20, 8 << 20, true},
+		{4 << 20, 3 << 20, true},
+		{64 << 20, 48 << 20, false},
+	} {
+		backend, err := newPagedIndexBackend(t.TempDir(), tt.budget, false, tt.artifactBuild)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats := backend.Stats()
+		if err := backend.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if cacheBytes := int64(stats.MaxCachePages) * pager.DefaultPageSize; cacheBytes != tt.expectedCache {
+			t.Errorf("artifact build %t at %d bytes: page cache %d, want %d", tt.artifactBuild, tt.budget, cacheBytes, tt.expectedCache)
+		}
+	}
+}

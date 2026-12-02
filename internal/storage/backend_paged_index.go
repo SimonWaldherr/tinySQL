@@ -86,6 +86,12 @@ func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly, artifactBu
 	// the caller's budget here makes MaxMemoryBytes a backend-wide limit rather
 	// than allowing each cache to consume the full amount independently.
 	pageBudget, poolBudget := splitPagedIndexMemoryBudget(maxMemoryBytes)
+	if artifactBuild {
+		// Private imports append rows in batches and flush each batch. Keep
+		// the active B-tree paths without holding a serving-sized cache of
+		// older payload pages until the artifact is closed.
+		pageBudget = min(pageBudget, 8<<20)
+	}
 	pb, err := pager.NewPageBackend(pager.PageBackendConfig{
 		Path:              path,
 		MaxCacheBytes:     pageBudget,

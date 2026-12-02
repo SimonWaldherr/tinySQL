@@ -168,6 +168,22 @@ GOMAXPROCS=1 go test -tags sqliteimport ./benchmarks -run '^$' \
   -bench '^BenchmarkMBTilesArtifactAgainstSQLite(32K)?$' -benchmem -benchtime=1x
 ```
 
+### Page cache during import
+
+The private builder now keeps at most 8 MiB of clean page buffers after each
+batch when the configured budget allows it. Smaller budgets still apply.
+Dirty pages can temporarily exceed that target during the current batch.
+The cap applies to imports. Published archives use the reader's configured
+cache.
+
+A separate process imported each variant from the same prebuilt,
+32,768-tile SQLite database with a 512-row batch and a 64 MiB import budget.
+The fixture contained mixed-size payloads in descending coordinate order.
+Across five alternating samples on Apple M2 Max with Go 1.27.4 and one Go
+worker, peak RSS fell from 151.2 to 87.5 MB for flat destinations and from
+145.9 to 92.2 MB for normalized destinations. These measurements include
+validation and publication. Import times varied between samples.
+
 With an additional `(tile_column, tile_row)` index, a source-only scan of
 4,096 tiles with 3,200-byte payloads fell from 293 to 17.5 ms. The full import
 with mixed payload sizes fell from 304 to 154 ms, including the same audit
