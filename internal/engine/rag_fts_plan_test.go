@@ -126,6 +126,39 @@ func TestFilteredFTSPlanConcurrentQueries(t *testing.T) {
 	}
 }
 
+func TestFilteredFTSNarrowDisjunctionMatchesAuthorizedCorpus(t *testing.T) {
+	table := storage.NewTable("fts_narrow_disjunction", []storage.Column{{Name: "body", Type: storage.TextType}}, false)
+	for i := range 256 {
+		body := "hidden alpha alpha alpha"
+		if i%16 == 0 {
+			body = "alpha"
+		} else if i%16 == 1 {
+			body = "beta beta"
+		}
+		table.Rows = append(table.Rows, []any{body})
+	}
+	t.Cleanup(func() {
+		purgeFTSCachesFor("default", table.Name)
+		purgeRAGPreFilterCachesFor(table.Name)
+	})
+	filters := []*ragRowFilter{{rows: []int{0, 17, 64, 81}}, {rows: []int{1, 16, 97, 112}}}
+	for _, query := range []string{"alpha OR beta OR hidden", "hidden OR absent", "alpha OR alpha"} {
+		for _, filter := range filters {
+			want := referenceAuthorizedFTS(t, table, filter, query, 2, []int{0})
+			for range 2 {
+				got, err := ragFTSSearchCandidatesFiltered(t.Context(), "default", table, query, 2, []int{0}, filter)
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("query %q allowed %v = %v/%v, want %v", query, filter.rows, got, err, want)
+				}
+			}
+		}
+		key := ftsPreparedQueryCacheKey{doc: ftsDocCacheKey{tenant: "default", table: table.Name, cols: "0"}, query: query}
+		if snapshot := ftsPreparedQueryCacheSnapshot.Load(); snapshot != nil && (*snapshot)[key].table == table {
+			t.Fatalf("narrow authorized query %q published a corpus-wide plan", query)
+		}
+	}
+}
+
 func BenchmarkRAGFTSFilteredBranch(b *testing.B) {
 	db := ragBenchCorpus(b)
 	b.Cleanup(func() { _ = db.Close() })
@@ -139,6 +172,66 @@ func BenchmarkRAGFTSFilteredBranch(b *testing.B) {
 	runRAGBench(b, db, `SELECT chunk_id, _fts_score FROM FTS_SEARCH_FILTERED('rag_chunks',
  'term7 OR term23 OR term180 OR needle42',24,
  '{"pre_filter":{"equals":{"document_type":"guide"}}}','search_text')`, 24)
+}
+
+// Measure an authorized SQL query whose corpus index and options are warm,
+// but whose corpus-bound and scoped text plans have not yet been prepared.
+func BenchmarkRAGFilteredFTSColdPlan(b *testing.B) {
+	const corpusRows = 8192
+	for _, allowed := range []int{32, 512} {
+		b.Run(fmt.Sprintf("allowed=%d", allowed), func(b *testing.B) {
+			db := storage.NewDB()
+			b.Cleanup(func() { _ = db.Close() })
+			table := storage.NewTable("fts_cold_acl", []storage.Column{
+				{Name: "id", Type: storage.IntType},
+				{Name: "body", Type: storage.TextType},
+				{Name: "region", Type: storage.IntType},
+			}, false)
+			b.Cleanup(func() {
+				purgeFTSCachesFor("default", table.Name)
+				purgeRAGPreFilterCachesFor(table.Name)
+			})
+			terms := [...]string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"}
+			for i := range corpusRows {
+				region := 0
+				if i%(corpusRows/allowed) == 0 {
+					region = 1
+				}
+				table.Rows = append(table.Rows, []any{i, terms[i%len(terms)], region})
+			}
+			if err := db.Put("default", table); err != nil {
+				b.Fatal(err)
+			}
+			const query = "alpha OR beta OR gamma"
+			const options = `{"pre_filter":{"equals":{"region":1}}}`
+			stmt := mustParse(`SELECT id, _fts_score FROM FTS_SEARCH_FILTERED('fts_cold_acl', '` + query + `', 16, '` + options + `', 'body')`)
+			opts, err := ragParseSearchOptions(options)
+			if err != nil {
+				b.Fatal(err)
+			}
+			filter, err := ragBuildRowFilter(table, opts.PreFilter)
+			if err != nil {
+				b.Fatal(err)
+			}
+			key := ragFilteredFTSQueryCacheKey{table: table, version: table.Version, cols: "1", query: query, filter: filter}
+			if _, err := Execute(b.Context(), db, "default", stmt); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				purgeFTSPreparedQueryCachesFor("default", table.Name)
+				ragFilteredFTSQueryCacheMu.Lock()
+				delete(ragFilteredFTSQueryCache, key)
+				ragFilteredFTSQueryCacheMu.Unlock()
+				b.StartTimer()
+				result, err := Execute(b.Context(), db, "default", stmt)
+				if err != nil || len(result.Rows) != 16 {
+					b.Fatalf("cold filtered plan returned %v/%v", result, err)
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkFTSSingleTermQuery(b *testing.B) {

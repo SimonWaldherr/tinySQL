@@ -1265,11 +1265,7 @@ func ragFTSSearchCandidatesFiltered(ctx context.Context, tenant string, table *s
 	}
 	colsKey := ftsColsCacheKey(searchCols)
 	cache := getFTSDocCacheKeyed(tenant, table, colsKey, searchCols)
-	node, candidates := prepareFTSQueryKeyed(tenant, table, colsKey, query, cache)
-	if node == nil {
-		return nil, nil
-	}
-	prepared := ragPrepareFilteredFTSQuery(table, colsKey, query, cache, node, candidates, filter)
+	prepared := ragPrepareFilteredFTSQuery(tenant, table, colsKey, query, cache, filter)
 	if len(prepared.rows) == 0 {
 		return nil, nil
 	}
@@ -1342,7 +1338,7 @@ var (
 	ragFilteredFTSStatsCache   = make(map[ragFilteredFTSStatsCacheKey]ragFilteredFTSStats)
 )
 
-func ragPrepareFilteredFTSQuery(table *storage.Table, colsKey string, query string, cache ftsDocCacheEntry, node *ftsQueryNode, candidates ftsCandidates, filter *ragRowFilter) ragFilteredFTSQuery {
+func ragPrepareFilteredFTSQuery(tenant string, table *storage.Table, colsKey string, query string, cache ftsDocCacheEntry, filter *ragRowFilter) ragFilteredFTSQuery {
 	key := ragFilteredFTSQueryCacheKey{
 		table: table, version: table.Version, cols: colsKey, query: query, filter: filter,
 	}
@@ -1353,6 +1349,10 @@ func ragPrepareFilteredFTSQuery(table *storage.Table, colsKey string, query stri
 		return cached
 	}
 
+	node, candidates := ragFilteredFTSBasePlan(tenant, table, colsKey, query, cache, filter)
+	if node == nil {
+		return ragFilteredFTSQuery{}
+	}
 	var rows []int32
 	if candidates.unrestricted {
 		// filter is the authorized set itself, already resolved once and
@@ -1381,6 +1381,22 @@ func ragPrepareFilteredFTSQuery(table *storage.Table, colsKey string, query stri
 	ragFilteredFTSQueryCache[key] = prepared
 	ragFilteredFTSQueryCacheMu.Unlock()
 	return prepared
+}
+
+func ragFilteredFTSBasePlan(tenant string, table *storage.Table, colsKey string, query string, cache ftsDocCacheEntry, filter *ragRowFilter) (*ftsQueryNode, ftsCandidates) {
+	if len(filter.rows) <= min(64, len(cache.docs)/16) {
+		node := parseCachedFTSQuery(query)
+		if node == nil {
+			return nil, ftsCandidates{}
+		}
+		if terms, ok := ftsRootLiteralORTerms(node); ok && len(terms) >= 2 && len(terms) <= 8 {
+			// A large OR union costs more than scoring this small allowed set.
+			// Keep small postings unions. If they exceed that budget, scan only
+			// authorized rows. Bind the ACL-local weights once.
+			return node, ftsQueryCandidatesLimit(node, cache.postings, len(cache.docs), len(filter.rows))
+		}
+	}
+	return prepareFTSQueryKeyed(tenant, table, colsKey, query, cache)
 }
 
 func ragIntersectFTSCandidates(candidates ftsCandidates, allowed []int) []int32 {

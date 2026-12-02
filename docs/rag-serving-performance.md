@@ -175,6 +175,22 @@ GOMAXPROCS=1 go test ./internal/engine -run '^$' \
   -benchmem -benchtime=150ms -count=3
 ```
 
+For short literal OR queries with at most 64 allowed rows and at most one
+sixteenth of the corpus visible, filtered FTS can stop building a postings
+union when its estimated size exceeds the allowed set. The query then scores
+the allowed rows directly with ACL-local BM25 weights.
+
+With 8,192 indexed documents and 32 allowed rows, a cold-plan SQL request
+went from 20.27 to 9.09 µs and 38,000 to 14,608 B/op. The corpus index and
+row filter were already warm. The 512-row control used 41,272 B/op in both
+variants. These are medians of three 150 ms samples against `0936078` on
+the same host with one Go worker.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkRAGFilteredFTSColdPlan$' -benchmem -benchtime=150ms -count=3
+```
+
 ## Measurements
 
 Measured locally on Apple M2 Max, darwin/arm64, Go 1.27.3, GOMAXPROCS=12.
