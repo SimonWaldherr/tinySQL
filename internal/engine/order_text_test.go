@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"math/big"
@@ -9,31 +10,25 @@ import (
 	"time"
 )
 
-// The text shortcut must agree with the general SQL comparator, including
-// its NULL placement and mixed-type ties, for both ordering directions.
-func TestTextOrderingMatchesSQLComparison(t *testing.T) {
+func TestTextOrderingOnMixedScalarKeys(t *testing.T) {
+	// Numbers sort before text. Numeric-looking strings still sort as text.
 	values := []any{
-		nil, "", "a", "aa", "ab", "b", "A", "\x00", "a\x00", "ä", "日本語", "\xff",
+		0, int64(1), 1.5, math.NaN(), big.NewRat(1, 3),
+		"", "\x00", "10", "2", "A", "a", "a\x00", "aa", "ab", "b",
 		strings.Repeat("prefix", 100) + "a", strings.Repeat("prefix", 100) + "b",
-		0, int64(1), 1.5, math.NaN(), true, []byte("a"), big.NewRat(1, 3),
-		time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		"ä", "日本語", "\xff", []byte("a"), true, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), nil,
 	}
 	for _, desc := range []bool{false, true} {
-		for _, left := range values {
-			for _, right := range values {
+		for i, left := range values {
+			for j, right := range values {
 				_, leftText := left.(string)
 				_, rightText := right.(string)
 				if !leftText && !rightText {
 					continue
 				}
-				want := compareForOrder(left, right, desc)
-				if desc {
+				want := cmp.Compare(i, j)
+				if desc && left != nil && right != nil {
 					want = -want
-				}
-				if want < 0 {
-					want = -1
-				} else if want > 0 {
-					want = 1
 				}
 				if got := compareOrderedValue(left, right, desc); got != want {
 					t.Fatalf("compareOrderedValue(%#v, %#v, %v) = %d, want %d", left, right, desc, got, want)

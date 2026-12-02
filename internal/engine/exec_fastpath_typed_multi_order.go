@@ -258,19 +258,9 @@ func appendOrderedInteger(dst []byte, x int64, desc bool) []byte {
 	return binary.BigEndian.AppendUint64(dst, u)
 }
 
-// appendOrderedFloat writes f as eight bytes whose unsigned order matches the
-// IEEE order for non-NaN values. Negative zero takes the bits of positive zero,
-// because the generic comparison treats them as equal.
+// appendOrderedFloat encodes the same key used by the unboxed float heap.
 func appendOrderedFloat(dst []byte, f float64, desc bool) []byte {
-	bits := math.Float64bits(f)
-	if f == 0 {
-		bits = 0
-	}
-	if bits&(1<<63) != 0 {
-		bits = ^bits
-	} else {
-		bits |= 1 << 63
-	}
+	bits := orderedFloatKey(f)
 	if desc {
 		bits = ^bits
 	}

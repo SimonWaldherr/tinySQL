@@ -62,6 +62,17 @@ sort keys retain input order, including when a bounded heap selects a page.
 For a portable application-level tie breaker, specify an additional unique
 ORDER BY key.
 
+ORDER BY compares integers, binary floats and exact decimals by their numeric
+value. Integers keep their low bits above 2^53. A decimal and a float tie only
+when their represented values are equal. Ascending float order places NaN
+before negative infinity and treats signed zeros as tied. These rules also
+define peers for ordered window functions.
+
+For mixed keys, the ascending value classes are numbers, text, BLOBs,
+booleans, timestamps, and other values, in that order. Text compares
+lexicographically, including numeric-looking strings. Other values tie within
+their class. Explicit and default NULL placement apply separately.
+
 ## Filtered and window aggregates
 
 ```sql

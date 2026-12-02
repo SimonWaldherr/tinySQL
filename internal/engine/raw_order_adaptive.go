@@ -4,8 +4,8 @@ import "math"
 
 // A heap is useful for a small page, but keeping nearly the complete input
 // only adds heap maintenance before the final sort. Restrict the switch to an
-// unfiltered scan with direct, consistently typed keys: mixed-type and NaN
-// comparisons are not a total order and must retain their existing algorithm.
+// unfiltered scan with direct, consistently typed keys. Keep the existing
+// heap selection for other layouts, where key costs can differ.
 func preferFullRawSort(env ExecEnv, plan *simpleSelectPlan, rows [][]any, keepCount int) (bool, error) {
 	if len(rows) < 64 || keepCount <= 0 || (keepCount < len(rows) && keepCount <= len(rows)-len(rows)/10) ||
 		plan.where != nil || plan.rowIDs != nil || len(plan.orderCols) == 0 {

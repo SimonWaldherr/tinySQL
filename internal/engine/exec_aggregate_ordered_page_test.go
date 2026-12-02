@@ -62,11 +62,9 @@ func TestOrderedIntegerGroupPageMatchesCompleteResults(t *testing.T) {
 				if !reflect.DeepEqual(page, want) {
 					t.Fatalf("ordered page = %v, want %v", page.Rows, want.Rows)
 				}
-				if order == "n, g DESC NULLS LAST" {
-					complete := execSQL(t, db, query)
-					if !reflect.DeepEqual(page.Rows, complete.Rows[11:31]) {
-						t.Fatalf("ordered page = %v, want full sort slice %v", page.Rows, complete.Rows[11:31])
-					}
+				complete := execSQL(t, db, query)
+				if !reflect.DeepEqual(page.Rows, complete.Rows[11:31]) {
+					t.Fatalf("ordered page = %v, want full sort slice %v", page.Rows, complete.Rows[11:31])
 				}
 			}
 		})

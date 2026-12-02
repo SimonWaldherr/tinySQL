@@ -380,29 +380,6 @@ func compareTime(ax time.Time, b any) (int, error) {
 	}
 }
 
-func compareForOrder(a, b any, desc bool) int {
-	if a == nil && b == nil {
-		return 0
-	}
-	if a == nil {
-		if desc {
-			return -1
-		}
-		return 1
-	}
-	if b == nil {
-		if desc {
-			return 1
-		}
-		return -1
-	}
-	c, err := compare(a, b)
-	if err != nil {
-		return 0
-	}
-	return c
-}
-
 // checkCtx forwards to sqlval.CheckCtx; see the forwarder note on valueText
 // (coerce.go) for why the implementation lives outside this package.
 func checkCtx(ctx context.Context) error { return sqlval.CheckCtx(ctx) }

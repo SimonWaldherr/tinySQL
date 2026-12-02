@@ -237,3 +237,21 @@ volume stayed at 2,568 B/op. With four widely spaced keys, it rose from
 GOMAXPROCS=1 go test ./internal/engine -run '^$' \
   -bench '^BenchmarkOrderedIntegerGroupPageFallback$' -benchmem -benchtime=250ms -count=3
 ```
+
+### Exact numeric ordering
+
+Full sorts, bounded pages and window peers share the numeric key order.
+The unboxed float heap encodes each value once and compares its unsigned
+key during the sort. NaN uses one key, as do the two signed zeros.
+
+On the 20,000-row float fixture, medians of three alternating 250 ms runs
+were 348 → 328 µs for `LIMIT 20`, with 46 allocations in both versions.
+The unbounded float sort took 3.35 → 3.22 ms. A typed two-key full sort
+stayed near 7.0 ms. The runs used Go 1.27.4 and one Go worker on an Apple
+M2 Max.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^Benchmark(OrderByWithLimit|OrderBySingleColumnNoLimit|OrderMultiKeyFullSort)$' \
+  -benchmem -benchtime=250ms -count=3
+```

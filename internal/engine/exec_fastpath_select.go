@@ -380,11 +380,11 @@ type orderedRawRow struct {
 	keys []any
 }
 
-// floatOrderedRawRow keeps only the unboxed key and original scan position.
+// floatOrderedRawRow keeps only the ordered bits and original scan position.
 // Projection fetches the source row after the sort or bounded heap is done.
 type floatOrderedRawRow struct {
 	idx int
-	key float64
+	key uint64
 }
 
 // simpleFloatOrderColumn recognizes the common shape
@@ -416,9 +416,8 @@ func simpleFloatOrderColumn(plan *simpleSelectPlan) (int, bool) {
 }
 
 // executeSimpleSelectFloatOrderedTopN performs the verified float-only
-// variant of the ordered raw fast path. Its ordering intentionally uses the
-// same < and > comparisons as compareFloat, including treating NaN as equal
-// to every other value, so it preserves the generic comparator's behavior.
+// variant of the ordered raw fast path. It uses the same float key order
+// as the generic sorter.
 func executeSimpleSelectFloatOrderedTopN(env ExecEnv, plan *simpleSelectPlan, sourceRows [][]any, column, keepCount int, fullSort bool) (*ResultSet, error) {
 	var scanPhase *queryPhase
 	if env.profile != nil {
@@ -446,7 +445,7 @@ func executeSimpleSelectFloatOrderedTopN(env ExecEnv, plan *simpleSelectPlan, so
 					return nil, err
 				}
 			}
-			topRows.items = append(topRows.items, floatOrderedRawRow{key: raw[column].(float64), idx: i})
+			topRows.items = append(topRows.items, floatOrderedRawRow{key: orderedFloatKey(raw[column].(float64)), idx: i})
 		}
 	} else {
 		for i, raw := range sourceRows {
@@ -455,7 +454,7 @@ func executeSimpleSelectFloatOrderedTopN(env ExecEnv, plan *simpleSelectPlan, so
 					return nil, err
 				}
 			}
-			topRows.pushBounded(floatOrderedRawRow{key: raw[column].(float64), idx: i}, keepCount)
+			topRows.pushBounded(floatOrderedRawRow{key: orderedFloatKey(raw[column].(float64)), idx: i}, keepCount)
 		}
 	}
 
@@ -662,7 +661,7 @@ func executeSimpleSelectFloatScoredTopN(env ExecEnv, plan *simpleSelectPlan, sou
 		if err != nil {
 			return nil, err
 		}
-		topRows.pushBounded(floatOrderedRawRow{key: key, idx: i}, keepCount)
+		topRows.pushBounded(floatOrderedRawRow{key: orderedFloatKey(key), idx: i}, keepCount)
 	}
 
 	rows := topRows.items
@@ -712,9 +711,6 @@ type floatOrderedRawRowHeap struct {
 
 func (h floatOrderedRawRowHeap) less(i, j int) bool {
 	// The heap root is the worst retained row, hence the reversed comparison.
-	// Direct float comparisons — semantically identical to the generic
-	// comparator, with scan position breaking ties, but small
-	// enough to inline into every heap level of every pushed row.
 	a, b := h.items[i].key, h.items[j].key
 	if a < b {
 		return h.desc
@@ -742,9 +738,7 @@ func (h *floatOrderedRawRowHeap) pushBounded(item floatOrderedRawRow, keepCount 
 		}
 		return
 	}
-	// Insert only when item is strictly better than the current worst (the
-	// root); ties — including NaN, which compares equal to everything — keep
-	// the incumbent. Direct comparisons for the same inlining reason as less.
+	// Equal keys keep the incumbent's earlier scan position.
 	if h.desc {
 		if !(item.key > h.items[0].key) {
 			return
@@ -784,7 +778,6 @@ type floatOrderedRawRowsAsc struct {
 
 func (s floatOrderedRawRowsAsc) Len() int { return len(s.items) }
 func (s floatOrderedRawRowsAsc) Less(i, j int) bool {
-	// Direct float comparisons; retain scan position for equal keys.
 	a, b := s.items[i].key, s.items[j].key
 	if a < b {
 		return !s.desc
@@ -840,10 +833,7 @@ func executeSimpleSelectOrderedFastPath(env ExecEnv, plan *simpleSelectPlan) (*R
 				allFloat64 = false
 				break
 			}
-			value, ok := raw[column].(float64)
-			// Like the adaptive full-sort path, only switch algorithms when
-			// the keys have a total order. NaN retains its generic ordering.
-			if !ok || (unlimited && math.IsNaN(value)) {
+			if _, ok := raw[column].(float64); !ok {
 				allFloat64 = false
 				break
 			}
@@ -1269,174 +1259,4 @@ func compareOrderedRawRows(plan *simpleSelectPlan, a, b *orderedRawRow) int {
 		return 1
 	}
 	return 0
-}
-
-func compareOrderedValue(a, b any, desc bool) int {
-	// Common scalar types dominate ordering. Compare them directly without
-	// entering the generic SQL comparison/error path on every comparison.
-	// Mixed types, NULL, and NaN retain the existing ordering rules below.
-	switch left := a.(type) {
-	case string:
-		if right, ok := b.(string); ok {
-			var cmp int
-			if left < right {
-				cmp = -1
-			} else if left > right {
-				cmp = 1
-			}
-			if desc {
-				return -cmp
-			}
-			return cmp
-		}
-	case int:
-		switch right := b.(type) {
-		case int:
-			var cmp int
-			if left < right {
-				cmp = -1
-			} else if left > right {
-				cmp = 1
-			}
-			if desc {
-				return -cmp
-			}
-			return cmp
-		case int64:
-			li := int64(left)
-			var cmp int
-			if li < right {
-				cmp = -1
-			} else if li > right {
-				cmp = 1
-			}
-			if desc {
-				return -cmp
-			}
-			return cmp
-		case float64:
-			if !math.IsNaN(right) {
-				lf := float64(left)
-				var cmp int
-				if lf < right {
-					cmp = -1
-				} else if lf > right {
-					cmp = 1
-				}
-				if desc {
-					return -cmp
-				}
-				return cmp
-			}
-		}
-	case int64:
-		switch right := b.(type) {
-		case int64:
-			var cmp int
-			if left < right {
-				cmp = -1
-			} else if left > right {
-				cmp = 1
-			}
-			if desc {
-				return -cmp
-			}
-			return cmp
-		case int:
-			ri := int64(right)
-			var cmp int
-			if left < ri {
-				cmp = -1
-			} else if left > ri {
-				cmp = 1
-			}
-			if desc {
-				return -cmp
-			}
-			return cmp
-		case float64:
-			if !math.IsNaN(right) {
-				lf := float64(left)
-				var cmp int
-				if lf < right {
-					cmp = -1
-				} else if lf > right {
-					cmp = 1
-				}
-				if desc {
-					return -cmp
-				}
-				return cmp
-			}
-		}
-	case float64:
-		if !math.IsNaN(left) {
-			switch right := b.(type) {
-			case float64:
-				if !math.IsNaN(right) {
-					var cmp int
-					if left < right {
-						cmp = -1
-					} else if left > right {
-						cmp = 1
-					}
-					if desc {
-						return -cmp
-					}
-					return cmp
-				}
-			case int:
-				rf := float64(right)
-				var cmp int
-				if left < rf {
-					cmp = -1
-				} else if left > rf {
-					cmp = 1
-				}
-				if desc {
-					return -cmp
-				}
-				return cmp
-			case int64:
-				rf := float64(right)
-				var cmp int
-				if left < rf {
-					cmp = -1
-				} else if left > rf {
-					cmp = 1
-				}
-				if desc {
-					return -cmp
-				}
-				return cmp
-			}
-		}
-	}
-	cmp := compareForOrder(a, b, desc)
-	switch {
-	case cmp == 0:
-		return 0
-	case desc && cmp > 0:
-		return -1
-	case desc:
-		return 1
-	case cmp < 0:
-		return -1
-	default:
-		return 1
-	}
-}
-
-// Explicit NULL placement does not reverse when the value direction is DESC.
-func compareOrderedValueNulls(a, b any, desc bool, nulls NullOrder) int {
-	if nulls != NullsDefault && (a == nil || b == nil) {
-		if a == nil && b == nil {
-			return 0
-		}
-		if (a == nil) == (nulls == NullsFirst) {
-			return -1
-		}
-		return 1
-	}
-	return compareOrderedValue(a, b, desc)
 }
