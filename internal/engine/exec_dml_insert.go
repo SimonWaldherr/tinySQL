@@ -162,7 +162,8 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, tmp Row, 
 	if hasAfter {
 		afterRunner = &triggerListRunner{triggers: afterTriggers}
 	}
-	onConflictPrep, beforeUpdateRunner, afterUpdateRunner, err := prepareInsertOnConflict(env, s, t)
+	var conflictStorage preparedOnConflict
+	onConflictPrep, beforeUpdateRunner, afterUpdateRunner, err := prepareInsertOnConflict(env, s, t, &conflictStorage)
 	if err != nil {
 		return nil, err
 	}
@@ -358,7 +359,8 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, tmp 
 	if hasAfter {
 		afterRunner = &triggerListRunner{triggers: afterTriggers}
 	}
-	onConflictPrep, beforeUpdateRunner, afterUpdateRunner, err := prepareInsertOnConflict(env, s, t)
+	var conflictStorage preparedOnConflict
+	onConflictPrep, beforeUpdateRunner, afterUpdateRunner, err := prepareInsertOnConflict(env, s, t, &conflictStorage)
 	if err != nil {
 		return nil, err
 	}

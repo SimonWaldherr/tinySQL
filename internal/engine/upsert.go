@@ -10,8 +10,9 @@ import (
 )
 
 type conflictTarget struct {
-	colIndices []int
-	secIndex   *storage.SecondaryIndex
+	constraintCol int // column-level PRIMARY KEY or UNIQUE target, or -1
+	colIndices    []int
+	secIndex      *storage.SecondaryIndex
 }
 
 type preparedOnConflict struct {
@@ -20,9 +21,12 @@ type preparedOnConflict struct {
 	assignments    []upsertAssign
 	changedCols    []int
 	directExcluded bool
+	singleCount    uint8
 	excludedKeys   []string
 	evalRow        Row
 	pointRow       [1]int
+	singleAssign   [1]upsertAssign
+	singleChange   [1]int
 }
 
 type upsertAssign struct {
@@ -31,12 +35,11 @@ type upsertAssign struct {
 	excludedCol int // used only when every assignment is a direct excluded reference
 }
 
-func prepareInsertOnConflict(env ExecEnv, s *Insert, t *storage.Table) (*preparedOnConflict, *triggerListRunner, *triggerListRunner, error) {
+func prepareInsertOnConflict(env ExecEnv, s *Insert, t *storage.Table, prep *preparedOnConflict) (*preparedOnConflict, *triggerListRunner, *triggerListRunner, error) {
 	if s.OnConflict == nil {
 		return nil, nil, nil, nil
 	}
-	prep, err := prepareOnConflict(t, s.OnConflict)
-	if err != nil {
+	if err := prep.prepare(t, s.OnConflict); err != nil {
 		return nil, nil, nil, err
 	}
 	if s.OnConflict.DoNothing {
@@ -53,43 +56,53 @@ func prepareInsertOnConflict(env ExecEnv, s *Insert, t *storage.Table) (*prepare
 	return prep, beforeUpdateRunner, afterUpdateRunner, nil
 }
 
-func prepareOnConflict(t *storage.Table, oc *OnConflictClause) (*preparedOnConflict, error) {
-	if oc == nil {
-		return nil, nil
-	}
+func (prep *preparedOnConflict) prepare(t *storage.Table, oc *OnConflictClause) error {
 	target, err := resolveConflictTarget(t, oc.TargetCols)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	prep := &preparedOnConflict{
-		clause: oc,
-		target: target,
-	}
+	prep.clause = oc
+	prep.target = target
 	if !oc.DoNothing {
 		prep.directExcluded = oc.Where == nil
-		assigns := make([]upsertAssign, 0, len(oc.DoUpdate))
+		if n := len(oc.DoUpdate); n <= len(prep.singleAssign) {
+			prep.singleCount = uint8(n)
+		} else {
+			prep.assignments = make([]upsertAssign, n)
+			prep.changedCols = make([]int, n)
+		}
+		assigns, changedCols := prep.assignmentColumns()
+		i := 0
 		for colName, expr := range oc.DoUpdate {
 			colIdx, err := t.ColIndex(colName)
 			if err != nil {
-				return nil, fmt.Errorf("column %q does not exist in table %q", colName, t.Name)
+				return fmt.Errorf("column %q does not exist in table %q", colName, t.Name)
 			}
 			assign := upsertAssign{colIdx: colIdx, expr: expr}
 			if prep.directExcluded {
 				assign.excludedCol, prep.directExcluded = upsertExcludedColumn(t, expr)
 			}
-			assigns = append(assigns, assign)
+			assigns[i] = assign
+			i++
 		}
 		slices.SortFunc(assigns, func(a, b upsertAssign) int {
 			return cmp.Compare(a.colIdx, b.colIdx)
 		})
-		changedCols := make([]int, len(assigns))
 		for i, a := range assigns {
 			changedCols[i] = a.colIdx
 		}
-		prep.assignments = assigns
-		prep.changedCols = changedCols
 	}
-	return prep, nil
+	return nil
+}
+
+// Borrow inline storage without storing a slice back into the plan. The
+// ordinary single-column plan can then stay on the INSERT caller's stack.
+func (prep *preparedOnConflict) assignmentColumns() ([]upsertAssign, []int) {
+	if prep.assignments != nil {
+		return prep.assignments, prep.changedCols
+	}
+	n := prep.singleCount
+	return prep.singleAssign[:n], prep.singleChange[:n]
 }
 
 func upsertExcludedColumn(t *storage.Table, expr Expr) (int, bool) {
@@ -113,7 +126,7 @@ func upsertExcludedColumn(t *storage.Table, expr Expr) (int, bool) {
 
 func resolveConflictTarget(t *storage.Table, targetCols []string) (conflictTarget, error) {
 	if len(targetCols) == 0 {
-		return conflictTarget{}, nil
+		return conflictTarget{constraintCol: -1}, nil
 	}
 	if len(targetCols) == 1 {
 		colIdx, err := t.ColIndex(targetCols[0])
@@ -122,7 +135,7 @@ func resolveConflictTarget(t *storage.Table, targetCols []string) (conflictTarge
 		}
 		c := t.Cols[colIdx].Constraint
 		if c == storage.PrimaryKey || c == storage.Unique {
-			return conflictTarget{colIndices: []int{colIdx}}, nil
+			return conflictTarget{constraintCol: colIdx}, nil
 		}
 	}
 	// Match against a unique secondary index on the exact target columns (in order).
@@ -146,7 +159,7 @@ func resolveConflictTarget(t *storage.Table, targetCols []string) (conflictTarge
 				}
 				colIndices[i] = pos
 			}
-			return conflictTarget{colIndices: colIndices, secIndex: idx}, nil
+			return conflictTarget{constraintCol: -1, colIndices: colIndices, secIndex: idx}, nil
 		}
 	}
 	return conflictTarget{}, fmt.Errorf("ON CONFLICT target (%s) does not match any PRIMARY KEY or UNIQUE constraint", strings.Join(targetCols, ", "))
@@ -174,9 +187,8 @@ func (p *preparedOnConflict) findConflictRow(t *storage.Table, row []any) (int, 
 		}
 		return -1, false, nil
 	}
-	if len(p.target.colIndices) == 1 {
-		colIdx := p.target.colIndices[0]
-		if colIdx < 0 || colIdx >= len(row) || isNull(row[colIdx]) {
+	if colIdx := p.target.constraintCol; colIdx >= 0 {
+		if colIdx >= len(row) || isNull(row[colIdx]) {
 			return -1, false, nil
 		}
 		rows := lookupConstraintIndexRowsInto(getConstraintIndex(t, colIdx), row[colIdx], p.pointRow[:0])
@@ -228,7 +240,8 @@ func applyOnConflictUpdate(
 	}
 	nextRow := make([]any, len(t.Cols))
 	copy(nextRow, before)
-	for _, a := range prep.assignments {
+	assignments, changedCols := prep.assignmentColumns()
+	for _, a := range assignments {
 		column := t.Cols[a.colIdx]
 		var v any
 		if prep.directExcluded {
@@ -252,7 +265,7 @@ func applyOnConflictUpdate(
 		}
 		nextRow[a.colIdx] = cv
 	}
-	if err := validateRowConstraintsWith(env, t, nextRow, conflictRowID, prep.changedCols, fks); err != nil {
+	if err := validateRowConstraintsWith(env, t, nextRow, conflictRowID, changedCols, fks); err != nil {
 		return false, nil, err
 	}
 	if err := t.CheckSecondaryIndexConstraints(nextRow, conflictRowID); err != nil {
@@ -288,7 +301,7 @@ func applyOnConflictUpdate(
 	// update another column in this very row; its write must survive both
 	// this assignment and WAL replay.
 	if planTenantHasForeignKeys(env, s) {
-		for _, col := range prep.changedCols {
+		for _, col := range changedCols {
 			if isNull(before[col]) || rawEqual(before[col], nextRow[col]) {
 				continue
 			}

@@ -438,6 +438,21 @@ Seven alternating 300 ms samples against `5f535c3` on the same fixture gave
 medians of 2.78 → 2.72 µs, 1,781 → 1,524 B/op, and 23 → 22 allocations.
 SQLite used 2.23 µs, 236 B/op and nine allocations in the current runs.
 
+The INSERT executor keeps the conflict plan and its single assignment on
+the stack. A column-level `PRIMARY KEY` or `UNIQUE` conflict target uses
+the resolved column index directly. Multiple assignments still allocate
+scratch space for their resolved columns.
+
+Seven alternating 350 ms samples against `369841f` on the same fixture
+gave medians of 2.59 → 2.45 µs, 1,524 → 1,333 B/op, and 22 → 18
+allocations per UPSERT. SQLite used 2.22 µs, 236 B/op and nine allocations.
+The plain INSERT control kept nine allocations per row.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityKeyValueUpsert$' -benchmem -benchtime=350ms -count=7
+```
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads
