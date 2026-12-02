@@ -129,6 +129,9 @@ func executeSimpleAggregatePlan(env ExecEnv, plan *simpleAggregatePlan) (*Result
 			plan.projs[i].filterEval = buildRawClockFilter(rawPlan, plan.projs[i].filter)
 		}
 	}
+	if rs, used, err := executeOrderedIntegerGroupPage(env, plan, rawPlan); used || err != nil {
+		return rs, used, err
+	}
 
 	if cols, ops, ok := buildAggregateBatch(plan, rawPlan); ok {
 		return executeAggregateBatches(env, plan, rawPlan, cols, ops)
@@ -714,10 +717,7 @@ func selectAggregatePageSingle(plan *simpleAggregatePlan, order []*simpleAggrega
 }
 
 func selectAggregatePageMulti(plan *simpleAggregatePlan, order []*simpleAggregateState, start, keep int) []*simpleAggregateState {
-	projections := make([]int, len(plan.orderBy))
-	for i, item := range plan.orderBy {
-		projections[i] = aggregateOrderProjection(plan, item)
-	}
+	projections := aggregateOrderProjections(plan)
 	heap := orderedValueRowHeap{orderBy: plan.orderBy, items: make([]orderedValueRow, 0, keep)}
 	arena := make([]any, 0, min(keep+1, rawKeyArenaChunkRows)*len(projections))
 	var reusableKeys []any
@@ -726,11 +726,7 @@ func selectAggregatePageMulti(plan *simpleAggregatePlan, order []*simpleAggregat
 		if keys == nil {
 			arena, keys = reserveKeySlots(arena, len(projections))
 		}
-		for j, projection := range projections {
-			if projection >= 0 {
-				keys[j] = simpleAggregateProjectionValue(state, plan.projs[projection], projection)
-			}
-		}
+		setAggregateOrderKeys(keys, plan.projs, projections, state)
 		reusableKeys = heap.pushBounded(orderedValueRow{keys: keys, idx: i}, keep)
 	}
 	sort.Sort(orderedValueRowsAsc{orderBy: plan.orderBy, items: heap.items})
@@ -739,6 +735,22 @@ func selectAggregatePageMulti(plan *simpleAggregatePlan, order []*simpleAggregat
 		page[i] = order[item.idx]
 	}
 	return page
+}
+
+func aggregateOrderProjections(plan *simpleAggregatePlan) []int {
+	projections := make([]int, len(plan.orderBy))
+	for i, item := range plan.orderBy {
+		projections[i] = aggregateOrderProjection(plan, item)
+	}
+	return projections
+}
+
+func setAggregateOrderKeys(keys []any, projs []simpleAggregateProjection, positions []int, state *simpleAggregateState) {
+	for i, p := range positions {
+		if p >= 0 {
+			keys[i] = simpleAggregateProjectionValue(state, projs[p], p)
+		}
+	}
 }
 
 // simpleAggregateResultSet materializes one output Row per accumulated group.

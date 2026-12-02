@@ -1,0 +1,127 @@
+package engine
+
+import (
+	"math/big"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/SimonWaldherr/tinySQL/internal/storage"
+)
+
+func TestOrderedIntegerGroupPageMatchesCompleteResults(t *testing.T) {
+	const groups, groupSize = 768, 3
+	tests := []struct {
+		name    string
+		lastKey any
+		ordered bool
+	}{
+		{name: "ordered", lastKey: groups - 1, ordered: true},
+		{name: "late unordered key", lastKey: groups - 17},
+		{name: "mixed int and int64 keys", lastKey: int64(groups - 1)},
+		{name: "nullable key", lastKey: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := storage.NewDB()
+			t.Cleanup(func() { _ = db.Close() })
+			table := storage.NewTable("ordered_groups", []storage.Column{
+				{Name: "g", Type: storage.IntType}, {Name: "v", Type: storage.Float64Type},
+			}, false)
+			for group := range groups {
+				for i := range groupSize {
+					var value any = group + i
+					if group%11 == 0 {
+						value = nil
+					} else if group%3 == 0 && i == 1 {
+						value = big.NewRat(int64(group), 3)
+					}
+					table.Rows = append(table.Rows, []any{group, value})
+				}
+			}
+			table.Rows[len(table.Rows)-1][0] = tt.lastKey
+			if err := db.Put("default", table); err != nil {
+				t.Fatal(err)
+			}
+			for _, order := range []string{"n, total DESC NULLS FIRST", "n, g DESC NULLS LAST"} {
+				query := `SELECT g, COUNT(*) AS n, SUM(v) AS total, MIN(v) AS low, COUNT(DISTINCT v) AS distinct_count
+					FROM ordered_groups GROUP BY g ORDER BY ` + order
+				page, profile, err := ExecuteWithProfile(t.Context(), db, "default", mustParse(query+" LIMIT 20 OFFSET 11"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if used := profiledOrderedIntegerGroupPage(profile); used != tt.ordered {
+					t.Fatalf("used ordered group path = %t, want %t", used, tt.ordered)
+				}
+				// A WHERE predicate forces the ordinary hash aggregate, while
+				// preserving the same ordered paged results, including mixed
+				// decimal and integer SUM sort values.
+				fallback := strings.Replace(query, "GROUP BY", "WHERE 1=1 GROUP BY", 1)
+				want := execSQL(t, db, fallback+" LIMIT 20 OFFSET 11")
+				if !reflect.DeepEqual(page, want) {
+					t.Fatalf("ordered page = %v, want %v", page.Rows, want.Rows)
+				}
+				if order == "n, g DESC NULLS LAST" {
+					complete := execSQL(t, db, query)
+					if !reflect.DeepEqual(page.Rows, complete.Rows[11:31]) {
+						t.Fatalf("ordered page = %v, want full sort slice %v", page.Rows, complete.Rows[11:31])
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestOrderedIntegerGroupPageChecksLateAggregateErrors(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	table := storage.NewTable("ordered_groups", []storage.Column{
+		{Name: "g", Type: storage.IntType}, {Name: "v", Type: storage.IntType},
+	}, false)
+	for group := range aggregateBatchMinRows {
+		table.Rows = append(table.Rows, []any{group, 1})
+	}
+	table.Rows[len(table.Rows)-1][1] = 0
+	if err := db.Put("default", table); err != nil {
+		t.Fatal(err)
+	}
+	stmt := mustParse(`SELECT g, SUM(1 / v) AS total FROM ordered_groups GROUP BY g ORDER BY g LIMIT 1`)
+	_, profile, err := ExecuteWithProfile(t.Context(), db, "default", stmt)
+	if err == nil || !profiledOrderedIntegerGroupPage(profile) {
+		t.Fatalf("ordered group page profile = %v, error = %v", profile.Stages, err)
+	}
+}
+
+func BenchmarkOrderedIntegerGroupPageFallback(b *testing.B) {
+	for _, tt := range []struct {
+		name   string
+		groups int
+	}{
+		{name: "single", groups: 1},
+		{name: "sparse", groups: 4},
+	} {
+		b.Run(tt.name, func(b *testing.B) {
+			const rows = 10000
+			db := storage.NewDB()
+			b.Cleanup(func() { _ = db.Close() })
+			table := storage.NewTable("ordered_groups", []storage.Column{
+				{Name: "g", Type: storage.IntType}, {Name: "v", Type: storage.IntType},
+			}, false)
+			for i := range rows {
+				table.Rows = append(table.Rows, []any{(i / (rows / tt.groups)) * 10000, i})
+			}
+			if err := db.Put("default", table); err != nil {
+				b.Fatal(err)
+			}
+			runBench(b, db, `SELECT g, COUNT(*) AS n, SUM(v) AS total FROM ordered_groups
+				GROUP BY g ORDER BY n, total DESC, g LIMIT 3`)
+		})
+	}
+}
+
+func profiledOrderedIntegerGroupPage(profile QueryProfile) bool {
+	return slices.ContainsFunc(profile.Stages, func(stage QueryStage) bool {
+		return stage.Detail == "bounded page over ordered integer groups"
+	})
+}

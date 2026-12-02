@@ -213,3 +213,27 @@ GOMAXPROCS=1 go test ./benchmarks -run '^$' \
   -bench '^BenchmarkParityAggregatePage$/^(tinySQL|SQLite)/mem$' \
   -benchmem -benchtime=250ms -count=3
 ```
+
+### Pages over ordered integer groups
+
+When an unfiltered input is physically ordered by its single integer group
+key, the executor can finish each group before starting the next. After a
+key-only order check, it keeps the groups in the page heap and reuses the
+discarded accumulator for the next group. It still evaluates all rows,
+including groups outside the page, so errors remain visible.
+
+The executor checks the endpoints and samples distinct keys before scanning
+the whole key column. This gives sparse inputs a cheap fallback. Unsorted or
+mixed-representation keys fall back before evaluating aggregate expressions.
+
+On the 10,000-group page above, three alternating 250 ms samples per variant
+gave medians of 5.48 to 3.83 ms and 2,550,225 to 125,184 B/op. SQLite used
+7.28 ms and 1,506 B/op in the current runs. The baseline uses the aggregate
+executor from `9f797d4`. For 10,000 rows with one group, Go allocation
+volume stayed at 2,568 B/op. With four widely spaced keys, it rose from
+3,792 to 3,816 B/op and time was about 144 µs in both variants.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkOrderedIntegerGroupPageFallback$' -benchmem -benchtime=250ms -count=3
+```
