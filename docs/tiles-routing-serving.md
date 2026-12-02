@@ -389,6 +389,33 @@ GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
   -benchmem -benchtime=160ms -count=5
 ```
 
+The archive audit decodes coordinates and borrows image IDs and BLOBs
+directly from stored rows. It checks row framing, exact index locators,
+payload digests, and file checksums. Overflow rows use the scan's reusable
+buffer.
+
+Three alternating 140 ms samples against `369841f` on the same host with
+one Go worker gave the following medians. `B/op` is Go allocation volume.
+
+| Audit or first read | Time | B/op | Allocations |
+| --- | ---: | ---: | ---: |
+| Full normalized audit, 8,192 tiles | 36.44 → 34.69 ms | 25,196,956 → 24,336,563 | 71,926 → 14,575 |
+| Full flat audit, 8,192 tiles | 11.21 → 10.99 ms | 9,603,940 → 9,407,208 | 13,968 → 5,775 |
+| Open and read, uncached audit | 7.42 → 7.71 ms | 2,431,888 → 2,124,131 | 16,004 → 1,664 |
+| Open and read, cached audit | 187 → 187 µs | 139,606 → 139,606 | 302 → 302 |
+| SQLite immutable open and read | 92 µs | 24,754 | 88 |
+
+The first-read benchmark uses warm filesystem reads on the normalized
+4,096-coordinate fixture. It opens the reader, verifies the same 9,000-byte
+tile and closes the reader on each iteration. SQLite's immutable open
+skips the full archive audit that tinySQL performs on its first open.
+
+```sh
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+  -bench '^(BenchmarkFirstNormalizedTileRead|BenchmarkValidateNormalizedMBTilesArtifact|BenchmarkValidateTileArtifact)$' \
+  -benchmem -benchtime=140ms -count=3
+```
+
 Ordered imports can leave a nearly full rightmost B-tree leaf intact when
 starting a new one.
 Importing the repository's `cmd/query_files_wasm/demo.mbtiles` (341 PNG tiles,

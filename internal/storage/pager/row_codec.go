@@ -446,14 +446,37 @@ func DecodeIntegerPrefixPayload(data []byte, integers []int64, text bool) ([]byt
 		}
 		off += 9
 	}
+	return readFinalRowPayload(data, off, len(integers), text)
+}
+
+// DecodeTextBlobKey borrows the text from a text/BLOB row and checks the
+// complete BLOB framing without materializing either column.
+func DecodeTextBlobKey(data []byte) ([]byte, error) {
+	if len(data) < 3 || binary.LittleEndian.Uint16(data[:2]) != 2 {
+		return nil, fmt.Errorf("row does not have a text column and a BLOB")
+	}
+	if data[2] != tagString && data[2] != tagLongString {
+		return nil, fmt.Errorf("row column 0 has an invalid text tag")
+	}
+	key, off, err := readRowPayload(data, 3, 0, data[2] == tagLongString)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := readFinalRowPayload(data, off, 1, false); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+func readFinalRowPayload(data []byte, off, column int, text bool) ([]byte, error) {
 	shortTag, longTag := tagBytes, tagLongBytes
 	if text {
 		shortTag, longTag = tagString, tagLongString
 	}
 	if off == len(data) || (data[off] != shortTag && data[off] != longTag) {
-		return nil, fmt.Errorf("row column %d has an invalid payload tag", len(integers))
+		return nil, fmt.Errorf("row column %d has an invalid payload tag", column)
 	}
-	payload, end, err := readRowPayload(data, off+1, len(integers), data[off] == longTag)
+	payload, end, err := readRowPayload(data, off+1, column, data[off] == longTag)
 	if err != nil {
 		return nil, err
 	}

@@ -308,3 +308,54 @@ func BenchmarkNormalizedTileRange(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkFirstNormalizedTileRead(b *testing.B) {
+	const zoom, x, y = normalizedBenchZoom, 5, 8
+	source, payloads := normalizedTileBenchmarkFixture(b)
+	want := payloads[(x*normalizedBenchColumns+y)%normalizedBenchImages]
+	ctx := b.Context()
+	target := filepath.Join(b.TempDir(), "normalized.ttiles")
+	if _, err := ImportMBTilesArtifact(ctx, source, target, nil); err != nil {
+		b.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name        string
+		forgetAudit bool
+	}{{"tinySQL/uncached-audit", true}, {"tinySQL/cached-audit", false}} {
+		b.Run(tt.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if tt.forgetAudit {
+					b.StopTimer()
+					artifactValidationCache.Lock()
+					delete(artifactValidationCache.entries, target)
+					artifactValidationCache.Unlock()
+					b.StartTimer()
+				}
+				reader, err := OpenMBTilesReader(ctx, target, 4<<20)
+				if err != nil {
+					b.Fatal(err)
+				}
+				got, found, lookupErr := reader.LookupTile(ctx, zoom, x, y)
+				if closeErr := reader.Close(); lookupErr != nil || closeErr != nil || !found || !bytes.Equal(got, want) {
+					b.Fatalf("first tile: found=%v, lookup=%v, close=%v", found, lookupErr, closeErr)
+				}
+			}
+		})
+	}
+	b.Run("SQLite/immutable", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			db, err := sql.Open("sqlite", "file:"+source+"?mode=ro&immutable=1")
+			if err != nil {
+				b.Fatal(err)
+			}
+			var got []byte
+			lookupErr := db.QueryRowContext(ctx, `SELECT tile_data FROM map JOIN images USING(tile_id)
+				WHERE zoom_level=? AND tile_column=? AND tile_row=?`, zoom, x, y).Scan(&got)
+			if closeErr := db.Close(); lookupErr != nil || closeErr != nil || !bytes.Equal(got, want) {
+				b.Fatalf("first SQLite tile: lookup=%v, close=%v", lookupErr, closeErr)
+			}
+		}
+	})
+}

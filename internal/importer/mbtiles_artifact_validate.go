@@ -247,18 +247,11 @@ func validateArtifactImages(ctx context.Context, db *storage.DB, expectedRows in
 		return fmt.Errorf("validate images: locate image index: found=%v err=%v", found, err)
 	}
 	var key []byte
-	count, err := index.VerifyUniqueRows(func(row []any) ([]byte, error) {
+	count, err := index.VerifyUniqueTextBlobRows(func(id []byte) ([]byte, error) {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		if len(row) != 2 {
-			return nil, errors.New("image row has wrong arity")
-		}
-		id, ok1 := row[0].(string)
-		if _, ok := row[1].([]byte); !ok || !ok1 {
-			return nil, fmt.Errorf("image row has wrong types: %T %T", row[0], row[1])
-		}
-		key = storage.AppendCanonicalIndexValue(key[:0], id)
+		key = storage.AppendCanonicalIndexText(key[:0], id)
 		return key, nil
 	})
 	if err != nil {
@@ -376,9 +369,11 @@ func validateArtifactMetadata(ctx context.Context, db *storage.DB, expectedRows 
 
 func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesArtifactSchema, expectedRows map[string]int64) (string, error) {
 	table, index := "tiles", "tiles_zxy"
+	kind := storage.BlobType
 	var lookupImage func([]byte, func([]byte) error) (bool, error)
 	if schema == MBTilesSchemaNormalized {
 		table, index = "map", "map_zxy"
+		kind = storage.TextType
 		imageIndex, found, err := db.LocatePagedIndex("default", "images", "images_tile_id")
 		if err != nil || !found {
 			return "", fmt.Errorf("validate tiles: locate image index: found=%v err=%v", found, err)
@@ -392,6 +387,7 @@ func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesAr
 	digest := newArtifactTileDigest()
 	var keyBuffer [64]byte
 	var imageKey []byte
+	var coordinates [3]int64
 	var imageZ, imageX, imageY int
 	// Each image lookup invokes its visitor before returning. Reuse the
 	// visitor across rows so the audit does not allocate it per map entry.
@@ -399,41 +395,28 @@ func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesAr
 		digest.add(imageZ, imageX, imageY, data)
 		return nil
 	}
-	count, err := tileIndex.VerifyUniqueRows(func(row []any) ([]byte, error) {
+	count, err := tileIndex.VerifyUniqueIntegerPrefixPayloads(coordinates[:], kind, func(payload []byte) ([]byte, error) {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		if len(row) != 4 {
-			return nil, fmt.Errorf("%s row has wrong arity", table)
-		}
-		z, okZ := artifactInt(row[0])
-		x, okX := artifactInt(row[1])
-		y, okY := artifactInt(row[2])
-		if !okZ || !okX || !okY {
-			return nil, fmt.Errorf("%s row has invalid coordinate types", table)
+		z, x, y := int(coordinates[0]), int(coordinates[1]), int(coordinates[2])
+		if coordinates != [3]int64{int64(z), int64(x), int64(y)} {
+			return nil, fmt.Errorf("%s row has out-of-range coordinates", table)
 		}
 		if err := validateTileCoordinate(z, x, y); err != nil {
 			return nil, err
 		}
 		if lookupImage == nil {
-			data, ok := row[3].([]byte)
-			if !ok {
-				return nil, errors.New("tile_data has wrong type")
-			}
-			digest.add(z, x, y, data)
+			digest.add(z, x, y, payload)
 		} else {
-			id, ok := row[3].(string)
-			if !ok {
-				return nil, errors.New("tile_id has wrong type")
-			}
-			imageKey = storage.AppendCanonicalIndexValue(imageKey[:0], id)
+			imageKey = storage.AppendCanonicalIndexText(imageKey[:0], payload)
 			imageZ, imageX, imageY = z, x, y
 			found, err := lookupImage(imageKey, hashImage)
 			if err != nil {
-				return nil, fmt.Errorf("look up tile_id %q: %w", id, err)
+				return nil, fmt.Errorf("look up tile_id %q: %w", payload, err)
 			}
 			if !found {
-				return nil, fmt.Errorf("image index incomplete for tile_id %q", id)
+				return nil, fmt.Errorf("image index incomplete for tile_id %q", payload)
 			}
 		}
 		return appendTileIndexKey(keyBuffer[:0], z, x, y), nil

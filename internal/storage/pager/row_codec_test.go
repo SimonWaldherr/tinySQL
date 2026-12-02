@@ -274,6 +274,25 @@ func TestDecodeIntegerPrefixPayload(t *testing.T) {
 	}
 }
 
+func TestDecodeTextBlobKey(t *testing.T) {
+	const id = "shared\x00ä"
+	encoded := MarshalRow([]any{id, bytes.Repeat([]byte{0xac}, 66_000)}, nil)
+	key, err := DecodeTextBlobKey(encoded)
+	if err != nil || string(key) != id {
+		t.Fatalf("key=%q error=%v", key, err)
+	}
+	for i, malformed := range [][]byte{
+		MarshalRow([]any{id, "not a BLOB"}, nil),
+		MarshalRow([]any{[]byte(id), []byte{}}, nil),
+		encoded[:len(encoded)-1],
+		append(bytes.Clone(encoded), 0),
+	} {
+		if _, err := DecodeTextBlobKey(malformed); err == nil {
+			t.Errorf("malformed image row %d accepted", i)
+		}
+	}
+}
+
 func TestUnmarshalOwnedRowCanAliasOwnedBlobs(t *testing.T) {
 	encoded := MarshalRow([]any{[]byte("short"), bytes.Repeat([]byte("L"), 70_000)}, nil)
 	row, err := unmarshalRow(encoded, false)

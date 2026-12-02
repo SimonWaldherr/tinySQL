@@ -746,6 +746,20 @@ func (pb *PageBackend) LookupUniqueIndexRowExistsByRoot(tableRoot, indexRoot Pag
 // Integer columns are decoded as int64. keyForRow may reuse its key buffer.
 // Its read-only row view is valid for the duration of the callback.
 func (pb *PageBackend) VerifyUniqueIndexByRoot(tableRoot, indexRoot PageID, indexName string, keyForRow func([]any) ([]byte, error)) (int64, error) {
+	var rowBuf [8]any
+	return pb.VerifyUniqueEncodedIndexByRoot(tableRoot, indexRoot, indexName, func(encoded []byte) ([]byte, error) {
+		row, err := unmarshalRowInto(encoded, false, rowBuf[:0], true)
+		if err != nil {
+			return nil, err
+		}
+		return keyForRow(row)
+	})
+}
+
+// VerifyUniqueEncodedIndexByRoot checks each table row's exact index locator.
+// The decoder borrows the encoded row until it returns, and its key need only
+// remain valid until the next decode.
+func (pb *PageBackend) VerifyUniqueEncodedIndexByRoot(tableRoot, indexRoot PageID, indexName string, keyForRow func([]byte) ([]byte, error)) (int64, error) {
 	pb.mu.RLock()
 	defer pb.mu.RUnlock()
 	if tableRoot == InvalidPageID || indexRoot == InvalidPageID {
@@ -772,15 +786,9 @@ func (pb *PageBackend) VerifyUniqueIndexByRoot(tableRoot, indexRoot PageID, inde
 
 	var count int64
 	var rowErr error
-	var rowBuf [8]any
 	var overflowScratch overflowReadScratch
 	err := tableTree.scanRangeWithScratch(nil, nil, nil, &overflowScratch, func(rowKey, encoded []byte, _ bool) bool {
-		row, err := unmarshalRowInto(encoded, false, rowBuf[:0], true)
-		if err != nil {
-			rowErr = err
-			return false
-		}
-		key, err := keyForRow(row)
+		key, err := keyForRow(encoded)
 		if err != nil {
 			rowErr = err
 			return false

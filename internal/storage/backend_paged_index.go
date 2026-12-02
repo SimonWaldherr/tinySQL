@@ -600,6 +600,46 @@ func (locator *PagedIndexLocator) VerifyUniqueRows(keyForRow func([]any) ([]byte
 	return locator.page.VerifyUniqueIndexByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, keyForRow)
 }
 
+// VerifyUniqueIntegerPrefixPayloads checks locators for rows of integers
+// followed by text or a BLOB. Both the reused integers and borrowed payload
+// are valid only until the callback returns.
+func (locator *PagedIndexLocator) VerifyUniqueIntegerPrefixPayloads(integers []int64, kind ColType, keyForPayload func([]byte) ([]byte, error)) (int64, error) {
+	if locator == nil || locator.page == nil {
+		return 0, errors.New("paged index locator is unavailable")
+	}
+	if keyForPayload == nil {
+		return 0, errors.New("paged index locator callback is nil")
+	}
+	if kind != TextType && kind != BlobType {
+		return 0, errors.New("paged index payload must be text or a BLOB")
+	}
+	return locator.page.VerifyUniqueEncodedIndexByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, func(encoded []byte) ([]byte, error) {
+		payload, err := pager.DecodeIntegerPrefixPayload(encoded, integers, kind == TextType)
+		if err != nil {
+			return nil, err
+		}
+		return keyForPayload(payload)
+	})
+}
+
+// VerifyUniqueTextBlobRows checks locators for text/BLOB rows. It validates
+// the complete BLOB framing before passing borrowed text to the callback.
+func (locator *PagedIndexLocator) VerifyUniqueTextBlobRows(keyForText func([]byte) ([]byte, error)) (int64, error) {
+	if locator == nil || locator.page == nil {
+		return 0, errors.New("paged index locator is unavailable")
+	}
+	if keyForText == nil {
+		return 0, errors.New("paged index locator callback is nil")
+	}
+	return locator.page.VerifyUniqueEncodedIndexByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, func(encoded []byte) ([]byte, error) {
+		text, err := pager.DecodeTextBlobKey(encoded)
+		if err != nil {
+			return nil, err
+		}
+		return keyForText(text)
+	})
+}
+
 // ScanBorrowedRowsSeeking streams an inclusive encoded key interval, reusing
 // the row slice across calls to visit. Individual values can be retained.
 // Integer columns are returned as int64. The selector may accept a key, stop,
