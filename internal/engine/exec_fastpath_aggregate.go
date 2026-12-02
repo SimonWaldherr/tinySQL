@@ -705,16 +705,7 @@ func selectAggregateSuffixPage(env ExecEnv, plan *simpleAggregatePlan, order []*
 	if env.profile != nil {
 		_, phase = startQueryPhase(env, "SORT", "order aggregate suffix")
 	}
-	reversed := append([]OrderItem(nil), plan.orderBy...)
-	for i := range reversed {
-		item := &reversed[i]
-		item.Desc = !item.Desc
-		if item.Nulls == NullsFirst {
-			item.Nulls = NullsLast
-		} else {
-			item.Nulls = NullsFirst
-		}
-	}
+	reversed := reverseAggregateOrder(plan.orderBy)
 	keep := len(order) - start
 	top := aggregatePageHeap{orderBy: reversed, entries: make([]*aggregatePageEntry, 0, keep)}
 	positions := aggregateOrderProjections(plan)

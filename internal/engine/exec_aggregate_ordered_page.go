@@ -14,18 +14,30 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 	rows := plan.table.Rows
 	if len(rows) < aggregateBatchMinRows || len(plan.groupCols) != 1 || len(plan.groupExprs) != 0 ||
 		plan.where != nil || source.rowIDs != nil || plan.having != nil || plan.resultEvals != nil ||
-		len(plan.orderBy) == 0 || plan.limit == nil || *plan.limit <= 0 {
+		len(plan.orderBy) == 0 || (plan.limit == nil && plan.offset == nil) || (plan.limit != nil && *plan.limit <= 0) {
 		return nil, false, nil
 	}
 	groupCol := plan.groupCols[0]
 	if plan.table.Cols[groupCol].Type != storage.IntType {
 		return nil, false, nil
 	}
-	keep := boundedLimitRows(plan.limit, plan.offset, len(rows))
-	if keep > len(rows)/2 {
-		return nil, false, nil
+	offset := 0
+	if plan.offset != nil {
+		offset = max(*plan.offset, 0)
 	}
-	minGroups := max(16, keep*2)
+	end := boundedLimitRows(plan.limit, plan.offset, len(rows))
+	suffix := end > len(rows)/2
+	var minGroups int
+	if suffix {
+		// If at least half the input rows are skipped as groups, an ordered
+		// suffix needs at most half the groups. Count the runs before sizing it.
+		if offset < len(rows)-len(rows)/2 || offset >= len(rows) {
+			return nil, false, nil
+		}
+		minGroups = max(16, offset+1)
+	} else {
+		minGroups = max(16, end*2)
+	}
 	groupCount, err := countOrderedIntegerGroups(env.ctx, rows, groupCol, minGroups)
 	if err != nil {
 		return nil, true, err
@@ -33,11 +45,22 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 	scanDetail := "bounded page over ordered integer groups"
 	var dense *denseIntegerGroupRows
 	if groupCount < minGroups {
+		if suffix {
+			return nil, false, nil
+		}
 		dense, groupCount, err = buildDenseIntegerGroupRows(env.ctx, rows, groupCol, plan.projs, minGroups)
 		if err != nil || dense == nil {
 			return nil, err != nil, err
 		}
 		scanDetail = "bounded page over dense integer groups"
+	}
+	keep := end
+	pageSize := end - offset
+	orderBy := plan.orderBy
+	if suffix {
+		keep = groupCount - offset
+		pageSize = min(pageSize, keep)
+		orderBy = reverseAggregateOrder(orderBy)
 	}
 
 	var scanPhase *queryPhase
@@ -46,7 +69,7 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 		defer scanPhase.finish(-1)
 	}
 	positions := aggregateOrderProjections(plan)
-	top := aggregatePageHeap{orderBy: plan.orderBy, entries: make([]*aggregatePageEntry, 0, keep)}
+	top := aggregatePageHeap{orderBy: orderBy, entries: make([]*aggregatePageEntry, 0, keep)}
 	var entries aggregatePageEntries
 	groups := newAggregateGroups(plan.projs, 1)
 	var candidate *aggregatePageEntry
@@ -100,6 +123,10 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 			}
 		}
 		candidate.position = start
+		if suffix {
+			// Reverse encounter ties without reversing input accumulation.
+			candidate.position = len(rows) - 1 - start
+		}
 		for i, projection := range positions {
 			candidate.keys[i] = aggregatePageKey(state, plan.projs, projection)
 		}
@@ -112,13 +139,13 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 	if env.profile != nil {
 		_, sortPhase = startQueryPhase(env, "SORT", "order retained aggregate states")
 	}
-	start := 0
-	if plan.offset != nil {
-		start = max(*plan.offset, 0)
-	}
-	page := make([]*simpleAggregateState, keep-start)
-	for i := len(page) - 1; i >= 0; i-- {
-		page[i] = heap.Pop(&top).(*aggregatePageEntry).state
+	page := make([]*simpleAggregateState, pageSize)
+	for i := range page {
+		position := len(page) - 1 - i
+		if suffix {
+			position = i
+		}
+		page[position] = heap.Pop(&top).(*aggregatePageEntry).state
 	}
 	sortPhase.finish(int64(keep))
 	var projectPhase *queryPhase

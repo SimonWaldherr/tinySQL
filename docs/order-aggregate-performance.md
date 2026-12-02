@@ -302,6 +302,16 @@ GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -benchmem -benchtime=250ms -count=3
 ```
 
+The ordered integer executor also handles deep pages before building a state
+for every group. It walks the groups in forward input order and recycles the
+discarded states while retaining enough groups to return the suffix.
+
+On the same deep fixture, three matched samples against `5f535c3` cut the
+median from 1.76 to 0.71 ms, from 2,533,009 to 162,212 B/op, and from 905
+to 208 allocations. SQLite used 10.49 ms and 1,504 B/op. The shallow
+ordered and shuffled fixtures retained their prior allocation counts
+and volumes.
+
 ### Exact numeric ordering
 
 Full sorts, bounded pages and window peers share the numeric key order.

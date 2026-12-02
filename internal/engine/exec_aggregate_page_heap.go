@@ -96,6 +96,20 @@ type aggregatePageHeap struct {
 	entries []*aggregatePageEntry
 }
 
+func reverseAggregateOrder(orderBy []OrderItem) []OrderItem {
+	reversed := append([]OrderItem(nil), orderBy...)
+	for i := range reversed {
+		item := &reversed[i]
+		item.Desc = !item.Desc
+		if item.Nulls == NullsFirst {
+			item.Nulls = NullsLast
+		} else {
+			item.Nulls = NullsFirst
+		}
+	}
+	return reversed
+}
+
 type aggregatePageEntries struct {
 	freeEntries []aggregatePageEntry
 	freeKeys    []aggregatePageValue

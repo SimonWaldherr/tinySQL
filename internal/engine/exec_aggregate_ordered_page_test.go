@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"fmt"
 	"math"
 	"math/big"
 	"reflect"
@@ -81,14 +82,23 @@ func TestOrderedIntegerGroupPageChecksLateAggregateErrors(t *testing.T) {
 	for group := range aggregateBatchMinRows {
 		table.Rows = append(table.Rows, []any{group, 1})
 	}
-	table.Rows[len(table.Rows)-1][1] = 0
 	if err := db.Put("default", table); err != nil {
 		t.Fatal(err)
 	}
-	stmt := mustParse(`SELECT g, SUM(1 / v) AS total FROM ordered_groups GROUP BY g ORDER BY g LIMIT 1`)
-	_, profile, err := ExecuteWithProfile(t.Context(), db, "default", stmt)
-	if err == nil || !profiledOrderedIntegerGroupPage(profile) {
-		t.Fatalf("ordered group page profile = %v, error = %v", profile.Stages, err)
+	for _, tt := range []struct {
+		badRow int
+		offset int
+	}{
+		{badRow: len(table.Rows) - 1},
+		{badRow: 0, offset: len(table.Rows) - 20},
+	} {
+		table.Rows[tt.badRow][1] = 0
+		stmt := mustParse(fmt.Sprintf(`SELECT g, SUM(1 / v) AS total FROM ordered_groups GROUP BY g ORDER BY g LIMIT 1 OFFSET %d`, tt.offset))
+		_, profile, err := ExecuteWithProfile(t.Context(), db, "default", stmt)
+		if err == nil || !profiledOrderedIntegerGroupPage(profile) {
+			t.Fatalf("offset %d: ordered group page profile = %v, error = %v", tt.offset, profile.Stages, err)
+		}
+		table.Rows[tt.badRow][1] = 1
 	}
 }
 
@@ -110,28 +120,53 @@ func TestOrderedIntegerGroupPageMixedNumericRanking(t *testing.T) {
 			value = special[group]
 		}
 		table.Rows = append(table.Rows, []any{group, value})
+		if group%16 == 0 {
+			table.Rows = append(table.Rows, []any{group, value})
+		}
 	}
 	if err := db.Put("default", table); err != nil {
 		t.Fatal(err)
 	}
-	for _, order := range []string{"total", "mean DESC NULLS FIRST, g DESC", "n, lo DESC NULLS LAST, g"} {
-		const offset, limit = 1, 20
+	for _, order := range []string{"total", "mean DESC NULLS FIRST, g DESC", "n, lo DESC NULLS LAST, g", "n"} {
 		query := `SELECT g, SUM(v) AS total, AVG(v) AS mean, COUNT(v) AS n, MIN(v) AS lo
 			FROM mixed_group_keys GROUP BY g ORDER BY ` + order
 		full := execSQL(t, db, query)
-		page, profile, err := ExecuteWithProfile(t.Context(), db, "default", mustParse(query+" LIMIT 20 OFFSET 1"))
-		if err != nil || !profiledOrderedIntegerGroupPage(profile) {
-			t.Fatalf("order %s: ordered page profile = %v, error = %v", order, profile.Stages, err)
-		}
-		if len(page.Rows) != limit {
-			t.Fatalf("order %s: %d rows, want %d", order, len(page.Rows), limit)
-		}
-		for i, row := range page.Rows {
-			// Compare group identities instead of NaN result cells.
-			if want := full.Rows[i+offset]["g"]; row["g"] != want {
-				t.Fatalf("order %s: group %v at position %d, want %v", order, row["g"], i, want)
+		for _, bounds := range [][2]int{{1, 20}, {len(full.Rows) - 40, 20}, {len(full.Rows) - 7, 20}, {len(full.Rows) - 14, -1}} {
+			offset, limit := bounds[0], bounds[1]
+			sql := query + fmt.Sprintf(" OFFSET %d", offset)
+			end := len(full.Rows)
+			if limit >= 0 {
+				sql = fmt.Sprintf("%s LIMIT %d OFFSET %d", query, limit, offset)
+				end = min(end, offset+limit)
+			}
+			page, profile, err := ExecuteWithProfile(t.Context(), db, "default", mustParse(sql))
+			if err != nil || !profiledOrderedIntegerGroupPage(profile) {
+				t.Fatalf("%s: ordered page profile = %v, error = %v", sql, profile.Stages, err)
+			}
+			if len(page.Rows) != end-offset {
+				t.Fatalf("%s: %d rows, want %d", sql, len(page.Rows), end-offset)
+			}
+			for i, row := range page.Rows {
+				// Compare group identities instead of NaN result cells.
+				if want := full.Rows[i+offset]["g"]; row["g"] != want {
+					t.Fatalf("%s: group %v at position %d, want %v", sql, row["g"], i, want)
+				}
 			}
 		}
+	}
+
+	// A decrease late in the scan, past the order sample, must fall back.
+	table.Rows[len(table.Rows)-2][0] = 0
+	query := `SELECT g, COUNT(*) AS n FROM mixed_group_keys GROUP BY g ORDER BY n, g`
+	full := execSQL(t, db, query)
+	offset := len(full.Rows) - 40
+	stmt := mustParse(fmt.Sprintf("%s LIMIT 20 OFFSET %d", query, offset))
+	page, profile, err := ExecuteWithProfile(t.Context(), db, "default", stmt)
+	if err != nil || profiledOrderedIntegerGroupPage(profile) {
+		t.Fatalf("unordered suffix profile = %v, error = %v", profile.Stages, err)
+	}
+	if !reflect.DeepEqual(page.Rows, full.Rows[offset:offset+20]) {
+		t.Fatalf("unordered suffix = %v, want %v", page.Rows, full.Rows[offset:offset+20])
 	}
 }
 
