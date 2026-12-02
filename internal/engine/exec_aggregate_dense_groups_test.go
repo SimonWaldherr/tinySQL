@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"fmt"
+	"math"
 	"math/big"
 	"reflect"
 	"slices"
@@ -86,6 +88,40 @@ func TestDenseIntegerGroupPagePreservesExpressionErrors(t *testing.T) {
 	_, profile, err := ExecuteWithProfile(t.Context(), db, "default", stmt)
 	if err == nil || usedDenseIntegerGroupPage(profile) {
 		t.Fatalf("shuffled group expression profile = %v, error = %v", profile.Stages, err)
+	}
+}
+
+func TestDenseIntegerGroupRowLinkWidthBoundary(t *testing.T) {
+	const distinct = 16001
+	for _, rowCount := range []int{math.MaxUint16, math.MaxUint16 + 1} {
+		t.Run(fmt.Sprint(rowCount), func(t *testing.T) {
+			cells := make([][1]any, rowCount)
+			rows := make([][]any, rowCount)
+			for i := range rows {
+				cells[i][0] = i%distinct - distinct/2
+				rows[i] = cells[i][:]
+			}
+			groups, count, err := buildDenseIntegerGroupRows(t.Context(), rows, 0, nil, 1)
+			if err != nil || groups == nil || count != distinct {
+				t.Fatalf("dense groups = %v, count = %d, error = %v", groups != nil, count, err)
+			}
+			if got, want := groups.starts16 != nil, rowCount == math.MaxUint16; got != want {
+				t.Fatalf("compact link storage = %v, want %v", got, want)
+			}
+			for head := range distinct {
+				key := rows[head][0].(int)
+				link := groups.firstRow(key)
+				for want := head + 1; want <= rowCount; want += distinct {
+					if link != want {
+						t.Fatalf("key %d: link = %d, want %d", key, link, want)
+					}
+					link = groups.nextRow(link)
+				}
+				if link != 0 {
+					t.Fatalf("key %d: last successor = %d, want 0", key, link)
+				}
+			}
+		})
 	}
 }
 

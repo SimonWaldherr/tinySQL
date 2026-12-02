@@ -54,7 +54,7 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 	accumulated := 0
 	for start := 0; start < len(rows); {
 		key := rows[start][groupCol]
-		if dense != nil && dense.starts[int(uint(key.(int))-uint(dense.first))] != int32(start+1) {
+		if dense != nil && dense.firstRow(key.(int)) != start+1 {
 			start++
 			continue
 		}
@@ -96,7 +96,7 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 		} else {
 			// Links use one-based positions. Each chain preserves source row
 			// order, and the outer scan visits chain heads in encounter order.
-			for link := int32(start + 1); link != 0; link = dense.next[link-1] {
+			for link := start + 1; link != 0; link = dense.nextRow(link) {
 				if accumulated&63 == 0 {
 					if err := checkCtx(env.ctx); err != nil {
 						return nil, true, err

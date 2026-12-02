@@ -6,9 +6,26 @@ import (
 )
 
 type denseIntegerGroupRows struct {
-	first  int
-	starts []int32
-	next   []int32
+	firstKey int
+	// Each width's two slices share one allocation. Links are one-based so
+	// zero marks the end of a chain in either representation.
+	starts16, next16 []uint16
+	starts32, next32 []int32
+}
+
+func (g *denseIntegerGroupRows) firstRow(key int) int {
+	slot := int(uint(key) - uint(g.firstKey))
+	if g.starts16 != nil {
+		return int(g.starts16[slot])
+	}
+	return int(g.starts32[slot])
+}
+
+func (g *denseIntegerGroupRows) nextRow(row int) int {
+	if g.next16 != nil {
+		return int(g.next16[row-1])
+	}
+	return int(g.next32[row-1])
 }
 
 func buildDenseIntegerGroupRows(ctx context.Context, rows [][]any, col int, projs []simpleAggregateProjection, minGroups int) (*denseIntegerGroupRows, int, error) {
@@ -74,24 +91,42 @@ func buildDenseIntegerGroupRows(ctx context.Context, rows [][]any, col int, proj
 		return nil, 0, err
 	}
 
-	slots := make([]int32, width+len(rows))
-	groups := &denseIntegerGroupRows{first: first, starts: slots[:width:width], next: slots[width:]}
+	groups := &denseIntegerGroupRows{firstKey: first}
+	var groupCount int
+	// The possible key span controls the slot count. Only the number of
+	// source rows determines the width of the one-based values in the slots.
+	if len(rows) <= math.MaxUint16 {
+		slots := make([]uint16, width+len(rows))
+		groups.starts16, groups.next16 = slots[:width:width], slots[width:]
+		groupCount, err = linkDenseIntegerGroupRows(ctx, rows, col, first, groups.starts16, groups.next16)
+	} else {
+		slots := make([]int32, width+len(rows))
+		groups.starts32, groups.next32 = slots[:width:width], slots[width:]
+		groupCount, err = linkDenseIntegerGroupRows(ctx, rows, col, first, groups.starts32, groups.next32)
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	return groups, groupCount, nil
+}
+
+func linkDenseIntegerGroupRows[L uint16 | int32](ctx context.Context, rows [][]any, col, first int, starts, next []L) (int, error) {
 	groupCount := 0
 	for i := len(rows) - 1; i >= 0; i-- {
 		if i&255 == 0 {
 			if err := checkCtx(ctx); err != nil {
-				return nil, 0, err
+				return 0, err
 			}
 		}
 		slot := int(uint(rows[i][col].(int)) - uint(first))
-		previous := groups.starts[slot]
+		previous := starts[slot]
 		if previous == 0 {
 			groupCount++
 		}
-		groups.next[i] = previous
-		groups.starts[slot] = int32(i + 1)
+		next[i] = previous
+		starts[slot] = L(i + 1)
 	}
-	return groups, groupCount, nil
+	return groupCount, nil
 }
 
 func sampleDenseIntegerGroups(rows [][]any, col, minGroups int) bool {

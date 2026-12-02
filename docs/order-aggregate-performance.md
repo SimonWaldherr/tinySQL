@@ -276,6 +276,12 @@ GOMAXPROCS=1 go test ./benchmarks -run '^$' \
   -benchmem -benchtime=250ms -count=3
 ```
 
+The unordered dense path uses 16-bit row links through 65,535 input rows.
+Larger inputs use 32-bit links. Three matched 250 ms samples against
+`617e42b` on the same host reduced the shuffled fixture from 104,851 to
+74,818 B/op, with 185 allocations and a median of about 0.53 ms in both
+variants. SQLite used 1,512 B/op and 5.61 ms.
+
 ### Exact numeric ordering
 
 Full sorts, bounded pages and window peers share the numeric key order.
