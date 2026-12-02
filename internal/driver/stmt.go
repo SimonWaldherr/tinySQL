@@ -22,6 +22,19 @@ type stmt struct {
 	prepared *preparedQuery
 }
 
+// preparedBlob is an argument copy owned by a single positional bind slot.
+type preparedBlob []byte
+
+func (s *stmt) CheckNamedValue(nv *driver.NamedValue) error {
+	if blob, ok := nv.Value.([]byte); ok && nv.Name == "" && s.prepared != nil && s.prepared.argOrder == nil {
+		// Detach now so later parameter conversions cannot change this value.
+		// A positional BLOB is bound once, so the AST can take this copy.
+		nv.Value = preparedBlob(append([]byte(nil), blob...))
+		return nil
+	}
+	return s.c.CheckNamedValue(nv)
+}
+
 // preparedQuery is an immutable prepared-statement template. Each execution
 // borrows an exclusive AST plus literal slots from pool, which avoids both
 // reparsing on warm workers and the former statement-wide mutex. A streamed
@@ -170,6 +183,8 @@ func driverValueLiteral(v any) any {
 			return int(value)
 		}
 		return value
+	case preparedBlob:
+		return []byte(value)
 	case []byte:
 		return append([]byte(nil), value...)
 	default:

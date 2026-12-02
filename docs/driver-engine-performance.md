@@ -428,6 +428,16 @@ gave medians of 3.58 → 2.93 µs, 2,540 → 1,780 B/op, and 35 → 23
 allocations per UPSERT. SQLite used 2.34 µs, 236 B/op and nine
 allocations in the current runs.
 
+For prepared positional `[]byte` arguments, the statement checker takes the
+owned copy during argument validation and transfers it into the bound AST.
+Numbered placeholders can bind the same value multiple times and keep
+independent copies. The early copy also protects the argument if a later
+`driver.Valuer` modifies the caller's buffer.
+
+Seven alternating 300 ms samples against `5f535c3` on the same fixture gave
+medians of 2.78 → 2.72 µs, 1,781 → 1,524 B/op, and 23 → 22 allocations.
+SQLite used 2.23 µs, 236 B/op and nine allocations in the current runs.
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

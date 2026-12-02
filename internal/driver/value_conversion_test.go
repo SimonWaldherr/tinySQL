@@ -1,6 +1,8 @@
 package driver
 
 import (
+	"bytes"
+	"database/sql"
 	"database/sql/driver"
 	"math"
 	"reflect"
@@ -14,6 +16,64 @@ func (badCompatValuer) Value() (driver.Value, error) { return []int{1}, nil }
 type blobCompatValuer []byte
 
 func (b blobCompatValuer) Value() (driver.Value, error) { return []byte(b), nil }
+
+type modifyingKeyValuer struct{ input []byte }
+
+func (v modifyingKeyValuer) Value() (driver.Value, error) {
+	clear(v.input)
+	return "key", nil
+}
+
+func TestPreparedUpsertDetachesBlobDuringArgumentCheck(t *testing.T) {
+	db, err := sql.Open("tinysql", "mem://?tenant=prepared_upsert_blob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE VIRTUAL TABLE kv USING keyvalue`); err != nil {
+		t.Fatal(err)
+	}
+	upsert, err := db.Prepare(`INSERT INTO kv (value, key) VALUES (?, ?)
+		ON CONFLICT (key) DO UPDATE SET value = excluded.value`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upsert.Close()
+	for _, value := range []byte{1, 2} {
+		input := []byte{value, 255}
+		if _, err := upsert.Exec(input, modifyingKeyValuer{input}); err != nil {
+			t.Fatal(err)
+		}
+		var got []byte
+		if err := db.QueryRow(`SELECT value FROM kv WHERE key = 'key'`).Scan(&got); err != nil || !bytes.Equal(got, []byte{value, 255}) {
+			t.Fatalf("stored BLOB after later argument mutated input = %x, err %v", got, err)
+		}
+	}
+}
+
+func TestPreparedRepeatedBlobOccurrencesRemainIndependent(t *testing.T) {
+	p, err := buildPreparedQuery(`SELECT $1 AS a, $1 AS b`)
+	if err != nil || p == nil {
+		t.Fatalf("build prepared query: %v", err)
+	}
+	s := &stmt{c: &conn{}, prepared: p}
+	input := []byte{1, 2}
+	arg := driver.NamedValue{Ordinal: 1, Value: input}
+	if err := s.CheckNamedValue(&arg); err != nil {
+		t.Fatal(err)
+	}
+	exec, err := p.acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exec.release()
+	p.bind(exec, []driver.NamedValue{arg})
+	a, b := exec.params[0].Val.([]byte), exec.params[1].Val.([]byte)
+	clear(a)
+	if !bytes.Equal(b, []byte{1, 2}) || !bytes.Equal(input, []byte{1, 2}) {
+		t.Fatalf("repeated placeholder shared its bytes, second = %x, input = %x", b, input)
+	}
+}
 
 func TestDriverValueConversionBoundaries(t *testing.T) {
 	for _, v := range []any{badCompatValuer{}, uint64(math.MaxUint64), make(chan int)} {
@@ -54,4 +114,5 @@ var (
 	_ driver.Validator          = (*conn)(nil)
 	_ driver.StmtExecContext    = (*stmt)(nil)
 	_ driver.StmtQueryContext   = (*stmt)(nil)
+	_ driver.NamedValueChecker  = (*stmt)(nil)
 )
