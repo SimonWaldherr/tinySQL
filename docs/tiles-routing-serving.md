@@ -338,6 +338,15 @@ GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
   -bench '^BenchmarkSparseTileRange(SQLite)?$' -benchmem -benchtime=250ms -count=3
 ```
 
+The range reader keeps one table leaf pinned while its row locators stay on
+that leaf. It checks the next slot first and seeks from the root when a
+locator crosses leaf bounds. The index verification pass uses the same seek.
+
+On the sparse fixture above, five alternating 250 ms samples against
+`617e42b` with Go 1.27.4 and one Go worker gave a median of 45.4 → 37.9 µs.
+Allocation volume stayed near 68.3 KB per scan. SQLite took 148.2 µs and
+allocated 135.9 KB in the current runs.
+
 Ordered imports can leave a nearly full rightmost B-tree leaf intact when
 starting a new one.
 Importing the repository's `cmd/query_files_wasm/demo.mbtiles` (341 PNG tiles,

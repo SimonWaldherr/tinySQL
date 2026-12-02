@@ -59,3 +59,67 @@ func TestVerifyUniqueIndexChecksExactRow(t *testing.T) {
 		t.Fatalf("mismatched locators: rows=%d err=%v", rows, err)
 	}
 }
+
+func TestIndexRangeReleasesReusedTableLeaves(t *testing.T) {
+	const count = 140
+	path := filepath.Join(t.TempDir(), "range.pages")
+	writer, err := NewPageBackend(PageBackendConfig{Path: path, ArtifactBuild: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+	table := &TableData{Name: "tiles", Columns: []ColumnInfo{{Name: "key"}, {Name: "payload"}}}
+	entries := make([]IndexEntry, count)
+	want := make([][]byte, count)
+	for id := range entries {
+		n := id / 2
+		if id%2 != 0 {
+			n = count - 1 - n
+		}
+		key := fmt.Sprintf("%04d", n)
+		size := 256
+		if n%7 == 0 {
+			size = 9_000 + n
+		}
+		payload := bytes.Repeat([]byte{byte(n)}, size)
+		want[n] = payload
+		table.Rows = append(table.Rows, []any{key, payload})
+		entries[n] = IndexEntry{Key: []byte(key), RowIDs: []int{id}}
+	}
+	table.Indexes = []IndexInfo{{Name: "by_key", Columns: []string{"key"}, Unique: true, Entries: entries}}
+	if err := writer.SaveTable("default", table); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reader, err := NewPageBackend(PageBackendConfig{Path: path, ReadOnly: true, MaxCachePages: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	meta, err := reader.TableEntry("default", table.Name)
+	if err != nil || meta == nil {
+		t.Fatalf("table entry: %v, %v", meta, err)
+	}
+	for _, limit := range []int{count, 1} {
+		var got [][]byte
+		err := reader.ScanIndexBorrowedRowsSeekingByRoot(meta.RootPageID, meta.Indexes[0].RootPageID, "by_key", nil, nil, nil, func(row []any) bool {
+			got = append(got, row[1].([]byte))
+			return len(got) < limit
+		})
+		if err != nil || len(got) != limit {
+			t.Fatalf("scan limit %d: got %d rows, err=%v", limit, len(got), err)
+		}
+		for i, payload := range got {
+			if !bytes.Equal(payload, want[i]) {
+				t.Fatalf("wrong retained payload at key %d", i)
+			}
+		}
+		stats := reader.Pager().CacheStats()
+		if stats.PinnedPages != 0 || stats.TransientFrames != 0 {
+			t.Fatalf("scan limit %d left page pins: %+v", limit, stats)
+		}
+	}
+}

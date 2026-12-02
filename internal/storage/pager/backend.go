@@ -740,44 +740,19 @@ func (pb *PageBackend) VerifyUniqueIndexByRoot(tableRoot, indexRoot PageID, inde
 	}
 
 	tableTree := NewBTree(pb.pager, tableRoot)
-	indexTree := NewBTree(pb.pager, indexRoot)
-	var indexLeaf PageID
-	var leaf BTreePage
-	nextSlot := 0
-	defer func() {
-		if indexLeaf != InvalidPageID {
-			pb.pager.UnpinPage(indexLeaf)
-		}
-	}()
+	lookup := btreeLeafLookup{tree: *NewBTree(pb.pager, indexRoot)}
+	defer lookup.close()
 	findLocator := func(key []byte) ([]byte, error) {
-		// Reuse a pinned index leaf across nearby keys. Direct tile sources
-		// may emit rows out of order, so seek when the key leaves its bounds.
-		if indexLeaf == InvalidPageID || leaf.slotCount() == 0 ||
-			bytes.Compare(key, leaf.leafKeyAt(0)) < 0 ||
-			bytes.Compare(key, leaf.leafKeyAt(leaf.slotCount()-1)) > 0 {
-			if indexLeaf != InvalidPageID {
-				pb.pager.UnpinPage(indexLeaf)
-			}
-			id, buf, err := indexTree.findLeafPinned(key)
-			indexLeaf = id
-			if err != nil {
-				return nil, err
-			}
-			leaf = *WrapBTreePage(buf)
-			nextSlot = 0
+		slot, found, err := lookup.seek(key)
+		if err != nil {
+			return nil, err
 		}
-		slot := nextSlot
-		if slot >= leaf.slotCount() || !bytes.Equal(key, leaf.leafKeyAt(slot)) {
-			var found bool
-			slot, found = leaf.FindLeafEntry(key)
-			if !found {
-				return nil, fmt.Errorf("index %s is missing a table key", indexName)
-			}
+		if !found {
+			return nil, fmt.Errorf("index %s is missing a table key", indexName)
 		}
-		nextSlot = slot + 1
-		value, overflow, id, size := leaf.leafValueAt(slot)
+		value, overflow, id, size := lookup.leaf.leafValueAt(slot)
 		if overflow {
-			return indexTree.readOverflow(id, size, value, nil)
+			return lookup.tree.readOverflow(id, size, value, nil)
 		}
 		return value, nil
 	}
@@ -854,9 +829,11 @@ func (pb *PageBackend) ScanIndexBorrowedRowsSeekingByRoot(tableRoot, indexRoot P
 
 func (pb *PageBackend) scanIndexRowsByRoot(tableRoot, indexRoot PageID, indexName string, startKey, endKey []byte, selectKey func([]byte) ([]byte, bool), rowBuffer []any, fn func([]any) bool) error {
 	indexTree := NewBTree(pb.pager, indexRoot)
-	tableTree := NewBTree(pb.pager, tableRoot)
+	lookup := btreeLeafLookup{tree: *NewBTree(pb.pager, tableRoot)}
+	defer lookup.close()
 	borrowRow := rowBuffer != nil
 	var scanErr error
+	var rowKey [8]byte
 	err := indexTree.scanRangeSeeking(startKey, endKey, selectKey, func(_ []byte, value []byte, _ bool) bool {
 		var single [1]int64
 		ids := single[:]
@@ -869,18 +846,23 @@ func (pb *PageBackend) scanIndexRowsByRoot(tableRoot, indexRoot PageID, indexNam
 			}
 		}
 		for _, id := range ids {
-			var row []any
-			found, getErr := tableTree.getValue(RowKey(id), func(encoded []byte, owned bool) error {
-				var err error
-				row, err = unmarshalRowInto(encoded, !owned, rowBuffer, borrowRow)
-				return err
-			})
+			binary.BigEndian.PutUint64(rowKey[:], uint64(id))
+			slot, found, getErr := lookup.seek(rowKey[:])
 			if getErr != nil {
 				scanErr = getErr
 				return false
 			}
 			if !found {
 				scanErr = fmt.Errorf("index %s refers to missing row %d", indexName, id)
+				return false
+			}
+			var row []any
+			scanErr = lookup.tree.visitLeafValue(&lookup.leaf, slot, nil, func(encoded []byte, owned bool) error {
+				var err error
+				row, err = unmarshalRowInto(encoded, !owned, rowBuffer, borrowRow)
+				return err
+			})
+			if scanErr != nil {
 				return false
 			}
 			if !fn(row) {

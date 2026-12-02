@@ -133,17 +133,66 @@ func (bt *BTree) getValueWithScratch(key []byte, scratch *overflowReadScratch, v
 	if !found {
 		return false, nil
 	}
-	value, overflow, overflowPageID, totalSize := bp.leafValueAt(pos)
-	if overflow {
-		value, err = bt.readOverflow(overflowPageID, totalSize, value, scratch)
-		if err != nil {
-			return false, err
-		}
-	}
-	if err := visit(value, overflow && scratch == nil); err != nil {
+	if err := bt.visitLeafValue(bp, pos, scratch, visit); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+func (bt *BTree) visitLeafValue(leaf *BTreePage, slot int, scratch *overflowReadScratch, visit func([]byte, bool) error) error {
+	value, overflow, overflowPageID, totalSize := leaf.leafValueAt(slot)
+	if overflow {
+		var err error
+		value, err = bt.readOverflow(overflowPageID, totalSize, value, scratch)
+		if err != nil {
+			return err
+		}
+	}
+	return visit(value, overflow && scratch == nil)
+}
+
+// btreeLeafLookup keeps one leaf pinned across successive seeks. The caller
+// must keep the tree stable until close. Nearby keys can reuse the leaf, and
+// consecutive keys can also reuse the slot after the previous match.
+type btreeLeafLookup struct {
+	tree     BTree
+	id       PageID
+	leaf     BTreePage
+	nextSlot int
+}
+
+func (lookup *btreeLeafLookup) close() {
+	if lookup.id != InvalidPageID {
+		lookup.tree.pager.UnpinPage(lookup.id)
+		lookup.id, lookup.leaf, lookup.nextSlot = InvalidPageID, BTreePage{}, 0
+	}
+}
+
+func (lookup *btreeLeafLookup) seek(key []byte) (int, bool, error) {
+	if lookup.id != InvalidPageID {
+		slots := lookup.leaf.slotCount()
+		if lookup.nextSlot < slots && bytes.Equal(key, lookup.leaf.leafKeyAt(lookup.nextSlot)) {
+			slot := lookup.nextSlot
+			lookup.nextSlot++
+			return slot, true, nil
+		}
+		if slots == 0 || bytes.Compare(key, lookup.leaf.leafKeyAt(0)) < 0 ||
+			bytes.Compare(key, lookup.leaf.leafKeyAt(slots-1)) > 0 {
+			lookup.close()
+		}
+	}
+	if lookup.id == InvalidPageID {
+		id, buf, err := lookup.tree.findLeafPinned(key)
+		if err != nil {
+			return 0, false, err
+		}
+		lookup.id, lookup.leaf = id, *WrapBTreePage(buf)
+	}
+	slot, found := lookup.leaf.FindLeafEntry(key)
+	if found {
+		lookup.nextSlot = slot + 1
+	}
+	return slot, found, nil
 }
 
 // findLeaf traverses from root to the leaf page containing key.
