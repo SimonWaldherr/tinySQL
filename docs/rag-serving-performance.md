@@ -617,3 +617,37 @@ tracks catalog changes. In five 250 ms runs of `BenchmarkParityFTSIngest`
 on the same machine, tinySQL went from 1,014,944 to 838,927 B/op and from
 11,458 to 10,457 allocations per ingest. SQLite FTS5 used 195,618 B/op
 and 8,502 allocations in the new run.
+
+## Result-cache byte budget
+
+The optional `VEC_SEARCH` result cache now applies an estimated byte budget
+alongside its entry count and TTL. It counts the retained candidate copies,
+key strings, and per-entry overhead. A result larger than the total budget
+skips the cache copy and leaves other cached results alone. Shrinking the
+budget trims existing entries immediately.
+
+In a cache-only probe with an entry limit of 128 and 64 distinct keys holding
+32,768 candidates each, the default 16 MiB budget retained 31 results
+(15.5 MiB estimated), down from 64 (32 MiB estimated). Repeated admission
+attempts for one result with 1.1 million candidates went from 17.6 MB per
+attempt to zero cache allocations. A 20-candidate hit still allocated 320 B
+for its caller's copy. These measurements cover the cache operations alone on
+an Apple M2 Max with Go 1.27.4. They exclude vector ranking and SQL results.
+
+Set `ResultCacheBytes` when embedding tinySQL, or use `-vector-cache-bytes`
+with either server. The analytics snapshot reports `approx_bytes`,
+`max_bytes`, and `oversize_rejections` alongside hits and misses. These
+estimates cover cache entries. Table data and ANN or vector-column indexes
+have separate memory costs.
+
+## Context expansion candidates
+
+Each group of equal chunk positions has the same first source row in every
+overlapping window. Expansion uses that row number to find its candidate,
+then adds the duplicate count and compares hit provenance. This preserves the
+chosen row and ranking while using smaller map keys.
+
+In `BenchmarkRAGContextFromHitColumns`, warm expansion with six table hits
+fell from 13,144 to 10,936 B/op and 64 hits from 35,864 to 30,712 B/op.
+CTE-backed hits saved the same 2,208 and 5,152 B/op. Allocation counts stayed
+the same. Host load made the latency measurements inconclusive.

@@ -330,6 +330,23 @@ func TestMetricsRegistryPrometheusText(t *testing.T) {
 	if !strings.Contains(text, "tinysql_request_duration_seconds_bucket") {
 		t.Fatal("expected duration bucket metric in prometheus output")
 	}
+	if strings.Contains(text, "tinysql_vector_cache_bytes") {
+		t.Fatal("vector-cache metrics require analytics")
+	}
+
+	engine.ConfigureVectorCache(engine.VectorCacheConfig{ResultCacheEntries: 8, ResultCacheBytes: 4096})
+	t.Cleanup(func() { engine.ConfigureVectorCache(engine.VectorCacheConfig{}) })
+	m.SetVectorCacheMetricsEnabled(true)
+	text = m.PrometheusText()
+	for _, metric := range []string{
+		"tinysql_vector_cache_bytes 0\n",
+		"tinysql_vector_cache_max_bytes 4096\n",
+		"tinysql_vector_cache_oversize_rejections_total 0\n",
+	} {
+		if !strings.Contains(text, metric) {
+			t.Errorf("missing metric %q", metric)
+		}
+	}
 }
 
 func TestWithRequestTimeoutOverride(t *testing.T) {

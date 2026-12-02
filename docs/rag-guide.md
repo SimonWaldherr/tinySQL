@@ -903,11 +903,19 @@ analytics show reuse:
 ```go
 cfg := tsql.DefaultVectorCacheConfig()
 cfg.ResultCacheEntries = 128
+cfg.ResultCacheBytes = 4 << 20 // 4 MiB
 cfg.Analytics = true
 tsql.ConfigureVectorCache(cfg)
 
 stats := tsql.VectorCacheAnalytics()
 ```
+
+The result cache enforces both limits. When enabled without a positive byte
+budget it uses 16 MiB. A result larger than the entire budget is still
+returned and skips retention. Use `ApproxBytes`, `MaxBytes`, `Oversize`,
+and the hit and miss counters to tune the budget. The byte estimate covers
+cached candidates and their keys. Table storage, the vector-column and ANN
+caches, and query allocations have their own memory costs.
 
 Runtime vector caches distinguish table instances across independent databases,
 including when tenant names, table names, and versions coincide. Warm each

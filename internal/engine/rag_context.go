@@ -345,8 +345,9 @@ func ragExpandContextFrom(source, hits ragSource, docCol, chunkCol, hitDocCol, h
 		return &ResultSet{Cols: cols, Rows: []Row{}}
 	}
 	contexts := getRAGContextIndex(source, docCol, chunkCol)
-	// Store candidates together; the map holds stable indexes across slice growth.
-	candidates := make(map[ragContextKey]int)
+	// Each group of equal chunk positions has the same first source row in
+	// every window. Use that row to look up its candidate across hits.
+	candidates := make(map[int]int)
 	// Bound the estimate so a huge requested window cannot force a huge
 	// allocation before we know how many neighboring chunks actually exist.
 	width := 1 + min(before, 255)
@@ -359,12 +360,18 @@ func ragExpandContextFrom(source, hits ragSource, docCol, chunkCol, hitDocCol, h
 	addHit := func(docID any, centerChunk, hitRank, hitIdx int) {
 		document := ragContextDocumentKey(docID)
 		matches := contexts.findDocument(document, centerChunk, before, after)
-		for _, m := range matches {
-			key := ragContextKey{document: document, chunkIndex: m.chunkIndex}
+		for start := 0; start < len(matches); {
+			m := matches[start]
+			end := start + 1
+			for end < len(matches) && matches[end].chunkIndex == m.chunkIndex {
+				end++
+			}
+			count := end - start
+			start = end
 			offset := m.chunkIndex - centerChunk
-			if index, ok := candidates[key]; ok {
+			if index, ok := candidates[m.sourceRow]; ok {
 				existing := &ordered[index]
-				existing.hitCount++
+				existing.hitCount += count
 				if ragBetterContextProvenance(hitRank, offset, hitIdx, existing) {
 					existing.hitRank = hitRank
 					existing.offset = offset
@@ -372,14 +379,14 @@ func ragExpandContextFrom(source, hits ragSource, docCol, chunkCol, hitDocCol, h
 				}
 				continue
 			}
-			candidates[key] = len(ordered)
+			candidates[m.sourceRow] = len(ordered)
 			ordered = append(ordered, ragContextCandidate{
 				context:  m,
 				docID:    docID,
 				hitRank:  hitRank,
 				offset:   offset,
 				hitIndex: hitIdx,
-				hitCount: 1,
+				hitCount: count,
 			})
 		}
 	}

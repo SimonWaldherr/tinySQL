@@ -639,6 +639,7 @@ func runReplica(replicaOf string) error {
 	}
 	engine.ConfigureVectorCache(engine.VectorCacheConfig{
 		ResultCacheEntries: *flagVectorCacheEntries,
+		ResultCacheBytes:   *flagVectorCacheBytes,
 		ResultCacheTTL:     *flagVectorCacheTTL,
 		Analytics:          *flagAnalytics,
 	})

@@ -39,6 +39,7 @@ even when authentication is enabled.
 | `-peers` | — | Comma-separated `host:grpcPort` peers for federation |
 | `-analytics` | `false` | Collect vector-cache analytics and expose vector cache metrics via `/metrics` and `/api/status` (matches `cmd/tinysqld`) |
 | `-vector-cache-entries` | `0` | `VEC_SEARCH` result-cache entries (0 disables the cache) |
+| `-vector-cache-bytes` | `0` | Estimated byte budget for cached results and keys (0 uses 16 MiB) |
 | `-vector-cache-ttl` | `30s` | `VEC_SEARCH` result-cache TTL once entries are enabled |
 | `-v` | `false` | Verbose logging |
 

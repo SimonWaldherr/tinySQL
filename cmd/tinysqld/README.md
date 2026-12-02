@@ -39,6 +39,7 @@ other machines, configure `-auth` and terminate TLS before exposing it.
 | `-shutdown-timeout` | `10s` | Graceful shutdown timeout |
 | `-analytics` | `false` | Enable the vector-cache analytics endpoint and event window |
 | `-vector-cache-entries` | `0` | `VEC_SEARCH` result-cache entries (0 disables) |
+| `-vector-cache-bytes` | `0` | Estimated byte budget for cached results and keys (0 uses 16 MiB) |
 | `-vector-cache-ttl` | `30s` | `VEC_SEARCH` result-cache TTL once entries are enabled |
 | `-tiles` | `false` | Enable public XYZ, TileJSON, and metadata tile routes |
 | `-check` | `false` | Open the runtime, print status, then exit |

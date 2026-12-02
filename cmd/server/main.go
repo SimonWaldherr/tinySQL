@@ -109,6 +109,7 @@ var (
 
 	flagAnalytics          = flag.Bool("analytics", false, "Enable vector-cache analytics collection and expose vector cache metrics via /metrics and /api/status (matches cmd/tinysqld's -analytics flag)")
 	flagVectorCacheEntries = flag.Int("vector-cache-entries", 0, "VEC_SEARCH result-cache entries (0 disables the cache; matches cmd/tinysqld)")
+	flagVectorCacheBytes   = flag.Int64("vector-cache-bytes", 0, "VEC_SEARCH result-cache byte budget (0 uses 16 MiB)")
 	flagVectorCacheTTL     = flag.Duration("vector-cache-ttl", defaultVectorCacheTTL, "VEC_SEARCH result-cache TTL once entries are enabled (matches cmd/tinysqld)")
 
 	flagTLSMinVersion     = flag.String("tls-min-version", "1.2", "TLS minimum version: 1.2 or 1.3")
@@ -2257,6 +2258,7 @@ func run() error {
 	// is a no-op (cache stays disabled, no analytics window is kept).
 	engine.ConfigureVectorCache(engine.VectorCacheConfig{
 		ResultCacheEntries: *flagVectorCacheEntries,
+		ResultCacheBytes:   *flagVectorCacheBytes,
 		ResultCacheTTL:     *flagVectorCacheTTL,
 		Analytics:          *flagAnalytics,
 	})

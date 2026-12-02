@@ -36,6 +36,7 @@ func run() (runErr error) {
 		shutdownTO   = flag.Duration("shutdown-timeout", 10*time.Second, "Graceful shutdown timeout")
 		analytics    = flag.Bool("analytics", false, "Enable vector-cache analytics endpoint and event window")
 		cacheEntries = flag.Int("vector-cache-entries", 0, "VEC_SEARCH result-cache entries (0 disables)")
+		cacheBytes   = flag.Int64("vector-cache-bytes", 0, "VEC_SEARCH result-cache byte budget (0 uses 16 MiB)")
 		cacheTTL     = flag.Duration("vector-cache-ttl", 30*time.Second, "VEC_SEARCH result-cache TTL once entries are enabled")
 		tiles        = flag.Bool("tiles", false, "Serve tilesets over the public /tiles/{tileset}/{z}/{x}/{y} XYZ endpoint (unauthenticated)")
 		check        = flag.Bool("check", false, "Open the DBMS runtime, print status, then exit")
@@ -45,7 +46,12 @@ func run() (runErr error) {
 	if !*allowHostIO {
 		tinysql.DisableSQLHostIO()
 	}
-	tinysql.ConfigureVectorCache(tinysql.VectorCacheConfig{ResultCacheEntries: *cacheEntries, ResultCacheTTL: *cacheTTL, Analytics: *analytics})
+	tinysql.ConfigureVectorCache(tinysql.VectorCacheConfig{
+		ResultCacheEntries: *cacheEntries,
+		ResultCacheBytes:   *cacheBytes,
+		ResultCacheTTL:     *cacheTTL,
+		Analytics:          *analytics,
+	})
 
 	mode, err := tinysql.ParseStorageMode(*storageMode)
 	if err != nil {

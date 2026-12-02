@@ -107,6 +107,29 @@ func TestRAGContextExpansionDeduplicatesMatchingRepresentations(t *testing.T) {
 	}
 }
 
+func TestRAGContextExpansionMergesDuplicatePositions(t *testing.T) {
+	source := ragSource{cols: []string{"doc", "chunk", "body"}, rows: []Row{
+		{"doc": int64(7), "chunk": 1, "body": "first at position 1"},
+		{"doc": float64(7), "chunk": 2, "body": "position 2"},
+		{"doc": float64(7), "chunk": 1, "body": "second at position 1"},
+		{"doc": int64(8), "chunk": 1, "body": "other document"},
+	}}
+	hits := ragSource{cols: []string{"doc", "chunk", "_rrf_rank"}, rows: []Row{
+		{"doc": int64(7), "chunk": 1, "_rrf_rank": 9},
+		{"doc": float64(7), "chunk": 2, "_rrf_rank": 2},
+		{"doc": int64(8), "chunk": 1, "_rrf_rank": 2},
+	}}
+	got := ragExpandContextFrom(source, hits, "doc", "chunk", "doc", "chunk", 1, 1).Rows
+	want := []Row{
+		{"doc": int64(7), "chunk": 1, "body": "first at position 1", "_hit_rank": 2, "_context_offset": -1, "_context_rank": 1, "_context_hits": 4},
+		{"doc": float64(7), "chunk": 2, "body": "position 2", "_hit_rank": 2, "_context_offset": 0, "_context_rank": 2, "_context_hits": 2},
+		{"doc": int64(8), "chunk": 1, "body": "other document", "_hit_rank": 2, "_context_offset": 0, "_context_rank": 3, "_context_hits": 1},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("expanded rows = %v, want %v", got, want)
+	}
+}
+
 func TestRAGContextBinaryIdentityColdAndWarm(t *testing.T) {
 	table := storage.NewTable("binary_context_ids", []storage.Column{
 		{Name: "doc", Type: storage.BlobType}, {Name: "chunk", Type: storage.IntType},

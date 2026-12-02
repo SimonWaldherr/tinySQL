@@ -16,6 +16,65 @@ func enableIsolatedVectorResultCache(t *testing.T) {
 	t.Cleanup(func() { ConfigureVectorCache(VectorCacheConfig{}) })
 }
 
+func TestVecQueryCacheByteBudget(t *testing.T) {
+	enableIsolatedVectorResultCache(t)
+	key := vecQueryCacheKey{tenant: "default", table: "byte_budget", k: 16}
+	rows := make([]vecScoredRow, 16, 1024)
+	rows[0].rowIdx = 7
+	putVecQueryCache(key, rows)
+
+	stats := VectorCacheAnalytics()
+	charge := vecQueryCacheEntryBytes + int64(len(key.tenant)+len(key.table)) + 16*vecQueryCacheRowBytes
+	if stats.MaxBytes != defaultVectorCacheBytes || stats.ApproxBytes != charge {
+		t.Fatalf("cache must charge its copy rather than the input backing array: %+v", stats)
+	}
+
+	cfg := VectorCacheConfig{ResultCacheEntries: 2, ResultCacheBytes: 2 * charge}
+	ConfigureVectorCache(cfg)
+	second := key
+	second.query[0] = 1
+	putVecQueryCache(second, rows)
+	putVecQueryCache(key, rows)
+	oversize := key
+	oversize.query[0] = 2
+	putVecQueryCache(oversize, make([]vecScoredRow, len(rows)*4))
+	if stats := VectorCacheAnalytics(); stats.Entries != 2 || stats.ApproxBytes != 2*charge || stats.Oversize != 1 || stats.Evictions != 0 {
+		t.Fatalf("replace and oversize must preserve both entries: %+v", stats)
+	}
+	for _, k := range []vecQueryCacheKey{key, second} {
+		got, ok := getVecQueryCache(k)
+		if !ok || len(got) != len(rows) || got[0].rowIdx != 7 {
+			t.Fatalf("expected the cached result for %v, got %v", k, got)
+		}
+	}
+	if _, ok := getVecQueryCache(oversize); ok {
+		t.Fatal("oversize result was cached")
+	}
+
+	cfg.ResultCacheEntries = 8
+	ConfigureVectorCache(cfg)
+	third := key
+	third.query[0] = 3
+	putVecQueryCache(third, rows)
+	if stats := VectorCacheAnalytics(); stats.Entries != 2 || stats.ApproxBytes != 2*charge || stats.Evictions != 1 {
+		t.Fatalf("byte budget should evict below the entry limit: %+v", stats)
+	}
+	cfg.ResultCacheBytes = charge
+	ConfigureVectorCache(cfg)
+	if stats := VectorCacheAnalytics(); stats.Entries != 1 || stats.ApproxBytes != charge || stats.MaxBytes != charge {
+		t.Fatalf("a reduced budget should trim existing entries: %+v", stats)
+	}
+	purgeVecQueryCacheFor(key.tenant, key.table)
+	if stats := VectorCacheAnalytics(); stats.Entries != 0 || stats.ApproxBytes != 0 {
+		t.Fatalf("purge did not release the byte charge: %+v", stats)
+	}
+	putVecQueryCache(key, rows)
+	ConfigureVectorCache(VectorCacheConfig{})
+	if stats := VectorCacheAnalytics(); stats.Enabled || stats.Entries != 0 || stats.ApproxBytes != 0 {
+		t.Fatalf("disabling the cache did not release the byte charge: %+v", stats)
+	}
+}
+
 func TestVecQueryCacheIsolatesDatabaseInstances(t *testing.T) {
 	for _, index := range []string{"flat", "ivf", "hnsw"} {
 		t.Run(index, func(t *testing.T) {
@@ -95,14 +154,14 @@ func TestVecQueryCachePurgeAfterRecreateAndRollback(t *testing.T) {
 	if restored != table || restored.Version != version {
 		t.Fatal("fixture must restore the same table identity and version")
 	}
-	if stats := VectorCacheAnalytics(); stats.Entries != 0 {
+	if stats := VectorCacheAnalytics(); stats.Entries != 0 || stats.ApproxBytes != 0 {
 		t.Fatalf("rollback retained cached results: %+v", stats)
 	}
 	if rs := execSQL(t, db, query); rs.Rows[0]["id"] != 1 {
 		t.Fatal(rs.Rows)
 	}
 	execSQL(t, db, `DROP TABLE purged_vectors`)
-	if stats := VectorCacheAnalytics(); stats.Entries != 0 {
+	if stats := VectorCacheAnalytics(); stats.Entries != 0 || stats.ApproxBytes != 0 {
 		t.Fatalf("DROP retained cached results: %+v", stats)
 	}
 	execSQL(t, db, `CREATE TABLE purged_vectors (id INT PRIMARY KEY, embedding VECTOR)`)

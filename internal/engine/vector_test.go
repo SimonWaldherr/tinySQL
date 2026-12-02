@@ -1142,12 +1142,18 @@ func TestVecSearchConcurrentWithCacheReconfiguration(t *testing.T) {
 					return
 				default:
 				}
-				if i%2 == 0 {
+				switch i % 3 {
+				case 0:
 					ConfigureVectorCache(VectorCacheConfig{ResultCacheEntries: 8, ResultCacheTTL: time.Minute, Analytics: true, AnalyticsWindow: time.Minute, AnalyticsMaxEvents: 8})
-				} else {
+				case 1:
+					ConfigureVectorCache(VectorCacheConfig{ResultCacheEntries: 8, ResultCacheBytes: 1})
+				default:
 					ConfigureVectorCache(VectorCacheConfig{})
 				}
-				_ = VectorCacheAnalytics()
+				if stats := VectorCacheAnalytics(); stats.ApproxBytes < 0 || stats.ApproxBytes > stats.MaxBytes {
+					t.Errorf("cache bytes exceeded the configured budget: %+v", stats)
+					return
+				}
 			}
 		}()
 	}

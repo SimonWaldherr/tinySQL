@@ -288,6 +288,18 @@ func (m *metricsRegistry) PrometheusText() string {
 		b.WriteString("# HELP tinysql_vector_cache_evictions_total VEC_SEARCH result-cache evictions.\n")
 		b.WriteString("# TYPE tinysql_vector_cache_evictions_total counter\n")
 		fmt.Fprintf(&b, "tinysql_vector_cache_evictions_total %d\n", vc.Evictions)
+
+		b.WriteString("# HELP tinysql_vector_cache_bytes Estimated bytes held by VEC_SEARCH results and cache keys.\n")
+		b.WriteString("# TYPE tinysql_vector_cache_bytes gauge\n")
+		fmt.Fprintf(&b, "tinysql_vector_cache_bytes %d\n", vc.ApproxBytes)
+
+		b.WriteString("# HELP tinysql_vector_cache_max_bytes Configured VEC_SEARCH result-cache byte budget.\n")
+		b.WriteString("# TYPE tinysql_vector_cache_max_bytes gauge\n")
+		fmt.Fprintf(&b, "tinysql_vector_cache_max_bytes %d\n", vc.MaxBytes)
+
+		b.WriteString("# HELP tinysql_vector_cache_oversize_rejections_total VEC_SEARCH results larger than the entire cache byte budget.\n")
+		b.WriteString("# TYPE tinysql_vector_cache_oversize_rejections_total counter\n")
+		fmt.Fprintf(&b, "tinysql_vector_cache_oversize_rejections_total %d\n", vc.Oversize)
 	}
 
 	return b.String()

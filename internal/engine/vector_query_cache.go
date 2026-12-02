@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -17,6 +18,9 @@ import (
 type VectorCacheConfig struct {
 	// ResultCacheEntries bounds cached result sets. Zero disables the cache.
 	ResultCacheEntries int
+	// ResultCacheBytes bounds estimated bytes retained by cached result sets
+	// and their keys. Non-positive values select the 16 MiB default.
+	ResultCacheBytes int64
 	// ResultCacheTTL expires cached result sets. A positive entry limit with a
 	// non-positive TTL uses the conservative default of 30 seconds.
 	ResultCacheTTL time.Duration
@@ -30,6 +34,7 @@ type VectorCacheConfig struct {
 
 const (
 	defaultVectorCacheTTL        = 30 * time.Second
+	defaultVectorCacheBytes      = 16 << 20
 	defaultVectorAnalyticsWindow = time.Minute
 	defaultVectorAnalyticsEvents = 128
 )
@@ -37,7 +42,12 @@ const (
 // DefaultVectorCacheConfig returns the conservative profile: caching and
 // analytics are opt-in, while bounded values are ready for enabled features.
 func DefaultVectorCacheConfig() VectorCacheConfig {
-	return VectorCacheConfig{ResultCacheTTL: defaultVectorCacheTTL, AnalyticsWindow: defaultVectorAnalyticsWindow, AnalyticsMaxEvents: defaultVectorAnalyticsEvents}
+	return VectorCacheConfig{
+		ResultCacheBytes:   defaultVectorCacheBytes,
+		ResultCacheTTL:     defaultVectorCacheTTL,
+		AnalyticsWindow:    defaultVectorAnalyticsWindow,
+		AnalyticsMaxEvents: defaultVectorAnalyticsEvents,
+	}
 }
 
 // VectorCacheStats is a snapshot suitable for embedding applications and the
@@ -48,7 +58,9 @@ type VectorCacheStats struct {
 	Hits          uint64             `json:"hits"`
 	Misses        uint64             `json:"misses"`
 	Evictions     uint64             `json:"evictions"`
+	Oversize      uint64             `json:"oversize_rejections"`
 	ApproxBytes   int64              `json:"approx_bytes"`
+	MaxBytes      int64              `json:"max_bytes"`
 	HeapAlloc     uint64             `json:"heap_alloc_bytes"`
 	RecentQueries []VectorQueryEvent `json:"recent_queries,omitempty"`
 }
@@ -76,7 +88,12 @@ type vecQueryCacheKey struct {
 type vecQueryCacheEntry struct {
 	rows    []vecScoredRow
 	expires time.Time
+	bytes   int64
 }
+
+// Estimate the map's per-entry overhead in addition to the key and value.
+const vecQueryCacheEntryBytes = int64(unsafe.Sizeof(vecQueryCacheKey{})+unsafe.Sizeof(vecQueryCacheEntry{})) + 32
+const vecQueryCacheRowBytes = int64(unsafe.Sizeof(vecScoredRow{}))
 
 var vecQueryCacheState = struct {
 	sync.Mutex
@@ -85,6 +102,8 @@ var vecQueryCacheState = struct {
 	hits      uint64
 	misses    uint64
 	evictions uint64
+	oversize  uint64
+	bytes     int64
 	events    []VectorQueryEvent
 	// lastPrune debounces pruneVecQueryCacheLocked's O(entries+events) sweep —
 	// see its doc comment.
@@ -105,13 +124,16 @@ var vecQueryCacheState = struct {
 	// entries/events.
 	cacheEnabled     atomic.Bool
 	analyticsEnabled atomic.Bool
-}{entries: make(map[vecQueryCacheKey]vecQueryCacheEntry)}
+}{cfg: DefaultVectorCacheConfig(), entries: make(map[vecQueryCacheKey]vecQueryCacheEntry)}
 
 func ConfigureVectorCache(cfg VectorCacheConfig) {
 	vecQueryCacheState.Lock()
 	defer vecQueryCacheState.Unlock()
 	if cfg.ResultCacheEntries < 0 {
 		cfg.ResultCacheEntries = 0
+	}
+	if cfg.ResultCacheBytes <= 0 {
+		cfg.ResultCacheBytes = defaultVectorCacheBytes
 	}
 	if cfg.AnalyticsMaxEvents < 0 {
 		cfg.AnalyticsMaxEvents = 0
@@ -129,8 +151,13 @@ func ConfigureVectorCache(cfg VectorCacheConfig) {
 	vecQueryCacheState.hits = 0
 	vecQueryCacheState.misses = 0
 	vecQueryCacheState.evictions = 0
+	vecQueryCacheState.oversize = 0
 	if cfg.ResultCacheEntries == 0 || cfg.ResultCacheTTL <= 0 {
 		vecQueryCacheState.entries = make(map[vecQueryCacheKey]vecQueryCacheEntry)
+		vecQueryCacheState.bytes = 0
+	} else if len(vecQueryCacheState.entries) > cfg.ResultCacheEntries || vecQueryCacheState.bytes > cfg.ResultCacheBytes {
+		pruneVecQueryCacheForce(time.Now())
+		trimVecQueryCacheLocked(cfg.ResultCacheEntries, cfg.ResultCacheBytes)
 	}
 	if !cfg.Analytics {
 		vecQueryCacheState.events = nil
@@ -146,10 +173,15 @@ func VectorCacheAnalytics() VectorCacheStats {
 	defer vecQueryCacheState.Unlock()
 	now := time.Now()
 	pruneVecQueryCacheForce(now)
-	stats := VectorCacheStats{Enabled: vecQueryCacheState.cfg.ResultCacheEntries > 0 && vecQueryCacheState.cfg.ResultCacheTTL > 0, Entries: len(vecQueryCacheState.entries), Hits: vecQueryCacheState.hits, Misses: vecQueryCacheState.misses, Evictions: vecQueryCacheState.evictions}
-	stats.ApproxBytes = int64(len(vecQueryCacheState.entries) * 128)
-	for _, entry := range vecQueryCacheState.entries {
-		stats.ApproxBytes += int64(len(entry.rows) * 16)
+	stats := VectorCacheStats{
+		Enabled:     vecQueryCacheState.cacheEnabled.Load(),
+		Entries:     len(vecQueryCacheState.entries),
+		Hits:        vecQueryCacheState.hits,
+		Misses:      vecQueryCacheState.misses,
+		Evictions:   vecQueryCacheState.evictions,
+		Oversize:    vecQueryCacheState.oversize,
+		ApproxBytes: vecQueryCacheState.bytes,
+		MaxBytes:    vecQueryCacheState.cfg.ResultCacheBytes,
 	}
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
@@ -201,19 +233,22 @@ func mathFloat64bits(v float64) uint64 { return math.Float64bits(v) }
 
 func getVecQueryCache(key vecQueryCacheKey) ([]vecScoredRow, bool) {
 	vecQueryCacheState.Lock()
-	defer vecQueryCacheState.Unlock()
 	if vecQueryCacheState.cfg.ResultCacheEntries <= 0 || vecQueryCacheState.cfg.ResultCacheTTL <= 0 {
+		vecQueryCacheState.Unlock()
 		return nil, false
 	}
 	entry, ok := vecQueryCacheState.entries[key]
 	if !ok || !time.Now().Before(entry.expires) {
 		if ok {
-			delete(vecQueryCacheState.entries, key)
+			deleteVecQueryCacheLocked(key, entry)
 		}
 		vecQueryCacheState.misses++
+		vecQueryCacheState.Unlock()
 		return nil, false
 	}
 	vecQueryCacheState.hits++
+	// Cache entries are immutable. Let other searches proceed while we copy.
+	vecQueryCacheState.Unlock()
 	return append([]vecScoredRow(nil), entry.rows...), true
 }
 
@@ -224,15 +259,41 @@ func putVecQueryCache(key vecQueryCacheKey, rows []vecScoredRow) {
 	if cfg.ResultCacheEntries <= 0 || cfg.ResultCacheTTL <= 0 {
 		return
 	}
-	pruneVecQueryCacheLocked(time.Now())
-	for len(vecQueryCacheState.entries) >= cfg.ResultCacheEntries {
-		for old := range vecQueryCacheState.entries {
-			delete(vecQueryCacheState.entries, old)
-			vecQueryCacheState.evictions++
+	now := time.Now()
+	pruneVecQueryCacheLocked(now)
+	keyBytes := vecQueryCacheEntryBytes + int64(len(key.tenant)) + int64(len(key.table)) +
+		int64(len(key.column)) + int64(len(key.metric)) + int64(len(key.index))
+	if keyBytes > cfg.ResultCacheBytes || int64(len(rows)) > (cfg.ResultCacheBytes-keyBytes)/vecQueryCacheRowBytes {
+		vecQueryCacheState.oversize++
+		return
+	}
+	bytes := keyBytes + int64(len(rows))*vecQueryCacheRowBytes
+	if previous, ok := vecQueryCacheState.entries[key]; ok {
+		deleteVecQueryCacheLocked(key, previous)
+	}
+	trimVecQueryCacheLocked(cfg.ResultCacheEntries-1, cfg.ResultCacheBytes-bytes)
+	cachedRows := make([]vecScoredRow, len(rows))
+	copy(cachedRows, rows)
+	vecQueryCacheState.entries[key] = vecQueryCacheEntry{rows: cachedRows, expires: now.Add(cfg.ResultCacheTTL), bytes: bytes}
+	vecQueryCacheState.bytes += bytes
+}
+
+func deleteVecQueryCacheLocked(key vecQueryCacheKey, entry vecQueryCacheEntry) {
+	delete(vecQueryCacheState.entries, key)
+	vecQueryCacheState.bytes -= entry.bytes
+}
+
+func trimVecQueryCacheLocked(maxEntries int, maxBytes int64) {
+	if len(vecQueryCacheState.entries) <= maxEntries && vecQueryCacheState.bytes <= maxBytes {
+		return
+	}
+	for key, entry := range vecQueryCacheState.entries {
+		deleteVecQueryCacheLocked(key, entry)
+		vecQueryCacheState.evictions++
+		if len(vecQueryCacheState.entries) <= maxEntries && vecQueryCacheState.bytes <= maxBytes {
 			break
 		}
 	}
-	vecQueryCacheState.entries[key] = vecQueryCacheEntry{rows: append([]vecScoredRow(nil), rows...), expires: time.Now().Add(cfg.ResultCacheTTL)}
 }
 
 // purgeVecQueryCacheFor removes query-result cache entries made obsolete by a
@@ -240,9 +301,9 @@ func putVecQueryCache(key vecQueryCacheKey, rows []vecScoredRow) {
 // rollback restores the old version, so the explicit purge is required.
 func purgeVecQueryCacheFor(tenant, table string) {
 	vecQueryCacheState.Lock()
-	for key := range vecQueryCacheState.entries {
+	for key, entry := range vecQueryCacheState.entries {
 		if key.tenant == tenant && key.table == table {
-			delete(vecQueryCacheState.entries, key)
+			deleteVecQueryCacheLocked(key, entry)
 		}
 	}
 	vecQueryCacheState.Unlock()
@@ -313,7 +374,7 @@ func pruneVecQueryCacheLocked(now time.Time) {
 func pruneVecQueryCacheForce(now time.Time) {
 	for k, v := range vecQueryCacheState.entries {
 		if !now.Before(v.expires) {
-			delete(vecQueryCacheState.entries, k)
+			deleteVecQueryCacheLocked(k, v)
 		}
 	}
 	if vecQueryCacheState.cfg.Analytics {
