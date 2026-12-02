@@ -163,10 +163,12 @@ func resolveTableFunc(env ExecEnv, s *Select) ([]Row, error) {
 		return nil, fmt.Errorf("%s: %v", fnName, err)
 	}
 	if canProjectRetrievalSearch(env, s, tf) {
-		if _, ok := tf.(*FTSSearchTableFunc); ok {
+		switch tf.(type) {
+		case *FTSSearchTableFunc, *FTSSearchFilteredTableFunc:
 			return resolveProjectedFTSSearch(env, s, tf)
+		default:
+			return resolveProjectedVecSearch(env, s, tf)
 		}
-		return resolveProjectedVecSearch(env, s, tf)
 	}
 	// Execute table function (no correlated row for top-level FROM)
 	rs, err := tf.Execute(env.ctx, s.From.TableFunc.Args, env, nil)

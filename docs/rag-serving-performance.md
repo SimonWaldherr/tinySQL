@@ -691,3 +691,20 @@ GOMAXPROCS=1 go test ./internal/engine -run '^$' \
 GOMAXPROCS=1 go test ./benchmarks -run '^TestFTSSQLiteParityFixture$' \
   -bench '^BenchmarkParityFTSWarm$' -benchmem
 ```
+
+The same projection applies to `FTS_SEARCH_FILTERED` and
+`VEC_SEARCH_FILTERED`. Both build the authorized row set and rank candidates
+as usual, then materialize the requested columns and any hidden sort keys.
+The vector path also applies its distance cutoff before projection.
+
+On the 36-column fixture with 200 hits, median Go allocation volume fell
+from 1,544,528 to 151,688 B/op for filtered FTS and from 1,546,848 to
+151,736 B/op for filtered vector search. Median times were 600 → 66 µs and
+551 → 62 µs, respectively. The warm filtered FTS branch fixture went from
+58,688 to 21,504 B/op and 49.5 to 25.8 µs. Unfiltered controls used the same
+allocation volume in both versions.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^Benchmark(FilteredRetrievalSQLProjection|RAGFTSFilteredBranch)$' -benchmem
+```

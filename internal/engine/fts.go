@@ -2671,7 +2671,14 @@ func ftsSearchCandidates(ctx context.Context, tenant string, table *storage.Tabl
 }
 
 func resolveProjectedFTSSearch(env ExecEnv, s *Select, fn TableFunction) ([]Row, error) {
-	table, hits, err := ftsSearchTableCandidates(env.ctx, s.From.TableFunc.Args, env, nil)
+	var table *storage.Table
+	var hits []ftsScored
+	var err error
+	if filtered, ok := fn.(*FTSSearchFilteredTableFunc); ok {
+		table, hits, err = filtered.searchCandidates(env.ctx, s.From.TableFunc.Args, env, nil)
+	} else {
+		table, hits, err = ftsSearchTableCandidates(env.ctx, s.From.TableFunc.Args, env, nil)
+	}
 	if err != nil {
 		return nil, err
 	}

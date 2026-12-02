@@ -9,7 +9,8 @@ import (
 
 func canProjectRetrievalSearch(env ExecEnv, s *Select, fn TableFunction) bool {
 	switch fn.(type) {
-	case *VecSearchTableFunc, *VecTopKTableFunc, *FTSSearchTableFunc:
+	case *VecSearchTableFunc, *VecTopKTableFunc, *VecSearchFilteredTableFunc,
+		*FTSSearchTableFunc, *FTSSearchFilteredTableFunc:
 	default:
 		return false
 	}
@@ -29,27 +30,36 @@ func canProjectRetrievalSearch(env ExecEnv, s *Select, fn TableFunction) bool {
 // results have a known output schema. Reuse the same hits if name resolution
 // needs the complete rows, for example to suggest a misspelled column.
 func resolveProjectedVecSearch(env ExecEnv, s *Select, fn TableFunction) ([]Row, error) {
-	args, err := vecParseArgs(env, s.From.TableFunc.Args, nil)
-	if err != nil {
-		return nil, err
-	}
-	allowConcurrent := env.vectorReadRoot == s && len(s.CTEs) == 0
-	if allowConcurrent {
-		for _, arg := range s.From.TableFunc.Args {
-			if _, ok := arg.(*Literal); !ok {
-				allowConcurrent = false
-				break
+	var table *storage.Table
+	var hits []vecScoredRow
+	var metric string
+	var err error
+	if filtered, ok := fn.(*VecSearchFilteredTableFunc); ok {
+		table, hits, metric, err = filtered.searchCandidates(env.ctx, s.From.TableFunc.Args, env, nil)
+	} else {
+		args, parseErr := vecParseArgs(env, s.From.TableFunc.Args, nil)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		metric = args.metric
+		allowConcurrent := env.vectorReadRoot == s && len(s.CTEs) == 0
+		if allowConcurrent {
+			for _, arg := range s.From.TableFunc.Args {
+				if _, ok := arg.(*Literal); !ok {
+					allowConcurrent = false
+					break
+				}
 			}
 		}
+		table, hits, err = findVecSearchCandidates(env.ctx, env, args, allowConcurrent)
 	}
-	table, hits, err := findVecSearchCandidates(env.ctx, env, args, allowConcurrent)
 	if err != nil {
 		return nil, err
 	}
-	if rows := projectVecSource(table, hits, args.metric, s); rows != nil {
+	if rows := projectVecSource(table, hits, metric, s); rows != nil {
 		return rows, nil
 	}
-	return aliasRetrievalRows(fn, materializeVecCandidates(table, hits, args.metric), s.From.Alias), nil
+	return aliasRetrievalRows(fn, materializeVecCandidates(table, hits, metric), s.From.Alias), nil
 }
 
 type retrievalSourceColumn struct {

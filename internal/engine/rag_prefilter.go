@@ -1519,45 +1519,53 @@ func (f *VecSearchFilteredTableFunc) Execute(ctx context.Context, args []Expr, e
 	if err := f.ValidateArgs(args); err != nil {
 		return nil, err
 	}
-	a, err := vecParseArgs(env, args[:4], row)
+	table, hits, metric, err := f.searchCandidates(ctx, args, env, row)
 	if err != nil {
 		return nil, err
+	}
+	return materializeVecCandidates(table, hits, metric), nil
+}
+
+func (f *VecSearchFilteredTableFunc) searchCandidates(ctx context.Context, args []Expr, env ExecEnv, row Row) (*storage.Table, []vecScoredRow, string, error) {
+	a, err := vecParseArgs(env, args[:4], row)
+	if err != nil {
+		return nil, nil, "", err
 	}
 	opts, err := ragOptionsArg(env, args[4], row, f.Name())
 	if err != nil {
-		return nil, err
+		return nil, nil, "", err
 	}
 	if opts.PreFilter == nil {
-		return nil, fmt.Errorf("%s: options_json requires pre_filter", f.Name())
+		return nil, nil, "", fmt.Errorf("%s: options_json requires pre_filter", f.Name())
 	}
 	if opts.Metric != "" {
 		a.metric = normalizeVecMetric(opts.Metric)
 		if a.metric == "" {
-			return nil, fmt.Errorf("%s: unknown metric %q", f.Name(), opts.Metric)
+			return nil, nil, "", fmt.Errorf("%s: unknown metric %q", f.Name(), opts.Metric)
 		}
 	}
 	if opts.Index != "" {
 		a.indexMode = normalizeVecIndexMode(opts.Index)
 		if a.indexMode == "" {
-			return nil, fmt.Errorf("%s: unknown index %q", f.Name(), opts.Index)
+			return nil, nil, "", fmt.Errorf("%s: unknown index %q", f.Name(), opts.Index)
 		}
 	}
 	if err := validateVecMaxDistance(a.metric, opts.MaxDistance); err != nil {
-		return nil, fmt.Errorf("%s: %w", f.Name(), err)
+		return nil, nil, "", fmt.Errorf("%s: %w", f.Name(), err)
 	}
 	table, tenant, err := ragGetSourceTable(env, a.tableName)
 	if err != nil {
-		return nil, fmt.Errorf("%s: table %q not found: %w", f.Name(), a.tableName, err)
+		return nil, nil, "", fmt.Errorf("%s: table %q not found: %w", f.Name(), a.tableName, err)
 	}
 	filter, err := ragBuildRowFilterContext(ctx, tenant, table, opts.PreFilter)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", f.Name(), err)
+		return nil, nil, "", fmt.Errorf("%s: %w", f.Name(), err)
 	}
 	rows, err := ragVecSearchCandidatesFiltered(ctx, env, a, table, filter)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", f.Name(), err)
+		return nil, nil, "", fmt.Errorf("%s: %w", f.Name(), err)
 	}
-	return materializeVecCandidates(table, trimVecDistance(rows, opts.MaxDistance), a.metric), nil
+	return table, trimVecDistance(rows, opts.MaxDistance), a.metric, nil
 }
 
 // FTSSearchFilteredTableFunc exposes FTS pre-filtering without making the
@@ -1579,46 +1587,54 @@ func (f *FTSSearchFilteredTableFunc) Execute(ctx context.Context, args []Expr, e
 	if err := f.ValidateArgs(args); err != nil {
 		return nil, err
 	}
-	tableName, err := ragRequiredStringArg(env, args[0], row, f.Name(), "table")
+	table, hits, err := f.searchCandidates(ctx, args, env, row)
 	if err != nil {
 		return nil, err
+	}
+	return materializeFTSCandidates(table, hits), nil
+}
+
+func (f *FTSSearchFilteredTableFunc) searchCandidates(ctx context.Context, args []Expr, env ExecEnv, row Row) (*storage.Table, []ftsScored, error) {
+	tableName, err := ragRequiredStringArg(env, args[0], row, f.Name(), "table")
+	if err != nil {
+		return nil, nil, err
 	}
 	query, err := ragRequiredStringArg(env, args[1], row, f.Name(), "query")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	kValue, err := evalExpr(env, args[2], row)
 	if err != nil {
-		return nil, fmt.Errorf("%s k: %w", f.Name(), err)
+		return nil, nil, fmt.Errorf("%s k: %w", f.Name(), err)
 	}
 	k, err := toInt(kValue)
 	if err != nil || k <= 0 {
 		if err == nil {
 			err = fmt.Errorf("must be > 0")
 		}
-		return nil, fmt.Errorf("%s k: %w", f.Name(), err)
+		return nil, nil, fmt.Errorf("%s k: %w", f.Name(), err)
 	}
 	opts, err := ragOptionsArg(env, args[3], row, f.Name())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if opts.PreFilter == nil {
-		return nil, fmt.Errorf("%s: options_json requires pre_filter", f.Name())
+		return nil, nil, fmt.Errorf("%s: options_json requires pre_filter", f.Name())
 	}
 	table, tenant, err := ragGetSourceTable(env, tableName)
 	if err != nil {
-		return nil, fmt.Errorf("%s: table %q not found: %w", f.Name(), tableName, err)
+		return nil, nil, fmt.Errorf("%s: table %q not found: %w", f.Name(), tableName, err)
 	}
 	searchCols := ragFTSColumns(table, env, args[4:], row)
 	filter, err := ragBuildRowFilterContext(ctx, tenant, table, opts.PreFilter)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", f.Name(), err)
+		return nil, nil, fmt.Errorf("%s: %w", f.Name(), err)
 	}
 	results, err := ragFTSSearchCandidatesFiltered(ctx, tenant, table, query, k, searchCols, filter)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", f.Name(), err)
+		return nil, nil, fmt.Errorf("%s: %w", f.Name(), err)
 	}
-	return materializeFTSCandidates(table, results), nil
+	return table, results, nil
 }
 
 func ragOptionsArg(env ExecEnv, expr Expr, row Row, function string) (ragSearchOptions, error) {
