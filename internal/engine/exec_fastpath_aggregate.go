@@ -17,6 +17,7 @@
 package engine
 
 import (
+	"container/heap"
 	"fmt"
 	"math/big"
 	"sort"
@@ -608,12 +609,23 @@ func finalizeSimpleAggregateResultSet(env ExecEnv, plan *simpleAggregatePlan, or
 		return result, nil
 	}
 	orderBy := plan.orderBy
-	if len(orderBy) > 0 && plan.limit != nil && *plan.limit > 0 {
-		keep := boundedLimitRows(plan.limit, plan.offset, len(order))
+	if len(orderBy) > 0 && (plan.limit != nil || plan.offset != nil) && (plan.limit == nil || *plan.limit > 0) {
+		start := 0
+		if plan.offset != nil {
+			start = max(*plan.offset, 0)
+		}
+		end := boundedLimitRows(plan.limit, plan.offset, len(order))
 		// Match the regular top-N path's cutoff so large pages still sort
 		// once rather than building a heap of nearly all groups.
-		if keep < len(order) && keep <= len(order)-len(order)/10 {
-			order = selectAggregatePage(env, plan, order, keep)
+		switch {
+		case start >= end:
+			order = order[:0]
+			orderBy = nil
+		case end < len(order) && end <= len(order)-len(order)/10:
+			order = selectAggregatePage(env, plan, order, end)
+			orderBy = nil
+		case len(order)-start <= len(order)/2:
+			order = selectAggregateSuffixPage(env, plan, order, start, end)
 			orderBy = nil
 		}
 	}
@@ -681,6 +693,49 @@ func selectAggregatePage(env ExecEnv, plan *simpleAggregatePlan, order []*simple
 		page = selectAggregatePageSingle(plan, order, start, keep)
 	} else {
 		page = selectAggregatePageMulti(plan, order, start, keep)
+	}
+	phase.finish(int64(keep))
+	return page
+}
+
+// Deep offsets can keep the smaller suffix rather than sorting and
+// materializing the groups that precede the page.
+func selectAggregateSuffixPage(env ExecEnv, plan *simpleAggregatePlan, order []*simpleAggregateState, start, end int) []*simpleAggregateState {
+	var phase *queryPhase
+	if env.profile != nil {
+		_, phase = startQueryPhase(env, "SORT", "order aggregate suffix")
+	}
+	reversed := append([]OrderItem(nil), plan.orderBy...)
+	for i := range reversed {
+		item := &reversed[i]
+		item.Desc = !item.Desc
+		if item.Nulls == NullsFirst {
+			item.Nulls = NullsLast
+		} else {
+			item.Nulls = NullsFirst
+		}
+	}
+	keep := len(order) - start
+	top := aggregatePageHeap{orderBy: reversed, entries: make([]*aggregatePageEntry, 0, keep)}
+	positions := aggregateOrderProjections(plan)
+	var entries aggregatePageEntries
+	var candidate *aggregatePageEntry
+	for i, state := range order {
+		if candidate == nil {
+			candidate = entries.next(len(positions), keep+1-len(top.entries))
+		}
+		candidate.state = state
+		// Reverse tie-breaking as well, without reordering the source slice.
+		candidate.position = len(order) - 1 - i
+		for j, projection := range positions {
+			candidate.keys[j] = aggregatePageKey(state, plan.projs, projection)
+		}
+		candidate = top.retain(candidate, keep)
+	}
+	page := make([]*simpleAggregateState, end-start)
+	for i := range page {
+		// The worst reversed key is the next group in the original order.
+		page[i] = heap.Pop(&top).(*aggregatePageEntry).state
 	}
 	phase.finish(int64(keep))
 	return page

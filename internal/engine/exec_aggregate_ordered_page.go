@@ -47,8 +47,7 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 	}
 	positions := aggregateOrderProjections(plan)
 	top := aggregatePageHeap{orderBy: plan.orderBy, entries: make([]*aggregatePageEntry, 0, keep)}
-	var freeEntries []aggregatePageEntry
-	var freeKeys []aggregatePageValue
+	var entries aggregatePageEntries
 	groups := newAggregateGroups(plan.projs, 1)
 	var candidate *aggregatePageEntry
 	accumulated := 0
@@ -59,15 +58,7 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 			continue
 		}
 		if candidate == nil {
-			if len(freeEntries) == 0 {
-				block := min(keep+1-len(top.entries), rawKeyArenaChunkRows)
-				freeEntries = make([]aggregatePageEntry, block)
-				freeKeys = make([]aggregatePageValue, block*len(positions))
-			}
-			candidate = &freeEntries[0]
-			freeEntries = freeEntries[1:]
-			candidate.keys = freeKeys[:len(positions):len(positions)]
-			freeKeys = freeKeys[len(positions):]
+			candidate = entries.next(len(positions), keep+1-len(top.entries))
 			candidate.state = groups.arena.next()
 		} else {
 			// Only a candidate returned by the heap is safe to overwrite.

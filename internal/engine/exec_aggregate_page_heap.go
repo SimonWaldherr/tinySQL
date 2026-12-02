@@ -29,7 +29,9 @@ func aggregatePageKey(state *simpleAggregateState, projections []simpleAggregate
 	proj := projections[position]
 	switch proj.kind {
 	case aggGroupCol:
-		return aggregatePageValue{bits: uint64(state.groupValues[proj.groupIndex].(int)), kind: aggregatePageInteger}
+		if key, ok := state.groupValues[proj.groupIndex].(int); ok {
+			return aggregatePageValue{bits: uint64(key), kind: aggregatePageInteger}
+		}
 	case aggCount, aggCountDistinct:
 		return aggregatePageValue{bits: uint64(state.counts[position]), kind: aggregatePageInteger}
 	case aggSum, aggAvg:
@@ -92,6 +94,24 @@ type aggregatePageEntry struct {
 type aggregatePageHeap struct {
 	orderBy []OrderItem
 	entries []*aggregatePageEntry
+}
+
+type aggregatePageEntries struct {
+	freeEntries []aggregatePageEntry
+	freeKeys    []aggregatePageValue
+}
+
+func (a *aggregatePageEntries) next(width, remaining int) *aggregatePageEntry {
+	if len(a.freeEntries) == 0 {
+		block := min(remaining, rawKeyArenaChunkRows)
+		a.freeEntries = make([]aggregatePageEntry, block)
+		a.freeKeys = make([]aggregatePageValue, block*width)
+	}
+	entry := &a.freeEntries[0]
+	a.freeEntries = a.freeEntries[1:]
+	entry.keys = a.freeKeys[:width:width]
+	a.freeKeys = a.freeKeys[width:]
+	return entry
 }
 
 func (h *aggregatePageHeap) Len() int { return len(h.entries) }

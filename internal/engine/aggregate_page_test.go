@@ -25,7 +25,7 @@ func BenchmarkGroupedAggregatePage(b *testing.B) {
 func TestGroupedAggregatePagesMatchCompleteResult(t *testing.T) {
 	db := storage.NewDB()
 	t.Cleanup(func() { _ = db.Close() })
-	execSQL(t, db, "CREATE TABLE group_pages (id INT, grp INT, val INT)")
+	execSQL(t, db, "CREATE TABLE group_pages (id INT, grp INT, val INT, label TEXT)")
 	table, err := db.Get("default", "group_pages")
 	if err != nil {
 		t.Fatal(err)
@@ -35,7 +35,7 @@ func TestGroupedAggregatePagesMatchCompleteResult(t *testing.T) {
 		if i%11 == 0 {
 			value = nil
 		}
-		table.Rows = append(table.Rows, []any{i, i % 17, value})
+		table.Rows = append(table.Rows, []any{i, i % 17, value, fmt.Sprintf("label-%d", i%55)})
 	}
 	table.Version++
 	for _, query := range []string{
@@ -44,15 +44,19 @@ func TestGroupedAggregatePagesMatchCompleteResult(t *testing.T) {
 		"SELECT grp, COUNT(*) AS n FROM group_pages GROUP BY grp HAVING COUNT(*) > 241",
 		"SELECT grp, SUM(val) AS total FROM group_pages GROUP BY grp HAVING SUM(val) > 0 ORDER BY total DESC",
 		"SELECT id, SUM(val) AS total FROM group_pages WHERE id < 55 GROUP BY id ORDER BY total DESC NULLS FIRST",
+		"SELECT id, SUM(val) AS total FROM group_pages WHERE id < 55 GROUP BY id ORDER BY total DESC",
+		"SELECT id, SUM(val) AS total FROM group_pages WHERE id < 55 GROUP BY id ORDER BY total NULLS LAST",
 		"SELECT grp, MIN(val) AS SCORE, COUNT(*) AS score FROM group_pages GROUP BY grp ORDER BY SCORE DESC",
 		"SELECT id, SUM(val) AS total FROM group_pages WHERE id < 55 GROUP BY id ORDER BY total DESC NULLS FIRST, id DESC",
 		"SELECT id, COUNT(*) AS n, SUM(val) AS total FROM group_pages WHERE id < 55 GROUP BY id ORDER BY n, total DESC NULLS FIRST",
 		"SELECT id, MIN(val) AS SCORE, COUNT(*) AS score FROM group_pages WHERE id < 55 GROUP BY id ORDER BY SCORE DESC, id DESC",
+		"SELECT id, COUNT(*) AS n FROM group_pages WHERE id < 55 GROUP BY id ORDER BY n",
+		"SELECT label, COUNT(*) AS n FROM group_pages GROUP BY label ORDER BY n, label DESC",
 		"SELECT COUNT(*) AS n FROM group_pages WHERE id < 0",
 		"SELECT grp, COUNT(*) AS n FROM group_pages WHERE id < 0 GROUP BY grp",
 	} {
 		complete := execSQL(t, db, query)
-		for _, bounds := range [][2]int{{0, 0}, {1, 0}, {3, 2}, {20, 0}, {3, 17}, {3, 10000}} {
+		for _, bounds := range [][2]int{{0, 0}, {1, 0}, {3, 2}, {20, 0}, {3, 17}, {2, 51}, {3, 52}, {3, 10000}} {
 			limit, offset := bounds[0], bounds[1]
 			page := execSQL(t, db, fmt.Sprintf("%s LIMIT %d OFFSET %d", query, limit, offset))
 			start := min(offset, len(complete.Rows))
@@ -61,9 +65,11 @@ func TestGroupedAggregatePagesMatchCompleteResult(t *testing.T) {
 				t.Fatalf("%s bounds=%v: got %#v, want %#v", query, bounds, page.Rows, complete.Rows[start:end])
 			}
 		}
-		page := execSQL(t, db, query+" OFFSET 2")
-		if !reflect.DeepEqual(page.Rows, complete.Rows[min(2, len(complete.Rows)):]) {
-			t.Fatalf("offset-only query %s: got %#v", query, page.Rows)
+		for _, offset := range []int{2, max(0, len(complete.Rows)-2)} {
+			page := execSQL(t, db, fmt.Sprintf("%s OFFSET %d", query, offset))
+			if !reflect.DeepEqual(page.Rows, complete.Rows[min(offset, len(complete.Rows)):]) {
+				t.Fatalf("offset-only query %s: got %#v", query, page.Rows)
+			}
 		}
 	}
 }

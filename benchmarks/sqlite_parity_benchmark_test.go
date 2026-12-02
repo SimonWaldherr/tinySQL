@@ -491,7 +491,7 @@ func BenchmarkParityAggregatePage(b *testing.B) {
 	benchmarkParityAggregatePage(b,
 		`SELECT id, COUNT(*) AS n, SUM(score) AS total FROM bench
 			GROUP BY id ORDER BY n DESC, total DESC, id LIMIT 20 OFFSET 100`,
-		parityRows, 1, func(b *testing.B, db *sql.DB, e parityEngine) {
+		parityRows, 1, 100, func(b *testing.B, db *sql.DB, e parityEngine) {
 			seedRows(b, db, e, parityRows)
 		})
 }
@@ -501,7 +501,7 @@ func BenchmarkParityShuffledAggregatePage(b *testing.B) {
 	benchmarkParityAggregatePage(b,
 		`SELECT bucket, COUNT(*) AS n, SUM(score) AS total FROM bench
 			GROUP BY bucket ORDER BY n DESC, total DESC, bucket LIMIT 20 OFFSET 100`,
-		groups, groupSize, func(b *testing.B, db *sql.DB, e parityEngine) {
+		groups, groupSize, 100, func(b *testing.B, db *sql.DB, e parityEngine) {
 			seedRowsWithValues(b, db, e, parityRows, func(i int) (float64, int) {
 				bucket := (i * 1723) % groups
 				return float64(bucket) * 1.5, bucket
@@ -509,9 +509,18 @@ func BenchmarkParityShuffledAggregatePage(b *testing.B) {
 		})
 }
 
-func benchmarkParityAggregatePage(b *testing.B, query string, groupCount, groupSize int, seed func(*testing.B, *sql.DB, parityEngine)) {
+func BenchmarkParityDeepAggregatePage(b *testing.B) {
+	benchmarkParityAggregatePage(b,
+		`SELECT id, COUNT(*) AS n, SUM(score) AS total FROM bench
+			GROUP BY id ORDER BY n DESC, total DESC, id LIMIT 20 OFFSET 9500`,
+		parityRows, 1, 9500, func(b *testing.B, db *sql.DB, e parityEngine) {
+			seedRows(b, db, e, parityRows)
+		})
+}
+
+func benchmarkParityAggregatePage(b *testing.B, query string, groupCount, groupSize, offset int, seed func(*testing.B, *sql.DB, parityEngine)) {
 	b.Helper()
-	const limit, offset = 20, 100
+	const limit = 20
 	for _, e := range parityEngines() {
 		b.Run(e.name, func(b *testing.B) {
 			db := e.open(b)

@@ -282,6 +282,26 @@ Larger inputs use 32-bit links. Three matched 250 ms samples against
 74,818 B/op, with 185 allocations and a median of about 0.53 ms in both
 variants. SQLite used 1,512 B/op and 5.61 ms.
 
+For deep `OFFSET` pages, the executor can keep the smaller suffix of
+aggregate states and project only the requested rows. Reversing the
+heap order also reverses NULL placement and the encounter-order tie break
+so the page matches a complete sort.
+
+On the 10,000-group fixture with `LIMIT 20 OFFSET 9500`, median tinySQL
+time fell from 4.32 ms to about 1.7 ms. Allocation volume fell from
+6.94 to 2.53 MB per query and allocation count from 30,843 to 905.
+SQLite took 10.35 ms and allocated 1,504 B in the matched comparison.
+The measurements used three 250 ms samples per variant against
+`0936078` on the same host with one Go worker. Shallow ordered and
+shuffled pages retained their previous allocation counts and volumes
+in the follow-up control.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityDeepAggregatePage$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```
+
 ### Exact numeric ordering
 
 Full sorts, bounded pages and window peers share the numeric key order.
