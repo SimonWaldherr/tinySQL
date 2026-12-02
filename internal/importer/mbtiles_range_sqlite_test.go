@@ -134,8 +134,15 @@ func BenchmarkSparseTileRangeSQLite(b *testing.B) {
 	}
 }
 
-func BenchmarkNormalizedTilePoint(b *testing.B) {
-	const zoom, columns, rows, imageCount = 8, 64, 4096, 512
+const (
+	normalizedBenchZoom    = 8
+	normalizedBenchColumns = 64
+	normalizedBenchRows    = 4096
+	normalizedBenchImages  = 512
+)
+
+func normalizedTileBenchmarkFixture(b *testing.B) (string, [][]byte) {
+	b.Helper()
 	source := filepath.Join(b.TempDir(), "normalized.mbtiles")
 	db, err := sql.Open("sqlite", source)
 	if err != nil {
@@ -156,8 +163,8 @@ func BenchmarkNormalizedTilePoint(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer tx.Rollback()
-	ids, payloads := make([]string, imageCount), make([][]byte, imageCount)
-	for i := range imageCount {
+	ids, payloads := make([]string, normalizedBenchImages), make([][]byte, normalizedBenchImages)
+	for i := range normalizedBenchImages {
 		ids[i] = fmt.Sprintf("%032x", i)
 		size := 900
 		if i%8 == 0 {
@@ -168,8 +175,8 @@ func BenchmarkNormalizedTilePoint(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	for i := range rows {
-		if _, err := tx.Exec("INSERT INTO map VALUES (?,?,?,?)", zoom, i/columns, i%columns, ids[i%imageCount]); err != nil {
+	for i := range normalizedBenchRows {
+		if _, err := tx.Exec("INSERT INTO map VALUES (?,?,?,?)", normalizedBenchZoom, i/normalizedBenchColumns, i%normalizedBenchColumns, ids[i%normalizedBenchImages]); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -179,6 +186,11 @@ func BenchmarkNormalizedTilePoint(b *testing.B) {
 	if err := db.Close(); err != nil {
 		b.Fatal(err)
 	}
+	return source, payloads
+}
+
+func BenchmarkNormalizedTilePoint(b *testing.B) {
+	source, payloads := normalizedTileBenchmarkFixture(b)
 	ctx := b.Context()
 	b.Run("tinySQL", func(b *testing.B) {
 		artifact := filepath.Join(b.TempDir(), "normalized.ttiles")
@@ -191,9 +203,9 @@ func BenchmarkNormalizedTilePoint(b *testing.B) {
 		}
 		defer reader.Close()
 		b.ReportAllocs()
-		for i := 0; b.Loop(); i = (i + 73) % rows {
-			data, found, err := reader.LookupTile(ctx, zoom, i/columns, i%columns)
-			if err != nil || !found || !bytes.Equal(data, payloads[i%imageCount]) {
+		for i := 0; b.Loop(); i = (i + 73) % normalizedBenchRows {
+			data, found, err := reader.LookupTile(ctx, normalizedBenchZoom, i/normalizedBenchColumns, i%normalizedBenchColumns)
+			if err != nil || !found || !bytes.Equal(data, payloads[i%normalizedBenchImages]) {
 				b.Fatalf("tile %d: found=%v, error=%v", i, found, err)
 			}
 		}
@@ -211,12 +223,88 @@ func BenchmarkNormalizedTilePoint(b *testing.B) {
 		}
 		defer stmt.Close()
 		b.ReportAllocs()
-		for i := 0; b.Loop(); i = (i + 73) % rows {
+		for i := 0; b.Loop(); i = (i + 73) % normalizedBenchRows {
 			var data []byte
-			err := stmt.QueryRowContext(ctx, zoom, i/columns, i%columns).Scan(&data)
-			if err != nil || !bytes.Equal(data, payloads[i%imageCount]) {
+			err := stmt.QueryRowContext(ctx, normalizedBenchZoom, i/normalizedBenchColumns, i%normalizedBenchColumns).Scan(&data)
+			if err != nil || !bytes.Equal(data, payloads[i%normalizedBenchImages]) {
 				b.Fatalf("tile %d: error=%v", i, err)
 			}
 		}
 	})
+}
+
+func BenchmarkNormalizedTileRange(b *testing.B) {
+	const zoom, width = normalizedBenchZoom, normalizedBenchColumns
+	source, payloads := normalizedTileBenchmarkFixture(b)
+	ctx := b.Context()
+	for _, tt := range []struct {
+		name string
+		yMin int
+	}{{"inline", 10}, {"mixed", 7}} {
+		b.Run(tt.name, func(b *testing.B) {
+			check := func(b *testing.B, n, x, y int, data []byte) {
+				if x != n/2 || y != tt.yMin+n%2 || !bytes.Equal(data, payloads[(x*width+y)%normalizedBenchImages]) {
+					b.Fatalf("tile %d has position %d/%d or mismatched payload", n, x, y)
+				}
+			}
+			b.Run("tinySQL", func(b *testing.B) {
+				target := filepath.Join(b.TempDir(), "normalized.ttiles")
+				if _, err := ImportMBTilesArtifact(ctx, source, target, nil); err != nil {
+					b.Fatal(err)
+				}
+				reader, err := OpenMBTilesReader(ctx, target, 4<<20)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer reader.Close()
+				b.ReportAllocs()
+				for b.Loop() {
+					count := 0
+					err := reader.ScanTileRange(ctx, zoom, 0, width-1, tt.yMin, tt.yMin+1, func(_, x, y int, data []byte) bool {
+						check(b, count, x, y, data)
+						count++
+						return true
+					})
+					if err != nil || count != width*2 {
+						b.Fatalf("range: count=%d, error=%v", count, err)
+					}
+				}
+			})
+			b.Run("SQLite", func(b *testing.B) {
+				db, err := sql.Open("sqlite", "file:"+source+"?mode=ro&immutable=1")
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer db.Close()
+				stmt, err := db.Prepare(`SELECT tile_column, tile_row, tile_data FROM map JOIN images USING(tile_id)
+					WHERE zoom_level=? AND tile_column BETWEEN ? AND ? AND tile_row BETWEEN ? AND ?
+					ORDER BY tile_column, tile_row`)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer stmt.Close()
+				b.ReportAllocs()
+				for b.Loop() {
+					rows, err := stmt.QueryContext(ctx, zoom, 0, width-1, tt.yMin, tt.yMin+1)
+					if err != nil {
+						b.Fatal(err)
+					}
+					count := 0
+					for rows.Next() {
+						var x, y int
+						var data []byte
+						if err := rows.Scan(&x, &y, &data); err != nil {
+							_ = rows.Close()
+							b.Fatal(err)
+						}
+						check(b, count, x, y, data)
+						count++
+					}
+					if err := rows.Err(); err != nil || count != width*2 {
+						b.Fatalf("range: count=%d, error=%v", count, err)
+					}
+				}
+			})
+		})
+	}
 }

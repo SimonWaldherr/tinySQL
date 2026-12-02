@@ -368,6 +368,27 @@ GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
   -bench '^BenchmarkNormalizedTilePoint$' -benchmem -benchtime=200ms -count=5
 ```
 
+For range scans, the reader decodes coordinates in place and checks them
+against the index key. It uses the stored image ID bytes to build the
+normalized lookup key. Flat and normalized scans return owned tile bytes.
+
+On the same fixture, each warm scan visits 128 tiles across 64 columns and
+verifies their coordinates and payloads. Five alternating 160 ms samples
+against `5f535c3` on the same host with one Go worker gave these medians.
+
+| Scan | tinySQL time | tinySQL B/op | tinySQL allocs/op | SQLite time |
+| --- | ---: | ---: | ---: | ---: |
+| Inline | 145 → 134 µs | 140,054 → 131,705 | 514 → 129 | 648 µs |
+| Mixed inline and overflow | 252 → 244 µs | 681,347 → 672,976 | 514 → 129 | 944 µs |
+
+The flat sparse-range control fell from 251 to 126 allocations per scan.
+
+```sh
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+  -bench '^(BenchmarkNormalizedTileRange|BenchmarkSparseTileRange)$' \
+  -benchmem -benchtime=160ms -count=5
+```
+
 Ordered imports can leave a nearly full rightmost B-tree leaf intact when
 starting a new one.
 Importing the repository's `cmd/query_files_wasm/demo.mbtiles` (341 PNG tiles,

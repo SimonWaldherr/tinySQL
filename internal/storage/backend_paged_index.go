@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -551,7 +552,7 @@ func (locator *PagedIndexLocator) LookupUniqueTextKey(dst, key []byte, column in
 		return dst, false, errors.New("paged index locator is unavailable")
 	}
 	found, err := locator.page.VisitUniqueIndexRowTextByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, key, column, func(text []byte) {
-		dst = appendIndexPayload(dst, canonicalIndexTextTag, text)
+		dst = AppendCanonicalIndexText(dst, text)
 	})
 	return dst, found, err
 }
@@ -612,6 +613,33 @@ func (locator *PagedIndexLocator) ScanBorrowedRowsSeeking(start, end []byte, sel
 		return errors.New("paged index locator callback is nil")
 	}
 	return locator.page.ScanIndexBorrowedRowsSeekingByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, start, end, selectKey, visit)
+}
+
+// ScanIntegerPrefixPayloadsSeeking streams rows made up of the given number
+// of integers followed by text or a BLOB. The integer buffer is reused. Text
+// bytes are read-only and borrowed until visit returns. BLOBs belong to visit.
+func (locator *PagedIndexLocator) ScanIntegerPrefixPayloadsSeeking(start, end []byte, integers []int64, kind ColType, selectKey func([]byte) ([]byte, bool), visit func([]byte) (bool, error)) error {
+	if locator == nil || locator.page == nil {
+		return errors.New("paged index locator is unavailable")
+	}
+	if visit == nil {
+		return errors.New("paged index locator callback is nil")
+	}
+	if kind != TextType && kind != BlobType {
+		return errors.New("paged index payload must be text or a BLOB")
+	}
+	text := kind == TextType
+	return locator.page.ScanIndexEncodedRowsSeekingByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, start, end, selectKey,
+		func(encoded []byte, owned bool) (bool, error) {
+			payload, err := pager.DecodeIntegerPrefixPayload(encoded, integers, text)
+			if err != nil {
+				return false, err
+			}
+			if !text && !owned {
+				payload = bytes.Clone(payload)
+			}
+			return visit(payload)
+		})
 }
 
 // ScanIndexRowsRange streams rows in an ordered composite-index interval.

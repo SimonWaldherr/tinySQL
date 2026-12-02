@@ -273,7 +273,13 @@ func (r *MBTilesReader) ScanTileRange(ctx context.Context, z, xMin, xMax, yMin, 
 	end := appendTileIndexKey(endBuffer[:0], z, xMax, yMax)
 	var callbackErr error
 	var x, y int
-	err := r.tileIndex.ScanBorrowedRowsSeeking(start, end, func(key []byte) ([]byte, bool) {
+	var coordinates [3]int64
+	var imageKeyBuffer [128]byte
+	kind := storage.BlobType
+	if r.manifest.Schema == MBTilesSchemaNormalized {
+		kind = storage.TextType
+	}
+	err := r.tileIndex.ScanIntegerPrefixPayloadsSeeking(start, end, coordinates[:], kind, func(key []byte) ([]byte, bool) {
 		if callbackErr = checkContext(ctx); callbackErr != nil {
 			return nil, true
 		}
@@ -293,43 +299,26 @@ func (r *MBTilesReader) ScanTileRange(ctx context.Context, z, xMin, xMax, yMin, 
 		default:
 			return nil, false
 		}
-	}, func(row []any) bool {
-		if len(row) < 4 {
-			callbackErr = errors.New("tile range index row has fewer than four columns")
-			return false
+	}, func(payload []byte) (bool, error) {
+		if coordinates != [3]int64{int64(z), int64(x), int64(y)} {
+			return false, errors.New("tile range index key does not match its row")
 		}
-		zi, okZ := artifactInt(row[0])
-		xi, okX := artifactInt(row[1])
-		yi, okY := artifactInt(row[2])
-		if !okZ || !okX || !okY || zi != z || xi != x || yi != y {
-			callbackErr = errors.New("tile range index key does not match its row")
-			return false
+		if kind == storage.BlobType {
+			return fn(z, x, y, payload), nil
 		}
-		if r.manifest.Schema == MBTilesSchemaFlat {
-			data, ok := row[3].([]byte)
-			if !ok {
-				callbackErr = errors.New("tile_data has invalid type")
-				return false
-			}
-			return fn(z, x, y, data)
-		}
-		id, ok := row[3].(string)
-		if !ok {
-			callbackErr = errors.New("tile_id has invalid type")
-			return false
-		}
-		var imageKeyBuffer [128]byte
-		imageKey := storage.AppendCanonicalIndexValue(imageKeyBuffer[:0], id)
+		imageKey := storage.AppendCanonicalIndexText(imageKeyBuffer[:0], payload)
 		keepGoing := true
 		found, err := r.imageIndex.LookupUniqueBytesColumn(imageKey, 1, func(data []byte) error {
 			keepGoing = fn(z, x, y, data)
 			return nil
 		})
-		callbackErr = err
-		if err == nil && !found {
-			callbackErr = fmt.Errorf("image index has no row for tile_id %q", id)
+		if err != nil {
+			return false, err
 		}
-		return callbackErr == nil && keepGoing
+		if !found {
+			return false, fmt.Errorf("image index has no row for tile_id %q", payload)
+		}
+		return keepGoing, nil
 	})
 	if err != nil {
 		return err

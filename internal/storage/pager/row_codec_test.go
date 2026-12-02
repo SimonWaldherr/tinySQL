@@ -251,6 +251,29 @@ func TestRowColumnPayloadText(t *testing.T) {
 	}
 }
 
+func TestDecodeIntegerPrefixPayload(t *testing.T) {
+	var coordinates [3]int64
+	want := [3]int64{8, 2, 1 << 29}
+	encoded := MarshalRow([]any{int64(8), float64(2), int64(1 << 29), "image\x00ä"}, nil)
+	text, err := DecodeIntegerPrefixPayload(encoded, coordinates[:], true)
+	if err != nil || coordinates != want || string(text) != "image\x00ä" {
+		t.Fatalf("coordinates=%v text=%q error=%v", coordinates, text, err)
+	}
+	invalid := [][]byte{
+		MarshalRow([]any{8, 2.5, 0, "image"}, nil),
+		MarshalRow([]any{8, 0x1p63, 0, "image"}, nil),
+		MarshalRow([]any{8, 2, 0, []byte("image")}, nil),
+		MarshalRow([]any{8, 2, 0, "image", "extra column"}, nil),
+		encoded[:len(encoded)-1],
+		append(bytes.Clone(encoded), 0),
+	}
+	for i, data := range invalid {
+		if _, err := DecodeIntegerPrefixPayload(data, coordinates[:], true); err == nil {
+			t.Errorf("malformed row %d accepted", i)
+		}
+	}
+}
+
 func TestUnmarshalOwnedRowCanAliasOwnedBlobs(t *testing.T) {
 	encoded := MarshalRow([]any{[]byte("short"), bytes.Repeat([]byte("L"), 70_000)}, nil)
 	row, err := unmarshalRow(encoded, false)

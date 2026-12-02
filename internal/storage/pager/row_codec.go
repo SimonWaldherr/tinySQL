@@ -372,19 +372,13 @@ func rowColumnPayload(data []byte, column int, shortTag, longTag byte) ([]byte, 
 				return nil, fmt.Errorf("truncated number at column %d", i)
 			}
 			off += 8
-		case tagString, tagBytes:
-			if off+2 > len(data) {
-				return nil, fmt.Errorf("truncated value len at column %d", i)
+		case tagString, tagBytes, tagLongString, tagLongBytes, tagJSON:
+			wide := tag == tagLongString || tag == tagLongBytes || tag == tagJSON
+			payload, next, err := readRowPayload(data, off, i, wide)
+			if err != nil || want {
+				return payload, err
 			}
-			length := int(binary.LittleEndian.Uint16(data[off : off+2]))
-			off += 2
-			if length > len(data)-off {
-				return nil, fmt.Errorf("truncated value data at column %d", i)
-			}
-			if want {
-				return data[off : off+length : off+length], nil
-			}
-			off += length
+			off = next
 		case tagVecF64:
 			if off+4 > len(data) {
 				return nil, fmt.Errorf("truncated vector len at column %d", i)
@@ -395,24 +389,78 @@ func rowColumnPayload(data []byte, column int, shortTag, longTag byte) ([]byte, 
 				return nil, fmt.Errorf("truncated vector data at column %d", i)
 			}
 			off += length * 8
-		case tagLongString, tagLongBytes, tagJSON:
-			if off+4 > len(data) {
-				return nil, fmt.Errorf("truncated long value len at column %d", i)
-			}
-			length := int(binary.LittleEndian.Uint32(data[off : off+4]))
-			off += 4
-			if length < 0 || length > MaxValueBytes || length > len(data)-off {
-				return nil, fmt.Errorf("truncated long value data at column %d", i)
-			}
-			if want {
-				return data[off : off+length : off+length], nil
-			}
-			off += length
 		default:
 			return nil, fmt.Errorf("unknown tag 0x%02x at column %d", tag, i)
 		}
 	}
 	return nil, fmt.Errorf("row column %d was not decoded", column)
+}
+
+func readRowPayload(data []byte, off, column int, wide bool) ([]byte, int, error) {
+	lengthBytes := 2
+	if wide {
+		lengthBytes = 4
+	}
+	if len(data)-off < lengthBytes {
+		return nil, 0, fmt.Errorf("truncated value length at column %d", column)
+	}
+	var length int
+	if wide {
+		length = int(binary.LittleEndian.Uint32(data[off : off+4]))
+	} else {
+		length = int(binary.LittleEndian.Uint16(data[off : off+2]))
+	}
+	off += lengthBytes
+	if length < 0 || length > MaxValueBytes || length > len(data)-off {
+		return nil, 0, fmt.Errorf("truncated or invalid value at column %d", column)
+	}
+	end := off + length
+	return data[off:end:end], end, nil
+}
+
+// DecodeIntegerPrefixPayload decodes a row of integers followed by a single
+// BLOB or text column. It accepts integral floats used by legacy tile rows.
+// The returned payload borrows the encoded row's backing storage.
+func DecodeIntegerPrefixPayload(data []byte, integers []int64, text bool) ([]byte, error) {
+	if len(data) < 2 || int(binary.LittleEndian.Uint16(data[:2])) != len(integers)+1 {
+		return nil, fmt.Errorf("row does not have %d integer columns and a payload", len(integers))
+	}
+	off := 2
+	for i := range integers {
+		if len(data)-off < 9 {
+			return nil, fmt.Errorf("truncated integer at column %d", i)
+		}
+		bits := binary.LittleEndian.Uint64(data[off+1 : off+9])
+		switch data[off] {
+		case tagInt64:
+			integers[i] = int64(bits)
+		case tagFloat64:
+			value := math.Float64frombits(bits)
+			integer := int64(value)
+			if value < -0x1p63 || value >= 0x1p63 || value != float64(integer) {
+				return nil, fmt.Errorf("row column %d is not an integer", i)
+			}
+			integers[i] = integer
+		default:
+			return nil, fmt.Errorf("row column %d is not an integer", i)
+		}
+		off += 9
+	}
+	shortTag, longTag := tagBytes, tagLongBytes
+	if text {
+		shortTag, longTag = tagString, tagLongString
+	}
+	if off == len(data) || (data[off] != shortTag && data[off] != longTag) {
+		return nil, fmt.Errorf("row column %d has an invalid payload tag", len(integers))
+	}
+	payload, end, err := readRowPayload(data, off+1, len(integers), data[off] == longTag)
+	if err != nil {
+		return nil, err
+	}
+	if end != len(data) {
+		return nil, fmt.Errorf("trailing data after row: %d bytes", len(data)-end)
+	}
+	return payload, nil
 }
 
 func unmarshalRowColumn(data []byte, column int, copyBytes bool) (any, error) {

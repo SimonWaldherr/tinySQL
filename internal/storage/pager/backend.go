@@ -841,10 +841,31 @@ func (pb *PageBackend) ScanIndexBorrowedRowsSeekingByRoot(tableRoot, indexRoot P
 }
 
 func (pb *PageBackend) scanIndexRowsByRoot(tableRoot, indexRoot PageID, indexName string, startKey, endKey []byte, selectKey func([]byte) ([]byte, bool), rowBuffer []any, fn func([]any) bool) error {
+	borrowRow := rowBuffer != nil
+	return pb.scanIndexEncodedRowsByRoot(tableRoot, indexRoot, indexName, startKey, endKey, selectKey, func(encoded []byte, owned bool) (bool, error) {
+		row, err := unmarshalRowInto(encoded, !owned, rowBuffer, borrowRow)
+		if err != nil {
+			return false, err
+		}
+		if borrowRow {
+			rowBuffer = row
+		}
+		return fn(row), nil
+	})
+}
+
+// ScanIndexEncodedRowsSeekingByRoot visits encoded rows through a resolved
+// index. The visitor may retain a row only when owned is true.
+func (pb *PageBackend) ScanIndexEncodedRowsSeekingByRoot(tableRoot, indexRoot PageID, indexName string, startKey, endKey []byte, selectKey func([]byte) ([]byte, bool), visit func(encoded []byte, owned bool) (bool, error)) error {
+	pb.mu.RLock()
+	defer pb.mu.RUnlock()
+	return pb.scanIndexEncodedRowsByRoot(tableRoot, indexRoot, indexName, startKey, endKey, selectKey, visit)
+}
+
+func (pb *PageBackend) scanIndexEncodedRowsByRoot(tableRoot, indexRoot PageID, indexName string, startKey, endKey []byte, selectKey func([]byte) ([]byte, bool), visit func([]byte, bool) (bool, error)) error {
 	indexTree := NewBTree(pb.pager, indexRoot)
 	lookup := btreeLeafLookup{tree: *NewBTree(pb.pager, tableRoot)}
 	defer lookup.close()
-	borrowRow := rowBuffer != nil
 	var scanErr error
 	var rowKey [8]byte
 	err := indexTree.scanRangeSeeking(startKey, endKey, selectKey, func(_ []byte, value []byte, _ bool) bool {
@@ -869,20 +890,14 @@ func (pb *PageBackend) scanIndexRowsByRoot(tableRoot, indexRoot PageID, indexNam
 				scanErr = fmt.Errorf("index %s refers to missing row %d", indexName, id)
 				return false
 			}
-			var row []any
+			var keepGoing bool
 			scanErr = lookup.tree.visitLeafValue(&lookup.leaf, slot, nil, func(encoded []byte, owned bool) error {
 				var err error
-				row, err = unmarshalRowInto(encoded, !owned, rowBuffer, borrowRow)
+				keepGoing, err = visit(encoded, owned)
 				return err
 			})
-			if scanErr != nil {
+			if scanErr != nil || !keepGoing {
 				return false
-			}
-			if !fn(row) {
-				return false
-			}
-			if borrowRow {
-				rowBuffer = row
 			}
 		}
 		return true
