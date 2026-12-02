@@ -334,7 +334,11 @@ func queryFlatArtifactTiles(ctx context.Context, src *sql.DB) (*sql.Rows, error)
 			SELECT 1 FROM pragma_table_list
 			WHERE schema='main' AND name='tiles' AND type='table' AND wr=0
 		)
-		AND NOT EXISTS (SELECT 1 FROM pragma_index_list('tiles','main'))
+		AND NOT EXISTS (
+			SELECT 1 FROM pragma_index_list('tiles','main') AS i
+			JOIN pragma_index_xinfo(i.name,'main') AS c ON c.seqno=0
+			WHERE i.partial=0 AND lower(c.name)='zoom_level'
+		)
 		AND NOT EXISTS (
 			SELECT 1 FROM pragma_table_xinfo('tiles','main') WHERE lower(name)='_rowid_'
 		)`).Scan(&sortRowIDs); err != nil {
@@ -343,8 +347,9 @@ func queryFlatArtifactTiles(ctx context.Context, src *sql.DB) (*sql.Rows, error)
 	if !sortRowIDs {
 		return src.QueryContext(ctx, ordered)
 	}
-	// Keep tile_data out of SQLite's sorter. LIMIT -1 keeps the coordinate
-	// scan separate so the outer query fetches each payload by row ID.
+	// Without a full index beginning with zoom_level, SQLite must sort the
+	// whole input to return coordinate order. Keep tile_data out of that sort.
+	// LIMIT -1 keeps the coordinate scan separate from the row-ID lookup.
 	return src.QueryContext(ctx, `
 		SELECT z,x,y,(SELECT tile_data FROM tiles WHERE tiles._rowid_=sorted.id)
 		FROM (

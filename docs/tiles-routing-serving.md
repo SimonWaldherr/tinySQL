@@ -148,10 +148,11 @@ GOMAXPROCS=1 go test -tags sqliteimport ./benchmarks -run '^$' \
   -bench '^BenchmarkMBTilesArtifactAgainstSQLite$' -benchmem -benchtime=5x -count=3
 ```
 
-For an unindexed flat MBTiles table with an accessible SQLite row ID, the
-importer sorts coordinates and row IDs, then reads each BLOB by row ID. This
-keeps tile bytes out of the SQLite sort. Indexed tables and tables that
-require a different row key use the ordered scan.
+For a flat MBTiles table with an accessible SQLite row ID and no full index
+starting with `zoom_level`, the importer sorts coordinates and row IDs, then
+reads each BLOB by row ID. XY indexes and partial indexes do not provide the
+start of a full ZXY scan. Tables with a usable index prefix or without an
+accessible row ID use the ordered scan.
 
 Three paired runs on the same host used a fresh benchmark process with one
 iteration per dataset and engine. tinySQL times include archive validation
@@ -165,6 +166,22 @@ and publication. SQLite times include the transactional copy and index build.
 ```sh
 GOMAXPROCS=1 go test -tags sqliteimport ./benchmarks -run '^$' \
   -bench '^BenchmarkMBTilesArtifactAgainstSQLite(32K)?$' -benchmem -benchtime=1x
+```
+
+With an additional `(tile_column, tile_row)` index, a source-only scan of
+4,096 tiles with 3,200-byte payloads fell from 293 to 17.5 ms. The full import
+with mixed payload sizes fell from 304 to 154 ms, including the same audit
+and publication. These are medians of three runs per version. The SQLite copy
+control ranged from 87 to 294 ms, so the import measurements show the effect
+of avoiding the BLOB sort on this fixture, with substantial I/O variation in
+the cross-engine comparison.
+
+The CLI also verified all 341 tiles and nine metadata entries after importing
+an XY-indexed copy of the bundled demo MBTiles.
+
+```sh
+GOMAXPROCS=1 go test -tags sqliteimport ./benchmarks -run '^$' \
+  -bench '^BenchmarkMBTilesArtifactWithXYIndexAgainstSQLite$' -benchmem -benchtime=3x -count=3
 ```
 
 The importer copies source-owned tile bytes into reusable batch chunks.

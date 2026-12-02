@@ -80,7 +80,10 @@ func TestQueryFlatArtifactTilesPreservesOrderAndPayload(t *testing.T) {
 		ddl  string
 	}{
 		{"unindexed", "CREATE TABLE tiles(" + columns + ")"},
+		{"unrelated_index", "CREATE TABLE tiles(" + columns + "); CREATE INDEX tiles_xy ON tiles(tile_column,tile_row)"},
 		{"indexed", "CREATE TABLE tiles(" + columns + "); CREATE UNIQUE INDEX tiles_zxy ON tiles(zoom_level,tile_column,tile_row)"},
+		{"indexed_prefix", "CREATE TABLE tiles(" + columns + "); CREATE INDEX tiles_z ON tiles(zoom_level)"},
+		{"partial_prefix", "CREATE TABLE tiles(" + columns + "); CREATE INDEX tiles_z ON tiles(zoom_level) WHERE zoom_level=2"},
 		{"without_rowid", "CREATE TABLE tiles(" + columns + ",PRIMARY KEY(zoom_level,tile_column,tile_row)) WITHOUT ROWID"},
 		{"shadowed_rowid", "CREATE TABLE tiles(" + columns + ",_rowid_ TEXT DEFAULT 'duplicate')"},
 	} {

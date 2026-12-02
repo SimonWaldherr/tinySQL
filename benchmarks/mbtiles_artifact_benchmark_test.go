@@ -24,16 +24,31 @@ import (
 // the importing process, including any validation the production APIs perform. Access p50/p95/p99
 // and parallel reader measurements live in BenchmarkPagedIndexMBTilesAccess.
 func BenchmarkMBTilesArtifactAgainstSQLite(b *testing.B) {
-	benchmarkMBTilesArtifactAgainstSQLite(b, 4_096)
+	benchmarkMBTilesArtifactAgainstSQLite(b, 4_096, false)
 }
 
 func BenchmarkMBTilesArtifactAgainstSQLite32K(b *testing.B) {
-	benchmarkMBTilesArtifactAgainstSQLite(b, 32_768)
+	benchmarkMBTilesArtifactAgainstSQLite(b, 32_768, false)
 }
 
-func benchmarkMBTilesArtifactAgainstSQLite(b *testing.B, tileCount int) {
+func BenchmarkMBTilesArtifactWithXYIndexAgainstSQLite(b *testing.B) {
+	benchmarkMBTilesArtifactAgainstSQLite(b, 4_096, true)
+}
+
+func benchmarkMBTilesArtifactAgainstSQLite(b *testing.B, tileCount int, addXYIndex bool) {
 	source := filepath.Join(b.TempDir(), "source.mbtiles")
 	buildValidArtifactBenchmarkSource(b, source, tileCount)
+	if addXYIndex {
+		db, err := sql.Open("sqlite", source)
+		if err != nil {
+			b.Fatal(err)
+		}
+		_, execErr := db.Exec("CREATE INDEX tiles_xy ON tiles(tile_column,tile_row)")
+		closeErr := db.Close()
+		if execErr != nil || closeErr != nil {
+			b.Fatalf("add source XY index: %v, close: %v", execErr, closeErr)
+		}
+	}
 	ctx := context.Background()
 	wantTile := mbtilesBenchmarkPayload(7*256 + 7)
 
