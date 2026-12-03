@@ -30,6 +30,26 @@ func TestSkipListInsertThenLookupRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSkipListSinglePostingNodeKeepsIndependentStorage(t *testing.T) {
+	for _, height := range []int{1, packedSkipListLevels, packedSkipListLevels + 1} {
+		t.Run(fmt.Sprint(height), func(t *testing.T) {
+			key := []byte("key")
+			node := newSinglePostingNode(key, 9, height)
+			next := &skipListNode{}
+			node.forward[0] = next
+			key[0] = 'x'
+			if string(node.key) != "key" || cap(node.forward) != height || cap(node.rowIDs) != 1 {
+				t.Fatalf("node key = %q, tower capacity = %d, posting capacity = %d", node.key, cap(node.forward), cap(node.rowIDs))
+			}
+			original := node.rowIDs
+			node.rowIDs = insertRowIDSorted(node.rowIDs, 3)
+			if !equalInts(node.rowIDs, []int{3, 9}) || original[0] != 9 || node.forward[0] != next {
+				t.Fatalf("growing posting changed adjacent storage: postings %v, original %v", node.rowIDs, original)
+			}
+		})
+	}
+}
+
 func TestSkipListInsertAppendsRowIDsSortedAndDeduped(t *testing.T) {
 	s := NewSkipList()
 	s.Insert(intKey(1), 10)

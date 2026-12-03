@@ -645,6 +645,27 @@ GOMAXPROCS=1 go test -p 1 ./internal/engine -run '^$' \
   -bench '^BenchmarkKeyValueFirstUpsertMissFromSnapshot$' -benchmem -benchtime=15x -count=7
 ```
 
+An index node for one row and a tower of at most two levels keeps the posting
+and forward links in the node's allocation. The key still has its own copy.
+Adding a second posting grows the row-ID slice independently of the links.
+
+Seven alternating pairs against `755bf10` on Apple M2 Max with Go 1.27.4 and
+one Go worker gave these medians.
+
+| Workload | Time before → after | B/op before → after | Allocations before → after |
+| --- | ---: | ---: | ---: |
+| Hydrate 20,000 persisted keys | 2.451 → 2.077 ms | 2,412,571 → 2,372,420 | 80,006 → 49,988 |
+| Decode checkpoint and UPSERT an absent key | 18.604 → 17.609 ms | 13,636,035 → 13,596,428 | 401,799 → 371,810 |
+| Prepared 256-byte BLOB INSERT | 2,054 → 1,984 ns | 912 → 908 | 15 → 13 |
+
+SQLite used 2,520 ns, 245 B/op and nine allocations in the current prepared
+BLOB INSERT samples. Warm prepared UPSERTs kept 580 B/op and 10 allocations.
+Random point reads on a 10,000-key skip list used 223.9 → 209.3 ns with zero
+allocations in both builds.
+
+The hydration samples used 25 operations, the checkpoint samples used 10,
+and the prepared BLOB INSERT samples used 30,000.
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

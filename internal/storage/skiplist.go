@@ -46,6 +46,33 @@ type skipListNode struct {
 	forward []*skipListNode
 }
 
+const packedSkipListLevels = 2
+
+// A new key usually has one posting and a short tower. Keep both slice
+// backings in its node allocation, without enlarging other nodes.
+type packedSkipListNode struct {
+	node    skipListNode
+	rowID   [1]int
+	forward [packedSkipListLevels]*skipListNode
+}
+
+func newSinglePostingNode(key []byte, rowID, height int) *skipListNode {
+	if height <= packedSkipListLevels {
+		packed := &packedSkipListNode{rowID: [1]int{rowID}}
+		packed.node = skipListNode{
+			key:     append([]byte(nil), key...),
+			rowIDs:  packed.rowID[:],
+			forward: packed.forward[:height:height],
+		}
+		return &packed.node
+	}
+	return &skipListNode{
+		key:     append([]byte(nil), key...),
+		rowIDs:  []int{rowID},
+		forward: make([]*skipListNode, height),
+	}
+}
+
 // SkipList maps a canonically-encoded []byte key to a sorted []int of row
 // IDs, ordered by bytes.Compare. It is the runtime-only counterpart to the
 // GOB-persisted []IndexEntry slice: same ordering, same key/value shape, but
@@ -156,16 +183,19 @@ func newSkipListFromEntries(entries []IndexEntry) *SkipList {
 			}
 			break
 		}
-		rowIDs := slices.Clone(entry.RowIDs)
-		if len(rowIDs) > 1 {
+		height := list.randomLevel()
+		var node *skipListNode
+		if len(entry.RowIDs) == 1 {
+			node = newSinglePostingNode(entry.Key, entry.RowIDs[0], height)
+		} else {
+			rowIDs := slices.Clone(entry.RowIDs)
 			slices.Sort(rowIDs)
 			rowIDs = slices.Compact(rowIDs)
-		}
-		height := list.randomLevel()
-		node := &skipListNode{
-			key:     append([]byte(nil), entry.Key...),
-			rowIDs:  rowIDs,
-			forward: make([]*skipListNode, height),
+			node = &skipListNode{
+				key:     append([]byte(nil), entry.Key...),
+				rowIDs:  rowIDs,
+				forward: make([]*skipListNode, height),
+			}
 		}
 		for level := range node.forward {
 			last[level].forward[level] = node
@@ -271,11 +301,7 @@ func (s *SkipList) insert(key []byte, rowID int, unique bool) bool {
 		s.level = newLevel
 	}
 
-	node := &skipListNode{
-		key:     append([]byte(nil), key...),
-		rowIDs:  []int{rowID},
-		forward: make([]*skipListNode, newLevel),
-	}
+	node := newSinglePostingNode(key, rowID, newLevel)
 	for i := 0; i < newLevel; i++ {
 		node.forward[i] = update[i].forward[i]
 		update[i].forward[i] = node
@@ -406,10 +432,15 @@ func (s *SkipList) Clone() *SkipList {
 	}
 	for x := s.head.forward[0]; x != nil; x = x.forward[0] {
 		height := len(x.forward)
-		node := &skipListNode{
-			key:     append([]byte(nil), x.key...),
-			rowIDs:  append([]int(nil), x.rowIDs...),
-			forward: make([]*skipListNode, height),
+		var node *skipListNode
+		if len(x.rowIDs) == 1 {
+			node = newSinglePostingNode(x.key, x.rowIDs[0], height)
+		} else {
+			node = &skipListNode{
+				key:     append([]byte(nil), x.key...),
+				rowIDs:  append([]int(nil), x.rowIDs...),
+				forward: make([]*skipListNode, height),
+			}
 		}
 		for i := 0; i < height; i++ {
 			last[i].forward[i] = node
