@@ -80,6 +80,34 @@ func TestFTSParallelBuildMatchesSequential(t *testing.T) {
 	}
 }
 
+func TestFTSParallelPackedTermRunsMatchSequential(t *testing.T) {
+	const rows = 3073
+	table := storage.NewTable("fts_packed_terms", nil, false)
+	for i := range rows {
+		counts := []int{0, 3, 63, 64, 120, 255, 256, 511}
+		n := counts[i%len(counts)]
+		text := strings.Repeat("alpha ", n)
+		if n > 1 && n != 255 {
+			// Change the first term across chunks to exercise local ID remaps.
+			text = fmt.Sprintf("column%d ", i/1024) + strings.Repeat("alpha ", n-2) + "beta"
+		}
+		table.Rows = append(table.Rows, []any{text})
+	}
+	cols := []int{0}
+	want := ftsSequentialBuild(table, cols)
+	want.SetVerified(false)
+	want.SetTermNames(nil)
+	for _, workers := range []int{2, 3} {
+		got := ftsFreshIndexFor(table)
+		ftsBuildFreshParallel(table, cols, got, workers)
+		got.Format = want.Format
+		got.Version, got.StructVersion, got.BuiltRows = want.Version, want.StructVersion, want.BuiltRows
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("workers=%d: packed term runs differ from sequential build", workers)
+		}
+	}
+}
+
 // The parallel build is what ftsExtendPersistent now produces for large fresh
 // indexes; extending it append-only must match a sequential fresh build too.
 func TestFTSParallelBuildExtendsLikeSequential(t *testing.T) {

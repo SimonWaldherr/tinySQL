@@ -886,6 +886,34 @@ go test ./internal/engine -run '^$' \
   -bench '^BenchmarkRAGContextIndexExtendLargeDocument$' -benchmem -benchtime=200ms -count=5 -cpu=1
 ```
 
+## Parallel FTS term runs
+
+For eligible runs of 64 to 255 tokens, the parallel builder counts repeated
+terms with a worker-local frequency table and sorts only distinct IDs. A
+temporary 32-bit value holds the global term ID and its frequency in the
+existing token scratch. The builder uses this path for dense chunks when
+the IDs fit in 23 bits. It writes the original token order to the index for
+phrase matching and emits the same term and posting arrays as the sequential
+build. Other runs use the full token sort.
+
+| Workload | Median time before → after | Go B/op before → after | Allocs/op before → after |
+| --- | ---: | ---: | ---: |
+| Cold FTS, rebuild index | 78.45 → 70.56 ms | 59,784,030 → 59,792,998 | 4,602 → 4,604 |
+| Cold hybrid, rebuild vector and FTS indexes | 81.34 → 72.26 ms | 75,845,302 → 75,854,560 | 4,766 → 4,769 |
+| FTS rehydrate from the persistent index | 5.86 → 5.87 µs | 5,352 → 5,352 | 34 → 34 |
+| Warm selective FTS | 1.88 → 1.89 µs | 2,984 → 2,984 | 27 → 27 |
+| Small sparse sequential FTS build | 181.73 → 179.77 µs | 192,857 → 192,856 | 218 → 218 |
+
+The RAG workloads use 20,000 documents with about 120 tokens each. Results
+are medians of five alternating 250 ms runs on Apple M2 Max with Go 1.27.4
+and `GOMAXPROCS=2`. The baseline used `40270a1`.
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^Benchmark(RAG(FTS(ColdCache|Rehydrate|SelectiveTerm)|HybridColdCache)|FTSPersistentSparseBuild)$' \
+  -benchmem -benchtime=250ms -count=5
+```
+
 ## Sequential FTS build memory
 
 The sequential builder reserves token and term storage from the number of

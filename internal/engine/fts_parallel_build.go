@@ -17,6 +17,11 @@ import (
 const (
 	ftsParallelBuildMinRows   = 2048
 	ftsParallelBuildChunkRows = 1024
+
+	ftsPackedTermCountBits = 8
+	ftsPackedTermMaxCount  = 1<<ftsPackedTermCountBits - 1
+	ftsPackedTermMaxIDs    = 1 << (31 - ftsPackedTermCountBits)
+	ftsPackedTermMinTokens = 64
 )
 
 func ftsBuildWorkerCount(rows int) int {
@@ -43,11 +48,12 @@ type ftsBuildChunk struct {
 	names []string
 	remap []int32
 	// tokens holds every row's token IDs back to back: chunk-local IDs after
-	// tokenize, then global IDs sorted within each row after index.
+	// tokenize, then sorted global IDs or packed ID/count pairs after index.
 	// rowTokens/rowTerms are each row's token and distinct-term counts.
 	tokens    []int32
 	rowTokens []int32
 	rowTerms  []int32
+	packTerms bool
 	// tokenStart/termStart are the chunk's offsets in the index arenas.
 	tokenStart, termStart int
 	numDocs, totalLen     int
@@ -79,15 +85,28 @@ func (c *ftsBuildChunk) tokenize(rows [][]any, cols []int) {
 	}
 }
 
-// index writes the chunk's tokens, as global IDs, to its slice of the
-// index's token arena, then sorts each row in the chunk's own buffer and
-// counts its distinct terms.
-func (c *ftsBuildChunk) index(docTokens []int32) {
+func ftsPackableTermRun(tokens int32) bool {
+	return tokens >= ftsPackedTermMinTokens && tokens <= ftsPackedTermMaxCount
+}
+
+// index writes the original global token IDs to the index and sorts term IDs
+// in its private buffer. Larger runs can count duplicate IDs before sorting.
+func (c *ftsBuildChunk) index(docTokens []int32, packableIDs bool) {
 	c.rowTerms = make([]int32, len(c.rowTokens))
 	out := docTokens[c.tokenStart : c.tokenStart+len(c.tokens)]
+	var frequencies []uint8
+	if packableIDs && len(c.tokens) >= len(c.rowTokens)*ftsPackedTermMinTokens && len(c.remap) <= len(c.tokens)/4 {
+		c.packTerms = true
+		frequencies = make([]uint8, len(c.remap))
+	}
 	pos := 0
 	for r, n := range c.rowTokens {
 		row := c.tokens[pos : pos+int(n)]
+		if c.packTerms && ftsPackableTermRun(n) {
+			c.rowTerms[r] = c.indexPackedTermRun(row, out[pos:pos+int(n)], frequencies)
+			pos += int(n)
+			continue
+		}
 		for i, local := range row {
 			id := c.remap[local]
 			out[pos+i] = id
@@ -105,8 +124,28 @@ func (c *ftsBuildChunk) index(docTokens []int32) {
 	}
 }
 
-// terms run-length encodes each row's sorted IDs into the chunk's slice of
-// the term arenas and fills its rows' document entries.
+// Reuse the consumed prefix of row for distinct local IDs. The low byte can
+// hold this row's frequency, leaving 23 bits for a global ID in an int32.
+// The packed words sort in the same order as the global IDs.
+func (c *ftsBuildChunk) indexPackedTermRun(row, out []int32, frequencies []uint8) int32 {
+	unique := row[:0]
+	for i, local := range row {
+		out[i] = c.remap[local]
+		if frequencies[local] == 0 {
+			unique = append(unique, local)
+		}
+		frequencies[local]++
+	}
+	for i, local := range unique {
+		unique[i] = (c.remap[local] << ftsPackedTermCountBits) | int32(frequencies[local])
+		frequencies[local] = 0
+	}
+	slices.Sort(unique)
+	return int32(len(unique))
+}
+
+// terms writes each row's sorted IDs and counts into the chunk's slice of the
+// term arenas and fills its rows' document entries.
 func (c *ftsBuildChunk) terms(index *storage.FTSIndex) {
 	tokenPos, termPos := c.tokenStart, c.termStart
 	pos := 0
@@ -122,15 +161,23 @@ func (c *ftsBuildChunk) terms(index *storage.FTSIndex) {
 			c.numDocs++
 			c.totalLen += int(n)
 		}
-		for i := 0; i < len(row); {
-			j := i + 1
-			for j < len(row) && row[j] == row[i] {
-				j++
+		if c.packTerms && ftsPackableTermRun(n) {
+			for _, packed := range row[:c.rowTerms[r]] {
+				index.DocTermIDs[termPos] = packed >> ftsPackedTermCountBits
+				index.DocTermCounts[termPos] = packed & ftsPackedTermMaxCount
+				termPos++
 			}
-			index.DocTermIDs[termPos] = row[i]
-			index.DocTermCounts[termPos] = int32(j - i)
-			termPos++
-			i = j
+		} else {
+			for i := 0; i < len(row); {
+				j := i + 1
+				for j < len(row) && row[j] == row[i] {
+					j++
+				}
+				index.DocTermIDs[termPos] = row[i]
+				index.DocTermCounts[termPos] = int32(j - i)
+				termPos++
+				i = j
+			}
 		}
 		tokenPos += int(n)
 	}
@@ -217,7 +264,8 @@ func ftsBuildFreshParallel(table *storage.Table, cols []int, index *storage.FTSI
 	if totalTokens > 0 {
 		index.DocTokenIDs = make([]int32, totalTokens, totalTokens+totalTokens/4)
 	}
-	ftsRunChunks(chunks, func(c *ftsBuildChunk) { c.index(index.DocTokenIDs) })
+	packableIDs := len(termNames) <= ftsPackedTermMaxIDs
+	ftsRunChunks(chunks, func(c *ftsBuildChunk) { c.index(index.DocTokenIDs, packableIDs) })
 
 	totalTerms := 0
 	for w := range chunks {
