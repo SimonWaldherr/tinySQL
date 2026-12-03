@@ -2,6 +2,8 @@ package pager
 
 import (
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -124,39 +126,120 @@ func TestRecoveryCommitAfterCleanReopen(t *testing.T) {
 }
 
 func TestRecoveryAppliesOnlyNewestEligibleImagePerPage(t *testing.T) {
-	p, err := OpenPager(PagerConfig{DBPath: filepath.Join(t.TempDir(), "recovery.db")})
+	dbPath := filepath.Join(t.TempDir(), "recovery.db")
+	p, err := OpenPager(PagerConfig{DBPath: dbPath})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p.Close()
-	p.sb.CheckpointLSN = 10
-	image := func(lsn LSN, pageID PageID, value string) *WALRecord {
-		return &WALRecord{Type: WALRecordPageImage, LSN: lsn, PageID: pageID, Data: recoveryPageImage(t, pageID, value)}
+	t.Cleanup(func() {
+		_ = p.wal.Close()
+		_ = p.file.Close()
+	})
+	p.wal.SetNextLSN(10)
+	if err := p.Checkpoint(); err != nil {
+		t.Fatal(err)
 	}
-	// Transaction IDs and commit order do not establish page-image order:
-	// the highest eligible page LSN is authoritative, even if transactions
-	// were interleaved or contain multiple images for the same page.
-	txMap := map[TxID]*recoverTxEntry{
-		100: {committed: true, pages: []*WALRecord{image(11, 1, "old"), image(30, 1, "latest")}},
-		200: {committed: true, pages: []*WALRecord{image(20, 1, "middle"), image(21, 2, "other")}},
-		300: {committed: true, aborted: true, pages: []*WALRecord{image(40, 1, "aborted")}},
-		400: {pages: []*WALRecord{image(50, 1, "uncommitted")}},
-		500: {committed: true, pages: []*WALRecord{image(10, 1, "checkpointed"), image(9, 3, "checkpointed")}},
+	p.wal.SetNextLSN(8)
+	image := func(txID TxID, pageID PageID, value string) WALRecord {
+		return WALRecord{Type: WALRecordPageImage, TxID: txID, PageID: pageID, Data: recoveryPageImage(t, pageID, value)}
 	}
-	applied, err := p.recoverApplyPages(txMap)
+	// The images interleave, so transaction and commit order differ from
+	// the order in which the pages were written.
+	for _, record := range []WALRecord{
+		{Type: WALRecordBegin, TxID: 500},
+		image(500, 3, "checkpointed"),
+		{Type: WALRecordCommit, TxID: 500},
+		{Type: WALRecordBegin, TxID: 100},
+		image(100, 1, "old"),
+		{Type: WALRecordBegin, TxID: 200},
+		image(200, 1, "middle"),
+		image(200, 2, "other"),
+		image(100, 1, "latest"),
+		{Type: WALRecordCommit, TxID: 100},
+		{Type: WALRecordCommit, TxID: 200},
+		{Type: WALRecordBegin, TxID: 300},
+		image(300, 1, "aborted"),
+		{Type: WALRecordCommit, TxID: 300},
+		{Type: WALRecordAbort, TxID: 300},
+		{Type: WALRecordBegin, TxID: 400},
+		image(400, 1, "uncommitted"),
+	} {
+		if _, err := p.wal.AppendRecord(&record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := io.NewSectionReader(p.wal.f, WALFileHdrSize, p.wal.writePos-WALFileHdrSize)
+	plan, err := planWALReplay(r, make([]byte, WALRecHdrSize+DefaultPageSize), 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if applied != 2 {
-		t.Fatalf("wrote %d page images, want exactly one write for each of two changed pages", applied)
+	if len(plan.images) != 2 || plan.images[0].lsn != 15 || plan.images[1].lsn != 16 {
+		t.Fatalf("replay images = %+v, want the two latest eligible images in WAL order", plan.images)
 	}
+	if err := p.wal.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.wal.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := OpenPager(PagerConfig{DBPath: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
 	for pageID, want := range map[PageID]string{1: "latest", 2: "other"} {
-		buf, err := p.readPageRaw(pageID)
+		buf, err := recovered.readPageRaw(pageID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if got := string(WrapBTreePage(buf).GetLeafEntry(0).Value); got != want {
 			t.Fatalf("page %d: got %q, want %q", pageID, got, want)
 		}
+	}
+	if info, err := recovered.file.Stat(); err != nil || info.Size() != 3*DefaultPageSize {
+		t.Fatalf("database should contain only the superblock and two replayed pages, got %v (%v)", info, err)
+	}
+	if recovered.sb.NextTxID != 501 || recovered.wal.NextLSN() != 25 {
+		t.Fatalf("next transaction and LSN = %d and %d, want 501 and 25", recovered.sb.NextTxID, recovered.wal.NextLSN())
+	}
+}
+
+func TestRecoveryTruncatesTornFirstRecord(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "recovery.db")
+	p, err := OpenPager(PagerConfig{DBPath: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(dbPath+".wal", os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte{byte(WALRecordBegin), 0}); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := OpenPager(PagerConfig{DBPath: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	info, err := recovered.wal.f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != WALFileHdrSize {
+		t.Fatalf("WAL size = %d, want %d after dropping the torn record", info.Size(), WALFileHdrSize)
+	}
+	if next := recovered.wal.NextLSN(); next != recovered.sb.CheckpointLSN+1 {
+		t.Fatalf("next LSN = %d, want %d", next, recovered.sb.CheckpointLSN+1)
 	}
 }

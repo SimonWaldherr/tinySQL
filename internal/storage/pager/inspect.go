@@ -247,22 +247,17 @@ type WALInfo struct {
 
 // InspectWAL reads and summarises a WAL file.
 func InspectWAL(walPath string) (*WALInfo, error) {
-	records, err := ReadAllRecords(walPath)
-	if err != nil {
-		return nil, err
-	}
-
-	info := &WALInfo{Records: len(records)}
-	txSet := make(map[TxID]bool)
-
-	for _, rec := range records {
+	info := &WALInfo{}
+	txSet := make(map[TxID]struct{})
+	pageSize, err := scanWALFile(walPath, func(rec WALRecord, _ int64, _ uint32) {
+		info.Records++
 		if info.MinLSN == 0 || rec.LSN < info.MinLSN {
 			info.MinLSN = rec.LSN
 		}
 		if rec.LSN > info.MaxLSN {
 			info.MaxLSN = rec.LSN
 		}
-		txSet[rec.TxID] = true
+		txSet[rec.TxID] = struct{}{}
 
 		switch rec.Type {
 		case WALRecordCommit:
@@ -272,19 +267,12 @@ func InspectWAL(walPath string) (*WALInfo, error) {
 		case WALRecordPageImage:
 			info.PageImages++
 		}
+	})
+	if err != nil {
+		return nil, err
 	}
 	info.TxCount = len(txSet)
-
-	// Read page size from WAL header.
-	f, err := os.Open(walPath)
-	if err == nil {
-		var hdr [WALFileHdrSize]byte
-		if _, err := f.ReadAt(hdr[:], 0); err == nil {
-			info.PageSize = int(binary.LittleEndian.Uint32(hdr[12:16]))
-		}
-		_ = f.Close()
-	}
-
+	info.PageSize = pageSize
 	return info, nil
 }
 

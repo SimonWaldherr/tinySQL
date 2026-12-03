@@ -145,6 +145,28 @@ reopens the database and verifies the remaining tiles byte for byte.
 go test ./internal/engine -run '^TestPagedIndexRegionalMBTilesReplaceDeleteInsert$' -count=1
 ```
 
+### WAL memory during crash recovery
+
+The pager scans the valid WAL prefix for transaction outcomes and retains
+offsets for page images newer than the checkpoint. It then reads the
+latest committed version of each changed page in WAL order. Recovery
+groups consecutive images into reads of at most 128 KiB and verifies their
+checksums again before writing. The page buffers stay bounded as the log
+grows. The replay metadata grows with the number of records and changed
+pages. The WAL format is unchanged.
+
+`BenchmarkRecoverTileTable` measures reopening a file with 4,096 tile
+images and a 51,233,623-byte WAL. Five alternating samples of two reopens
+against `73ab5a0` on Apple M2 Max with Go 1.27.4 and one Go worker measured
+52,520,720 → 1,706,336 allocated bytes and 25,039 → 103 allocations per
+reopen. Median time fell from 403 to 193 ms. Times ranged from 397 to
+3,453 ms before and 183 to 2,125 ms after.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/storage/pager -run '^$' \
+  -bench '^BenchmarkRecoverTileTable$' -benchmem -benchtime=2x -count=5
+```
+
 ### Archive validation
 
 The manifest and checksum sidecar share the initial file digests. The

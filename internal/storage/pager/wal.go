@@ -1,6 +1,8 @@
 package pager
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
@@ -149,31 +151,38 @@ func (wf *WALFile) writeHeader() error {
 }
 
 func (wf *WALFile) validateHeader() error {
-	var hdr [WALFileHdrSize]byte
-	n, err := wf.f.ReadAt(hdr[:], 0)
-	if err != nil && err != io.EOF {
-		return fmt.Errorf("read WAL header: %w", err)
+	ps, err := readWALHeader(io.NewSectionReader(wf.f, 0, WALFileHdrSize))
+	if err != nil {
+		return err
 	}
-	if n < WALFileHdrSize {
-		return fmt.Errorf("WAL header too short: %d bytes", n)
+	if ps != wf.pageSize {
+		return fmt.Errorf("WAL page size %d != expected %d", ps, wf.pageSize)
+	}
+	return nil
+}
+
+func readWALHeader(r io.Reader) (int, error) {
+	var hdr [WALFileHdrSize]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, fmt.Errorf("read WAL header: %w", err)
 	}
 	if string(hdr[0:8]) != WALMagic {
-		return fmt.Errorf("bad WAL magic")
+		return 0, fmt.Errorf("bad WAL magic")
 	}
 	ver := binary.LittleEndian.Uint32(hdr[8:12])
 	if ver != WALVersion {
-		return fmt.Errorf("unsupported WAL version %d", ver)
+		return 0, fmt.Errorf("unsupported WAL version %d", ver)
 	}
 	ps := binary.LittleEndian.Uint32(hdr[12:16])
-	if int(ps) != wf.pageSize {
-		return fmt.Errorf("WAL page size %d != expected %d", ps, wf.pageSize)
+	if ps < MinPageSize || ps > MaxPageSize || ps&(ps-1) != 0 {
+		return 0, fmt.Errorf("invalid WAL page size %d", ps)
 	}
 	stored := binary.LittleEndian.Uint32(hdr[24:28])
 	computed := crc32.Checksum(hdr[:24], crcTable)
 	if stored != computed {
-		return fmt.Errorf("WAL header CRC mismatch")
+		return 0, fmt.Errorf("WAL header CRC mismatch")
 	}
-	return nil
+	return int(ps), nil
 }
 
 // AppendRecord writes a WAL record and assigns it a monotonic LSN.
@@ -216,6 +225,10 @@ func (wf *WALFile) Close() error {
 func (wf *WALFile) Truncate() error {
 	wf.mu.Lock()
 	defer wf.mu.Unlock()
+	return wf.truncateLocked()
+}
+
+func (wf *WALFile) truncateLocked() error {
 	if err := wf.f.Truncate(WALFileHdrSize); err != nil {
 		return err
 	}
@@ -265,65 +278,79 @@ func marshalWALRecord(buf []byte, rec *WALRecord) []byte {
 	return buf
 }
 
-func unmarshalWALRecord(r io.Reader) (*WALRecord, error) {
-	var hdr [WALRecHdrSize]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return nil, err
-	}
-	rec := &WALRecord{
-		Type:   WALRecordType(hdr[0]),
-		LSN:    LSN(binary.LittleEndian.Uint64(hdr[5:13])),
-		TxID:   TxID(binary.LittleEndian.Uint64(hdr[13:21])),
-		PageID: PageID(binary.LittleEndian.Uint32(hdr[21:25])),
-	}
-	dataLen := int(binary.LittleEndian.Uint32(hdr[25:29]))
-	storedCRC := binary.LittleEndian.Uint32(hdr[29:33])
-
-	var data []byte
-	if dataLen > 0 {
-		data = make([]byte, dataLen)
-		if _, err := io.ReadFull(r, data); err != nil {
-			return nil, fmt.Errorf("WAL record data: %w", err)
-		}
-		rec.Data = data
-	}
-
-	// Verify CRC.
-	h := crc32.New(crcTable)
-	h.Write(hdr[:29])
-	h.Write([]byte{0, 0, 0, 0})
-	if data != nil {
-		h.Write(data)
-	}
-	if h.Sum32() != storedCRC {
-		return nil, fmt.Errorf("WAL record CRC mismatch at LSN %d", rec.LSN)
-	}
-
-	return rec, nil
+func walFrameChecksum(frame []byte) uint32 {
+	crc := crc32.Update(0, crcTable, frame[:29])
+	crc = crc32.Update(crc, crcTable, zeroPageCRC[:])
+	return crc32.Update(crc, crcTable, frame[WALRecHdrSize:])
 }
 
-// ReadAllRecords reads all WAL records from the file (after the header).
-// Partial/corrupt records at the tail are silently ignored (crash truncation).
-func ReadAllRecords(path string) ([]*WALRecord, error) {
+// scanWALRecords visits the valid prefix after the file header. A partial
+// or corrupt tail ends the scan. The visitor borrows Data until it returns.
+func scanWALRecords(r io.Reader, frame []byte, visit func(WALRecord, int64, uint32)) error {
+	pageSize := uint32(len(frame) - WALRecHdrSize)
+	header := frame[:WALRecHdrSize]
+	for offset := int64(WALFileHdrSize); ; {
+		if _, err := io.ReadFull(r, header); err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				return nil
+			}
+			return fmt.Errorf("read WAL record at byte %d: %w", offset, err)
+		}
+		kind := WALRecordType(header[0])
+		size := binary.LittleEndian.Uint32(header[25:29])
+		if size > pageSize || (kind == WALRecordPageImage && size != pageSize) {
+			return nil
+		}
+		frameSize := WALRecHdrSize + int(size)
+		data := frame[WALRecHdrSize:frameSize]
+		if _, err := io.ReadFull(r, data); err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				return nil
+			}
+			return fmt.Errorf("read WAL payload at byte %d: %w", offset, err)
+		}
+		checksum := binary.LittleEndian.Uint32(header[29:33])
+		if walFrameChecksum(frame[:frameSize]) != checksum {
+			return nil
+		}
+		record := WALRecord{
+			Type:   kind,
+			LSN:    LSN(binary.LittleEndian.Uint64(header[5:13])),
+			TxID:   TxID(binary.LittleEndian.Uint64(header[13:21])),
+			PageID: PageID(binary.LittleEndian.Uint32(header[21:25])),
+		}
+		if size != 0 {
+			record.Data = data
+		}
+		visit(record, offset, checksum)
+		offset += int64(frameSize)
+	}
+}
+
+func scanWALFile(path string, visit func(WALRecord, int64, uint32)) (int, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer func() { _ = f.Close() }()
 
-	// Skip the file header.
-	if _, err := f.Seek(WALFileHdrSize, io.SeekStart); err != nil {
-		return nil, err
+	pageSize, err := readWALHeader(f)
+	if err != nil {
+		return 0, err
 	}
+	frame := make([]byte, WALRecHdrSize+pageSize)
+	return pageSize, scanWALRecords(bufio.NewReaderSize(f, 64<<10), frame, visit)
+}
 
+// ReadAllRecords reads the valid WAL prefix into caller-owned records.
+func ReadAllRecords(path string) ([]*WALRecord, error) {
 	var records []*WALRecord
-	for {
-		rec, err := unmarshalWALRecord(f)
-		if err != nil {
-			// EOF or corrupt tail — stop.
-			break
-		}
-		records = append(records, rec)
+	_, err := scanWALFile(path, func(record WALRecord, _ int64, _ uint32) {
+		record.Data = bytes.Clone(record.Data)
+		records = append(records, &record)
+	})
+	if err != nil {
+		return nil, err
 	}
 	return records, nil
 }
