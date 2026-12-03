@@ -75,6 +75,33 @@ slices belong to the caller and are not reused. Nested cell values follow the
 existing row API's ownership rules. Results remain fully materialized; use
 `ExecuteStream` when the entire output should not stay resident.
 
+## Unpaged ordered projections
+
+Single-table queries with multiple `ORDER BY` terms and uniquely named direct
+column projections can write the sorted result directly to output columns.
+The executor uses the existing encoded-key sort and its generic fallback,
+then allocates each output column to fit the sorted result. Computed
+projections, colliding aliases, and paged queries use the row materializer.
+
+`BenchmarkParityOrderedProjection` reads all 10,000 rows through
+`database/sql` and checks every projected value and the order within ties.
+Before the change, row projection accounted for 80% of sampled Go heap
+allocation bytes. These medians use three 250 ms samples per variant on an
+Apple M2 Max with Go 1.27.4 and one Go worker. The tinySQL runs against
+`9b21547` and the new executor were interleaved. SQLite ran separately.
+
+| Engine | Time per query | B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| tinySQL before | 4.829 ms | 4,172,922 | 39,657 |
+| tinySQL after | 2.991 ms | 1,222,594 | 19,660 |
+| SQLite | 7.007 ms | 477,706 | 49,658 |
+
+```sh
+GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityOrderedProjection$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```
+
 ## Unpaged joins
 
 An unpaged two-table inner equi-join with direct projections and unique

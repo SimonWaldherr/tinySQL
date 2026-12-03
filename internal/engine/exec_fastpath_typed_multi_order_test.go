@@ -188,7 +188,7 @@ func TestTypedMultiOrderHandlesAndDeclinesColumns(t *testing.T) {
 		if plan.limit != nil {
 			keep = boundedLimitRows(plan.limit, plan.offset, candidates)
 		}
-		_, handled, err := executeTypedMultiOrderedSelect(env, plan, simplePlanRows(plan), columns, keep)
+		_, handled, err := executeTypedMultiOrderedSelect(env, plan, simplePlanRows(plan), columns, keep, nil)
 		if err != nil || handled != tc.handled {
 			t.Fatalf("%s: handled=%v err=%v; want %v", tc.sql, handled, err, tc.handled)
 		}
@@ -205,7 +205,7 @@ func TestTypedMultiOrderHonorsCancellation(t *testing.T) {
 		t.Fatalf("plan ok=%v err=%v", ok, err)
 	}
 	columns, _ := simpleTypedMultiOrderColumns(plan)
-	if _, _, err := executeTypedMultiOrderedSelect(env, plan, simplePlanRows(plan), columns, -1); !errors.Is(err, context.Canceled) {
+	if _, _, err := executeTypedMultiOrderedSelect(env, plan, simplePlanRows(plan), columns, -1, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled multi-column order returned %v", err)
 	}
 }

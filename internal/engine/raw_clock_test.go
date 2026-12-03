@@ -34,7 +34,7 @@ func TestRawClockFixedEnvironment(t *testing.T) {
 	} {
 		t.Run(predicate, func(t *testing.T) {
 			stmt := mustParse("SELECT id, NOW() AS n, DATETIME(value) AS d, RECENCY_SCORE(NOW(), 1) AS r FROM clocks WHERE " + predicate).(*Select)
-			result, handled, err := executeSimpleSelectFastPath(env, stmt)
+			result, handled, err := executeSimpleSelectFastPath(env, stmt, nil)
 			if err != nil || !handled {
 				t.Fatalf("raw execution handled=%v, err=%v", handled, err)
 			}
@@ -66,7 +66,7 @@ func TestRawClockCachedPlanRefreshes(t *testing.T) {
 	first := time.Date(2024, 1, 1, 1, 2, 3, 0, time.UTC)
 	for _, now := range []time.Time{first, first.Add(24 * time.Hour)} {
 		env := ExecEnv{ctx: t.Context(), db: db, tenant: "default", now: now}
-		result, handled, err := executeSimpleSelectFastPath(env, stmt)
+		result, handled, err := executeSimpleSelectFastPath(env, stmt, nil)
 		if err != nil || !handled || len(result.Rows) != 3 {
 			t.Fatalf("execution: handled=%v, result=%#v, err=%v", handled, result, err)
 		}
@@ -90,7 +90,7 @@ func TestRawClockCachedPlanConcurrent(t *testing.T) {
 			now := time.Date(2024, 1, worker+1, 1, 2, 3, 0, time.UTC)
 			for range 8 {
 				env := ExecEnv{ctx: t.Context(), db: db, tenant: "default", now: now}
-				result, handled, err := executeSimpleSelectFastPath(env, stmt)
+				result, handled, err := executeSimpleSelectFastPath(env, stmt, nil)
 				if err != nil || !handled || len(result.Rows) != 3 {
 					t.Fatalf("execution: handled=%v, result=%#v, err=%v", handled, result, err)
 				}

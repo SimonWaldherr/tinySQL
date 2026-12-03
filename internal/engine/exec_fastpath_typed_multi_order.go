@@ -62,7 +62,7 @@ func simpleTypedMultiOrderColumns(plan *simpleSelectPlan) ([]int, bool) {
 // candidate costs more than a bounded heap saves when few are kept, so those
 // pages decline to the generic path. It reports handled=false, without error,
 // when the generic path must decide.
-func executeTypedMultiOrderedSelect(env ExecEnv, plan *simpleSelectPlan, sourceRows [][]any, columns []int, keepCount int) (*ResultSet, bool, error) {
+func executeTypedMultiOrderedSelect(env ExecEnv, plan *simpleSelectPlan, sourceRows [][]any, columns []int, keepCount int, out *ColumnarResultSet) (*ResultSet, bool, error) {
 	candidates := len(sourceRows)
 	if plan.rowIDs != nil {
 		candidates = len(plan.rowIDs)
@@ -156,6 +156,17 @@ func executeTypedMultiOrderedSelect(env ExecEnv, plan *simpleSelectPlan, sourceR
 	if env.profile != nil {
 		_, projectPhase = startQueryPhase(env, "PROJECT", "materialize ordered page")
 		defer projectPhase.finish(-1)
+	}
+	if out != nil {
+		*out = newColumnarResult(plan.outputCols, len(items))
+		for _, item := range items {
+			if err := appendColumnarRow(plan, sourceRows[item.row], out); err != nil {
+				return nil, true, err
+			}
+		}
+		out.RowCount = len(items)
+		projectPhase.finish(int64(out.RowCount))
+		return nil, true, nil
 	}
 	outRows := make([]Row, 0, len(items))
 	for _, item := range items {

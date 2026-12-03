@@ -32,7 +32,7 @@ func TestOrderedFastPathUsesSecondaryIndexRowIDs(t *testing.T) {
 		},
 	}
 
-	rs, ok, err := executeSimpleSelectOrderedFastPath(newTestExecEnv(), plan)
+	rs, ok, err := executeSimpleSelectOrderedFastPath(newTestExecEnv(), plan, nil)
 	if err != nil || !ok {
 		t.Fatalf("ordered fast path = result:%#v ok:%v err:%v", rs, ok, err)
 	}

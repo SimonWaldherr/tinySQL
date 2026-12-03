@@ -91,7 +91,7 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 		if rs, ok, err := executeSimpleAggregateFastPath(cteEnv, s); ok || err != nil {
 			return rs, err
 		}
-		if rs, ok, err := executeSimpleSelectFastPath(cteEnv, s); ok || err != nil {
+		if rs, ok, err := executeSimpleSelectFastPath(cteEnv, s, columns); ok || err != nil {
 			return rs, err
 		}
 	} else if env.applyOuter == nil {

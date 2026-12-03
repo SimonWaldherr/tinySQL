@@ -83,8 +83,8 @@ func TestRawOrderValuesMatchInterpreter(t *testing.T) {
 				if err != nil || !handled {
 					t.Fatalf("plan %s: %v / %v", query, handled, err)
 				}
-				got, _, err := executeSimpleSelectOrderedFastPath(env, plan)
-				want, _, wantErr := executeSimpleSelectOrderedFastPath(env, rawOrderInterpreterPlan(plan))
+				got, _, err := executeSimpleSelectOrderedFastPath(env, plan, nil)
+				want, _, wantErr := executeSimpleSelectOrderedFastPath(env, rawOrderInterpreterPlan(plan), nil)
 				checkRawOrderValueResult(t, got, want, err, wantErr)
 			}
 		}
@@ -131,8 +131,8 @@ func TestRawOrderValuesRefreshParametersAndClocks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, _, err := executeSimpleSelectOrderedFastPath(env, plan)
-		want, _, wantErr := executeSimpleSelectOrderedFastPath(env, rawOrderInterpreterPlan(plan))
+		got, _, err := executeSimpleSelectOrderedFastPath(env, plan, nil)
+		want, _, wantErr := executeSimpleSelectOrderedFastPath(env, rawOrderInterpreterPlan(plan), nil)
 		checkRawOrderValueResult(t, got, want, err, wantErr)
 	}
 	statement = mustParse("SELECT id,COALESCE(NULL,CAST(NOW() AS TEXT)) AS score,id+1 AS tie FROM bound_order ORDER BY score,tie DESC LIMIT 2").(*Select)
@@ -143,8 +143,8 @@ func TestRawOrderValuesRefreshParametersAndClocks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, _, err := executeSimpleSelectOrderedFastPath(env, plan)
-		want, _, wantErr := executeSimpleSelectOrderedFastPath(env, rawOrderInterpreterPlan(plan))
+		got, _, err := executeSimpleSelectOrderedFastPath(env, plan, nil)
+		want, _, wantErr := executeSimpleSelectOrderedFastPath(env, rawOrderInterpreterPlan(plan), nil)
 		checkRawOrderValueResult(t, got, want, err, wantErr)
 		clockText, _ := castValue(now, "TEXT")
 		if len(got.Rows) != 2 || got.Rows[0]["id"] != 3 || got.Rows[0]["score"] != clockText {

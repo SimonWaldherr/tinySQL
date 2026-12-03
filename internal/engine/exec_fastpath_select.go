@@ -14,7 +14,7 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-func executeSimpleSelectFastPath(env ExecEnv, s *Select) (*ResultSet, bool, error) {
+func executeSimpleSelectFastPath(env ExecEnv, s *Select, columns *ColumnarResultSet) (*ResultSet, bool, error) {
 	var planStorage simpleSelectPlan
 	ok, err := buildSimpleSelectPlanInto(&planStorage, env, s)
 	if !ok || err != nil {
@@ -33,7 +33,10 @@ func executeSimpleSelectFastPath(env ExecEnv, s *Select) (*ResultSet, bool, erro
 		return &ResultSet{Cols: plan.outputCols, Rows: []Row{}}, true, nil
 	}
 	if len(plan.orderBy) > 0 {
-		return executeSimpleSelectOrderedFastPath(env, plan)
+		if columns != nil && (!SelectForOrderedColumns(s) || !directOrderedColumnarProjections(plan.projs)) {
+			columns = nil
+		}
+		return executeSimpleSelectOrderedFastPath(env, plan, columns)
 	}
 	if plan.where == nil && plan.rowIDs == nil {
 		return executeSimpleSelectUnfilteredFastPath(env, plan)
@@ -789,7 +792,7 @@ func (s floatOrderedRawRowsAsc) Less(i, j int) bool {
 }
 func (s floatOrderedRawRowsAsc) Swap(i, j int) { s.items[i], s.items[j] = s.items[j], s.items[i] }
 
-func executeSimpleSelectOrderedFastPath(env ExecEnv, plan *simpleSelectPlan) (*ResultSet, bool, error) {
+func executeSimpleSelectOrderedFastPath(env ExecEnv, plan *simpleSelectPlan, out *ColumnarResultSet) (*ResultSet, bool, error) {
 	if plan.limit != nil && *plan.limit == 0 {
 		return &ResultSet{Cols: plan.outputCols, Rows: []Row{}}, true, nil
 	}
@@ -855,18 +858,18 @@ func executeSimpleSelectOrderedFastPath(env ExecEnv, plan *simpleSelectPlan) (*R
 	// Several direct columns compare as encoded key bytes, equivalent to the
 	// generic per-key comparison. Unsupported values decline to the generic path.
 	if columns, ok := simpleTypedMultiOrderColumns(plan); ok {
-		rs, handled, err := executeTypedMultiOrderedSelect(env, plan, sourceRows, columns, keepCount)
+		rs, handled, err := executeTypedMultiOrderedSelect(env, plan, sourceRows, columns, keepCount, out)
 		if err != nil || handled {
 			return rs, true, err
 		}
 	}
-	return executeSimpleSelectRawOrder(env, plan, sourceRows, rowCount, keepCount, fullSort)
+	return executeSimpleSelectRawOrder(env, plan, sourceRows, rowCount, keepCount, fullSort, out)
 }
 
 // executeSimpleSelectRawOrder is the generic ordered path. It collects raw
 // ordering keys, then keeps a bounded heap or sorts every candidate, and
 // projects only the requested page.
-func executeSimpleSelectRawOrder(env ExecEnv, plan *simpleSelectPlan, sourceRows [][]any, rowCount, keepCount int, fullSort bool) (*ResultSet, bool, error) {
+func executeSimpleSelectRawOrder(env ExecEnv, plan *simpleSelectPlan, sourceRows [][]any, rowCount, keepCount int, fullSort bool, out *ColumnarResultSet) (*ResultSet, bool, error) {
 	// Keep bindings local to this execution. Unsupported expressions (including
 	// statement-clock calls) still evaluate against the execution's raw plan.
 	// Direct columns and the specialized float scorers in the dispatcher need no callbacks.
@@ -1041,6 +1044,17 @@ func executeSimpleSelectRawOrder(env ExecEnv, plan *simpleSelectPlan, sourceRows
 	if env.profile != nil {
 		_, projectPhase = startQueryPhase(env, "PROJECT", "materialize ordered page")
 		defer projectPhase.finish(-1)
+	}
+	if out != nil {
+		*out = newColumnarResult(plan.outputCols, len(perm))
+		for _, p := range perm {
+			if err := appendColumnarRow(plan, rows[p].raw, out); err != nil {
+				return nil, true, err
+			}
+		}
+		out.RowCount = len(perm)
+		projectPhase.finish(int64(out.RowCount))
+		return nil, true, nil
 	}
 	outRows := make([]Row, 0, len(perm))
 	for _, p := range perm {

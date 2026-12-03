@@ -23,7 +23,7 @@ type ColumnarResultSet struct {
 
 // ExecuteColumnar executes a SELECT with the usual authorization, statement
 // locking and SQL semantics. Simple unordered scans, eligible grouped
-// aggregates, and equi-joins with direct projections can write into columns.
+// aggregates, and eligible ordered selects and equi-joins can write into columns.
 // Other SELECT shapes transpose the ordinary executor's final result.
 // Non-SELECT statements are rejected without executing them.
 func ExecuteColumnar(ctx context.Context, db *storage.DB, tenant string, stmt Statement) (*ColumnarResultSet, error) {
@@ -55,6 +55,29 @@ func newColumnarResult(cols []string, capacity int) ColumnarResultSet {
 		result.Values[c] = make([]any, 0, capacity)
 	}
 	return result
+}
+
+// SelectForOrderedColumns reports the unpaged, multi-column ORDER BY shape
+// that can write plain column projections directly into result columns.
+func SelectForOrderedColumns(s *Select) bool {
+	if s == nil || len(s.OrderBy) < 2 || s.Limit != nil || s.Offset != nil || s.Distinct || !simpleSelectEligible(s) {
+		return false
+	}
+	for _, projection := range s.Projs {
+		if _, ok := projection.Expr.(*VarRef); !ok || projection.Star {
+			return false
+		}
+	}
+	return true
+}
+
+func directOrderedColumnarProjections(projs []simpleProjection) bool {
+	for _, projection := range projs {
+		if projection.colIdx < 0 || projection.altKey != "" {
+			return false
+		}
+	}
+	return distinctProjectionsSafe(projs)
 }
 
 // executeSimpleColumnarAggregate writes finalized groups directly to positional

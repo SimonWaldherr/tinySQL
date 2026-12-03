@@ -112,7 +112,7 @@ func TestSelectFloatOrderByLimitFastPath(t *testing.T) {
 		t.Fatalf("float order column = %d, %v; want 1, true", column, ok)
 	}
 
-	rs, handled, err := executeSimpleSelectOrderedFastPath(ExecEnv{ctx: ctx, tenant: "default", db: db}, plan)
+	rs, handled, err := executeSimpleSelectOrderedFastPath(ExecEnv{ctx: ctx, tenant: "default", db: db}, plan, nil)
 	if err != nil || !handled {
 		t.Fatalf("float ordered fast path = %#v, handled=%v, err=%v", rs, handled, err)
 	}
