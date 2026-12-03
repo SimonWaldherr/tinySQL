@@ -741,6 +741,58 @@ TINYSQL_RAG_CACHE_FILTERED_ANN_BYTES=8388608 GOMAXPROCS=2 \
   -bench '^BenchmarkFilteredANNRetentionPressure$' -benchmem -benchtime=250ms -count=5
 ```
 
+### Global HNSW retention
+
+The global HNSW runtime cache has a 256 MiB estimated byte limit and a
+64-graph cap. Set `TINYSQL_RAG_CACHE_HNSW_BYTES` to an unsigned decimal
+byte count at startup. Zero disables retention, and invalid values use
+the default.
+
+The charge covers runtime levels, neighbor links, delta rows, and cache
+bookkeeping. Persisted topology is owned by the table. Hydration and its
+memory accounting run outside the global cache lock. Requests already
+waiting on the same build can use a successfully hydrated or built graph
+that exceeds the limit.
+
+Appends update the charge as lists grow, and removals deduct the standalone
+buffers they release. A hydrated graph keeps the original packed arenas in
+its charge, since a remaining list can still pin the entire arena after
+other lists have moved. The estimate can therefore exceed the live heap for
+graphs with a long mutation history. An evicted or oversized graph must be
+hydrated or rebuilt for a later request. The limit applies when the build
+completes, including the updated footprint of a resumable canceled append.
+
+The retention fixture runs an eight-hit SQL query in each of eight
+independent databases, with 4,096 16-dimensional vectors per database.
+It prepares the persisted topologies and vector columns before timing.
+Retained heap is the Go heap increase after refilling the runtime cache
+and running GC.
+
+| Workload | Median time before → after | Cached graphs before → after | Retained heap before → after |
+| --- | ---: | ---: | ---: |
+| Eight SQL hydrations, 1 MiB runtime limit | 528.33 → 581.42 µs | 8 → 3 | 2,623,680 → 955,104 B |
+| Eight SQL hydrations, default runtime limit | 525.92 → 559.75 µs | 8 → 8 | 2,622,512 → 2,623,280 B |
+| Warm SQL, 1 MiB runtime limit | 5.657 → 5.686 µs | | |
+| Single-row append, starting from 10,000 rows | 129.60 → 127.99 µs | | |
+
+Cold accounting added about 6.6 µs per hydration in the 1 MiB fixture.
+Warm SQL allocated 6,504 bytes and 50 objects per query in both versions.
+The benchmark used five alternating runs on Apple M2 Max with Go 1.27.4
+and `GOMAXPROCS=2`, plus three runs at the default limit. The baseline was
+`32f0e51`. Both binaries used identical benchmark sources and compiler
+settings, with unrelated tests omitted.
+
+```sh
+TINYSQL_RAG_CACHE_HNSW_BYTES=1048576 GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' \
+  ./internal/engine -run '^$' -bench '^BenchmarkHNSWCacheBudget$/^retention$' \
+  -benchmem -benchtime=1x -count=5
+TINYSQL_RAG_CACHE_HNSW_BYTES=1048576 GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' \
+  ./internal/engine -run '^$' -bench '^BenchmarkHNSWCacheBudget$/^warm$' \
+  -benchmem -benchtime=160ms -count=5
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^BenchmarkVecHNSWIncrementalInsert_10k$' -benchmem -benchtime=256x -count=5
+```
+
 ## Column summaries, override reuse and IVF storage
 
 Repeated warm-up calls reuse a small, synchronized column-shape summary rather

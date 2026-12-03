@@ -256,6 +256,9 @@ func vecHNSWApplyRemovals(idx *vecHNSWIndex, cache vecSearchColumnCacheEntry, de
 		w += n
 	}
 	for _, d := range dead {
+		if idx.trackTopology && !idx.packedTopology {
+			idx.topologyBytes -= vecHNSWNodeBytes(idx.neighbors[d])
+		}
 		run(d)
 		from = d + 1
 	}

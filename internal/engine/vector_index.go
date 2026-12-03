@@ -36,8 +36,9 @@ const (
 	// vecColumnCacheMaxEntries comment in vector_search.go for rationale.
 	// Lower than the column-cache cap because index entries are larger
 	// (centroids/graph) and each also pins its *storage.Table.
-	vecIndexCacheMaxEntries = 64
-	vecIVFCacheDefaultBytes = 64 << 20
+	vecIndexCacheMaxEntries  = 64
+	vecIVFCacheDefaultBytes  = 64 << 20
+	vecHNSWCacheDefaultBytes = 256 << 20
 )
 
 type vecIndexCacheKey struct {
@@ -48,8 +49,13 @@ type vecIndexCacheKey struct {
 	metric string
 }
 
-// vecIndexBuildCall coalesces concurrent HNSW builds for one cache key.
+// vecIndexBuildCall lets index waiters wait for a build without owning it.
 type vecIndexBuildCall struct{ done chan struct{} }
+
+type vecHNSWBuildCall struct {
+	done  chan struct{}
+	index *vecHNSWIndex
+}
 
 // IVF can share a completed immutable index with existing waiters even when
 // the cache cannot retain it.
@@ -125,12 +131,19 @@ type vecHNSWIndex struct {
 	// continues the count). It bounds how far a graph may drift from a fresh build,
 	// see followVecHNSWIndex.
 	removed int
+	// Track nested storage across appends without walking the whole graph.
+	// Loaded graphs keep a conservative charge for their packed arenas.
+	topologyBytes  uint64
+	trackTopology  bool
+	packedTopology bool
 	// mu guards every field above against extendVecHNSWIndex mutating an
 	// already-published graph (see getVecHNSWIndex) while a concurrent
 	// search() call is reading it. A freshly built graph (buildVecHNSWIndex)
 	// needs no locking: it is not reachable through the cache, and therefore
 	// not visible to any other goroutine, until after it is fully built.
 	mu sync.RWMutex
+	// The admitted charge belongs to vecHNSWCacheMu, separately from mu.
+	cacheBytes uint64
 }
 
 type vecMinScoredHeap []vecScoredRow
@@ -213,10 +226,11 @@ var (
 	// snapshot read without vecIVFCacheMu is always safe.
 	vecIVFCacheSnapshot atomic.Pointer[map[vecIndexCacheKey]*vecIVFIndex]
 
-	vecHNSWCacheMu sync.RWMutex
-	vecHNSWCache   = make(map[vecIndexCacheKey]*vecHNSWIndex)
-	// vecHNSWBuilds is vecIVFBuilds' counterpart for the HNSW cache.
-	vecHNSWBuilds = make(map[vecIndexCacheKey]*vecIndexBuildCall)
+	vecHNSWCacheMu       sync.RWMutex
+	vecHNSWCache         = make(map[vecIndexCacheKey]*vecHNSWIndex)
+	vecHNSWCacheBytes    uint64
+	vecHNSWCacheMaxBytes = vecHNSWCacheLimit()
+	vecHNSWBuilds        = make(map[vecIndexCacheKey]*vecHNSWBuildCall)
 )
 
 func init() {
@@ -229,6 +243,13 @@ func vecIVFCacheLimit() uint64 {
 		return bytes
 	}
 	return vecIVFCacheDefaultBytes
+}
+
+func vecHNSWCacheLimit() uint64 {
+	if bytes, err := strconv.ParseUint(os.Getenv("TINYSQL_RAG_CACHE_HNSW_BYTES"), 10, 64); err == nil {
+		return bytes
+	}
+	return vecHNSWCacheDefaultBytes
 }
 
 // publishVecIVFCacheSnapshotLocked refreshes the lock-free snapshot from the
@@ -897,6 +918,9 @@ func getVecHNSWIndex(ctx context.Context, tenant string, table *storage.Table, c
 			if err := waitVecIndexBuild(ctx, call.done); err != nil {
 				return nil, err
 			}
+			if idx := call.index; idx != nil && idx.table == table && idx.dims == dims && idx.versionMatches(table.Version) {
+				return idx, nil
+			}
 			continue
 		}
 		if idx != nil && idx.table == table && idx.dims == dims && idx.versionMatches(table.Version) {
@@ -904,102 +928,81 @@ func getVecHNSWIndex(ctx context.Context, tenant string, table *storage.Table, c
 			return idx, nil
 		}
 
-		// A runtime cache miss after reopening no longer has to mean a graph
-		// rebuild.  Hydrate the validated, table-persisted HNSW topology first;
-		// an append-only table can then extend it by just the new rows below.
-		if idx == nil || idx.table != table {
-			idx = loadPersistentVecHNSWIndex(table, colIdx, metric, dims, cache)
-			if idx != nil {
-				if _, exists := vecHNSWCache[key]; !exists {
-					evictOverCap(vecHNSWCache, vecIndexCacheMaxEntries)
-				}
-				vecHNSWCache[key] = idx
-				if idx.version == table.Version {
-					vecHNSWCacheMu.Unlock()
-					return idx, nil
-				}
-			}
-		}
-
-		// A cached graph that is stale only because rows were appended since
-		// it was built or last extended (no UPDATE, DELETE, or schema change
-		// happened in between — see canExtendVecHNSWIndex) can grow in place
-		// instead of being discarded and rebuilt from scratch. This mirrors
-		// the incremental-append/full-rebuild-on-anything-else split already
-		// used for constraintIndexes (exec_dml_insert.go): appends are cheap
-		// to absorb, everything else re-derives the whole structure.
-		updatedRows, canRefresh, canRestamp := vecHNSWRefreshRows(idx, table, colIdx, dims)
-		if canExtendVecHNSWIndex(idx, table, dims) || canRefresh || canRestamp {
-			call := &vecIndexBuildCall{done: make(chan struct{})}
-			vecHNSWBuilds[key] = call
-			vecHNSWCacheMu.Unlock()
-			return extendVecHNSWPass(ctx, key, call, idx, table, colIdx, metric, cache, updatedRows, canRefresh, canRestamp)
-		}
-
-		call := &vecIndexBuildCall{done: make(chan struct{})}
+		call := &vecHNSWBuildCall{done: make(chan struct{})}
 		vecHNSWBuilds[key] = call
 		vecHNSWCacheMu.Unlock()
+		return loadOrBuildVecHNSWIndex(ctx, key, call, idx, dims, cache)
+	}
+}
 
-		// Rows the change log reports as removed can be dropped from the graph in
-		// place: the other nodes are renumbered and the edges to dead nodes go.
-		// The log is composed here, with the cache lock released: for a long window
-		// that takes a while and must not hold up the other tables.
-		if changes, ok := vecHNSWRemovalChanges(idx, table, colIdx, dims); ok && len(changes.Dead) == 0 {
-			// The window removed rows, but none the graph covers (appended since and
-			// deleted again): the graph is exactly as valid as before, and the
-			// window is the append-and-update case after all.
-			return extendVecHNSWPass(ctx, key, call, idx, table, colIdx, metric, cache, changes.Updated, len(changes.Updated) > 0, len(changes.Updated) == 0)
-		} else if ok {
-			followed, err := followVecHNSWIndex(ctx, idx, table, cache, changes)
-			if followed && err == nil {
-				idx.mu.RLock()
-				hasDeltas := len(idx.deltaRows) != 0
-				idx.mu.RUnlock()
-				// The stored topology still has the old node numbers and the old
-				// stamp, so a reopen would reject it: store the followed graph. As
-				// after an UPDATE, a graph with delta rows is not persisted.
-				if !hasDeltas {
-					persistVecHNSWIndex(table, colIdx, metric, idx)
-				}
+func loadOrBuildVecHNSWIndex(ctx context.Context, key vecIndexCacheKey, call *vecHNSWBuildCall, idx *vecHNSWIndex, dims int, cache vecSearchColumnCacheEntry) (*vecHNSWIndex, error) {
+	table := key.source
+	wasCached := idx != nil && idx.table == table
+	// Validate and copy the persisted topology outside the global lock. One
+	// call handles hydration and any append replay needed to reach this version.
+	if !wasCached {
+		idx = loadPersistentVecHNSWIndex(table, key.colIdx, key.metric, dims, cache)
+		if idx != nil {
+			idx.initTopologyCharge(true)
+			if idx.version == table.Version {
+				finishVecHNSWBuild(key, call, idx, vecHNSWIndexBytes(key, idx), false, true)
+				return idx, nil
 			}
+		}
+	}
 
-			vecHNSWCacheMu.Lock()
-			delete(vecHNSWBuilds, key)
-			close(call.done)
-			vecHNSWCacheMu.Unlock()
+	updatedRows, canRefresh, canRestamp := vecHNSWRefreshRows(idx, table, key.colIdx, dims)
+	if canExtendVecHNSWIndex(idx, table, dims) || canRefresh || canRestamp {
+		return extendVecHNSWPass(ctx, key, call, idx, cache, updatedRows, canRefresh, canRestamp, wasCached)
+	}
+
+	// Follow small removals in place before falling back to fresh training.
+	if changes, ok := vecHNSWRemovalChanges(idx, table, key.colIdx, dims); ok {
+		if len(changes.Dead) == 0 {
+			// The deleted rows were appended after the indexed prefix.
+			return extendVecHNSWPass(ctx, key, call, idx, cache, changes.Updated, len(changes.Updated) > 0, len(changes.Updated) == 0, wasCached)
+		}
+		followed, err := followVecHNSWIndex(ctx, idx, table, cache, changes)
+		if followed {
+			idx.mu.RLock()
+			hasDeltas := len(idx.deltaRows) != 0
+			bytes := vecHNSWIndexBytes(key, idx)
+			idx.mu.RUnlock()
+			// Persist the new node numbers once all vectors are linked.
+			if err == nil && !hasDeltas {
+				persistVecHNSWIndex(table, key.colIdx, key.metric, idx)
+			}
+			finishVecHNSWBuild(key, call, idx, bytes, wasCached, err == nil)
 			if err != nil {
 				return nil, err
 			}
-			if followed {
-				return idx, nil
-			}
-			continue // stamped as not current: the next pass rebuilds it
+			return idx, nil
 		}
-
-		newIdx, err := buildVecHNSWIndex(ctx, table, metric, dims, cache)
-		if err == nil {
-			persistVecHNSWIndex(table, colIdx, metric, newIdx)
-		}
-
+		// The failed follow invalidated the graph. Rebuild under the same call.
 		vecHNSWCacheMu.Lock()
-		delete(vecHNSWBuilds, key)
-		if err == nil {
-			if _, exists := vecHNSWCache[key]; !exists {
-				evictOverCap(vecHNSWCache, vecIndexCacheMaxEntries)
-			}
-			vecHNSWCache[key] = newIdx
+		if vecHNSWCache[key] == idx {
+			deleteVecHNSWIndexLocked(key, idx)
 		}
-		close(call.done)
 		vecHNSWCacheMu.Unlock()
-		return newIdx, err
 	}
+
+	newIdx, err := buildVecHNSWIndex(ctx, table, key.metric, dims, cache)
+	if err != nil {
+		finishVecHNSWBuild(key, call, nil, 0, false, false)
+		return nil, err
+	}
+	newIdx.initTopologyCharge(false)
+	persistVecHNSWIndex(table, key.colIdx, key.metric, newIdx)
+	finishVecHNSWBuild(key, call, newIdx, vecHNSWIndexBytes(key, newIdx), false, true)
+	return newIdx, nil
 }
 
 // extendVecHNSWPass grows idx over the rows appended since it was stamped,
 // registers the rows whose vectors were updated as delta rows, stamps it current
 // and settles the persisted topology. call is the build registered under key; it
 // is released here. The caller has dropped the cache lock.
-func extendVecHNSWPass(ctx context.Context, key vecIndexCacheKey, call *vecIndexBuildCall, idx *vecHNSWIndex, table *storage.Table, colIdx int, metric string, cache vecSearchColumnCacheEntry, updatedRows []int, canRefresh, canRestamp bool) (*vecHNSWIndex, error) {
+func extendVecHNSWPass(ctx context.Context, key vecIndexCacheKey, call *vecHNSWBuildCall, idx *vecHNSWIndex, cache vecSearchColumnCacheEntry, updatedRows []int, canRefresh, canRestamp, wasCached bool) (*vecHNSWIndex, error) {
+	table := key.source
 	idx.mu.Lock()
 	err := extendVecHNSWIndex(ctx, idx, cache)
 	restampFrom := -1
@@ -1014,28 +1017,109 @@ func extendVecHNSWPass(ctx context.Context, key vecIndexCacheKey, call *vecIndex
 		idx.structVersion = table.StructVersion()
 	}
 	hasDeltas := len(idx.deltaRows) != 0
+	bytes := vecHNSWIndexBytes(key, idx)
 	idx.mu.Unlock()
 	if restampFrom >= 0 {
 		// Keep the persisted topology usable: it is stamped with the
 		// structVersion it was current at, and a reopen only accepts a
 		// graph stamped with the table's present one.
-		restampPersistedVecHNSW(table, colIdx, metric, restampFrom, table.StructVersion())
+		restampPersistedVecHNSW(table, key.colIdx, key.metric, restampFrom, table.StructVersion())
 	}
 	// A delta graph is correct at runtime because search merges deltaRows
 	// exactly. Persisting only its stale topology would lose that merge
 	// after reopen, so persistence resumes after the next compact rebuild.
 	if err == nil && !hasDeltas {
-		persistExtendedVecHNSWIndex(table, colIdx, metric, idx)
+		persistExtendedVecHNSWIndex(table, key.colIdx, key.metric, idx)
 	}
 
-	vecHNSWCacheMu.Lock()
-	delete(vecHNSWBuilds, key)
-	close(call.done)
-	vecHNSWCacheMu.Unlock()
+	finishVecHNSWBuild(key, call, idx, bytes, wasCached, err == nil)
 	if err != nil {
 		return nil, err
 	}
 	return idx, nil
+}
+
+// A partially extended graph can stay cached for a retry, but only completed
+// graphs can be shared directly with waiters. An in-place refresh doesn't
+// reinsert a graph removed by a purge or eviction during the refresh.
+func finishVecHNSWBuild(key vecIndexCacheKey, call *vecHNSWBuildCall, idx *vecHNSWIndex, bytes uint64, wasCached, completed bool) {
+	vecHNSWCacheMu.Lock()
+	if idx != nil && (!wasCached || vecHNSWCache[key] == idx) {
+		putVecHNSWIndexLocked(key, idx, bytes)
+	}
+	if completed {
+		call.index = idx
+	}
+	delete(vecHNSWBuilds, key)
+	close(call.done)
+	vecHNSWCacheMu.Unlock()
+}
+
+func putVecHNSWIndexLocked(key vecIndexCacheKey, idx *vecHNSWIndex, bytes uint64) {
+	prior := vecHNSWCache[key]
+	if bytes > vecHNSWCacheMaxBytes {
+		if prior != nil && (prior == idx || !prior.versionMatches(key.source.Version)) {
+			deleteVecHNSWIndexLocked(key, prior)
+		}
+		return
+	}
+	if prior != nil {
+		deleteVecHNSWIndexLocked(key, prior)
+	}
+	trimVecHNSWCacheLocked(vecIndexCacheMaxEntries-1, vecHNSWCacheMaxBytes-bytes)
+	vecHNSWCache[key] = idx
+	idx.cacheBytes = bytes
+	vecHNSWCacheBytes += bytes
+}
+
+func trimVecHNSWCacheLocked(maxEntries int, maxBytes uint64) {
+	if len(vecHNSWCache) <= maxEntries && vecHNSWCacheBytes <= maxBytes {
+		return
+	}
+	for key, idx := range vecHNSWCache {
+		deleteVecHNSWIndexLocked(key, idx)
+		if len(vecHNSWCache) <= maxEntries && vecHNSWCacheBytes <= maxBytes {
+			break
+		}
+	}
+}
+
+func deleteVecHNSWIndexLocked(key vecIndexCacheKey, idx *vecHNSWIndex) {
+	delete(vecHNSWCache, key)
+	vecHNSWCacheBytes -= idx.cacheBytes
+}
+
+const (
+	vecHNSWLinkBytes  = uint64(unsafe.Sizeof(int(0)))
+	vecHNSWLayerBytes = uint64(unsafe.Sizeof([]int(nil)))
+)
+
+func vecHNSWNodeBytes(layers [][]int) uint64 {
+	bytes := uint64(cap(layers)) * vecHNSWLayerBytes
+	for _, links := range layers {
+		bytes += uint64(cap(links)) * vecHNSWLinkBytes
+	}
+	return bytes
+}
+
+// Called only for a newly built or hydrated, unpublished global graph.
+func (idx *vecHNSWIndex) initTopologyCharge(packed bool) {
+	idx.trackTopology = true
+	idx.packedTopology = packed
+	for _, layers := range idx.neighbors {
+		idx.topologyBytes += vecHNSWNodeBytes(layers)
+	}
+}
+
+// The caller owns the graph or holds idx.mu. Outer capacities reflect even a
+// canceled append that reserved more rows than it finished inserting.
+func vecHNSWIndexBytes(key vecIndexCacheKey, idx *vecHNSWIndex) uint64 {
+	const mapSlot = uint64(unsafe.Sizeof(key) + unsafe.Sizeof(idx) + 32)
+	bytes := mapSlot + uint64(unsafe.Sizeof(*idx)) + uint64(len(key.tenant)) + uint64(len(key.table)) + uint64(len(key.metric))
+	bytes += uint64(cap(idx.levels))*vecHNSWLinkBytes + uint64(cap(idx.neighbors))*uint64(unsafe.Sizeof([][]int(nil)))
+	// Use the delta slice's capacity to include slack in the related map.
+	bytes += uint64(cap(idx.deltaRows)) * (vecHNSWLinkBytes + 32)
+	return bytes + idx.topologyBytes
 }
 
 // versionMatches reports whether idx.version equals v, under idx.mu.
@@ -1308,6 +1392,9 @@ func (idx *vecHNSWIndex) insertHNSWNodeWithArena(rowIdx int, cache vecSearchColu
 	level := hnswLevel(levelRow)
 	idx.levels[rowIdx] = level
 	idx.neighbors[rowIdx] = arena.nodeLayers(level + 1)
+	if idx.trackTopology {
+		idx.topologyBytes += uint64(cap(idx.neighbors[rowIdx])) * vecHNSWLayerBytes
+	}
 	rows := newVecRowResolver(&cache, metricNeedsNorms(idx.metric))
 	query, queryNorm, ok := rows.resolve(rowIdx)
 	if !ok || (rows.needNorm && queryNorm == 0) {
@@ -1353,6 +1440,9 @@ func (idx *vecHNSWIndex) insertHNSWNodeWithArena(rowIdx int, cache vecSearchColu
 			links[i] = nb.rowIdx
 		}
 		idx.neighbors[rowIdx][layer] = links
+		if idx.trackTopology {
+			idx.topologyBytes += uint64(cap(links)) * vecHNSWLinkBytes
+		}
 		for _, nb := range selected {
 			idx.addHNSWReverseLink(&scorer, nb.rowIdx, rowIdx, nb.distance, layer, scratch, arena)
 		}
@@ -1374,12 +1464,19 @@ func (idx *vecHNSWIndex) addHNSWReverseLink(s *vecRowScorer, from, to int, dist 
 	nbs := idx.neighbors[from][layer]
 	maxNeighbors := hnswMaxNeighbors(layer)
 	if len(nbs) < maxNeighbors {
-		idx.neighbors[from][layer] = append(nbs, to)
-		capacity := cap(nbs)
-		if arena != nil && len(nbs) == capacity && (capacity == vecHNSWSmallForward || capacity == vecHNSWM) {
-			// The append grew the list. Only the new backing array belongs
-			// to the graph, so a later forward list can reuse the old one.
-			arena.freeForward[capacity] = nbs
+		links := append(nbs, to)
+		idx.neighbors[from][layer] = links
+		if capacity := cap(nbs); len(nbs) == capacity {
+			if idx.trackTopology {
+				if idx.packedTopology {
+					// Detaching one list can leave the old packed arena live.
+					capacity = 0
+				}
+				idx.topologyBytes += uint64(cap(links)-capacity) * vecHNSWLinkBytes
+			} else if arena != nil && (capacity == vecHNSWSmallForward || capacity == vecHNSWM) {
+				// A later forward list can reuse the replaced backing array.
+				arena.freeForward[capacity] = nbs
+			}
 		}
 		return
 	}

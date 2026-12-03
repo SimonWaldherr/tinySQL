@@ -24,7 +24,7 @@ func TestVectorIndexBuildWaitHonorsCancellation(t *testing.T) {
 					vecIVFCacheMu.Unlock()
 				} else {
 					vecHNSWCacheMu.Lock()
-					vecHNSWBuilds[key] = &vecIndexBuildCall{done: done}
+					vecHNSWBuilds[key] = &vecHNSWBuildCall{done: done}
 					vecHNSWCacheMu.Unlock()
 				}
 				defer func() {

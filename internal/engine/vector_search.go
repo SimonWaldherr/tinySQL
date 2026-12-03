@@ -499,9 +499,9 @@ func purgeVectorCachesFor(tenant, table string) {
 	vecIVFCacheMu.Unlock()
 
 	vecHNSWCacheMu.Lock()
-	for k := range vecHNSWCache {
+	for k, idx := range vecHNSWCache {
 		if k.tenant == tenant && k.table == table {
-			delete(vecHNSWCache, k)
+			deleteVecHNSWIndexLocked(k, idx)
 		}
 	}
 	vecHNSWCacheMu.Unlock()

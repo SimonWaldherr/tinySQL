@@ -19,7 +19,7 @@ func TestVectorCachesRetainIndependentDatabaseEntries(t *testing.T) {
 	publishVecIVFCacheSnapshotLocked()
 	vecIVFCacheMu.Unlock()
 	vecHNSWCacheMu.Lock()
-	evictOverCap(vecHNSWCache, vecIndexCacheMaxEntries-2)
+	trimVecHNSWCacheLocked(vecIndexCacheMaxEntries-2, vecHNSWCacheMaxBytes/2)
 	vecHNSWCacheMu.Unlock()
 	a, b := makeVecSearchBenchmarkTable(192, 16), makeVecSearchBenchmarkTable(192, 16)
 	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
