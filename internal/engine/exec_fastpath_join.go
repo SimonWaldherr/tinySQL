@@ -66,6 +66,14 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 	capacity := min(len(leftRows), len(plan.right.Rows))
 	var outRows []Row
 	if columns != nil && directJoinColumnarProjections(plan.projs) {
+		if leftFilter == nil && plan.where == nil && rightByKey.next == nil &&
+			len(leftRows) >= joinProjectionBlockRows && uint64(max(len(leftRows), len(rightByKey.rows))) <= maxRankedJoinRows {
+			if err := projectColumnarJoinMatches(env.ctx, leftRows, plan, rightByKey, columns); err != nil {
+				return nil, true, err
+			}
+			probePhase.finish(int64(columns.RowCount))
+			return nil, true, nil
+		}
 		*columns = newColumnarResult(plan.outputCols, min(capacity, 64))
 	} else {
 		columns = nil

@@ -111,6 +111,22 @@ GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
   -benchmem -benchtime=250ms -count=3
 ```
 
+### Exact column allocation for large joins
+
+When a large probe has at most one right-side match per left row and has no
+remaining per-row predicate, the executor records matched row positions in
+small blocks. The blocks hold only matches and preserve probe order. Once the
+match count is known, the executor allocates each result column once and reads
+the projected values from those positions while holding the statement lock.
+
+In `BenchmarkParityJoinProjection/Full`, column growth accounted for 85% of
+allocated Go bytes before the change. Three interleaved 250 ms samples against
+`32f0e51` reduced median tinySQL time from 2.028 to 1.786 ms and allocations
+from 1,287,984 to 729,576 B/op. Both builds made 19,675 allocations per query.
+SQLite took 4.015 ms and used 476,488 B/op at 49,661 allocations. The selective
+projection, ordered JOIN page, and ranked JOIN aggregate controls varied by
+less than 1% in time and had the same allocation counts in both builds.
+
 ### Integer range filters on join inputs
 
 For a single pushed comparison of a left column with an integer bound, the
