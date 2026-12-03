@@ -681,3 +681,38 @@ Go allocation volume from 5,867 to 3,820 B/op. Both variants made 94
 allocations per query and took about 1.7 ms. SQLite used 2,168 B/op and
 156 allocations at 4.66 ms. The unordered join and ranked aggregate join
 controls retained their allocation counts.
+
+## Ordered UNION ALL pages
+
+For two unfiltered physical tables with direct column projections, the
+executor reads sort keys from stored rows and keeps only the best
+`LIMIT + OFFSET` positions. It projects the requested page with the first
+term's column names. The compound alias lookup accepts names from either
+term and gives earlier names precedence. The shared sort comparator
+preserves NULL placement and encounter order for ties. Pages that need
+more than half of the inputs, computed projections, and other set operations
+use the existing materializer.
+
+`BenchmarkParityUnionAllPage` checks a 20-row page after an offset of 101
+through `database/sql`. It reads two 10,000-row inputs with interleaved
+scores and no index on the score column. It orders by an alias from the
+second input. Before the change, materializing input rows, projecting
+both terms, and aligning the second term's aliases accounted for about
+90% of allocated Go bytes.
+
+The table gives medians of three 250 ms samples on an Apple M2 Max with
+Go 1.27.4 and one Go worker. The two tinySQL builds were interleaved against
+`6e62b1e` with the same fixture. Ordered JOIN and single-table aggregate
+controls retained their allocation counts and stayed within 0.3% in time.
+
+| Engine | Time per query | B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| tinySQL before | 13.180 ms | 13,862,828 | 80,112 |
+| tinySQL after | 1.969 ms | 18,240 | 150 |
+| SQLite | 7.523 ms | 2,169 | 156 |
+
+```sh
+GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityUnionAllPage$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```

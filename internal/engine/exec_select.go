@@ -71,6 +71,11 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 	// missing physical tables.
 	referencesCTE := selectReferencesCTE(cteEnv, s)
 	if env.applyOuter == nil && !referencesCTE {
+		if s.Union != nil {
+			if rs, ok, err := executeOrderedUnionAllPage(cteEnv, s); ok || err != nil {
+				return rs, err
+			}
+		}
 		// Tried before the plain join and plain aggregate fast paths: both of
 		// those deliberately reject any query that has both a JOIN and a
 		// GROUP BY (see their eligibility checks), so this is the only fast
