@@ -693,6 +693,35 @@ builder for all four metrics. They also cover sparse/invalid vectors, list
 ownership, cancellation, immutable override views, norm transitions, unchanged
 warm statistics after row changes, and concurrent first use of the summary.
 
+## Packed cosine scans
+
+Exact cosine scans over packed vectors check dimensions once per row and
+call the native equal-length dot kernel directly when both norms are between
+`2^-256` and `2^256`. Their product is always finite and normal in that
+range. Other norms use the existing numeric checks and scaled fallback.
+The scorer uses the same dot reduction, division and distance formula.
+
+The packed benchmark ranks 8,192 rows and keeps 20 hits. Each scan used
+320 B/op and one allocation in both versions.
+
+| Workload | Median time before → after |
+| --- | ---: |
+| Packed cosine, 8 dimensions | 90.94 → 68.59 µs |
+| Packed cosine, 96 dimensions | 173.38 → 166.98 µs |
+| Packed cosine, 768 dimensions | 993.94 → 983.60 µs |
+| Exact cosine VEC_SEARCH, 64 dimensions | 48.44 → 48.27 µs |
+| Wide hybrid SQL | 625.77 → 610.06 µs |
+| Exact L2 VEC_SEARCH control | 53.35 → 54.55 µs |
+
+These are medians of five 200 ms runs on Apple M2 Max with Go 1.27.4 and
+`GOMAXPROCS=2`. The pre-change run used the `f43938e` cosine implementation.
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^Benchmark(VecCosinePackedScan|VecSearch(Cosine|L2)TopK|RAGHybridSearch(Wide|PreFilterSelective)?)$' \
+  -benchmem -benchtime=200ms -count=5
+```
+
 ## Fusion without text hits
 
 When text retrieval returns no hits, a nonnegative reciprocal-rank fusion

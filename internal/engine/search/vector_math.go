@@ -10,6 +10,12 @@ func VectorDot(a, b []float64) float64 {
 	return vectorDotKernel(a[:n], b[:n])
 }
 
+// VectorDotEqualLength uses the native kernel after the caller has established
+// that a and b have the same length.
+func VectorDotEqualLength(a, b []float64) float64 {
+	return vectorDotKernel(a, b)
+}
+
 func VectorDotUnrolled(a, b []float64) float64 {
 	var s0, s1, s2, s3 float64
 	i := 0

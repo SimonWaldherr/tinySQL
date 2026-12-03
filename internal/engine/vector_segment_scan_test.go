@@ -71,6 +71,38 @@ func TestVecCosineFlatScanMatchesGeneric(t *testing.T) {
 	}
 }
 
+func TestVecCosinePackedScanPreservesWideScoresAcrossNorms(t *testing.T) {
+	const dims = 96
+	makeVector := func(scale float64, phase int) []float64 {
+		vector := make([]float64, dims)
+		vector[0] = scale
+		for i := 1; i < dims; i++ {
+			vector[i] = scale * math.Cos(float64(i+phase)*0.12)
+		}
+		return vector
+	}
+	var rows [][]any
+	for phase := range 12 {
+		for _, scale := range []float64{1, 0x1p-256, 0x1p256, 1e-200, 1e200, math.SmallestNonzeroFloat64, math.Inf(1), math.NaN(), 0} {
+			rows = append(rows, []any{makeVector(scale, phase)})
+		}
+	}
+	cache := segmentScanCache(rows, []int{20, 72, len(rows)}, true)
+	for _, scale := range []float64{1, 1e-200, 1e200, 0} {
+		query := makeVector(scale, 3)
+		norm := vectorL2Norm(query)
+		for _, k := range []int{1, 20, len(rows) + 1} {
+			got, err := vecSearchFlat(t.Context(), rows, "cosine", query, norm, k, cache)
+			want, refErr := vecSearchTopK(t.Context(), rows, dims, k, cache, buildVecDistanceFunc("cosine", query, norm), true)
+			if err != nil || refErr != nil || !slices.EqualFunc(got, want, func(a, b vecScoredRow) bool {
+				return a.rowIdx == b.rowIdx && math.Float64bits(a.distance) == math.Float64bits(b.distance)
+			}) {
+				t.Fatalf("scale=%g k=%d: packed cosine differs from generic ranking (%v, %v)", scale, k, err, refErr)
+			}
+		}
+	}
+}
+
 func TestVecSegmentScanMatchesResolver(t *testing.T) {
 	rows := [][]any{
 		{[]float64{1, 2}}, {nil}, {}, {"not a vector"}, {[]float64{1}},

@@ -1,11 +1,23 @@
 package engine
 
-import "context"
+import (
+	"context"
+	"math"
+
+	"github.com/SimonWaldherr/tinySQL/internal/engine/search"
+)
+
+// The product of two norms in this range is positive, finite and normal.
+// Outside it the numeric scorer checks the denominator and can scale inputs.
+func boundedCosineNorm(norm float64) bool {
+	return norm >= 0x1p-256 && norm <= 0x1p256
+}
 
 // scanVecCosineRange uses the cached norms aligned with each segment. Only
 // complete, adjacent segments without overrides can take this path.
 func scanVecCosineRange(ctx context.Context, segments []vecColumnSegment, query []float64, queryNorm float64, start, end, k int) (vecScoredHeap, error) {
 	rows := make(vecScoredHeap, 0, min(k, end-start))
+	boundedQuery := boundedCosineNorm(queryNorm)
 	for i := range segments {
 		segment := &segments[i]
 		if segment.start >= end {
@@ -29,19 +41,33 @@ func scanVecCosineRange(ctx context.Context, segments []vecColumnSegment, query 
 			if !valid[i] || len(vector) != len(query) {
 				continue
 			}
-			distance, ok := vecCosineRankingDistance(vector, query, norms[i], queryNorm)
+			norm := norms[i]
+			var similarity float64
+			var ok bool
+			if boundedQuery && boundedCosineNorm(norm) {
+				dot := search.VectorDotEqualLength(vector, query)
+				if math.Abs(dot) <= math.MaxFloat64 {
+					similarity, ok = dot/(norm*queryNorm), true
+				}
+			}
+			if !ok {
+				similarity, ok = search.VectorCosineWithNormsEqualLength(vector, query, norm, queryNorm)
+			}
 			if !ok {
 				continue
 			}
-			if len(rows) < k {
+			distance := 1.0 - similarity
+			if len(rows) == k {
+				// Rows tied at the cutoff were visited earlier and win on ID.
+				if distance < rows[0].distance {
+					rows[0] = vecScoredRow{rowIdx: row, distance: distance}
+					vecScoredHeapDown(rows, 0)
+				}
+			} else if !math.IsNaN(distance) {
 				rows = append(rows, vecScoredRow{rowIdx: row, distance: distance})
 				if len(rows) == k {
 					heapifyVecScoredRows(rows)
 				}
-			} else if distance < rows[0].distance {
-				// Rows tied at the cutoff were visited earlier and win on ID.
-				rows[0] = vecScoredRow{rowIdx: row, distance: distance}
-				vecScoredHeapDown(rows, 0)
 			}
 		}
 	}

@@ -75,13 +75,22 @@ func VectorCosine(a, b []float64) (float64, bool) {
 // VectorCosineWithNorms reuses cached norms without scanning ordinary vectors
 // again. Scaling is reserved for products that overflow or become subnormal.
 func VectorCosineWithNorms(a, b []float64, normA, normB float64) (float64, bool) {
-	if len(a) != len(b) || normA == 0 || normB == 0 {
+	if len(a) != len(b) {
+		return 0, false
+	}
+	return VectorCosineWithNormsEqualLength(a, b, normA, normB)
+}
+
+// VectorCosineWithNormsEqualLength uses the native dot kernel after the caller
+// has established equal dimensions, and retains the scaled numeric fallback.
+func VectorCosineWithNormsEqualLength(a, b []float64, normA, normB float64) (float64, bool) {
+	if normA == 0 || normB == 0 {
 		return 0, false
 	}
 	denom := normA * normB
 	if normA >= smallestNormalFloat64 && normB >= smallestNormalFloat64 && denom >= smallestNormalFloat64 && denom <= math.MaxFloat64 {
-		dot := VectorDot(a, b)
-		if !math.IsInf(dot, 0) && !math.IsNaN(dot) {
+		dot := vectorDotKernel(a, b)
+		if math.Abs(dot) <= math.MaxFloat64 {
 			return dot / denom, true
 		}
 	}
