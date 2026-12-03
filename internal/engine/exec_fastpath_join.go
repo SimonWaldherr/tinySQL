@@ -55,6 +55,11 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 		columns = nil
 		outRows = make([]Row, 0, capacity)
 	}
+	var bounds joinIntegerBounds
+	var useIntBounds bool
+	if plan.leftFilter != nil {
+		bounds, useIntBounds = bindJoinIntegerBounds(s.Where, plan.leftIndex)
+	}
 	for i, left := range plan.left.Rows {
 		// Check context cancellation every 64 rows to reduce channel-select overhead.
 		if i&63 == 0 {
@@ -63,9 +68,18 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 			}
 		}
 		if plan.leftFilter != nil {
-			match, err := plan.leftFilter(left)
-			if err != nil {
-				return nil, true, err
+			match, known := false, false
+			if useIntBounds {
+				if value, ok := integerOperand(left[bounds.column]); ok {
+					match, known = value <= bounds.maximum && value >= bounds.minimum, true
+				}
+			}
+			if !known {
+				var err error
+				match, err = plan.leftFilter(left)
+				if err != nil {
+					return nil, true, err
+				}
 			}
 			if !match {
 				continue
@@ -442,6 +456,9 @@ func buildSimpleJoinSideFilter(colIndex map[string]int, terms []Expr) (func([]an
 	}
 	if len(filters) == 0 {
 		return nil, residual
+	}
+	if len(filters) == 1 {
+		return filters[0], residual
 	}
 	return func(raw []any) (bool, error) {
 		for _, filter := range filters {

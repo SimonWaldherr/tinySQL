@@ -111,6 +111,21 @@ GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
   -benchmem -benchtime=250ms -count=3
 ```
 
+### Integer range filters on join inputs
+
+For a single pushed comparison of a left column with an integer bound, the
+join probe compares native integers directly. The bound is read at execution
+so a prepared query can rebind it. Other cell types use the compiled filter.
+When a side has one pushed filter, the executor calls it directly.
+
+In `BenchmarkParityJoinProjection/Selective`, the two filter calls accounted
+for 42% of sampled CPU before the change. Three interleaved 250 ms samples
+against `73ab5a0` reduced median tinySQL time from 50.80 to 32.77 µs, with
+about 4,065 Go B/op and 13 allocations in both builds. SQLite took 19.42 µs
+with 1,600 B/op and 113 allocations. The full projection and ordered JOIN
+page controls varied by less than 1% in time and retained their allocation
+counts.
+
 ## Verify and measure locally
 
 The focused tests compare columnar and row results, exercise error/permission
