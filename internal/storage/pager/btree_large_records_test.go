@@ -369,9 +369,26 @@ func TestBTreeColdContiguousOverflowRejectsCorruptTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	got, _, err := NewBTree(p, readTree.Root()).Get(key)
+	tree := NewBTree(p, readTree.Root())
+	got, _, err := tree.Get(key)
 	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("CRC mismatch on page %d:", corruptID)) || got != nil {
 		t.Fatalf("corrupted overflow lookup returned %d bytes, err=%v", len(got), err)
+	}
+
+	window := overflowReadWindow{highest: head}
+	if page, err := window.page(p, head+1); err != nil || len(page) != DefaultPageSize {
+		t.Fatalf("read ahead of an intact page before a corrupt one: %d bytes, err=%v", len(page), err)
+	}
+	scratch := overflowReadScratch{readAhead: &window}
+	found, err := tree.getValueWithScratch(key, &scratch, func([]byte, bool) error {
+		t.Fatal("corrupted overflow reached the audit visitor")
+		return nil
+	})
+	if found || err == nil || !strings.Contains(err.Error(), fmt.Sprintf("CRC mismatch on page %d:", corruptID)) {
+		t.Fatalf("corrupted audit overflow lookup: found=%v err=%v", found, err)
+	}
+	if pins := p.CacheStats().PinnedPages; pins != 0 {
+		t.Fatalf("failed audit left %d pages pinned", pins)
 	}
 }
 

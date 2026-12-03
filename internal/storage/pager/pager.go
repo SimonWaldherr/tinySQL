@@ -450,12 +450,9 @@ func (p *Pager) readPageInto(id PageID, buf []byte) error {
 }
 
 // readContiguousPagesRaw reads a bounded physical run with one ReadAt call.
-// It deliberately does not admit the pages to the buffer pool: callers use it
-// only for a cold, immutable BLOB tail, where the first normal page lookup has
-// already established cache affinity for a later warm lookup. The caller must
-// verify each page it actually consumes, because a linked chain can stop
-// before the end of the physical run. scratch is caller-owned and can be reused
-// after consuming the returned bytes; the pager never retains it.
+// It bypasses the buffer pool for immutable BLOB tails and read-only audits.
+// The caller verifies each page it consumes, since the physical run can extend
+// beyond the pages linked by the chain. The pager never retains scratch.
 func (p *Pager) readContiguousPagesRaw(first PageID, count int, scratch []byte) ([]byte, error) {
 	if count < 1 {
 		return nil, fmt.Errorf("contiguous page count must be positive")
@@ -470,6 +467,9 @@ func (p *Pager) readContiguousPagesRaw(first PageID, count int, scratch []byte) 
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	if p.closed {
+		return nil, os.ErrClosed
+	}
 	size := count * p.pageSize
 	buf := scratch
 	if cap(buf) < size {

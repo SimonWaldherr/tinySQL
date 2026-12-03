@@ -997,13 +997,65 @@ func (bt *BTree) writeOverflow(txID TxID, data []byte) (PageID, error) {
 }
 
 const (
-	overflowReadBatchPages  = 32
-	overflowScratchMaxValue = 256 << 10
+	overflowReadBatchPages   = 32
+	overflowScratchMaxValue  = 256 << 10
+	overflowReadAheadBytes   = 128 << 10
+	overflowReadAheadMinSize = 4 << 20
 )
 
 type overflowReadScratch struct {
-	value []byte
-	pages []byte
+	value     []byte
+	pages     []byte
+	readAhead *overflowReadWindow
+}
+
+func (p *Pager) auditOverflowScratch() overflowReadScratch {
+	// Avoid reserving a read window for a small archive whose overflow pages
+	// are already inexpensive to retain for the rest of the audit.
+	if p.readOnly && p.Superblock().PageCount >= uint64(overflowReadAheadMinSize/p.pageSize) {
+		return overflowReadScratch{readAhead: new(overflowReadWindow)}
+	}
+	return overflowReadScratch{}
+}
+
+// overflowReadWindow is private to a read-only audit. Nearby forward reads
+// can share one physical read while unrelated pages stay on the normal pager
+// path. Only pages reached through an overflow chain need their CRC checked.
+type overflowReadWindow struct {
+	pages   []byte
+	first   PageID
+	highest PageID
+}
+
+func (w *overflowReadWindow) page(p *Pager, id PageID) ([]byte, error) {
+	previous := w.highest
+	w.highest = max(previous, id)
+	if id >= w.first && uint64(id-w.first) < uint64(len(w.pages)/p.pageSize) {
+		offset := int(id-w.first) * p.pageSize
+		page := w.pages[offset : offset+p.pageSize]
+		return page, VerifyPageCRC(page)
+	}
+	windowPages := overflowReadAheadBytes / p.pageSize
+	// Revisits beyond the window use the cache. In normalized archives,
+	// successive coordinates can repeatedly revisit shared image payloads.
+	if previous == InvalidPageID || id <= previous || id-previous > PageID(windowPages) || p.pageCached(id) {
+		return nil, nil
+	}
+	pageCount := p.Superblock().PageCount
+	if uint64(id)+1 >= pageCount {
+		return nil, nil
+	}
+	count := int(min(uint64(windowPages), pageCount-uint64(id)))
+	w.pages = w.pages[:0]
+	pages, err := p.readContiguousPagesRaw(id, count, w.pages)
+	if err != nil {
+		// A short physical read can include a valid requested page. Let the
+		// ordinary pager decide whether that individual read can succeed.
+		return nil, nil
+	}
+	w.first, w.pages = id, pages
+	page := pages[:p.pageSize]
+	return page, VerifyPageCRC(page)
 }
 
 func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scratch *overflowReadScratch) ([]byte, error) {
@@ -1022,8 +1074,10 @@ func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scra
 	targetSize := int(totalSize) - len(tail)
 	var result []byte
 	var pages []byte
+	var readAhead *overflowReadWindow
 	if scratch != nil {
 		pages = scratch.pages
+		readAhead = scratch.readAhead
 	}
 	// Avoid retaining a large one-off BLOB for the rest of the scan.
 	if scratch != nil && totalSize <= overflowScratchMaxValue {
@@ -1038,27 +1092,34 @@ func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scra
 	// Only the first, cold overflow page needs the cache-affinity check. Once
 	// a chain is warm, retain the normal pager path without taking an extra
 	// buffer-pool lock for every following overflow page.
-	coalesceColdTail := targetSize > OverflowCapacity(bt.pager.pageSize) && bt.pager.readOnly && !bt.pager.pageCached(headID)
+	coalesceColdTail := readAhead == nil && targetSize > OverflowCapacity(bt.pager.pageSize) && bt.pager.readOnly && !bt.pager.pageCached(headID)
 	for pid != InvalidPageID {
-		// Do the first page through the normal pager so it is available to a
-		// following warm lookup. A physically contiguous cold tail can then be
-		// consumed in a few ReadAt calls without sacrificing the normal cache
-		// path on later requests.
-		buf, err := bt.pager.ReadPage(pid)
+		var buf []byte
+		var err error
+		if readAhead != nil {
+			buf, err = readAhead.page(bt.pager, pid)
+		}
+		pinned := buf == nil && err == nil
+		if pinned {
+			buf, err = bt.pager.ReadPage(pid)
+		}
 		if err != nil {
 			return nil, err
 		}
-		data, next, err := overflowPageContents(pid, buf)
-		if err != nil {
-			bt.pager.UnpinPage(pid)
-			return nil, err
+		data, next, pageErr := overflowPageContents(pid, buf)
+		if pageErr == nil {
+			if len(data) > targetSize-len(result) {
+				pageErr = fmt.Errorf("overflow chain %d exceeds declared body size %d", headID, targetSize)
+			} else {
+				result = append(result, data...)
+			}
 		}
-		if len(data) > targetSize-len(result) {
+		if pinned {
 			bt.pager.UnpinPage(pid)
-			return nil, fmt.Errorf("overflow chain %d exceeds declared body size %d", headID, targetSize)
 		}
-		result = append(result, data...)
-		bt.pager.UnpinPage(pid)
+		if pageErr != nil {
+			return nil, pageErr
+		}
 		if len(result) == targetSize {
 			if next != InvalidPageID {
 				return nil, fmt.Errorf("overflow chain %d exceeds declared body size %d", headID, targetSize)

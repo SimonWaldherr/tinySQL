@@ -490,6 +490,34 @@ GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
   -benchmem -benchtime=140ms -count=5
 ```
 
+### Read-ahead during the full archive audit
+
+For files of at least 4 MiB, the audit can read nearby overflow pages into a
+128 KiB window per scan after observing forward access. Overflow pages read
+this way stay out of the pager cache. Revisits outside the window use the
+ordinary cache, which handles multiple tile coordinates referring to one
+image. The audit still checks the CRC of each page it consumes, validates
+the overflow chain and index locators, and hashes the complete tile payloads.
+Short reads fall back to individual page reads.
+
+Five alternating 160 ms samples against `6cc3ebe` on Apple M2 Max with Go
+1.27.4 and one Go worker gave these medians. Each full-audit fixture has
+8,192 tiles. The first-read control has 4,096 coordinates and 512 images.
+
+| Workload | Time | Go B/op | Allocations |
+| --- | ---: | ---: | ---: |
+| Normalized full audit | 32.09 → 31.75 ms | 24,093,108 → 10,505,184 | 11,705 → 5,183 |
+| Flat full audit with overflow | 30.40 → 27.83 ms | 23,102,226 → 9,316,901 | 11,225 → 4,654 |
+| Flat full audit with inline tiles | 12.02 → 12.21 ms | 9,166,311 → 9,166,372 | 4,642 → 4,644 |
+| Open and read, uncached audit | 5.96 → 5.87 ms | 1,716,752 → 1,716,774 | 1,328 → 1,328 |
+| Open and read, cached audit | 86.9 → 83.5 µs | 24,073 → 24,073 | 141 → 141 |
+
+```sh
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+  -bench '^(BenchmarkValidate(TileArtifact|TileArtifactOverflow|NormalizedMBTilesArtifact)|BenchmarkFirstNormalizedTileRead|BenchmarkNormalizedTilePoint)$' \
+  -benchmem -benchtime=160ms -count=5
+```
+
 Ordered imports can leave a nearly full rightmost B-tree leaf intact when
 starting a new one.
 Importing the repository's `cmd/query_files_wasm/demo.mbtiles` (341 PNG tiles,

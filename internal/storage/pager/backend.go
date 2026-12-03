@@ -665,7 +665,7 @@ func (pb *PageBackend) LookupUniqueIndexRowBytesColumnByRoot(tableRoot, indexRoo
 // the backend. Visitor bytes are read-only and valid only during the call.
 // Use the lookup and release from one goroutine outside the visitor.
 func (pb *PageBackend) NewBorrowedUniqueIndexBytesLookup(tableRoot, indexRoot PageID, indexName string, column int) (lookup func([]byte, func([]byte) error) (bool, error), release func()) {
-	var scratch overflowReadScratch
+	scratch := pb.pager.auditOverflowScratch()
 	if !pb.pager.readOnly {
 		return func(key []byte, visit func([]byte) error) (bool, error) {
 			return pb.lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot, indexName, key, column, &scratch, visit)
@@ -822,7 +822,7 @@ func (pb *PageBackend) VerifyUniqueEncodedIndexByRoot(tableRoot, indexRoot PageI
 
 	var count int64
 	var rowErr error
-	var overflowScratch overflowReadScratch
+	overflowScratch := pb.pager.auditOverflowScratch()
 	err := tableTree.scanRangeWithScratch(nil, nil, nil, &overflowScratch, func(rowKey, encoded []byte, _ bool) bool {
 		key, err := keyForRow(encoded)
 		if err != nil {
