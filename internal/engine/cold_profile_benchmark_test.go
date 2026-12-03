@@ -9,9 +9,18 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-// Measures checkpoint decoding and the first prepared UPSERT, with file I/O
+// Measures checkpoint decoding and the first pre-parsed UPSERT, with file I/O
 // excluded so the cost of rebuilding a constraint hash is visible.
 func BenchmarkKeyValueFirstUpsertFromSnapshot(b *testing.B) {
+	benchmarkKeyValueFirstUpsertFromSnapshot(b, true)
+}
+
+func BenchmarkKeyValueFirstUpsertMissFromSnapshot(b *testing.B) {
+	benchmarkKeyValueFirstUpsertFromSnapshot(b, false)
+}
+
+func benchmarkKeyValueFirstUpsertFromSnapshot(b *testing.B, existingKey bool) {
+	const seedRows = 20000
 	db := storage.NewDB()
 	b.Cleanup(func() { _ = db.Close() })
 	if _, err := Execute(b.Context(), db, "default", mustParse("CREATE VIRTUAL TABLE kv USING keyvalue")); err != nil {
@@ -21,7 +30,7 @@ func BenchmarkKeyValueFirstUpsertFromSnapshot(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	table.Rows = make([][]any, 20000)
+	table.Rows = make([][]any, seedRows)
 	for i := range table.Rows {
 		table.Rows[i] = []any{fmt.Sprint(i), []byte("value")}
 	}
@@ -33,8 +42,13 @@ func BenchmarkKeyValueFirstUpsertFromSnapshot(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	upsert := mustParse(`INSERT INTO kv VALUES ('10000', X'01')
-		ON CONFLICT (key) DO UPDATE SET value = excluded.value`)
+	key, rowID := "10000", 10000
+	if !existingKey {
+		key, rowID = "new", seedRows
+	}
+	wantRows := max(seedRows, rowID+1)
+	upsert := mustParse(fmt.Sprintf(`INSERT INTO kv VALUES ('%s', X'01')
+		ON CONFLICT (key) DO UPDATE SET value = excluded.value`, key))
 
 	b.ReportAllocs()
 	for b.Loop() {
@@ -46,7 +60,7 @@ func BenchmarkKeyValueFirstUpsertFromSnapshot(b *testing.B) {
 			b.Fatal(err)
 		}
 		table, err := loaded.Get("default", "kv")
-		if err != nil || len(table.Rows) != 20000 || !bytes.Equal(table.Rows[10000][1].([]byte), []byte{1}) {
+		if err != nil || len(table.Rows) != wantRows || table.Rows[rowID][0] != key || !bytes.Equal(table.Rows[rowID][1].([]byte), []byte{1}) {
 			b.Fatalf("first UPSERT after checkpoint decode failed: %v", err)
 		}
 		if err := loaded.Close(); err != nil {

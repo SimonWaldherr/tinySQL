@@ -21,6 +21,7 @@ package storage
 import (
 	"bytes"
 	"math/rand"
+	"slices"
 	"sort"
 	"sync/atomic"
 )
@@ -129,6 +130,52 @@ func NewSkipList() *SkipList {
 		// pattern already used in internal/engine/vector_functions.go.
 		rng: rand.New(rand.NewSource(rand.Int63())),
 	}
+}
+
+// newSkipListFromEntries links towers in key order without seeking again
+// for each posting. A non-increasing key falls back to ordinary insertion
+// for the rest of the input, preserving duplicate and legacy entry behavior.
+func newSkipListFromEntries(entries []IndexEntry) *SkipList {
+	list := NewSkipList()
+	if len(entries) == 0 {
+		return list
+	}
+	var last [skipListMaxLevel]*skipListNode
+	for i := range last {
+		last[i] = list.head
+	}
+	for i, entry := range entries {
+		if len(entry.RowIDs) == 0 {
+			continue
+		}
+		if list.length > 0 && bytes.Compare(last[0].key, entry.Key) >= 0 {
+			for _, remaining := range entries[i:] {
+				for _, rowID := range remaining.RowIDs {
+					list.Insert(remaining.Key, rowID)
+				}
+			}
+			break
+		}
+		rowIDs := slices.Clone(entry.RowIDs)
+		if len(rowIDs) > 1 {
+			slices.Sort(rowIDs)
+			rowIDs = slices.Compact(rowIDs)
+		}
+		height := list.randomLevel()
+		node := &skipListNode{
+			key:     append([]byte(nil), entry.Key...),
+			rowIDs:  rowIDs,
+			forward: make([]*skipListNode, height),
+		}
+		for level := range node.forward {
+			last[level].forward[level] = node
+			last[level] = node
+		}
+		list.level = max(list.level, height)
+		list.length++
+		list.mutations += uint64(len(entry.RowIDs))
+	}
+	return list
 }
 
 // randomLevel draws a tower height via repeated coin flips at p=0.5, capped

@@ -627,6 +627,24 @@ GOMAXPROCS=1 go test -p 1 ./internal/engine -run '^$' \
   -bench '^BenchmarkKeyValueFirstUpsertFromSnapshot$' -benchmem -benchtime=30x -count=7
 ```
 
+When a first write adds a key, the mutable secondary index links the decoded
+entries in order. It copies keys and postings into owned storage. If it sees
+duplicate or out-of-order keys, ordinary insertion handles the remaining
+entries.
+
+Seven alternating pairs against `e2f310f` reduced hydration of 20,000
+persisted keys from 3.832 to 2.486 ms. The same size checkpoint decode and
+first UPSERT with an absent key fell from 20.108 to 18.959 ms. Heap
+allocations held steady in both fixtures, the existing-key decode control
+and the warm INSERT and UPSERT controls.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/storage -run '^$' \
+  -bench '^BenchmarkColdIndexPoint$/^true$' -benchmem -benchtime=25x -count=7
+GOMAXPROCS=1 go test -p 1 ./internal/engine -run '^$' \
+  -bench '^BenchmarkKeyValueFirstUpsertMissFromSnapshot$' -benchmem -benchtime=15x -count=7
+```
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

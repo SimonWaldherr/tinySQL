@@ -59,13 +59,7 @@ func (idx *SecondaryIndex) hydrate() *SkipList {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	if idx.fast == nil {
-		fast := NewSkipList()
-		for _, entry := range idx.Entries {
-			for _, rowID := range entry.RowIDs {
-				fast.Insert(entry.Key, rowID)
-			}
-		}
-		idx.fast = fast
+		idx.fast = newSkipListFromEntries(idx.Entries)
 	}
 	return idx.fast
 }
@@ -77,13 +71,7 @@ func (idx *SecondaryIndex) hydrateForWrite() *SkipList {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	if idx.fast == nil {
-		fast := NewSkipList()
-		for _, entry := range idx.Entries {
-			for _, rowID := range entry.RowIDs {
-				fast.Insert(entry.Key, rowID)
-			}
-		}
-		idx.fast = fast
+		idx.fast = newSkipListFromEntries(idx.Entries)
 	} else if idx.shared {
 		base := idx.fast
 		// Every other index that referenced the list has since taken its own
