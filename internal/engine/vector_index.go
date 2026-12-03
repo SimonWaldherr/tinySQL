@@ -943,7 +943,6 @@ func loadOrBuildVecHNSWIndex(ctx context.Context, key vecIndexCacheKey, call *ve
 	if !wasCached {
 		idx = loadPersistentVecHNSWIndex(table, key.colIdx, key.metric, dims, cache)
 		if idx != nil {
-			idx.initTopologyCharge(true)
 			if idx.version == table.Version {
 				finishVecHNSWBuild(key, call, idx, vecHNSWIndexBytes(key, idx), false, true)
 				return idx, nil
@@ -991,7 +990,7 @@ func loadOrBuildVecHNSWIndex(ctx context.Context, key vecIndexCacheKey, call *ve
 		finishVecHNSWBuild(key, call, nil, 0, false, false)
 		return nil, err
 	}
-	newIdx.initTopologyCharge(false)
+	newIdx.initTopologyCharge()
 	persistVecHNSWIndex(table, key.colIdx, key.metric, newIdx)
 	finishVecHNSWBuild(key, call, newIdx, vecHNSWIndexBytes(key, newIdx), false, true)
 	return newIdx, nil
@@ -1102,10 +1101,9 @@ func vecHNSWNodeBytes(layers [][]int) uint64 {
 	return bytes
 }
 
-// Called only for a newly built or hydrated, unpublished global graph.
-func (idx *vecHNSWIndex) initTopologyCharge(packed bool) {
+// Called for a newly built global graph before publication.
+func (idx *vecHNSWIndex) initTopologyCharge() {
 	idx.trackTopology = true
-	idx.packedTopology = packed
 	for _, layers := range idx.neighbors {
 		idx.topologyBytes += vecHNSWNodeBytes(layers)
 	}

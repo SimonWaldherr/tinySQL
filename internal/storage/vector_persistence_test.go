@@ -37,7 +37,11 @@ func TestVectorIndexSurvivesDiskAndSnapshotRoundTrips(t *testing.T) {
 func TestCloneVectorTopologyIsIndependent(t *testing.T) {
 	levels := []int{1, 0, 0}
 	neighbors := [][][]int{{{1, 2}, {2}}, {{0}}, {{}}, {}}
-	gotLevels, got := CloneVectorTopology(levels, neighbors)
+	neighbors[0][0] = append(make([]int, 0, 8), neighbors[0][0]...)
+	gotLevels, got, layers, links := CloneVectorTopologyWithCounts(levels, neighbors)
+	if layers != 4 || links != 4 {
+		t.Fatalf("packed topology uses %d layer slots and %d link slots, want 4 and 4", layers, links)
+	}
 	if len(gotLevels) != 3 || len(got) != 4 || len(got[0]) != 2 || len(got[3]) != 0 || got[3] == nil {
 		t.Fatalf("clone shape = %v %v", gotLevels, got)
 	}

@@ -52,7 +52,7 @@ func TestPersistentHNSWAppendSnapshotBatching(t *testing.T) {
 	idx, _ := persistentAppendIndex(t, table)
 	key := vecPersistentHNSWKey(0, "cosine")
 	old := table.VectorIndexes[key]
-	before := clonePersistentVecIndex(old)
+	before, _ := clonePersistentVecIndex(old)
 	generation, _ := table.VectorIndexesPersistenceState()
 	limit := vecPersistentAppendLimit(old.BuiltRows)
 	for range limit - 1 {

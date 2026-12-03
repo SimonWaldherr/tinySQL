@@ -793,6 +793,24 @@ GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
   -bench '^BenchmarkVecHNSWIncrementalInsert_10k$' -benchmem -benchtime=256x -count=5
 ```
 
+#### Hydration uses the packing counts
+
+The topology clone already counts layer headers and links to size its packed
+arenas. Hydration uses those counts for the initial runtime cache charge.
+The cloned graph owns independent storage and preserves the same capacity
+boundaries between neighbor lists.
+
+| Workload | Median time before → after | Cached graphs before → after |
+| --- | ---: | ---: |
+| Eight SQL hydrations, 1 MiB runtime limit | 612.13 → 564.88 µs | 3 → 3 |
+| Eight SQL hydrations, default runtime limit | 585.83 → 573.92 µs | 8 → 8 |
+| Warm SQL, 1 MiB runtime limit | 6.080 → 6.145 µs | |
+| Single-row append, starting from 10,000 rows | 143.60 → 146.11 µs | |
+
+Retained heap at the 1 MiB limit was about 984 KB in both versions.
+The comparison used the same fixture and run counts as above on Apple M2
+Max with Go 1.27.4 and `GOMAXPROCS=2`. The baseline was `9b21547`.
+
 ## Column summaries, override reuse and IVF storage
 
 Repeated warm-up calls reuse a small, synchronized column-shape summary rather

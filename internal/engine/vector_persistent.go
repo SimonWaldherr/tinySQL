@@ -41,22 +41,25 @@ func loadPersistentVecHNSWIndex(table *storage.Table, colIdx int, metric string,
 		table.DerivedUnlock()
 		return nil
 	}
-	clone := clonePersistentVecIndex(stored)
+	clone, topologyBytes := clonePersistentVecIndex(stored)
 	table.DerivedUnlock()
 	if vecPersistentHNSWHydrateHook != nil {
 		vecPersistentHNSWHydrateHook()
 	}
 	return &vecHNSWIndex{
-		table:         table,
-		version:       clone.Version,
-		structVersion: clone.StructVersion,
-		metric:        metric,
-		dims:          dims,
-		entry:         clone.Entry,
-		maxLevel:      clone.MaxLevel,
-		levels:        clone.Levels,
-		neighbors:     clone.Neighbors,
-		removed:       clone.Removed,
+		table:          table,
+		version:        clone.Version,
+		structVersion:  clone.StructVersion,
+		metric:         metric,
+		dims:           dims,
+		entry:          clone.Entry,
+		maxLevel:       clone.MaxLevel,
+		levels:         clone.Levels,
+		neighbors:      clone.Neighbors,
+		removed:        clone.Removed,
+		topologyBytes:  topologyBytes,
+		trackTopology:  true,
+		packedTopology: true,
 	}
 }
 
@@ -131,10 +134,12 @@ func usablePersistentVecHNSW(index *storage.VectorIndex, table *storage.Table, c
 	return true
 }
 
-func clonePersistentVecIndex(index *storage.VectorIndex) *storage.VectorIndex {
+func clonePersistentVecIndex(index *storage.VectorIndex) (*storage.VectorIndex, uint64) {
 	clone := *index
-	clone.Levels, clone.Neighbors = storage.CloneVectorTopology(index.Levels, index.Neighbors)
-	return &clone
+	var layers, links int
+	clone.Levels, clone.Neighbors, layers, links = storage.CloneVectorTopologyWithCounts(index.Levels, index.Neighbors)
+	bytes := uint64(layers)*vecHNSWLayerBytes + uint64(links)*vecHNSWLinkBytes
+	return &clone, bytes
 }
 
 // An older append-only prefix remains loadable: hydrate it and replay the

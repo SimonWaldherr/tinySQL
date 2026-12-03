@@ -536,15 +536,21 @@ func (db *DB) MetaSnapshot() *DB {
 // neighbor's storage, and nothing is shared with the source. Empty lists stay
 // nil, as the per-list copies produced them.
 func CloneVectorTopology(levels []int, neighbors [][][]int) ([]int, [][][]int) {
-	outLevels := append([]int(nil), levels...)
-	layerCount, linkCount := 0, 0
+	outLevels, outNeighbors, _, _ := CloneVectorTopologyWithCounts(levels, neighbors)
+	return outLevels, outNeighbors
+}
+
+// CloneVectorTopologyWithCounts returns the same deep copy and the number of
+// slots in its packed layer-header and link arenas.
+func CloneVectorTopologyWithCounts(levels []int, neighbors [][][]int) (outLevels []int, outNeighbors [][][]int, layerCount, linkCount int) {
+	outLevels = append([]int(nil), levels...)
 	for _, layers := range neighbors {
 		layerCount += len(layers)
 		for _, links := range layers {
 			linkCount += len(links)
 		}
 	}
-	outNeighbors := make([][][]int, len(neighbors))
+	outNeighbors = make([][][]int, len(neighbors))
 	layerArena := make([][]int, layerCount)
 	linkArena := make([]int, linkCount)
 	for row, layers := range neighbors {
@@ -561,5 +567,5 @@ func CloneVectorTopology(levels []int, neighbors [][][]int) ([]int, [][][]int) {
 		}
 		outNeighbors[row] = rowLayers
 	}
-	return outLevels, outNeighbors
+	return outLevels, outNeighbors, layerCount, linkCount
 }

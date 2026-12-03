@@ -151,6 +151,13 @@ func TestHNSWCacheBudgetCoalescesOversizedHydration(t *testing.T) {
 		if first == nil || first != second || first == fresh || hydrations.Load() != 1 {
 			t.Fatal("compatible requests did not share the private hydration")
 		}
+		var packedBytes uint64
+		for _, layers := range first.neighbors {
+			packedBytes += vecHNSWNodeBytes(layers)
+		}
+		if !first.packedTopology || !first.trackTopology || first.topologyBytes != packedBytes {
+			t.Fatalf("hydrated topology charge = %d, want %d", first.topologyBytes, packedBytes)
+		}
 		got, err := first.search(t.Context(), f.queries[0], 0, 8, cache)
 		if err != nil || !reflect.DeepEqual(got, want) || f.cached() != nil || vecHNSWCacheBytes != 0 {
 			t.Fatalf("private graph hits=%v want=%v err=%v", got, want, err)
