@@ -58,6 +58,10 @@ const ragSearchDefaultRRFK = 60.0
 // size. Wider windows use a map when there are multiple text hits to merge.
 const ragFusionLinearCandidateLimit = 64
 
+// Wide windows with a small output can reject many ranks once the result
+// heap fills. Smaller windows already rank cheaply in one pass.
+const ragFusionPruneMinCandidates = 512
+
 // Two bytes per source row keep the direct lookup smaller than a hash table
 // when the table is at most twelve times larger than the candidate window.
 const ragFusionDenseRowsPerCandidate = 12
@@ -496,15 +500,19 @@ func ragFuseRanks[Rank uint16 | int](rowCount int, vecRows []vecScoredRow, ftsRo
 	// Negative scores let the bounded distance heap rank RRF scores highest
 	// first. Candidate positions break ties in original encounter order.
 	winners := newScoredHeap(k, len(candidates))
-	for position, candidate := range candidates {
-		score := 0.0
-		if candidate.vecRank > 0 {
-			score += 1.0 / (rrfK + float64(candidate.vecRank))
+	if len(candidates) >= ragFusionPruneMinCandidates && k <= len(candidates)/4 && rrfK >= 0 {
+		ragRankWideFusion(winners, candidates, rrfK, k)
+	} else {
+		for position, candidate := range candidates {
+			score := 0.0
+			if candidate.vecRank > 0 {
+				score += 1.0 / (rrfK + float64(candidate.vecRank))
+			}
+			if candidate.ftsRank > 0 {
+				score += 1.0 / (rrfK + float64(candidate.ftsRank))
+			}
+			pushAscendingVecTopK(winners, position, -score, k)
 		}
-		if candidate.ftsRank > 0 {
-			score += 1.0 / (rrfK + float64(candidate.ftsRank))
-		}
-		pushAscendingVecTopK(winners, position, -score, k)
 	}
 	ranked := topKFromHeap(winners, k)
 	ordered := make([]ragNativeCandidate, len(ranked))
@@ -523,6 +531,38 @@ func ragFuseRanks[Rank uint16 | int](rowCount int, vecRows []vecScoredRow, ftsRo
 		ordered[i] = entry
 	}
 	return ordered
+}
+
+// Larger ranks yield equal or lower contributions. Once a candidate loses
+// to the full heap, a later candidate with no better ranks and the same
+// number of contributions also loses, including on an equal score.
+func ragRankWideFusion[Rank uint16 | int](winners *vecScoredHeap, candidates []ragFusionRanks[Rank], rrfK float64, k int) {
+	singleLimit, pairedLimit := math.MaxInt, math.MaxInt
+	for position, candidate := range candidates {
+		best := int(min(candidate.vecRank, candidate.ftsRank))
+		worst := int(max(candidate.vecRank, candidate.ftsRank))
+		if best == 0 {
+			if worst >= singleLimit {
+				continue
+			}
+			score := 1.0 / (rrfK + float64(worst))
+			if len(*winners) == k && score <= -(*winners)[0].distance {
+				singleLimit = worst
+				continue
+			}
+			pushTopK(winners, position, -score, k)
+			continue
+		}
+		if best >= pairedLimit {
+			continue
+		}
+		score := 1.0/(rrfK+float64(candidate.vecRank)) + 1.0/(rrfK+float64(candidate.ftsRank))
+		if len(*winners) == k && score <= -(*winners)[0].distance {
+			pairedLimit = min(pairedLimit, worst)
+			continue
+		}
+		pushTopK(winners, position, -score, k)
+	}
 }
 
 // With only vector hits and a nonnegative RRF constant, scores decrease

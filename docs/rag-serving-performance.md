@@ -811,6 +811,38 @@ GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
   -benchmem -benchtime=200ms -count=5
 ```
 
+### Rank cutoffs in wide fusion
+
+When a candidate loses to the full result heap, later candidates with the
+same number of contributions and no better ranks can skip scoring. A losing
+single-branch rank supplies the single-branch cutoff. The larger rank of a
+losing pair supplies the cutoff for both ranks of a later pair. This works
+because larger ranks yield equal or lower contributions for a nonnegative
+RRF constant, and encounter order breaks ties. Fusion uses these cutoffs
+with at least 512 candidates and an output window no larger than one quarter
+of that count.
+
+| Workload | Median time before → after |
+| --- | ---: |
+| Fusion and output, 4,096 candidates per branch | 31.84 → 25.60 µs |
+| Warm hybrid SQL, 1,024 candidates per branch | 584.72 → 578.26 µs |
+| Fusion and output, 24 candidates per branch | 2.15 → 2.15 µs |
+| Warm hybrid SQL, 24 candidates per branch | 279.52 → 278.35 µs |
+| Filtered hybrid SQL, 24 candidates per branch | 129.83 → 129.70 µs |
+| Cold hybrid SQL, 24 candidates per branch | 81.91 → 81.05 ms |
+
+Wide hybrid SQL used 168,872 Go B/op and 134 allocations per query in both
+arms. Results are medians of five alternating 200 ms runs on Apple M2 Max
+with Go 1.27.4 and `GOMAXPROCS=2`. The baseline supplied `rag_search.go`
+from `6bd6a4e` through a Go overlay.
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^Benchmark(RAGHybridSearch(Wide|PreFilterSelective)?|RAGHybridColdCache|RAGFuseCandidates)$' \
+  -skip 'BenchmarkRAGFuseCandidates/candidate_k_256_.*' \
+  -benchmem -benchtime=200ms -count=5
+```
+
 ## Context index memory
 
 The context index stores document identity in its directory. Each chunk

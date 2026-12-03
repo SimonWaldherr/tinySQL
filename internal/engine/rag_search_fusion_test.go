@@ -145,6 +145,31 @@ func TestRAGFusionRankWidthBoundary(t *testing.T) {
 	}
 }
 
+func TestRAGFusionPrunesOnlyWorseRanks(t *testing.T) {
+	const window = 1024
+	table := &storage.Table{Rows: make([][]any, window*2)}
+	vec := make([]vecScoredRow, window)
+	fts := make([]ftsScored, window)
+	for i := range vec {
+		vec[i] = vecScoredRow{rowIdx: i, distance: float64(i)}
+		fts[i] = ftsScored{rowIdx: window/2 + i, score: float64(window - i)}
+	}
+	// Give a late vector hit a leading text rank and make text-only ranks
+	// nonmonotone in encounter order by repeating the first text-only hit.
+	fts[0].rowIdx = window - 1
+	fts[len(fts)-1].rowIdx = window
+	vec[10].rowIdx = -1
+	for _, rrfK := range []float64{0, 60, 1e17, math.Inf(1)} {
+		want := fullSortRAGFusion(len(table.Rows), vec, fts, rrfK)
+		for _, k := range []int{1, 6, 24, 768} {
+			got := ragFuseNativeCandidates(table, vec, fts, rrfK, k)
+			if !reflect.DeepEqual(got, want[:k]) {
+				t.Fatalf("rrf_k=%v k=%d: fusion differs from full sort", rrfK, k)
+			}
+		}
+	}
+}
+
 func TestRAGFuseVectorOnlyWindowMatchesGeneralPath(t *testing.T) {
 	table := benchmarkRAGFuseTable(100)
 	vec := []vecScoredRow{
