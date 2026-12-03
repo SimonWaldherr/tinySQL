@@ -951,6 +951,9 @@ leaves:
 // hold that one-page-behind state. The final page has no successor, so it's
 // written once after the loop exits instead of inside it.
 func (bt *BTree) writeOverflow(txID TxID, data []byte) (PageID, error) {
+	if bt.compactOverflowTail {
+		return bt.pager.writeArtifactOverflow(data)
+	}
 	cap := OverflowCapacity(bt.pager.pageSize)
 	var headID PageID
 	var prevBuf []byte

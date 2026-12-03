@@ -3,6 +3,7 @@ package pager
 import (
 	"encoding/binary"
 	"fmt"
+	"os"
 )
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -86,3 +87,73 @@ func (op *OverflowPage) Data() []byte {
 
 // Bytes returns the underlying page buffer.
 func (op *OverflowPage) Bytes() []byte { return op.buf }
+
+const artifactOverflowRunBytes = 128 << 10
+
+// writeArtifactOverflow builds immediately sealed pages for the append-only
+// table trees in a private artifact. Batch adjacent IDs across values to
+// avoid a separate cache frame and a system call per overflow page.
+func (p *Pager) writeArtifactOverflow(data []byte) (PageID, error) {
+	if len(data) == 0 {
+		return InvalidPageID, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return InvalidPageID, os.ErrClosed
+	}
+	size := OverflowCapacity(p.pageSize)
+	head := p.allocPageID()
+	id := head
+	for len(data) > 0 {
+		length := min(len(data), size)
+		next := InvalidPageID
+		if length < len(data) {
+			next = p.allocPageID()
+		}
+		if err := p.appendArtifactOverflowPage(id, next, data[:length]); err != nil {
+			return InvalidPageID, err
+		}
+		id, data = next, data[length:]
+	}
+	return head, nil
+}
+
+func (p *Pager) appendArtifactOverflowPage(id, next PageID, payload []byte) error {
+	size := len(p.overflowRun)
+	if size == 0 {
+		p.overflowFirst = id
+	} else if size == cap(p.overflowRun) || uint64(id) != uint64(p.overflowFirst)+uint64(size/p.pageSize) {
+		if err := p.flushArtifactOverflow(); err != nil {
+			return err
+		}
+		p.overflowFirst, size = id, 0
+	}
+	if p.overflowRun == nil {
+		p.overflowRun = make([]byte, 0, artifactOverflowRunBytes)
+	}
+	p.overflowRun = p.overflowRun[:size+p.pageSize]
+	page := p.overflowRun[size:]
+	clear(page)
+	op := InitOverflowPage(page, id)
+	op.SetNextOverflow(next)
+	if err := op.SetData(payload); err != nil {
+		return err
+	}
+	SetPageCRC(page)
+	return nil
+}
+
+// flushArtifactOverflow is called with p.mu held, before cached pages are
+// flushed. A cached update to one of these pages must win over its older image.
+func (p *Pager) flushArtifactOverflow() error {
+	if len(p.overflowRun) == 0 {
+		return nil
+	}
+	offset := int64(p.overflowFirst) * int64(p.pageSize)
+	if _, err := p.file.WriteAt(p.overflowRun, offset); err != nil {
+		return fmt.Errorf("write artifact overflow run at page %d: %w", p.overflowFirst, err)
+	}
+	p.overflowRun = p.overflowRun[:0]
+	return nil
+}

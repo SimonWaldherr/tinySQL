@@ -134,6 +134,76 @@ func TestArtifactAllocReusesCleanUnpinnedFrame(t *testing.T) {
 	}
 }
 
+func TestArtifactOverflowRunsRemainReadableAcrossFlush(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "overflow.pages")
+	p, err := OpenPager(PagerConfig{DBPath: path, MaxCachePages: 4, ArtifactBuild: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	large := make([]byte, artifactOverflowRunBytes+171)
+	for i := range large {
+		large[i] = byte(i % 251)
+	}
+	first, err := p.writeArtifactOverflow(large)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeGap := []byte("page pinned while its write buffer is reused")
+	second, err := p.writeArtifactOverflow(beforeGap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.CacheStats().CachedPages; got != 0 {
+		t.Fatalf("overflow writer cached %d frames, want 0", got)
+	}
+	pinned, err := p.ReadPage(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, page := p.AllocPage()
+	InitBTreePage(page, id, true)
+	if err := p.writeTreePage(0, id, page); err != nil {
+		t.Fatal(err)
+	}
+	p.UnpinPage(id)
+	afterGap := []byte("new run after an ordinary page allocation")
+	third, err := p.writeArtifactOverflow(afterGap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := WrapOverflowPage(pinned).Data(); !bytes.Equal(got, beforeGap) {
+		t.Fatalf("pinned page changed to %q while flushing", got)
+	}
+	p.UnpinPage(second)
+
+	verify := func(p *Pager) {
+		t.Helper()
+		tree := NewBTree(p, id)
+		for _, record := range []struct {
+			head PageID
+			data []byte
+		}{{first, large}, {second, beforeGap}, {third, afterGap}} {
+			got, err := tree.readOverflow(record.head, uint32(len(record.data)), nil, nil)
+			if err != nil || !bytes.Equal(got, record.data) {
+				t.Fatalf("overflow chain %d: read %d bytes, want %d, err=%v",
+					record.head, len(got), len(record.data), err)
+			}
+		}
+	}
+	verify(p)
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenPager(PagerConfig{DBPath: path, MaxCachePages: 4, ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	verify(reader)
+}
+
 func BenchmarkArtifactCheckpointRetainedPages(b *testing.B) {
 	const cachePages, pageCount = 16, 256
 	path := filepath.Join(b.TempDir(), "checkpoint.pages")

@@ -826,6 +826,38 @@ GOMAXPROCS=1 go test -tags sqliteimport ./benchmarks -run '^$' \
   -bench '^BenchmarkMBTilesArtifactAgainstSQLite(32K)?$' -benchmem -benchtime=1x
 ```
 
+### Overflow writes during private archive builds
+
+The private builder seals overflow pages as it encodes them and collects
+consecutive pages in a 128 KiB write buffer. It writes the run when the
+buffer fills, a page ID breaks the run, or the batch checkpoints. Each
+checkpoint writes any pending run before flushing the page cache. A read
+of a pending page gets a separate buffer so it can remain pinned across
+the next write. The builder still uses the same overflow chains, page
+checksums and final publication audit.
+
+Five alternating samples of three imports against `b62ba23` on Apple M2
+Max with Go 1.27.4 and one Go worker measured the following Go allocation
+volume. Both import fixtures use 2,048 tiles of 4,097 bytes each.
+
+| Fixture | Layout | Go B/op before → after | Allocations/op before → after |
+| --- | --- | ---: | ---: |
+| SQLite source, distinct payloads | Normalized | 24,035,080 → 16,459,709 | 31,171 → 27,554 |
+| SQLite source, 32 shared payloads | Normalized | 12,761,616 → 12,834,864 | 15,060 → 15,122 |
+| Native stream, distinct payloads | Flat | 11,005,269 → 2,718,514 | 10,843 → 6,892 |
+| Native stream, distinct payloads | Normalized | 14,045,266 → 6,434,069 | 25,669 → 22,027 |
+
+Page-file sizes were identical within each fixture. For the distinct
+SQLite-source import, elapsed times ranged from 88 to 271 ms before the
+change and from 96 to 218 ms after it. The inline-only native batch
+control retained 2,669 allocations per import.
+
+```sh
+GOMAXPROCS=1 go test -p 1 -tags sqliteimport ./internal/importer -run '^$' \
+  -bench '^Benchmark(FlatMBTilesToNormalizedArtifact|DirectTileArtifactLayout|ImportTileArtifactBatch)$' \
+  -benchmem -benchtime=3x -count=5
+```
+
 For a read-only `paged_index` database, a prepared point lookup on a complete
 unique key seeks directly to its row in the B-tree. This covers both steps
 in a normalized MBTiles read, from `(zoom_level, tile_column, tile_row)` in

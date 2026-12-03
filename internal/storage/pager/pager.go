@@ -294,6 +294,8 @@ type Pager struct {
 	closed   bool
 
 	checkpointBuf []byte // bounded scratch for private artifact page runs
+	overflowFirst PageID
+	overflowRun   []byte // sealed overflow pages waiting for a private-build write
 
 	pageReads   atomic.Int64
 	cacheHits   atomic.Int64
@@ -467,6 +469,16 @@ func (p *Pager) readPageRaw(id PageID) ([]byte, error) {
 }
 
 func (p *Pager) readPageInto(id PageID, buf []byte) error {
+	// Callers hold the pager lock when the private build can have a pending
+	// run. Give readers their own buffer before the run is reused.
+	if len(p.overflowRun) != 0 && id >= p.overflowFirst {
+		page := uint64(id - p.overflowFirst)
+		if page < uint64(len(p.overflowRun)/p.pageSize) {
+			start := int(page) * p.pageSize
+			copy(buf, p.overflowRun[start:start+p.pageSize])
+			return VerifyPageCRC(buf)
+		}
+	}
 	off := int64(id) * int64(p.pageSize)
 	if _, err := p.file.ReadAt(buf, off); err != nil {
 		return fmt.Errorf("read page %d: %w", id, err)
@@ -756,12 +768,7 @@ func (p *Pager) AllocPage() (PageID, []byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	pid := p.freeMgr.Alloc()
-	if pid == InvalidPageID {
-		pid = p.sb.NextPageID
-		p.sb.NextPageID++
-		p.sb.PageCount++
-	}
+	pid := p.allocPageID()
 	p.pool.mu.Lock()
 	var frame *PageFrame
 	// An artifact builder can use the clean, unpinned frame it would evict
@@ -779,6 +786,17 @@ func (p *Pager) AllocPage() (PageID, []byte) {
 	p.pool.put(frame)
 	p.pool.mu.Unlock()
 	return pid, frame.buf
+}
+
+// allocPageID reserves an ID while holding p.mu.
+func (p *Pager) allocPageID() PageID {
+	if id := p.freeMgr.Alloc(); id != InvalidPageID {
+		return id
+	}
+	id := p.sb.NextPageID
+	p.sb.NextPageID++
+	p.sb.PageCount++
+	return id
 }
 
 // FreePage marks a page as free for reuse.
@@ -834,6 +852,9 @@ func (p *Pager) Checkpoint() error {
 		}
 	}
 
+	if err := p.flushArtifactOverflow(); err != nil {
+		return err
+	}
 	if err := p.flushDirtyPages(); err != nil {
 		return err
 	}
