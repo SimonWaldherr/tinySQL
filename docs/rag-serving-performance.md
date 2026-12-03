@@ -696,18 +696,29 @@ These are medians of five 200 ms runs on Apple M2 Max with Go 1.27.4 and
 `GOMAXPROCS=2`. The baseline uses the same SQL fixtures with the fusion
 implementation from `0d8ff52` supplied through a Go overlay.
 
-| Workload | Go B/op before → after | Allocs/op before → after |
-| --- | ---: | ---: |
-| Hybrid SQL, 24 candidates | 35,592 → 32,704 | 144 → 142 |
-| Hybrid SQL, 24 candidates with pre-filter | 35,608 → 32,720 | 143 → 141 |
-| Hybrid SQL, 1,024 candidates | 410,264 → 310,096 | 174 → 173 |
-| Fusion and result materialization, 4,096 candidates per branch | 837,010 → 445,305 | 232 → 232 |
-
 ```sh
 GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
   -bench '^Benchmark(RAGFuseCandidates|RAGHybridSearch(Wide|PreFilterSelective)?)$' \
   -benchmem -benchtime=200ms -count=5
 ```
+
+### Direct row lookup for wider fusion windows
+
+Fusion uses two-byte row slots when the combined input fits in 65,535 slots
+and the table has at most twelve rows per input candidate. Wider or sparser
+inputs use a hash map. The direct lookup preserves candidate encounter order
+and duplicate-row handling.
+
+| Workload | Go B/op before → after | Allocs/op before → after | Median time before → after |
+| --- | ---: | ---: | ---: |
+| Hybrid SQL, 1,024 candidates per branch | 238,840 → 205,912 | 149 → 141 | 629.82 → 609.17 µs |
+| Hybrid SQL, 24 candidates per branch | 31,856 → 31,856 | 137 → 137 | 289.85 → 291.45 µs |
+| Filtered hybrid SQL, 24 candidates per branch | 31,872 → 31,872 | 136 → 136 | 129.58 → 131.33 µs |
+| Fusion and output, 4,096 candidates per branch | 445,304 → 166,136 | 232 → 200 | 147.47 → 49.11 µs |
+| Fusion and output, 256 candidates per branch over 65,536 rows | 45,336 → 45,336 | 201 → 201 | 16.40 → 16.59 µs |
+
+These are medians of five 200 ms runs with the command above on Apple M2 Max
+with Go 1.27.4. The pre-change run used the `d8996da` fusion implementation.
 
 ## Context index memory
 

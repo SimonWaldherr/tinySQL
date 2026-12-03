@@ -64,7 +64,7 @@ func TestRAGFuseCandidatesNativeRows(t *testing.T) {
 	}
 }
 
-func TestRAGFuseCandidatesSmallWindowMatchesMapPath(t *testing.T) {
+func TestRAGFuseCandidatesSmallWindowMatchesIndexedPath(t *testing.T) {
 	table := benchmarkRAGFuseTable(96)
 	vecRows := make([]vecScoredRow, 24)
 	ftsRows := make([]ftsScored, 24)
@@ -75,19 +75,18 @@ func TestRAGFuseCandidatesSmallWindowMatchesMapPath(t *testing.T) {
 	got := ragFuseCandidates(table, vecRows, ftsRows, "cosine", 60, 6)
 
 	// Invalid candidates are skipped after their rank is assigned. Appending
-	// them forces the wide-window map path without changing any valid rank or
-	// output row, giving the small linear probe a direct behavioral oracle.
+	// them forces indexed fusion without changing any valid rank or output row.
 	wideFTS := append([]ftsScored(nil), ftsRows...)
 	for i := 0; i < ragFusionLinearCandidateLimit; i++ {
 		wideFTS = append(wideFTS, ftsScored{rowIdx: -1})
 	}
 	want := ragFuseCandidates(table, vecRows, wideFTS, "cosine", 60, 6)
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("small fusion = %#v, map fusion = %#v", got, want)
+		t.Fatalf("small fusion = %#v, indexed fusion = %#v", got, want)
 	}
 }
 
-func TestRAGFuseSparseTextMatchesMapPath(t *testing.T) {
+func TestRAGFuseSparseTextMatchesIndexedPath(t *testing.T) {
 	table := benchmarkRAGFuseTable(100)
 	vec := make([]vecScoredRow, 80)
 	for i := range vec {
@@ -95,12 +94,33 @@ func TestRAGFuseSparseTextMatchesMapPath(t *testing.T) {
 	}
 	vec[79].rowIdx = 1 // The last occurrence receives the text score.
 	for _, text := range [][]ftsScored{nil, {{rowIdx: 1, score: 2}}, {{rowIdx: 99, score: 2}}} {
-		// Invalid trailing IDs force hashed fusion without adding output rows.
+		// Invalid trailing IDs force indexed fusion without adding output rows.
 		padded := append(append([]ftsScored(nil), text...), ftsScored{rowIdx: -1}, ftsScored{rowIdx: -1})
 		got := ragFuseNativeCandidates(table, vec, text, 60, 100)
 		want := ragFuseNativeCandidates(table, vec, padded, 60, 100)
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("ranks or scores differ for text candidates %v", text)
+		}
+	}
+}
+
+func TestRAGFusionDenseMatchesSparseIndex(t *testing.T) {
+	dense := &storage.Table{Rows: make([][]any, 128)}
+	sparse := &storage.Table{Rows: make([][]any, 16384)}
+	vec := make([]vecScoredRow, 80)
+	fts := make([]ftsScored, 80)
+	for i := range vec {
+		vec[i] = vecScoredRow{rowIdx: i%67 - 1, distance: float64(i)}
+		fts[i] = ftsScored{rowIdx: 33 + i%67, score: float64(i)}
+	}
+	for _, k := range []int{1, 24, 160} {
+		want := fullSortRAGFusion(len(dense.Rows), vec, fts, 60)
+		want = want[:min(k, len(want))]
+		for _, table := range []*storage.Table{dense, sparse} {
+			got := ragFuseNativeCandidates(table, vec, fts, 60, k)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("table rows=%d k=%d: fusion differs from full sort", len(table.Rows), k)
+			}
 		}
 	}
 }
@@ -185,23 +205,26 @@ func BenchmarkRAGFuseCandidates(b *testing.B) {
 		candidates int
 		textHits   int
 		k          int
+		rowStride  int
 	}{
 		{name: "candidate_k_24_return_6", candidates: 24, textHits: 24, k: 6},
 		{name: "candidate_k_256_return_24", candidates: 256, textHits: 256, k: 24},
 		{name: "candidate_k_256_no_text", candidates: 256, textHits: 0, k: 24},
 		{name: "candidate_k_256_one_text", candidates: 256, textHits: 1, k: 24},
+		{name: "candidate_k_256_sparse_table", candidates: 256, textHits: 256, k: 24, rowStride: 128},
 		{name: "candidate_k_4096_return_24", candidates: 4096, textHits: 4096, k: 24},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			table := benchmarkRAGFuseTable(tc.candidates * 2)
+			stride := max(1, tc.rowStride)
+			table := benchmarkRAGFuseTable(tc.candidates * 2 * stride)
 			vecRows := make([]vecScoredRow, tc.candidates)
 			ftsRows := make([]ftsScored, tc.textHits)
 			for i := range vecRows {
-				vecRows[i] = vecScoredRow{rowIdx: i, distance: float64(i) / float64(tc.candidates)}
+				vecRows[i] = vecScoredRow{rowIdx: i * stride, distance: float64(i) / float64(tc.candidates)}
 			}
 			for i := range ftsRows {
 				// Start halfway into the vector list so a full text window has 50% overlap.
-				ftsRows[i] = ftsScored{rowIdx: tc.candidates/2 + i, score: float64(tc.candidates - i)}
+				ftsRows[i] = ftsScored{rowIdx: (tc.candidates/2 + i) * stride, score: float64(tc.candidates - i)}
 			}
 
 			b.ReportAllocs()

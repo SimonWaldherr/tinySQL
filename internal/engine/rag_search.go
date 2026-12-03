@@ -22,6 +22,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 
@@ -56,6 +57,10 @@ const ragSearchDefaultRRFK = 60.0
 // A small linear probe is cheaper than allocating and hashing a map at that
 // size. Wider windows use a map when there are multiple text hits to merge.
 const ragFusionLinearCandidateLimit = 64
+
+// Two bytes per source row keep the direct lookup smaller than a hash table
+// when the table is at most twelve times larger than the candidate window.
+const ragFusionDenseRowsPerCandidate = 12
 
 // RAGSearchTableFunc implements the RAG_SEARCH table-valued function.
 type RAGSearchTableFunc struct{}
@@ -412,18 +417,25 @@ func ragFuseNativeCandidates(table *storage.Table, vecRows []vecScoredRow, ftsRo
 	if k <= 0 {
 		return []ragNativeCandidate{}
 	}
+	rowCount := len(table.Rows)
 	if len(ftsRows) == 0 && rrfK >= 0 {
-		return ragVectorOnlyCandidates(len(table.Rows), vecRows, rrfK, k)
+		return ragVectorOnlyCandidates(rowCount, vecRows, rrfK, k)
 	}
 
 	// The two retrieval branches operate on the same immutable table snapshot,
 	// so a physical row index is a complete identity.
 	candidateCap := len(vecRows) + len(ftsRows)
-	var byRow map[int]int
-	// Only the text branch probes the map. Even a wide vector window takes
+	var denseSlots []uint16
+	var sparseSlots map[int]int
+	// Only the text branch probes the index. Even a wide vector window takes
 	// at most one linear scan when a rare text term matches a single row.
 	if len(ftsRows) > 1 && candidateCap > ragFusionLinearCandidateLimit {
-		byRow = make(map[int]int, min(candidateCap, len(table.Rows)))
+		if candidateCap <= math.MaxUint16 && rowCount <= candidateCap*ragFusionDenseRowsPerCandidate {
+			// Slot numbers start at one, leaving zero for an unseen row.
+			denseSlots = make([]uint16, rowCount)
+		} else {
+			sparseSlots = make(map[int]int, min(candidateCap, rowCount))
+		}
 	}
 	var small [ragFusionLinearCandidateLimit]ragFusionRanks
 	candidates := small[:0]
@@ -431,23 +443,28 @@ func ragFuseNativeCandidates(table *storage.Table, vecRows []vecScoredRow, ftsRo
 		candidates = make([]ragFusionRanks, 0, candidateCap)
 	}
 	for rank, candidate := range vecRows {
-		if candidate.rowIdx < 0 || candidate.rowIdx >= len(table.Rows) {
+		if candidate.rowIdx < 0 || candidate.rowIdx >= rowCount {
 			continue
 		}
 		candidates = append(candidates, ragFusionRanks{vecRank: rank + 1})
-		if byRow != nil {
-			byRow[candidate.rowIdx] = len(candidates)
+		if denseSlots != nil {
+			denseSlots[candidate.rowIdx] = uint16(len(candidates))
+		} else if sparseSlots != nil {
+			sparseSlots[candidate.rowIdx] = len(candidates)
 		}
 	}
 	for rank, candidate := range ftsRows {
-		if candidate.rowIdx < 0 || candidate.rowIdx >= len(table.Rows) {
+		if candidate.rowIdx < 0 || candidate.rowIdx >= rowCount {
 			continue
 		}
 		position := -1
-		if byRow != nil {
-			position = byRow[candidate.rowIdx] - 1
-		} else {
-			// Preserve the map path's duplicate behavior: its last vector entry
+		switch {
+		case denseSlots != nil:
+			position = int(denseSlots[candidate.rowIdx]) - 1
+		case sparseSlots != nil:
+			position = sparseSlots[candidate.rowIdx] - 1
+		default:
+			// Preserve the indexed paths' duplicate behavior: the last vector entry
 			// wins, so probe in reverse order.
 			for i := len(candidates) - 1; i >= 0; i-- {
 				if candidates[i].rowIdx(vecRows, ftsRows) == candidate.rowIdx {
@@ -458,8 +475,10 @@ func ragFuseNativeCandidates(table *storage.Table, vecRows []vecScoredRow, ftsRo
 		}
 		if position < 0 {
 			candidates = append(candidates, ragFusionRanks{ftsRank: rank + 1})
-			if byRow != nil {
-				byRow[candidate.rowIdx] = len(candidates)
+			if denseSlots != nil {
+				denseSlots[candidate.rowIdx] = uint16(len(candidates))
+			} else if sparseSlots != nil {
+				sparseSlots[candidate.rowIdx] = len(candidates)
 			}
 		} else {
 			candidates[position].ftsRank = rank + 1
