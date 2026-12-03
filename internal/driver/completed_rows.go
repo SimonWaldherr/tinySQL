@@ -13,23 +13,28 @@ import (
 // completedRows holds a synchronous zero- or one-row result. The driver has
 // already released the connection's reader reservation and prepared AST.
 type completedRows struct {
-	mu     sync.Mutex
-	result engine.CompletedSelectRow
-	col    [1]string
+	mu   sync.Mutex
+	cols []string
+	row  engine.Row
+	err  error
+	col  [1]string
 }
 
-func newCompletedRows(result engine.CompletedSelectRow) *completedRows {
-	r := &completedRows{result: result}
+func newCompletedRows(result engine.CompletedSelectRow) driver.Rows {
+	if value, present, inline := result.ScalarValue(); inline {
+		return &completedScalarRows{col: [1]string{result.Cols[0]}, value: value, present: present, err: result.Err}
+	}
+	r := &completedRows{row: result.Row, err: result.Err}
 	if len(result.Cols) == 1 {
 		r.col[0] = result.Cols[0]
-		r.result.Cols = r.col[:]
+		r.cols = r.col[:]
 	} else {
-		r.result.Cols = append([]string(nil), result.Cols...)
+		r.cols = append([]string(nil), result.Cols...)
 	}
 	return r
 }
 
-func (r *completedRows) Columns() []string { return r.result.Cols }
+func (r *completedRows) Columns() []string { return r.cols }
 
 func (*completedRows) ColumnTypeDatabaseTypeName(int) string { return "TEXT" }
 
@@ -41,8 +46,8 @@ func (*completedRows) ColumnTypeScanType(int) reflect.Type { return reflect.Type
 // Neither conversion nor returning the row to the engine needs the mutex.
 func (r *completedRows) take() engine.CompletedSelectRow {
 	r.mu.Lock()
-	result := r.result
-	r.result.Row = nil
+	result := engine.CompletedSelectRow{Cols: r.cols, Row: r.row, Err: r.err}
+	r.row = nil
 	r.mu.Unlock()
 	return result
 }
@@ -70,4 +75,46 @@ func (r *completedRows) Next(dest []driver.Value) error {
 		}
 	}
 	return nil
+}
+
+type completedScalarRows struct {
+	mu      sync.Mutex
+	col     [1]string
+	value   any
+	err     error
+	present bool
+}
+
+func (r *completedScalarRows) Columns() []string { return r.col[:] }
+
+func (*completedScalarRows) ColumnTypeDatabaseTypeName(int) string { return "TEXT" }
+
+func (*completedScalarRows) ColumnTypeNullable(int) (bool, bool) { return true, true }
+
+func (*completedScalarRows) ColumnTypeScanType(int) reflect.Type { return reflect.TypeFor[any]() }
+
+func (r *completedScalarRows) take() (any, bool) {
+	r.mu.Lock()
+	value, present := r.value, r.present
+	r.value, r.present = nil, false
+	r.mu.Unlock()
+	return value, present
+}
+
+func (r *completedScalarRows) Close() error {
+	r.take()
+	return r.err
+}
+
+func (r *completedScalarRows) Next(dest []driver.Value) error {
+	value, present := r.take()
+	if !present {
+		if r.err != nil {
+			return r.err
+		}
+		return io.EOF
+	}
+	var err error
+	dest[0], err = driverResultValue(value, r.col[0])
+	return err
 }

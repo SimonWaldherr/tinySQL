@@ -127,6 +127,61 @@ func TestCompletedRowsPreservesTerminalError(t *testing.T) {
 	}
 }
 
+func TestCompletedScalarRowsKeepBlobOwnershipAndNull(t *testing.T) {
+	db := storage.NewDB()
+	defer db.Close()
+	c := &conn{srv: newServer(db, cfg{tenant: "default"}), tenant: "default"}
+	ctx := t.Context()
+	for _, query := range []string{
+		`CREATE TABLE scalar_result (id INT PRIMARY KEY, payload BLOB)`,
+		`INSERT INTO scalar_result VALUES (1, X'2a'), (2, NULL)`,
+	} {
+		if _, err := c.execSQL(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []int{1, 2, 3, 1} {
+		stmt, err := engine.NewParser(`SELECT payload AS "Payload" FROM scalar_result WHERE id = ` + strconv.Itoa(id)).ParseStatement()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := c.queryStatement(ctx, stmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := raw.(*completedScalarRows); !ok {
+			t.Fatalf("result type = %T, want completedScalarRows", raw)
+		}
+		if cols := raw.Columns(); len(cols) != 1 || cols[0] != "Payload" {
+			t.Fatalf("columns = %v", cols)
+		}
+		dest := []driver.Value{"unread"}
+		err = raw.Next(dest)
+		switch id {
+		case 1:
+			if payload, ok := dest[0].([]byte); err != nil || !ok || !bytes.Equal(payload, []byte{42}) {
+				t.Fatalf("BLOB row = %v, err %v", dest, err)
+			} else {
+				payload[0] = 9
+			}
+		case 2:
+			if err != nil || dest[0] != nil {
+				t.Fatalf("NULL row = %v, err %v", dest, err)
+			}
+		case 3:
+			if err != io.EOF {
+				t.Fatalf("miss Next = %v, want EOF", err)
+			}
+		}
+		if err := raw.Next(dest); err != io.EOF {
+			t.Fatalf("terminal Next = %v, want EOF", err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkDriverCompletedSelect(b *testing.B) {
 	db := openStreamingDriverDB(b, 64)
 	if _, err := db.Exec(`CREATE UNIQUE INDEX completed_id ON stream_rows(id)`); err != nil {

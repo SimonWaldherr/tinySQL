@@ -232,20 +232,31 @@ type resultStreamHeader struct {
 }
 
 // CompletedSelectRow is a synchronous SELECT result with at most one row.
-// Cols is borrowed read-only metadata. The receiver owns Row and must release
-// it after consumption or when abandoning the result.
+// Cols is borrowed read-only metadata. A direct single-column projection may
+// carry its value inline, otherwise the receiver owns Row and must release it.
 type CompletedSelectRow struct {
 	Cols []string
 	Row  Row
 	Err  error
 
-	ready bool
+	value       any
+	singleValue bool
+	hasValue    bool
+	ready       bool
 }
 
-// ReleaseRow returns the owned row map for reuse and clears the reference.
+// ScalarValue reports whether the result uses an inline value. hasRow
+// distinguishes a SQL NULL from an empty result.
+func (r CompletedSelectRow) ScalarValue() (value any, hasRow, inline bool) {
+	return r.value, r.hasValue, r.singleValue
+}
+
+// ReleaseRow returns any owned row map for reuse and drops the row's values.
 func (r *CompletedSelectRow) ReleaseRow() {
 	releasePooledRow(r.Row)
 	r.Row = nil
+	r.value = nil
+	r.hasValue = false
 }
 
 // ExecuteStream starts a statement and returns as soon as its result columns
@@ -431,6 +442,11 @@ func streamSmallSelect(ctx context.Context, db *storage.DB, tenant string, sel *
 		limit = *plan.limit
 	}
 
+	valueColumn := -1
+	if result != nil && candidates <= 1 && len(plan.projs) == 1 && len(plan.outputCols) == 1 {
+		valueColumn = plan.projs[0].colIdx
+	}
+	var value any
 	var out [syncStreamMaxRows]Row
 	produced := 0
 	var st simpleScanState
@@ -480,12 +496,16 @@ func streamSmallSelect(ctx context.Context, db *storage.DB, tenant string, sel *
 				st.matched++
 				continue
 			}
-			row, err := projectRawRowPooled(plan, raw)
-			if err != nil {
-				evalErr = err
-				return
+			if valueColumn >= 0 {
+				value = raw[valueColumn]
+			} else {
+				row, err := projectRawRowPooled(plan, raw)
+				if err != nil {
+					evalErr = err
+					return
+				}
+				out[produced] = row
 			}
-			out[produced] = row
 			produced++
 			st.emitted++
 			if limit >= 0 && st.emitted >= limit {
@@ -502,6 +522,11 @@ func streamSmallSelect(ctx context.Context, db *storage.DB, tenant string, sel *
 	}
 	if evalErr != nil || finished || st.next >= candidates {
 		recordAudit(ctx, db, tenant, sel, evalErr)
+		if valueColumn >= 0 {
+			*result = CompletedSelectRow{Cols: plan.outputCols, Err: evalErr, value: value,
+				singleValue: true, hasValue: produced == 1, ready: true}
+			return nil, nil
+		}
 		return completedResultStream(ctx, plan.outputCols, out[:produced], st.scanned, evalErr, buffer, result), nil
 	}
 

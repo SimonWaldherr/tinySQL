@@ -391,6 +391,18 @@ Compared with SQLite in the same processes, the paired differences were
 +1 ns and −47 ns, respectively. Allocation volume and counts were
 unchanged from the preceding revision.
 
+A resident synchronous scan with at most one candidate and one direct
+projected column carries the value inline. The driver distinguishes a
+missing row from a SQL NULL and copies BLOBs through its usual conversion.
+
+Five alternating 250 ms samples used an overlay restoring `stream.go` and
+`completed_rows.go` from `d8996da`. SQLite figures are from the current runs.
+
+| Workload | tinySQL ns/op | tinySQL B/op | tinySQL allocs/op | SQLite ns/op | SQLite B/op | SQLite allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All hits | 1,752 → 1,659 | 984 → 968 | 14 | 1,747 | 1,112 | 21 |
+| One miss in eight | 1,662 → 1,613 | 917 → 901 | 13 | 1,730 | 1,045 | 20 |
+
 ## Prepared single-row UPSERT
 
 A triggerless single-row `INSERT ... ON CONFLICT ... DO UPDATE` on a tenant
