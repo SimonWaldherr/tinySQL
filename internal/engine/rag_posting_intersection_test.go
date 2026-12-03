@@ -26,7 +26,7 @@ func TestRAGFilteredPostingsMatchAuthorizedScan(t *testing.T) {
 	}
 	table.Version++
 	cache := getFTSDocCache("default", table, []int{0})
-	for _, stride := range []int{1, 2, 73, 777, 9000} {
+	for _, stride := range []int{1, 2, 9, 10, 32, 73, 777, 9000} {
 		for _, offset := range []int{0, 127, 4095, 5000} {
 			filter := &ragRowFilter{}
 			allowed := make([]int32, 0)

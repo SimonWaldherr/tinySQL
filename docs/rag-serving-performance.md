@@ -1286,6 +1286,42 @@ GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
   -benchmem -benchtime=200ms -count=5
 ```
 
+### Posting seeks for filtered ranking
+
+The filtered ranker skips ranges of postings between authorized row IDs.
+It walks short gaps and seeks when the next eight postings are also outside
+the authorized set. Because posting IDs are sorted and distinct, the
+difference between the current and target row bounds the search and gives
+the exact posting position for consecutive IDs. BM25 scoring still uses the
+authorized corpus statistics and the original posting frequencies. The seek
+needs no additional buffers or cache entries.
+
+On the warm shared-index SQL fixture, 625 of 20,000 chunks are authorized
+and six hits are returned. The baseline profile attributed 0.53 of 0.63
+sampled CPU seconds in the SQL executor to filtered posting ranking.
+
+| Workload | Median time before → after | Go B/op | Allocs/op |
+| --- | ---: | ---: | ---: |
+| Shared-index SQL, 625 authorized rows | 27.79 → 9.53 µs | 5,048 | 44 |
+| Shared-index SQL, 12 authorized rows | 3.12 → 3.08 µs | 5,128 | 42 |
+| Shared-index SQL, 5,000 authorized rows | 16.69 → 15.86 µs | 18,968 | 140 |
+| Cold query plan, 512 authorized rows and a warm index | 7.65 → 7.71 µs | 11,832 | 90 |
+| Filtered common term, every fourth row authorized | 54.01 → 49.99 µs | 400 | 3 |
+| Filtered disjunction, every row authorized | 27.86 → 22.20 µs | 1,584 | 12 |
+| Unfiltered common term SQL | 33.96 → 33.95 µs | 7,968 | 62 |
+
+These are medians of five alternating runs on Apple M2 Max with Go 1.27.4
+and `GOMAXPROCS=2`. The baseline used `73ab5a0`.
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^(BenchmarkRAGAuthorizedFTS|BenchmarkRAGFilteredFTSColdPlan|BenchmarkRAGFilteredPostingSelectivity)$/^(warm_medium_shared_index|warm_shared_index|stride1|stride4|allowed=512)$' \
+  -benchmem -benchtime=140ms -count=5
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^Benchmark(RAGFTSFilteredBranch|RAGFTSCommonTerm)$' \
+  -benchmem -benchtime=10000x -count=5
+```
+
 ### Indexed heap for wide FTS disjunctions
 
 Wide unfiltered OR queries can rank postings directly in one top-k heap.

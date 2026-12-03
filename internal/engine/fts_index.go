@@ -1031,30 +1031,42 @@ func ftsFilteredTermPostingTopK(ctx context.Context, cache *ftsDocCacheEntry, te
 	blocks := cache.postingBlocks[term]
 	postings := cache.postings[term]
 	allowedPos := 0
+	nextContextCheck := 1024
 	for pi := 0; pi < len(postings); pi++ {
-		// Authorization is applied before local top-k selection. Both lists are
-		// immutable, sorted physical row IDs. A nil list means unrestricted.
-		if allowed != nil {
-			if pi&1023 == 0 {
-				if err := checkCtx(ctx); err != nil {
-					return err
-				}
+		if pi >= nextContextCheck {
+			if err := checkCtx(ctx); err != nil {
+				return err
 			}
-			for allowedPos < len(allowed) && allowed[allowedPos] < postings[pi] {
-				allowedPos++
-			}
-			if allowedPos == len(allowed) {
-				break
-			}
-			if postings[pi] < allowed[allowedPos] {
-				// Large gaps (e.g. a handful of allowed IDs) should not scan the corpus.
-				if int64(allowed[allowedPos])-int64(postings[pi]) > 64 {
-					target := allowed[allowedPos]
-					pi += sort.Search(len(postings)-pi, func(i int) bool { return postings[pi+i] >= target }) - 1
-				}
-				continue
-			}
+			nextContextCheck = pi + 1024
 		}
+		row := postings[pi]
+		for allowedPos < len(allowed) && allowed[allowedPos] < row {
+			allowedPos++
+		}
+		if allowedPos == len(allowed) {
+			break
+		}
+		target := allowed[allowedPos]
+		if row < target {
+			const lookahead = 8
+			if pi+lookahead < len(postings) && postings[pi+lookahead] < target {
+				// Sorted, distinct IDs advance by at least one per posting.
+				// The row-ID difference bounds the seek and gives the exact
+				// position whenever the intervening postings are consecutive.
+				end := int(min(int64(len(postings)-1), int64(pi)+int64(target)-int64(row)))
+				switch last := postings[end]; {
+				case last < target:
+					return nil
+				case last == target:
+					pi = end - 1
+				default:
+					start := pi + lookahead + 1
+					pi = start + sort.Search(end-start, func(i int) bool { return postings[start+i] >= target }) - 1
+				}
+			}
+			continue
+		}
+		allowedPos++
 		if pi%storage.FTSPostingBlockSize == 0 && len(*local) == k && pi/storage.FTSPostingBlockSize < len(blocks) {
 			block := blocks[pi/storage.FTSPostingBlockSize]
 			norm := block.MinDocLen
@@ -1073,12 +1085,6 @@ func ftsFilteredTermPostingTopK(ctx context.Context, cache *ftsDocCacheEntry, te
 				}
 				pi += storage.FTSPostingBlockSize - 1
 				continue
-			}
-		}
-		row := postings[pi]
-		if pi&1023 == 0 {
-			if err := checkCtx(ctx); err != nil {
-				return err
 			}
 		}
 		ri := int(row)
