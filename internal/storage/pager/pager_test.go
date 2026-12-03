@@ -3,7 +3,9 @@ package pager
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"sort"
@@ -29,7 +31,12 @@ func TestPageHeader_MarshalRoundTrip(t *testing.T) {
 
 func TestCRC_DetectsCorruption(t *testing.T) {
 	buf := NewPage(DefaultPageSize, PageTypeBTreeLeaf, 1)
+	buf[100] = 17
+	want := crc32.Checksum(buf, crcTable)
 	SetPageCRC(buf)
+	if got := UnmarshalHeader(buf).CRC; got != want {
+		t.Fatalf("stored CRC = %08x, want %08x", got, want)
+	}
 	if err := VerifyPageCRC(buf); err != nil {
 		t.Fatalf("valid CRC failed: %v", err)
 	}
@@ -382,6 +389,21 @@ func TestPagerReopensStoredPageSize(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestPagerReadOnlyRequiresExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "missing.pages")
+	if p, err := OpenPager(PagerConfig{DBPath: path, ReadOnly: true}); !errors.Is(err, os.ErrNotExist) {
+		if p != nil {
+			_ = p.Close()
+		}
+		t.Fatalf("open missing file: %v, want not-exist error", err)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("read-only open left entries %v, err=%v", files, err)
 	}
 }
 

@@ -418,10 +418,9 @@ GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
 
 When a normalized audit follows tile IDs to their images, it can reuse the
 pinned index and image-table leaves for nearby keys. The reader releases both
-pins when the audit returns. Catalog lookup decodes JSON on the borrowed page,
-and the pager uses stack space for the default-size superblock and starts
-read-only page maps at up to 32 entries. The configured cache ceiling still
-applies as the maps grow.
+pins when the audit returns. Catalog lookup decodes JSON on the borrowed page.
+Read-only page maps start at up to 32 entries and grow to the configured
+cache ceiling.
 
 Five alternating 140 ms samples against `bcdcf97` gave these medians on
 the same fixtures with one Go worker. Set `-count=5` in the command above
@@ -450,6 +449,22 @@ and verifying the first tile. Allocation count fell from 299 to 272. The
 uncached control stayed at 5.87 ms and still ran the full archive audit.
 SQLite's immutable open and first read took 92 µs and 24,741 Go B/op in
 the current runs.
+
+After the inventory still matches, the reader can reuse the parsed manifest.
+The audit cache only retains manifests of up to 16 KiB on disk. Public
+manifest results remain independently mutable. Read-only opens check for a
+missing file as part of opening it. The pager reuses common superblock read
+buffers and applies the same page CRC without allocating a checksum writer.
+
+Five alternating 140 ms samples against `0d8ff52` on the same host gave these
+medians. The normalized fixture and first-tile parity check are the same as
+above.
+
+| Audit or first read | Time | Go B/op | Allocations |
+| --- | ---: | ---: | ---: |
+| Open and read, uncached audit | 6.19 → 6.23 ms | 2,084,722 → 2,065,491 | 1,658 → 1,423 |
+| Open and read, cached audit | 146 → 95 µs | 125,894 → 110,363 | 272 → 196 |
+| SQLite immutable open and read | 97 µs | 24,743 | 88 |
 
 Ordered imports can leave a nearly full rightmost B-tree leaf intact when
 starting a new one.

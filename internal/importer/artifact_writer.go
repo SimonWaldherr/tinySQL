@@ -337,7 +337,8 @@ func writeChecksumsFile(ctx context.Context, root string, dataChecksums map[stri
 // of the audited files before renaming them into place. Capture the identity
 // before publication so a concurrent replacement cannot inherit this audit.
 func finalizeTileArtifact(ctx context.Context, tmp, target string, replace bool) error {
-	if _, err := validateArtifact(ctx, tmp, false); err != nil {
+	manifest, err := validateArtifact(ctx, tmp, auditPrivateBuild)
+	if err != nil {
 		return fmt.Errorf("validate temporary artifact: %w", err)
 	}
 	if err := os.WriteFile(filepath.Join(tmp, "COMPLETE"), nil, 0o644); err != nil {
@@ -350,6 +351,7 @@ func finalizeTileArtifact(ctx context.Context, tmp, target string, replace bool)
 	if err != nil {
 		return err
 	}
+	fingerprint.retainManifest(manifest)
 	if err := checkContext(ctx); err != nil {
 		return err
 	}

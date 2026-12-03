@@ -268,13 +268,6 @@ func OpenPager(cfg PagerConfig) (*Pager, error) {
 	}
 
 	isNew := false
-	if _, err := os.Stat(cfg.DBPath); os.IsNotExist(err) {
-		if cfg.ReadOnly {
-			return nil, fmt.Errorf("read-only pager requires existing database %q", cfg.DBPath)
-		}
-		isNew = true
-	}
-
 	flags := os.O_RDWR | os.O_CREATE
 	if cfg.ArtifactBuild {
 		if cfg.ReadOnly {
@@ -284,9 +277,15 @@ func OpenPager(cfg PagerConfig) (*Pager, error) {
 		isNew = true
 	} else if cfg.ReadOnly {
 		flags = os.O_RDONLY
+	} else {
+		_, err := os.Stat(cfg.DBPath)
+		isNew = os.IsNotExist(err)
 	}
 	f, err := os.OpenFile(cfg.DBPath, flags, 0644)
 	if err != nil {
+		if cfg.ReadOnly && os.IsNotExist(err) {
+			return nil, fmt.Errorf("read-only pager requires existing database %q: %w", cfg.DBPath, err)
+		}
 		return nil, fmt.Errorf("open db file: %w", err)
 	}
 
@@ -375,10 +374,19 @@ func OpenPager(cfg PagerConfig) (*Pager, error) {
 	return p, nil
 }
 
+// CRC validation passes the buffer to the architecture-specific checksum
+// code, so the common read buffer escapes even when declared as an array.
+var superblockReadBuffers = sync.Pool{
+	New: func() any { return new([DefaultPageSize]byte) },
+}
+
 func (p *Pager) readSuperblock() (*Superblock, error) {
-	var local [DefaultPageSize]byte
-	buf := local[:min(p.pageSize, len(local))]
-	if p.pageSize > len(local) {
+	var buf []byte
+	if p.pageSize <= DefaultPageSize {
+		local := superblockReadBuffers.Get().(*[DefaultPageSize]byte)
+		defer superblockReadBuffers.Put(local)
+		buf = local[:p.pageSize]
+	} else {
 		buf = make([]byte, p.pageSize)
 	}
 	n, err := p.file.ReadAt(buf, 0)

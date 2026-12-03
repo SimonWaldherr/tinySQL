@@ -77,11 +77,6 @@ func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly, artifactBu
 		return nil, err
 	}
 	path := filepath.Join(dir, pagedIndexFilename)
-	if readOnly {
-		if _, err := os.Stat(path); err != nil {
-			return nil, fmt.Errorf("read-only paged index requires published artifact %q: %w", path, err)
-		}
-	}
 	maxMemoryBytes = normalizePagedIndexMemoryLimit(maxMemoryBytes)
 	// The page cache and table-object pool are separate residents. Splitting
 	// the caller's budget here makes MaxMemoryBytes a backend-wide limit rather
@@ -101,6 +96,9 @@ func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly, artifactBu
 		ArtifactBuild:     artifactBuild,
 	})
 	if err != nil {
+		if readOnly && errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read-only paged index requires published artifact %q: %w", path, err)
+		}
 		return nil, err
 	}
 	// A larger on-disk page may raise the minimum for the pager's one frame.

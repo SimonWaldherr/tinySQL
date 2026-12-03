@@ -143,15 +143,14 @@ func UnmarshalHeader(buf []byte) PageHeader {
 
 // crcTable is the CRC32 (Castagnoli) table used throughout.
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
+var zeroPageCRC [4]byte
 
 // ComputePageCRC computes the CRC32-C of a full page, treating the CRC
 // field (bytes 16..20) as zero during computation.
 func ComputePageCRC(page []byte) uint32 {
-	h := crc32.New(crcTable)
-	h.Write(page[:16])          // header up to CRC field
-	h.Write([]byte{0, 0, 0, 0}) // zeroed CRC placeholder
-	h.Write(page[20:])          // rest of page
-	return h.Sum32()
+	crc := crc32.Update(0, crcTable, page[:16])
+	crc = crc32.Update(crc, crcTable, zeroPageCRC[:])
+	return crc32.Update(crc, crcTable, page[20:])
 }
 
 // SetPageCRC computes and writes the CRC into the page header.

@@ -33,7 +33,7 @@ func benchmarkValidateTileArtifact(b *testing.B, withOverflow bool) {
 	b.ReportAllocs()
 	for b.Loop() {
 		// Always run the strict audit, as on the first open in a new process.
-		if _, err := validateArtifact(b.Context(), artifact, false); err != nil {
+		if _, err := validateArtifact(b.Context(), artifact, auditPrivateBuild); err != nil {
 			b.Fatal(err)
 		}
 	}

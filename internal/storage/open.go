@@ -98,7 +98,8 @@ func openDB(cfg StorageConfig, artifactBuild bool) (*DB, error) {
 	// Persistent read-only modes must never turn a typo or missing artifact
 	// into a newly created directory. NewDiskBackend normally creates its root
 	// for import workflows, so validate before it is constructed.
-	if cfg.ReadOnly && (cfg.Mode == ModeDisk || cfg.Mode == ModeJSON || cfg.Mode == ModeIndex || cfg.Mode == ModeHybrid || cfg.Mode == ModePagedIndex) {
+	// The paged-index constructor already checks its directory before open.
+	if cfg.ReadOnly && (cfg.Mode == ModeDisk || cfg.Mode == ModeJSON || cfg.Mode == ModeIndex || cfg.Mode == ModeHybrid) {
 		info, err := os.Stat(cfg.Path)
 		if err != nil {
 			return nil, fmt.Errorf("read-only open requires an existing storage directory %q: %w", cfg.Path, err)

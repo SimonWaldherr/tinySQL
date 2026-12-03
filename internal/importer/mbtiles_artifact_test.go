@@ -267,7 +267,7 @@ SELECT 8,i/256,i%256,zeroblob(CASE WHEN i%5=0 THEN 9000 ELSE 900 END) FROM seq;`
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := validateArtifact(b.Context(), artifact, false); err != nil {
+		if _, err := validateArtifact(b.Context(), artifact, auditPrivateBuild); err != nil {
 			b.Fatal(err)
 		}
 	}

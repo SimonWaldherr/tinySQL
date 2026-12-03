@@ -4,16 +4,21 @@ package importer
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
 // OpenMBTilesReader validates the complete artifact before returning a reader.
 func OpenMBTilesReader(ctx context.Context, artifactPath string, maxMemoryBytes int64) (*MBTilesReader, error) {
-	db, manifest, err := OpenMBTilesArtifact(ctx, artifactPath, maxMemoryBytes)
+	manifest, err := validateArtifact(ctx, artifactPath, auditTileReader)
+	if err != nil {
+		return nil, err
+	}
+	db, err := openArtifactDatabase(artifactPath, maxMemoryBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +66,7 @@ func (r *MBTilesReader) Manifest() *MBTilesArtifactManifest {
 	return cloneReaderManifest(r.manifest)
 }
 
-// cloneReaderManifest keeps the reader's validated manifest private. In
+// cloneReaderManifest keeps the audited manifest private. In
 // particular, Provenance and IndexConfig can contain nested JSON values, so a
 // shallow struct copy would allow a caller to mutate a later Manifest result.
 func cloneReaderManifest(in *MBTilesArtifactManifest) *MBTilesArtifactManifest {
@@ -71,40 +76,43 @@ func cloneReaderManifest(in *MBTilesArtifactManifest) *MBTilesArtifactManifest {
 	out := *in
 	out.Provenance = cloneReaderJSONMap(in.Provenance)
 	out.IndexConfig = cloneReaderJSONMap(in.IndexConfig)
-	if in.Checksums != nil {
-		out.Checksums = make(map[string]string, len(in.Checksums))
-		for name, sum := range in.Checksums {
-			out.Checksums[name] = sum
-		}
-	}
-	if in.Tables != nil {
-		out.Tables = make([]MBTilesArtifactTable, len(in.Tables))
-		for i, table := range in.Tables {
-			out.Tables[i] = MBTilesArtifactTable{Name: table.Name, Columns: append([]string(nil), table.Columns...), Rows: table.Rows}
-			if table.Indexes != nil {
-				out.Tables[i].Indexes = make([]MBTilesArtifactIndex, len(table.Indexes))
-				for j, index := range table.Indexes {
-					out.Tables[i].Indexes[j] = MBTilesArtifactIndex{Name: index.Name, Columns: append([]string(nil), index.Columns...), Unique: index.Unique}
-				}
-			}
+	out.Checksums = maps.Clone(in.Checksums)
+	out.Tables = slices.Clone(in.Tables)
+	for i := range out.Tables {
+		table := &out.Tables[i]
+		table.Columns = slices.Clone(table.Columns)
+		table.Indexes = slices.Clone(table.Indexes)
+		for j := range table.Indexes {
+			table.Indexes[j].Columns = slices.Clone(table.Indexes[j].Columns)
 		}
 	}
 	return &out
 }
 
 func cloneReaderJSONMap(in map[string]any) map[string]any {
-	if len(in) == 0 {
+	if in == nil {
 		return nil
 	}
-	encoded, err := json.Marshal(in)
-	if err != nil {
-		return nil
-	}
-	var out map[string]any
-	if err := json.Unmarshal(encoded, &out); err != nil {
-		return nil
+	out := make(map[string]any, len(in))
+	for key, value := range in {
+		out[key] = cloneReaderJSONValue(value)
 	}
 	return out
+}
+
+func cloneReaderJSONValue(value any) any {
+	switch decoded := value.(type) {
+	case map[string]any:
+		return cloneReaderJSONMap(decoded)
+	case []any:
+		out := slices.Clone(decoded)
+		for i := range out {
+			out[i] = cloneReaderJSONValue(out[i])
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 // LookupMetadata returns one MBTiles metadata value by its standard name.

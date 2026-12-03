@@ -24,6 +24,7 @@ import (
 type artifactValidationFingerprint struct {
 	files       map[string]os.FileInfo
 	directories map[string]os.FileInfo
+	manifest    *MBTilesArtifactManifest // private decoded result of a complete audit
 }
 
 type artifactFileChangeTime struct{ seconds, nanoseconds int64 }
@@ -48,6 +49,7 @@ func beginArtifactValidation(ctx context.Context, root string, fingerprint artif
 		pending := artifactValidationCache.pending[root]
 		if pending == nil {
 			if cached, ok := artifactValidationCache.entries[root]; ok && sameArtifactFingerprint(cached, fingerprint) {
+				fingerprint.manifest = cached.manifest
 				artifactValidationCache.entries[root] = fingerprint
 				artifactValidationCache.Unlock()
 				return nil, nil
@@ -99,8 +101,20 @@ func cacheArtifactFingerprintLocked(root string, fingerprint artifactValidationF
 // multi-gigabyte artifacts.
 const artifactValidationMemoryBytes int64 = 32 << 20
 
+// The path cache can hold 128 inventories. Bound the encoded size of each
+// retained manifest so large provenance records stay caller-local.
+const maxCachedArtifactManifestBytes int64 = 16 << 10
+
+type artifactValidationMode uint8
+
+const (
+	auditPrivateBuild artifactValidationMode = iota
+	auditPublishedArtifact
+	auditTileReader
+)
+
 func ValidateMBTilesArtifact(ctx context.Context, artifactPath string) (*MBTilesArtifactManifest, error) {
-	return validateArtifact(ctx, artifactPath, true)
+	return validateArtifact(ctx, artifactPath, auditPublishedArtifact)
 }
 
 func OpenMBTilesArtifact(ctx context.Context, artifactPath string, maxMemoryBytes int64) (*storage.DB, *MBTilesArtifactManifest, error) {
@@ -108,22 +122,42 @@ func OpenMBTilesArtifact(ctx context.Context, artifactPath string, maxMemoryByte
 	if err != nil {
 		return nil, nil, err
 	}
+	db, err := openArtifactDatabase(artifactPath, maxMemoryBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return db, manifest, nil
+}
+
+func openArtifactDatabase(artifactPath string, maxMemoryBytes int64) (*storage.DB, error) {
 	if maxMemoryBytes <= 0 {
 		maxMemoryBytes = defaultArtifactMaxMemoryBytes
 	}
 	db, err := storage.OpenDB(storage.StorageConfig{Mode: storage.ModePagedIndex, Path: filepath.Join(artifactPath, "database"), MaxMemoryBytes: maxMemoryBytes, ReadOnly: true})
 	if err != nil {
-		return nil, nil, fmt.Errorf("open validated MBTiles artifact: %w", err)
+		return nil, fmt.Errorf("open validated MBTiles artifact: %w", err)
 	}
-	return db, manifest, nil
+	return db, nil
 }
 
-func validateArtifact(ctx context.Context, root string, requireComplete bool) (result *MBTilesArtifactManifest, err error) {
+// Tile readers may share an audited manifest. When the result would leave
+// the reader, hand out a copy only if the cache shares that result.
+func validateArtifact(ctx context.Context, root string, mode artifactValidationMode) (result *MBTilesArtifactManifest, err error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
 	root = filepath.Clean(root)
+	requireComplete := mode != auditPrivateBuild
 	if requireComplete {
+		if manifest := cachedArtifactManifest(root); manifest != nil {
+			if err := checkContext(ctx); err != nil {
+				return nil, err
+			}
+			if mode == auditPublishedArtifact {
+				return cloneReaderManifest(manifest), nil
+			}
+			return manifest, nil
+		}
 		if info, err := os.Stat(filepath.Join(root, "COMPLETE")); err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
 			return nil, errors.New("artifact is not complete")
 		}
@@ -173,7 +207,16 @@ func validateArtifact(ctx context.Context, root string, requireComplete bool) (r
 		if pending == nil {
 			return &manifest, nil
 		}
-		defer func() { finishArtifactValidation(root, pending, fingerprint, err == nil && result != nil) }()
+		defer func() {
+			passed := err == nil && result != nil
+			if passed {
+				fingerprint.retainManifest(result)
+				if fingerprint.manifest != nil && mode == auditPublishedArtifact {
+					result = cloneReaderManifest(result)
+				}
+			}
+			finishArtifactValidation(root, pending, fingerprint, passed)
+		}()
 	}
 	if err := verifyArtifactChecksums(ctx, root, manifest, manifestBytes); err != nil {
 		return nil, err
@@ -221,6 +264,42 @@ func validateArtifact(ctx context.Context, root string, requireComplete bool) (r
 		return nil, fmt.Errorf("tile digest mismatch: got %s want %s", digest, expected)
 	}
 	return &manifest, nil
+}
+
+func cachedArtifactManifest(root string) *MBTilesArtifactManifest {
+	artifactValidationCache.Lock()
+	cached := artifactValidationCache.entries[root]
+	pending := artifactValidationCache.pending[root]
+	artifactValidationCache.Unlock()
+	if cached.manifest == nil || pending != nil || !cached.matchesKnownPaths(root) {
+		return nil
+	}
+	// An audit or publication may have replaced the entry during the stat
+	// calls. Use the private result only while it is still the accepted one.
+	artifactValidationCache.Lock()
+	defer artifactValidationCache.Unlock()
+	if artifactValidationCache.pending[root] == nil && artifactValidationCache.entries[root].manifest == cached.manifest {
+		return cached.manifest
+	}
+	return nil
+}
+
+func (fingerprint *artifactValidationFingerprint) retainManifest(manifest *MBTilesArtifactManifest) {
+	info := fingerprint.files["manifest.json"]
+	complete := fingerprint.files["COMPLETE"]
+	if info == nil || info.Size() > maxCachedArtifactManifestBytes || complete == nil || complete.Size() != 0 ||
+		fingerprint.directories["database"] == nil || fingerprint.directories["indexes"] == nil {
+		return
+	}
+	if stamp, ok := artifactChangeTime(info); !ok || stamp.nanoseconds == 0 {
+		return
+	}
+	for name := range manifest.Checksums {
+		if fingerprint.files[name] == nil {
+			return
+		}
+	}
+	fingerprint.manifest = manifest
 }
 
 func artifactFingerprint(root string) (artifactValidationFingerprint, error) {
