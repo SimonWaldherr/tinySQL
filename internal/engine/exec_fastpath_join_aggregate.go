@@ -288,44 +288,43 @@ func executeSimpleJoinCountStarFastPath(env ExecEnv, plan *simpleJoinAggregatePl
 	return &ResultSet{Cols: plan.outputCols, Rows: rows}, true, nil
 }
 
-// accumulateSimpleJoinAggregateState mirrors accumulateSimpleAggregateState
-// (exec_fastpath_aggregate.go) exactly, but evaluates each aggregate's
-// argument against a joined (left, right) row pair via evalJoinRawExpr
-// instead of a single-table raw row via evalRawExpr. The two are kept as
-// separate functions (rather than parameterizing one over an eval closure)
-// so the already-optimized single-table accumulation loop is not made to pay
-// for a per-row closure allocation it does not need.
+// accumulateSimpleJoinAggregateState reads direct arguments from the bound
+// side of each joined row pair. Expressions use the joined-row evaluator.
 func accumulateSimpleJoinAggregateState(join *simpleJoinPlan, left, right []any, state *simpleAggregateState, projs []simpleAggregateProjection) error {
-	for i, proj := range projs {
-		switch proj.kind {
-		case aggGroupCol:
+	for i := range projs {
+		proj := &projs[i]
+		if proj.kind == aggGroupCol {
 			continue
-		case aggCount:
-			if proj.arg == nil {
-				*state.countAt(i)++
-				continue
-			}
-			v, err := evalJoinRawExpr(join, left, right, proj.arg)
+		}
+		if proj.kind == aggCount && proj.arg == nil {
+			*state.countAt(i)++
+			continue
+		}
+
+		var v any
+		switch {
+		case proj.argColumn == 0:
+			var err error
+			v, err = evalJoinRawExpr(join, left, right, proj.arg)
 			if err != nil {
 				return err
 			}
+		case proj.argRight:
+			v = right[proj.argColumn-1]
+		default:
+			v = left[proj.argColumn-1]
+		}
+
+		switch proj.kind {
+		case aggCount:
 			if v != nil {
 				*state.countAt(i)++
 			}
 		case aggSum, aggAvg:
-			v, err := evalJoinRawExpr(join, left, right, proj.arg)
-			if err != nil {
-				return err
+			if v != nil {
+				state.addSum(i, v, len(projs))
 			}
-			if v == nil {
-				continue
-			}
-			state.addSum(i, v, len(projs))
 		case aggMin, aggMax:
-			v, err := evalJoinRawExpr(join, left, right, proj.arg)
-			if err != nil {
-				return err
-			}
 			state.addMinMax(i, proj.kind, v)
 		}
 	}
@@ -532,14 +531,30 @@ func buildSimpleJoinAggregateProjections(items []SelectItem, leftIndex, rightInd
 			return nil, nil, false, false
 		}
 
-		var arg Expr
+		proj := simpleAggregateProjection{name: name, kind: kind}
 		if !fc.Star {
-			arg = fc.Args[0]
-			if !isSimpleRawExpr(arg) || !simpleJoinExprResolvable(arg, leftIndex, rightIndex) {
+			proj.arg = fc.Args[0]
+			if ref, ok := proj.arg.(*VarRef); ok {
+				key := ref.Lower
+				if key == "" {
+					key = strings.ToLower(ref.Name)
+				}
+				leftCol, onLeft := leftIndex[key]
+				rightCol, onRight := rightIndex[key]
+				if onLeft == onRight {
+					return nil, nil, false, false
+				}
+				if onLeft {
+					proj.argColumn = leftCol + 1
+				} else {
+					proj.argColumn = rightCol + 1
+					proj.argRight = true
+				}
+			} else if !isSimpleRawExpr(proj.arg) || !simpleJoinExprResolvable(proj.arg, leftIndex, rightIndex) {
 				return nil, nil, false, false
 			}
 		}
-		projs = append(projs, simpleAggregateProjection{name: name, kind: kind, arg: arg})
+		projs = append(projs, proj)
 		outputCols = append(outputCols, name)
 		hasAgg = true
 	}

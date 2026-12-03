@@ -449,6 +449,28 @@ counts per operation were the same in both variants.
 SQLite used 1,184 B/op and 63 Go allocations on the ranked JOIN page in
 the separate parity run.
 
+### Direct column arguments in JOIN aggregates
+
+When a JOIN aggregate takes a direct column argument, the plan resolves the
+table side and column index once. Each joined pair then supplies the value
+from its stored row. More complex arguments still use the joined-row
+expression evaluator. Missing or ambiguous direct columns use the generic
+executor for name resolution.
+
+Three interleaved 250 ms samples per variant against `f191d91` measured the
+10,000-row ranked JOIN aggregate page at 515 µs before binding and 295 µs
+after. Go allocations moved from 10,215 to 10,208 B/op, with 142 allocations
+per query in both variants. SQLite took 3.223 ms and used 1,185 B/op and 63
+Go allocations in the same fixture. The single-table aggregate, shallow
+group page, unordered JOIN, and ordered JOIN page controls varied by at most
+1.6% in elapsed time and retained their allocation counts.
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
+  -bench '^BenchmarkParity(JoinAggregatePage|Join|OrderedJoinPage|Aggregate|AggregatePage)$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```
+
 ## Ordered JOIN pages
 
 For an unfiltered two-table inner equi-join with a positive `LIMIT`, the

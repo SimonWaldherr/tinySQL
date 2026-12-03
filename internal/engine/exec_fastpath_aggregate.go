@@ -63,6 +63,7 @@ const (
 type simpleAggregateProjection struct {
 	name       string
 	kind       aggKind
+	argRight   bool // a JOIN argument bound to the right table
 	arg        Expr // nil for the group-by column and for COUNT(*)
 	filter     Expr
 	filterEval func([]any) (bool, error)

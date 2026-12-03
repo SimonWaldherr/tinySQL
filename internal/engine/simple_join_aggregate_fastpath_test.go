@@ -65,6 +65,7 @@ func TestJoinAggregateFastPathEligibility(t *testing.T) {
 		{"unqualified join key disqualifies", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON cust_id = c.id GROUP BY o.cust_id ORDER BY n LIMIT 1`, false},
 		{"unqualified aggregate key disqualifies", `SELECT o.cust_id, SUM(amount) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id ORDER BY n LIMIT 1`, false},
 		{"aggregate expression disqualifies", `SELECT o.cust_id, SUM(o.amount+1) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id ORDER BY n LIMIT 1`, false},
+		{"unpaged aggregate expression", `SELECT c.name, SUM(o.amount + c.id) FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY c.name`, true},
 		{"duplicate output name disqualifies", `SELECT o.cust_id AS n, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id ORDER BY n LIMIT 1`, false},
 		{"distinct disqualifies", `SELECT DISTINCT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id`, false},
 		{"bare column not matching group key disqualifies", `SELECT o.id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id`, false},
@@ -125,7 +126,8 @@ func TestRankedJoinAggregatePageMatchesGeneric(t *testing.T) {
 
 	env := ExecEnv{ctx: t.Context(), tenant: "default", db: db}
 	const query = `SELECT c.label AS label, COUNT(*) AS n, COUNT(o.amount) AS present,
-		SUM(o.amount) AS total, AVG(o.amount) AS mean, MAX(o.amount) AS largest
+		SUM(o.amount) AS total, AVG(o.amount) AS mean, MAX(o.amount) AS largest,
+		COUNT(c.label) AS labels_present, SUM(c.label) AS label_total, MIN(c.label) AS least_label
 		FROM orders AS o JOIN custs AS c ON c.id = o.cust_id GROUP BY c.label ORDER BY `
 	for _, tail := range []string{
 		"n DESC LIMIT 10 OFFSET 1",
@@ -332,7 +334,8 @@ func TestJoinAggregateFastPathCountSumAvgMinMax(t *testing.T) {
 func TestJoinAggregateFastPathGroupByRightColumn(t *testing.T) {
 	db := setupJoinAggTables(t)
 	rs := execSQL(t, db, `
-		SELECT c.name AS name, COUNT(*) AS n, SUM(o.amount) AS total
+		SELECT c.name AS name, COUNT(*) AS n, SUM(o.amount) AS total,
+		       SUM(o.amount + c.id) AS adjusted
 		FROM orders o JOIN custs c ON o.cust_id = c.id
 		GROUP BY c.name
 	`)
@@ -346,6 +349,7 @@ func TestJoinAggregateFastPathGroupByRightColumn(t *testing.T) {
 	}
 	expectInt(t, alice["n"], 2, "alice count")
 	expectFloat(t, alice["total"], 30.0, 1e-9, "alice total")
+	expectFloat(t, alice["adjusted"], 32.0, 1e-9, "alice adjusted total")
 
 	bob, ok := byName["bob"]
 	if !ok {
@@ -353,6 +357,7 @@ func TestJoinAggregateFastPathGroupByRightColumn(t *testing.T) {
 	}
 	expectInt(t, bob["n"], 1, "bob count")
 	expectFloat(t, bob["total"], 5.0, 1e-9, "bob total")
+	expectFloat(t, bob["adjusted"], 7.0, 1e-9, "bob adjusted total")
 }
 
 // TestJoinAggregateFastPathWherePushdown confirms the WHERE clause continues
