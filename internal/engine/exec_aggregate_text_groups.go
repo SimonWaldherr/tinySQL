@@ -11,6 +11,47 @@ type textGroupChain struct {
 	first, last uint16
 }
 
+// Store only the group position and a hash fingerprint. The group's first
+// row provides the original text for exact equality on a fingerprint match.
+type textGroupSlot struct {
+	group, fingerprint uint16
+}
+
+type textGroupSlots []textGroupSlot
+
+func (slots textGroupSlots) find(rows [][]any, col int, groups []textGroupChain, key string, hash uint64) int {
+	mask := len(slots) - 1
+	fingerprint := uint16(hash >> 48)
+	for i := int(hash) & mask; ; i = (i + 1) & mask {
+		slot := slots[i]
+		if slot.group == 0 || (slot.fingerprint == fingerprint && rows[groups[slot.group-1].first-1][col].(string) == key) {
+			return i
+		}
+	}
+}
+
+func (slots textGroupSlots) grow(ctx context.Context, rows [][]any, col int, groups []textGroupChain, seed maphash.Seed) (textGroupSlots, error) {
+	newSlots := make(textGroupSlots, 2*len(slots))
+	mask := len(newSlots) - 1
+	for i, slot := range slots {
+		if i&255 == 0 {
+			if err := checkCtx(ctx); err != nil {
+				return nil, err
+			}
+		}
+		if slot.group == 0 {
+			continue
+		}
+		key := rows[groups[slot.group-1].first-1][col].(string)
+		position := int(maphash.String(seed, key)) & mask
+		for newSlots[position].group != 0 {
+			position = (position + 1) & mask
+		}
+		newSlots[position] = slot
+	}
+	return newSlots, nil
+}
+
 func executeTextGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *simpleSelectPlan, groupCol int) (*ResultSet, bool, error) {
 	rows := plan.table.Rows
 	if len(rows) > math.MaxUint16 {
@@ -147,7 +188,14 @@ func sampleTextGroups(ctx context.Context, rows [][]any, col, minGroups int) (bo
 }
 
 func linkTextGroupRows(ctx context.Context, rows [][]any, col, requiredCols, minGroups int) ([]textGroupChain, []uint16, error) {
-	byText := make(map[string]uint16, minGroups)
+	// Reserve at least two slots per group in the sampled lower bound.
+	// A power-of-two capacity lets a mask wrap probes around the table.
+	capacity := 8
+	for capacity < 2*minGroups {
+		capacity *= 2
+	}
+	byText := make(textGroupSlots, capacity)
+	seed := maphash.MakeSeed()
 	groups := make([]textGroupChain, 0, minGroups)
 	next := make([]uint16, len(rows))
 	var nullGroup uint16
@@ -163,9 +211,19 @@ func linkTextGroupRows(ctx context.Context, rows [][]any, col, requiredCols, min
 		var group uint16
 		switch key := row[col].(type) {
 		case string:
-			group = byText[key]
+			hash := maphash.String(seed, key)
+			position := byText.find(rows, col, groups, key, hash)
+			group = byText[position].group
 			if group == 0 {
-				byText[key] = uint16(len(groups) + 1)
+				if len(groups) >= len(byText)-len(byText)/4 {
+					var err error
+					byText, err = byText.grow(ctx, rows, col, groups, seed)
+					if err != nil {
+						return nil, nil, err
+					}
+					position = byText.find(rows, col, groups, key, hash)
+				}
+				byText[position] = textGroupSlot{group: uint16(len(groups) + 1), fingerprint: uint16(hash >> 48)}
 			}
 		case nil:
 			group = nullGroup

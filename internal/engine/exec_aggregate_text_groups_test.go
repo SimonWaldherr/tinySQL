@@ -109,6 +109,48 @@ func TestLinkedTextGroupPageRowPositionBoundary(t *testing.T) {
 	}
 }
 
+func TestTextGroupSlotsResolveFingerprintCollisions(t *testing.T) {
+	rows := [][]any{{"alpha"}, {"beta"}}
+	groups := []textGroupChain{{first: 1}, {first: 2}}
+	slots := make(textGroupSlots, 8)
+	const fingerprint = 0xff01
+	const hash = uint64(fingerprint)<<48 | 7
+	alpha := slots.find(rows, 0, groups, "alpha", hash)
+	if alpha != 7 {
+		t.Fatalf("initial position = %d, want 7", alpha)
+	}
+	slots[alpha] = textGroupSlot{group: 1, fingerprint: fingerprint}
+	beta := slots.find(rows, 0, groups, "beta", hash)
+	if beta != 0 {
+		t.Fatalf("colliding position = %d, want 0 after wraparound", beta)
+	}
+	slots[beta] = textGroupSlot{group: 2, fingerprint: fingerprint}
+	if a, b := slots.find(rows, 0, groups, "alpha", hash), slots.find(rows, 0, groups, "beta", hash); a != alpha || b != beta {
+		t.Fatalf("same-fingerprint lookup returned alpha=%d and beta=%d", a, b)
+	}
+}
+
+func TestLinkedTextGroupRowsPreserveChainsAcrossIndexGrowth(t *testing.T) {
+	const groupCount = 80
+	rows := make([][]any, groupCount*2)
+	rows[0] = []any{nil}
+	rows[1] = []any{""}
+	for i := 2; i < groupCount; i++ {
+		rows[i] = []any{fmt.Sprint(i)}
+	}
+	copy(rows[groupCount:], rows[:groupCount])
+	groups, next, err := linkTextGroupRows(t.Context(), rows, 0, 1, 1)
+	if err != nil || len(groups) != groupCount {
+		t.Fatalf("linking returned %d groups, err=%v", len(groups), err)
+	}
+	for i, chain := range groups {
+		wantFirst, wantLast := uint16(i+1), uint16(groupCount+i+1)
+		if chain.first != wantFirst || chain.last != wantLast || next[i] != wantLast || next[wantLast-1] != 0 {
+			t.Fatalf("group %d has chain %v and link %d, want %d followed by %d", i, chain, next[i], wantFirst, wantLast)
+		}
+	}
+}
+
 func profiledLinkedTextGroupPage(profile QueryProfile) bool {
 	for _, stage := range profile.Stages {
 		if stage.Detail == "bounded page over linked text groups" {

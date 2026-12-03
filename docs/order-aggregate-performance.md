@@ -500,6 +500,25 @@ GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
   -benchmem -benchtime=250ms -count=3
 ```
 
+### Compact lookup for text group chains
+
+Each hash slot stores a 16-bit group position and a 16-bit fingerprint.
+A fingerprint match compares the original text in the group's first row.
+The table grows before inserting past three-quarters occupancy.
+
+A heap profile of the 2,500-group extrema page attributed about 64% of
+sampled allocation bytes to creating and growing the previous string map.
+Three interleaved 250 ms samples per variant against `a2b8149` reduced
+allocation volume from 250,250 to 102,790 B/op and count from 186 to 173.
+Median time was 758 µs before and 752 µs after. SQLite used 2,731 B/op at
+175 Go allocations and took 6.002 ms.
+
+With one group per row, the same fixture measured 1,013,381 → 308,895 B/op,
+240 → 179 allocations, and 1.320 → 1.199 ms. This exercises slot table growth
+by calling `benchmarkParityAggregateExtremaPage(b, parityRows, 100)`.
+The 64- and 256-group controls kept their allocation counts, with median
+time changes of +1.2% and +2.9%.
+
 ### Direct column arguments in JOIN aggregates
 
 When a JOIN aggregate takes a direct column argument, the plan resolves the
