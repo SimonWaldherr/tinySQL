@@ -124,7 +124,7 @@ func TestIndexLookupsReleaseReusedLeaves(t *testing.T) {
 		}
 	}
 	t.Run("borrowed points", func(t *testing.T) {
-		lookup, release := reader.NewBorrowedUniqueIndexBytesLookup(meta.RootPageID, meta.Indexes[0].RootPageID, "by_key", 1)
+		lookup, release := reader.NewSequentialUniqueIndexBytesLookup(meta.RootPageID, meta.Indexes[0].RootPageID, "by_key", 1, true)
 		defer release()
 		for i := count - 1; i >= 0; i-- {
 			key := []byte(fmt.Sprintf("%04d", i))
@@ -146,6 +146,41 @@ func TestIndexLookupsReleaseReusedLeaves(t *testing.T) {
 		found, err = lookup([]byte("missing"), func([]byte) error { return stop })
 		if found || err != nil {
 			t.Fatalf("missing lookup: found=%v err=%v", found, err)
+		}
+		release()
+		stats := reader.Pager().CacheStats()
+		if stats.PinnedPages != 0 || stats.TransientFrames != 0 {
+			t.Fatalf("released lookup left page pins: %+v", stats)
+		}
+	})
+	t.Run("owned points", func(t *testing.T) {
+		lookup, release := reader.NewSequentialUniqueIndexBytesLookup(meta.RootPageID, meta.Indexes[0].RootPageID, "by_key", 1, false)
+		defer release()
+		for _, n := range []int{0, 1} { // Overflow and inline payloads.
+			key := []byte(fmt.Sprintf("%04d", n))
+			var payloads [][]byte
+			for range 2 {
+				found, err := lookup(key, func(got []byte) error {
+					payloads = append(payloads, got)
+					return nil
+				})
+				if !found || err != nil {
+					t.Fatalf("lookup key %d: found=%v err=%v", n, found, err)
+				}
+			}
+			payloads[0][0] ^= 0xff
+			if !bytes.Equal(payloads[1], want[n]) {
+				t.Fatalf("repeated lookups share bytes for key %d", n)
+			}
+			found, err := reader.LookupUniqueIndexRowBytesColumnByRoot(meta.RootPageID, meta.Indexes[0].RootPageID, "by_key", key, 1, func(got []byte) error {
+				if !bytes.Equal(got, want[n]) {
+					return fmt.Errorf("lookup mutated page data for key %d", n)
+				}
+				return nil
+			})
+			if !found || err != nil {
+				t.Fatalf("lookup key %d: found=%v err=%v", n, found, err)
+			}
 		}
 		release()
 		stats := reader.Pager().CacheStats()

@@ -659,16 +659,20 @@ func (pb *PageBackend) LookupUniqueIndexRowBytesColumnByRoot(tableRoot, indexRoo
 	return pb.lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot, indexName, key, column, nil, visit)
 }
 
-// NewBorrowedUniqueIndexBytesLookup reuses overflow buffers for sequential
-// lookups. On read-only databases it can keep the index and table leaves
-// pinned between lookups. Call release after the last lookup, before closing
-// the backend. Visitor bytes are read-only and valid only during the call.
-// Use the lookup and release from one goroutine outside the visitor.
-func (pb *PageBackend) NewBorrowedUniqueIndexBytesLookup(tableRoot, indexRoot PageID, indexName string, column int) (lookup func([]byte, func([]byte) error) (bool, error), release func()) {
-	scratch := pb.pager.auditOverflowScratch()
+// NewSequentialUniqueIndexBytesLookup can keep the read-only index and table
+// leaves pinned between lookups. Call release after the last lookup, before
+// closing the backend. Use both functions from one goroutine outside the
+// visitor. If borrow is set, the visitor's read-only bytes are valid only
+// during the call. Otherwise the visitor owns them.
+func (pb *PageBackend) NewSequentialUniqueIndexBytesLookup(tableRoot, indexRoot PageID, indexName string, column int, borrow bool) (lookup func([]byte, func([]byte) error) (bool, error), release func()) {
+	var scratch *overflowReadScratch
+	if borrow {
+		buffer := pb.pager.auditOverflowScratch()
+		scratch = &buffer
+	}
 	if !pb.pager.readOnly {
 		return func(key []byte, visit func([]byte) error) (bool, error) {
-			return pb.lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot, indexName, key, column, &scratch, visit)
+			return pb.lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot, indexName, key, column, scratch, visit)
 		}, func() {}
 	}
 	index := btreeLeafLookup{tree: *NewBTree(pb.pager, indexRoot)}
@@ -690,8 +694,8 @@ func (pb *PageBackend) NewBorrowedUniqueIndexBytesLookup(tableRoot, indexRoot Pa
 			}
 			var rowKey [8]byte
 			binary.BigEndian.PutUint64(rowKey[:], uint64(rowID))
-			found, err = table.visitValue(rowKey[:], &scratch, func(encoded []byte, _ bool) error {
-				value, err := unmarshalRowBytesColumn(encoded, column, false)
+			found, err = table.visitValue(rowKey[:], scratch, func(encoded []byte, owned bool) error {
+				value, err := unmarshalRowBytesColumn(encoded, column, !borrow && !owned)
 				if err != nil {
 					return err
 				}

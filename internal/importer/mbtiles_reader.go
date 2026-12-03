@@ -282,10 +282,33 @@ func (r *MBTilesReader) ScanTileRange(ctx context.Context, z, xMin, xMax, yMin, 
 	var callbackErr error
 	var x, y int
 	var coordinates [3]int64
-	var imageKeyBuffer [128]byte
+	var readImage func(id []byte) ([]byte, error)
 	kind := storage.BlobType
 	if r.manifest.Schema == MBTilesSchemaNormalized {
 		kind = storage.TextType
+		lookup, release := r.imageIndex.NewSequentialBytesLookup(1, false)
+		defer release()
+		var image struct {
+			data []byte
+			key  [128]byte
+		}
+		visit := func(data []byte) error {
+			image.data = data
+			return nil
+		}
+		readImage = func(id []byte) ([]byte, error) {
+			key := storage.AppendCanonicalIndexText(image.key[:0], id)
+			found, err := lookup(key, visit)
+			data := image.data
+			image.data = nil
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				return nil, fmt.Errorf("image index has no row for tile_id %q", id)
+			}
+			return data, nil
+		}
 	}
 	err := r.tileIndex.ScanIntegerPrefixPayloadsSeeking(start, end, coordinates[:], kind, func(key []byte) ([]byte, bool) {
 		if callbackErr = checkContext(ctx); callbackErr != nil {
@@ -311,22 +334,14 @@ func (r *MBTilesReader) ScanTileRange(ctx context.Context, z, xMin, xMax, yMin, 
 		if coordinates != [3]int64{int64(z), int64(x), int64(y)} {
 			return false, errors.New("tile range index key does not match its row")
 		}
-		if kind == storage.BlobType {
-			return fn(z, x, y, payload), nil
+		if readImage != nil {
+			var err error
+			payload, err = readImage(payload)
+			if err != nil {
+				return false, err
+			}
 		}
-		imageKey := storage.AppendCanonicalIndexText(imageKeyBuffer[:0], payload)
-		keepGoing := true
-		found, err := r.imageIndex.LookupUniqueBytesColumn(imageKey, 1, func(data []byte) error {
-			keepGoing = fn(z, x, y, data)
-			return nil
-		})
-		if err != nil {
-			return false, err
-		}
-		if !found {
-			return false, fmt.Errorf("image index has no row for tile_id %q", payload)
-		}
-		return keepGoing, nil
+		return fn(z, x, y, payload), nil
 	})
 	if err != nil {
 		return err

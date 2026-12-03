@@ -389,6 +389,29 @@ GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
   -benchmem -benchtime=160ms -count=5
 ```
 
+Normalized rectangles that use the ordered scan retain the image index
+and table leaves between lookups. Adjacent image IDs can reuse those leaves.
+Each result owns its payload, including when several coordinates refer to
+the same image.
+
+Five alternating 160 ms samples against `f191d91` with one Go worker gave
+these medians for the same 128-tile windows.
+
+| Window | tinySQL time | tinySQL Go B/op | SQLite time |
+| --- | ---: | ---: | ---: |
+| Inline | 133.2 → 102.8 µs | 131,519 → 131,903 | 664.9 µs |
+| Mixed | 244.4 → 225.3 µs | 672,627 → 673,039 | 955.0 µs |
+
+Both windows went from 129 to 135 allocations per scan. The flat sparse
+range still used 66,108 B and 126 allocations, and the normalized point
+lookup still used 2,093 B and one allocation.
+
+```sh
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+  -bench '^(BenchmarkNormalizedTileRange|BenchmarkNormalizedTilePoint|BenchmarkSparseTileRange)$' \
+  -benchmem -benchtime=160ms -count=5
+```
+
 The archive audit decodes coordinates and borrows image IDs and BLOBs
 directly from stored rows. It checks row framing, exact index locators,
 payload digests, and file checksums. Overflow rows use the scan's reusable
