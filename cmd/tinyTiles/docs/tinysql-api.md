@@ -57,6 +57,10 @@ encoded payload. The importer writes one image per distinct byte sequence
 and references it from every matching coordinate. It preserves the exact
 source bytes and accepts any order of unique TMS keys.
 
+The same payload sharing applies when `ImportMBTiles` converts a flat
+source to `SchemaNormalized`. Importing an already normalized MBTiles
+source preserves its image IDs and references.
+
 `ArtifactInfo` exposes schema, tables, checksums, logical digests, coordinate
 system, and semantic index names. It does not make `storage.DB`, paged-index
 pages, raw manifests, or a concrete reader type part of the compatibility

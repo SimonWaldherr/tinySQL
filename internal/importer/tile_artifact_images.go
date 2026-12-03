@@ -13,9 +13,9 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-// directTileImages holds only the distinct images in the current batch.
+// artifactImageBatch holds only the distinct images in the current batch.
 // The on-disk index resolves IDs from all earlier batches.
-type directTileImages struct {
+type artifactImageBatch struct {
 	batch        artifactRowBatch
 	pending      map[[sha256.Size]byte]int
 	pendingBytes int64
@@ -24,15 +24,15 @@ type directTileImages struct {
 	lookupOpen   bool
 }
 
-func newDirectTileImages(batchSize int) (*directTileImages, error) {
+func newArtifactImageBatch(batchSize int) (*artifactImageBatch, error) {
 	batch, err := newArtifactRowBatch(batchSize, 2)
 	if err != nil {
 		return nil, err
 	}
-	return &directTileImages{batch: batch, pending: make(map[[sha256.Size]byte]int, batchSize)}, nil
+	return &artifactImageBatch{batch: batch, pending: make(map[[sha256.Size]byte]int, batchSize)}, nil
 }
 
-func (images *directTileImages) tileID(db *storage.DB, data []byte) (string, error) {
+func (images *artifactImageBatch) tileID(db *storage.DB, data []byte) (string, error) {
 	sum := sha256.Sum256(data)
 	if index, ok := images.pending[sum]; ok {
 		row := images.batch.rows[index]
@@ -79,15 +79,19 @@ func (images *directTileImages) tileID(db *storage.DB, data []byte) (string, err
 	return tileID, nil
 }
 
-func (images *directTileImages) flush(ctx context.Context, db *storage.DB, progress *artifactProgress, opts *MBTilesArtifactOptions) error {
+func (images *artifactImageBatch) flush(ctx context.Context, db *storage.DB, progress *artifactProgress) error {
 	count := len(images.batch.rows)
 	if count == 0 {
+		if images.written == 0 {
+			// Still discard the builder's compatibility snapshot for an empty source.
+			db.DiscardCachedTable("default", "images")
+		}
 		return nil
 	}
 	// Appending images may split either tree at the root. Resolve fresh
 	// roots on the next lookup.
 	images.closeLookup()
-	if err := images.batch.flush(ctx, db, "images", nil, opts); err != nil {
+	if err := images.batch.flush(ctx, db, "images", nil, nil); err != nil {
 		return err
 	}
 	images.written += int64(count)
@@ -97,7 +101,7 @@ func (images *directTileImages) flush(ctx context.Context, db *storage.DB, progr
 	return nil
 }
 
-func (images *directTileImages) closeLookup() {
+func (images *artifactImageBatch) closeLookup() {
 	if images.lookupOpen {
 		images.lookup.Close()
 		images.lookup = storage.SequentialIndexBytesLookup{}

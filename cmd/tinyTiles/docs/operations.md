@@ -27,6 +27,13 @@ the first destination write when:
 Set `--min-free` to a real operational reserve. `--min-free 0` is useful only
 for small test fixtures.
 
+For a flat MBTiles source with repeated tile payloads, use
+`tinytiles import --schema normalized source.mbtiles dataset.ttiles/`.
+The archive stores one image per distinct byte sequence. The preflight
+charges for one image per source coordinate, and the published manifest
+gives the actual image count. Use the default `--schema auto` to retain
+the source layout.
+
 For a host that only validates or serves an existing artifact, `make
 build-reader-cli` produces `tinytiles-reader` without SQLite. It retains only
 the `validate`, `inspect`, `tile` and `scan` commands. Import, build and

@@ -147,6 +147,28 @@ GOMAXPROCS=1 go test -p 1 ./internal/importer -run '^$' \
   -bench '^BenchmarkDirectTileArtifactLayout$' -benchmem -benchtime=4x -count=5
 ```
 
+The flat MBTiles converter uses the same content IDs when the destination
+is normalized. The ordered source scan hashes the logical tiles in the
+same order as a flat import. A normalized MBTiles source retains its
+original image IDs. Preflight allows for one image per source coordinate.
+
+`BenchmarkFlatMBTilesToNormalizedArtifact` uses the same two payload
+distributions from a flat SQLite source with a coordinate primary key.
+Five alternating three-import samples against `6e62b1e` on Apple M2 Max
+with Go 1.27.4 and one Go worker include the complete publication audit.
+The SQLite size control stores the same data in compact normalized
+`WITHOUT ROWID` tables with eight-character image IDs.
+
+| Payloads | Import time before → after | Go B/op before → after | Pager bytes before → after | SQLite bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Shared | 77.8 → 45.6 ms | 22,090,461 → 13,032,325 | 17,252,352 → 696,320 | 204,800 |
+| Distinct | 78.8 → 88.4 ms | 21,988,077 → 23,241,301 | 17,252,352 → 17,530,880 | 9,498,624 |
+
+```sh
+GOMAXPROCS=1 go test -p 1 -tags sqliteimport ./internal/importer -run '^$' \
+  -bench '^BenchmarkFlatMBTilesToNormalizedArtifact$' -benchmem -benchtime=3x -count=5
+```
+
 The publisher syncs the archive files and, on Unix, the directories inside
 the archive and its parent. When replacing an archive, it holds the previous
 version at `<target>.rollback` until the new version is installed and synced.

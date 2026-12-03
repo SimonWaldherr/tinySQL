@@ -115,10 +115,10 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 		return nil, err
 	}
 	table := "tiles"
-	var images *directTileImages
+	var images *artifactImageBatch
 	if opts.Schema == MBTilesSchemaNormalized {
 		table = "map"
-		images, err = newDirectTileImages(opts.BatchSize)
+		images, err = newArtifactImageBatch(opts.BatchSize)
 		if err != nil {
 			return nil, err
 		}
@@ -130,7 +130,7 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 	}
 	flush := func() error {
 		if images != nil {
-			if err := images.flush(ctx, db, progress, opts); err != nil {
+			if err := images.flush(ctx, db, progress); err != nil {
 				return err
 			}
 		}

@@ -248,11 +248,15 @@ func BenchmarkValidateNormalizedMBTilesArtifact(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	// Give every coordinate its own image ID to keep the large image-table
+	// audit independent of deduplication in the flat-source converter.
 	_, seedErr := db.Exec(`
-CREATE TABLE tiles(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_data BLOB);
+CREATE TABLE map(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_id TEXT);
+CREATE TABLE images(tile_id TEXT PRIMARY KEY,tile_data BLOB);
 WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<8191)
-INSERT INTO tiles
-SELECT 8,i/256,i%256,zeroblob(CASE WHEN i%5=0 THEN 9000 ELSE 900 END) FROM seq;`)
+INSERT INTO map SELECT 8,i/256,i%256,printf('%04d',i) FROM seq;
+INSERT INTO images SELECT tile_id,zeroblob(CASE WHEN (tile_column*256+tile_row)%5=0 THEN 9000 ELSE 900 END)
+FROM map;`)
 	closeErr := db.Close()
 	if seedErr != nil {
 		b.Fatal(seedErr)

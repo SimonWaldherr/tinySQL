@@ -135,11 +135,12 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 
 	tileDigest := newArtifactTileDigest()
 	progress := &artifactProgress{opts: opts, total: estimate.TileCount, batchSize: opts.BatchSize}
+	imageRows := estimate.ImageRows
 	switch {
 	case sourceSchema == artifactSourceFlat && destinationSchema == MBTilesSchemaFlat:
 		err = importFlatToFlat(ctx, src, db, progress, tileDigest)
 	case sourceSchema == artifactSourceFlat && destinationSchema == MBTilesSchemaNormalized:
-		err = importFlatToNormalized(ctx, src, db, progress, tileDigest)
+		imageRows, err = importFlatToNormalized(ctx, src, db, progress, tileDigest)
 	case sourceSchema == artifactSourceNormalized && destinationSchema == MBTilesSchemaNormalized:
 		err = importNormalizedToNormalized(ctx, src, db, progress, tileDigest)
 	case sourceSchema == artifactSourceNormalized && destinationSchema == MBTilesSchemaFlat:
@@ -176,7 +177,7 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 		SourceBytes:    info.Size(),
 		Resources:      estimate,
 		Provenance:     opts.Provenance,
-		Tables:         artifactTableManifest(destinationSchema, estimate.TileCount, estimate.ImageRows, int64(len(metadataRows))),
+		Tables:         artifactTableManifest(destinationSchema, estimate.TileCount, imageRows, int64(len(metadataRows))),
 		IndexConfig:    indexConfig,
 		Checksums:      map[string]string{},
 	}
@@ -283,9 +284,13 @@ func estimateArtifactResources(ctx context.Context, db *sql.DB, schema artifactS
 			return MBTilesResourceEstimate{}, fmt.Errorf("count MBTiles metadata: %w", err)
 		}
 	}
+	estimateSchema := MBTilesSchemaFlat
+	if schema == artifactSourceFlat && opts.Schema == MBTilesSchemaNormalized {
+		estimateSchema = MBTilesSchemaNormalized
+	}
 	memory, disk, err := estimateDirectTileResources(TileArtifactInfo{
 		TileCount: outputRows, MaxTileBytes: maxTile, TileBytes: totalTileBytes,
-	}, opts.BatchSize, MBTilesSchemaFlat)
+	}, opts.BatchSize, estimateSchema)
 	if err != nil {
 		return MBTilesResourceEstimate{}, fmt.Errorf("estimate MBTiles resources: %w", err)
 	}
@@ -398,53 +403,58 @@ func importFlatToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p *artif
 	return batch.flush(ctx, db, "tiles", p, nil)
 }
 
-func importFlatToNormalized(ctx context.Context, src *sql.DB, db *storage.DB, p *artifactProgress, digest *artifactTileDigest) (err error) {
+func importFlatToNormalized(ctx context.Context, src *sql.DB, db *storage.DB, p *artifactProgress, digest *artifactTileDigest) (_ int64, err error) {
 	rows, err := queryFlatArtifactTiles(ctx, src)
 	if err != nil {
-		return fmt.Errorf("query flat MBTiles: %w", err)
+		return 0, fmt.Errorf("query flat MBTiles: %w", err)
 	}
 	defer errutil.Close(rows, &err, "close flat tile rows")
 	mapRows, err := newArtifactRowBatch(p.batchSize, 4)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	imageRows, err := newArtifactRowBatch(p.batchSize, 2)
+	images, err := newArtifactImageBatch(p.batchSize)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	defer images.closeLookup()
+	flush := func() error {
+		if err := images.flush(ctx, db, p); err != nil {
+			return err
+		}
+		return mapRows.flush(ctx, db, "map", p, nil)
 	}
 	var z, x, y int
 	var data sql.RawBytes
 	for rows.Next() {
 		if err := rows.Scan(&z, &x, &y, &data); err != nil {
-			return err
+			return 0, err
 		}
 		if err := validateTileCoordinate(z, x, y); err != nil {
-			return err
+			return 0, err
 		}
-		id := fmt.Sprintf("%d/%d/%d", z, x, y)
+		id, err := images.tileID(db, data)
+		if err != nil {
+			return 0, err
+		}
 		digest.add(z, x, y, data)
 		p.read++
 		p.bytesRead += int64(len(data))
 		mapRow := mapRows.row()
 		mapRow[0], mapRow[1], mapRow[2], mapRow[3] = z, x, y, id
-		imageRow := imageRows.row()
-		imageRow[0], imageRow[1] = id, imageRows.copyPayload(data)
 		if len(mapRows.rows) == p.batchSize {
-			if err := mapRows.flush(ctx, db, "map", p, nil); err != nil {
-				return err
-			}
-			if err := imageRows.flush(ctx, db, "images", nil, nil); err != nil {
-				return err
+			if err := flush(); err != nil {
+				return 0, err
 			}
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return 0, err
 	}
-	if err := mapRows.flush(ctx, db, "map", p, nil); err != nil {
-		return err
+	if err := flush(); err != nil {
+		return 0, err
 	}
-	return imageRows.flush(ctx, db, "images", nil, nil)
+	return images.written, nil
 }
 
 func queryNormalizedArtifactTiles(ctx context.Context, src *sql.DB, includeTileID bool) (*sql.Rows, error) {
