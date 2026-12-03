@@ -26,6 +26,10 @@ func TestFTSPostingTopKMatchesDocumentScan(t *testing.T) {
 	table.Version++
 	cache := getFTSDocCache("default", table, []int{0})
 	idf := ftsIDFLookup(cache)
+	var allowed []int32
+	for row := 0; row < len(cache.docs); row += 5 {
+		allowed = append(allowed, int32(row))
+	}
 	for trial := 0; trial < 70; trial++ {
 		termCount := 2 + rng.Intn(10)
 		if trial%3 == 0 {
@@ -52,6 +56,18 @@ func TestFTSPostingTopKMatchesDocumentScan(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("trial=%d k=%d got=%v want=%v", trial, k, got, want)
 			}
+			got, err = ftsDisjunctionTopK(t.Context(), cache, bound, k, allowed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			heap, err = ftsScanRange(t.Context(), cache, bound, idf, allowed, true, 0, len(allowed), k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = ftsTopKFromHeap(&heap, k)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("trial=%d k=%d: authorized postings differ from document scan", trial, k)
+			}
 			// A restricted candidate set must never be widened by the posting path.
 			rows := []int32{1, 4, 9}
 			got, err = ftsScanTopK(t.Context(), cache, bound, idf, rows, true, k)
@@ -71,6 +87,37 @@ func TestFTSPostingTopKMatchesDocumentScan(t *testing.T) {
 		bound := ftsBindIDF(ftsParseQuery(query), idf, cache.termIDs)
 		if _, err := ftsScanTopK(ctx, cache, bound, idf, nil, false, 3); err == nil {
 			t.Fatalf("%q ignored cancellation", query)
+		}
+	}
+}
+
+func TestFTSDisjunctionMergeKeepsTiesAndOverlappingRows(t *testing.T) {
+	table := storage.NewTable("posting_topk_ties", []storage.Column{{Name: "body", Type: storage.TextType}}, false)
+	for _, body := range []string{"alpha", "beta", "alpha", "beta", "alpha beta", "alpha beta"} {
+		table.Rows = append(table.Rows, []any{body})
+	}
+	t.Cleanup(func() { purgeFTSCachesFor("default", table.Name) })
+	cache := getFTSDocCache("default", table, []int{0})
+	node := ftsBindIDF(ftsParseQuery("beta OR alpha OR alpha"), ftsIDFLookup(cache), cache.termIDs)
+	for _, tt := range []struct {
+		allowed []int32
+		want    []int
+	}{
+		{nil, []int{0, 1, 2, 3, 4, 5}},
+		{[]int32{1, 2, 4, 5}, []int{1, 2, 4, 5}},
+		{[]int32{}, nil},
+	} {
+		for _, k := range []int{1, 2, 4, 6} {
+			got, err := ftsDisjunctionTopK(t.Context(), cache, node, k, tt.allowed)
+			want := tt.want[:min(k, len(tt.want))]
+			if err != nil || len(got) != len(want) {
+				t.Fatalf("authorized=%v k=%d: got %v, want %v (%v)", tt.allowed, k, got, want, err)
+			}
+			for i, row := range want {
+				if got[i].rowIdx != row {
+					t.Fatalf("authorized=%v k=%d: got %v, want rows %v", tt.allowed, k, got, want)
+				}
+			}
 		}
 	}
 }

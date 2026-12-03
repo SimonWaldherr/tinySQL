@@ -322,6 +322,28 @@ func BenchmarkRAGFTSSearchBranch(b *testing.B) {
 			'term7 OR term23 OR term180 OR needle42', 24, 'search_text')`, 24)
 }
 
+func BenchmarkRAGFTSDisjunctionWide(b *testing.B) {
+	const tenant, name, k = "default", "rag_chunks", 1024
+	db := ragBenchCorpus(b)
+	b.Cleanup(func() {
+		purgeFTSCachesFor(tenant, name)
+		_ = db.Close()
+	})
+	table, err := db.Get(tenant, name)
+	if err != nil {
+		b.Fatal(err)
+	}
+	cache := getFTSDocCache(tenant, table, []int{5})
+	node, _ := prepareFTSQuery(tenant, table, []int{5}, "term7 OR term23 OR term180 OR needle42", cache)
+	b.ReportAllocs()
+	for b.Loop() {
+		hits, err := ftsDisjunctionTopK(b.Context(), cache, node, k, nil)
+		if err != nil || len(hits) != k {
+			b.Fatalf("FTS disjunction returned %d hits: %v", len(hits), err)
+		}
+	}
+}
+
 func BenchmarkRAGFTSSelectiveOR(b *testing.B) {
 	db := ragBenchCorpus(b)
 	b.Cleanup(func() { _ = db.Close() })

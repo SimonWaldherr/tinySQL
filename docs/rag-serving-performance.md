@@ -920,3 +920,32 @@ allocation volume in both versions.
 GOMAXPROCS=1 go test ./internal/engine -run '^$' \
   -bench '^Benchmark(FilteredRetrievalSQLProjection|RAGFTSFilteredBranch)$' -benchmem
 ```
+
+## FTS disjunction ranking
+
+Literal OR queries rank each term's best postings and merge the ranked lists
+until they have `k` distinct rows. The first occurrence of a row in the merge
+carries its highest term score. Ties use ascending row IDs. The deduplication
+set tracks only emitted rows, and the merge reuses its output buffers.
+Filtered queries apply their authorized row set before ranking the postings.
+
+The wide benchmarks request 1,024 candidates over 20,000 documents. The
+hybrid SQL query returns six fused hits. The postings benchmark measures the
+lexical ranking alone against a prepared query and warm document index.
+
+| Workload | Go B/op before → after | Allocs/op before → after | Median time before → after |
+| --- | ---: | ---: | ---: |
+| Wide FTS posting ranking | 141,152 → 69,896 | 36 → 12 | 145.49 → 64.38 µs |
+| Wide hybrid SQL | 310,096 → 238,840 | 173 → 149 | 734.72 → 635.95 µs |
+| Filtered hybrid SQL, 24 candidates | 32,720 → 31,872 | 141 → 136 | 137.04 → 129.17 µs |
+| Selective single-term SQL | 2,984 → 2,984 | 27 → 27 | 1.97 → 1.98 µs |
+
+These are medians of five 200 ms runs on Apple M2 Max with Go 1.27.4 and
+`GOMAXPROCS=2`. The pre-change run used the `886a0bb` FTS implementation
+and the same benchmark fixture.
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^Benchmark(RAGFTS(DisjunctionWide|SearchBranch|SelectiveOR|SelectiveTerm)|RAGHybridSearch(Wide|PreFilterSelective)?)$' \
+  -benchmem -benchtime=200ms -count=5
+```

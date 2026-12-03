@@ -785,14 +785,14 @@ func ftsDisjunctionTopK(ctx context.Context, cache ftsDocCacheEntry, node *ftsQu
 	// to build termIDNs/termIDFs above.
 	terms := node.orTermsBound
 	order := make([]int, len(terms))
-	for i := range order {
+	maxMerged := 0
+	for i, term := range terms {
 		order[i] = i
+		maxMerged += min(capacity-maxMerged, len(cache.postings[term]))
 	}
 	sort.Slice(order, func(i, j int) bool { return node.termIDFs[order[i]] > node.termIDFs[order[j]] })
-	winners := make(map[int]float64)
-	merged := make(ftsScoredHeap, 0, capacity)
-	// Reused across the term loop below (reset to length 0, capacity
-	// retained) instead of allocating a fresh top-k heap for every OR term.
+	var merged, scratch []ftsScored
+	var seen map[int]struct{}
 	var local ftsScoredHeap
 	// BM25's frequency factor is bounded by k1+1. Round the bound upward
 	// through each floating-point operation; strict comparison preserves ties.
@@ -803,33 +803,58 @@ func ftsDisjunctionTopK(ctx context.Context, cache ftsDocCacheEntry, node *ftsQu
 	for _, i := range order {
 		term := terms[i]
 		upper := math.Nextafter(factor*node.termIDFs[i], math.Inf(1))
-		if len(merged) == k && upper < merged[0].score {
+		if len(merged) == k && upper < merged[len(merged)-1].score {
 			break
 		}
 		if err := checkCtx(ctx); err != nil {
 			return nil, err
 		}
-		local = local[:0]
+		if limit := min(capacity, len(cache.postings[term])); cap(local) < limit {
+			local = make(ftsScoredHeap, 0, limit)
+		}
 		if err := ftsTermPostingTopK(ctx, &cache, term, node.termIDNs[i], node.termIDFs[i], k, &local, allowed); err != nil {
 			return nil, err
 		}
-		for _, hit := range local {
-			if old, ok := winners[hit.rowIdx]; !ok || hit.score > old {
-				winners[hit.rowIdx] = hit.score
-			}
+		if len(local) == 0 {
+			continue
 		}
+		hits := ftsTopKFromHeap(&local, k)
+		if len(merged) == 0 {
+			merged = hits
+			continue
+		}
+		local = hits[:0]
+		if len(merged) == k && !ftsScoredLess(hits[0], merged[len(merged)-1]) {
+			continue
+		}
+		if size := min(capacity, len(merged)+len(hits)); cap(scratch) < size {
+			scratch = make([]ftsScored, 0, size)
+		}
+		if seen == nil {
+			seen = make(map[int]struct{}, maxMerged)
+		}
+		scratch, merged = merged[:0], ftsMergeRankedPostingsTopK(scratch, merged, hits, seen, k)
+	}
+	return merged, nil
+}
 
-		merged = merged[:0]
-		for row, score := range winners {
-			ftsPushTopK(&merged, row, score, k)
+// Each run is ranked best-first. When a row appears in both, its first
+// occurrence has the maximum score. The merge only tracks rows it emits.
+func ftsMergeRankedPostingsTopK(out, a, b []ftsScored, seen map[int]struct{}, k int) []ftsScored {
+	clear(seen)
+	for len(out) < k && (len(a) != 0 || len(b) != 0) {
+		var hit ftsScored
+		if len(b) == 0 || len(a) != 0 && !ftsScoredLess(b[0], a[0]) {
+			hit, a = a[0], a[1:]
+		} else {
+			hit, b = b[0], b[1:]
 		}
-		// Retain only the global winners before processing the next term.
-		clear(winners)
-		for _, hit := range merged {
-			winners[hit.rowIdx] = hit.score
+		if _, exists := seen[hit.rowIdx]; !exists {
+			seen[hit.rowIdx] = struct{}{}
+			out = append(out, hit)
 		}
 	}
-	return ftsTopKFromHeap(&merged, k), nil
+	return out
 }
 
 func ftsCanRankPostings(node *ftsQueryNode, k int) bool {
