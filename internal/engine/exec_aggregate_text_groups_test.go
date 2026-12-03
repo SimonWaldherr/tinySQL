@@ -98,10 +98,10 @@ func TestLinkedTextGroupPageRowPositionBoundary(t *testing.T) {
 	for i := range rows {
 		rows[i] = row
 	}
-	groups, next, err := linkTextGroupRows(t.Context(), rows, 0, 1, 1)
-	if err != nil || len(groups) != 1 || groups[0] != (textGroupChain{first: 1, last: math.MaxUint16}) ||
+	firstRows, next, err := linkTextGroupRows(t.Context(), rows, 0, 1, 1)
+	if err != nil || len(firstRows) != 1 || firstRows[0] != 1 ||
 		next[math.MaxUint16-2] != math.MaxUint16 || next[math.MaxUint16-1] != 0 {
-		t.Fatalf("last uint16 position did not form a link, groups = %v, err = %v", groups, err)
+		t.Fatalf("last uint16 position did not form a link, first rows = %v, err = %v", firstRows, err)
 	}
 	plan := &simpleAggregatePlan{table: &storage.Table{Rows: rows[:math.MaxUint16+1]}}
 	if _, used, err := executeTextGroupPage(ExecEnv{ctx: t.Context()}, plan, nil, 0); used || err != nil {
@@ -110,43 +110,47 @@ func TestLinkedTextGroupPageRowPositionBoundary(t *testing.T) {
 }
 
 func TestTextGroupSlotsResolveFingerprintCollisions(t *testing.T) {
-	rows := [][]any{{"alpha"}, {"beta"}}
-	groups := []textGroupChain{{first: 1}, {first: 2}}
+	rows := [][]any{{"alpha"}, {"beta"}, {"alpha"}}
 	slots := make(textGroupSlots, 8)
 	const fingerprint = 0xff01
 	const hash = uint64(fingerprint)<<48 | 7
-	alpha := slots.find(rows, 0, groups, "alpha", hash)
+	alpha := slots.find(rows, 0, "alpha", hash)
 	if alpha != 7 {
 		t.Fatalf("initial position = %d, want 7", alpha)
 	}
-	slots[alpha] = textGroupSlot{group: 1, fingerprint: fingerprint}
-	beta := slots.find(rows, 0, groups, "beta", hash)
+	slots[alpha] = textGroupSlot{tail: 1, fingerprint: fingerprint}
+	beta := slots.find(rows, 0, "beta", hash)
 	if beta != 0 {
 		t.Fatalf("colliding position = %d, want 0 after wraparound", beta)
 	}
-	slots[beta] = textGroupSlot{group: 2, fingerprint: fingerprint}
-	if a, b := slots.find(rows, 0, groups, "alpha", hash), slots.find(rows, 0, groups, "beta", hash); a != alpha || b != beta {
+	slots[beta] = textGroupSlot{tail: 2, fingerprint: fingerprint}
+	slots[alpha].tail = 3
+	if a, b := slots.find(rows, 0, "alpha", hash), slots.find(rows, 0, "beta", hash); a != alpha || b != beta {
 		t.Fatalf("same-fingerprint lookup returned alpha=%d and beta=%d", a, b)
 	}
 }
 
 func TestLinkedTextGroupRowsPreserveChainsAcrossIndexGrowth(t *testing.T) {
 	const groupCount = 80
-	rows := make([][]any, groupCount*2)
-	rows[0] = []any{nil}
-	rows[1] = []any{""}
-	for i := 2; i < groupCount; i++ {
-		rows[i] = []any{fmt.Sprint(i)}
+	rows := make([][]any, groupCount*3)
+	for i := range groupCount {
+		var key any = fmt.Sprint(i)
+		if i == 0 {
+			key = nil
+		} else if i == 1 {
+			key = ""
+		}
+		row := []any{key}
+		rows[2*i], rows[2*i+1], rows[2*groupCount+i] = row, row, row
 	}
-	copy(rows[groupCount:], rows[:groupCount])
-	groups, next, err := linkTextGroupRows(t.Context(), rows, 0, 1, 1)
-	if err != nil || len(groups) != groupCount {
-		t.Fatalf("linking returned %d groups, err=%v", len(groups), err)
+	firstRows, next, err := linkTextGroupRows(t.Context(), rows, 0, 1, 1)
+	if err != nil || len(firstRows) != groupCount {
+		t.Fatalf("linking returned %d groups, err=%v", len(firstRows), err)
 	}
-	for i, chain := range groups {
-		wantFirst, wantLast := uint16(i+1), uint16(groupCount+i+1)
-		if chain.first != wantFirst || chain.last != wantLast || next[i] != wantLast || next[wantLast-1] != 0 {
-			t.Fatalf("group %d has chain %v and link %d, want %d followed by %d", i, chain, next[i], wantFirst, wantLast)
+	for i, first := range firstRows {
+		wantFirst, wantLast := uint16(2*i+1), uint16(2*groupCount+i+1)
+		if first != wantFirst || next[wantFirst-1] != wantFirst+1 || next[wantFirst] != wantLast || next[wantLast-1] != 0 {
+			t.Fatalf("group %d starts at %d with links %d and %d, want %d, %d, %d", i, first, next[wantFirst-1], next[wantFirst], wantFirst, wantFirst+1, wantLast)
 		}
 	}
 }

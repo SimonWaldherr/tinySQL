@@ -502,9 +502,9 @@ GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
 
 ### Compact lookup for text group chains
 
-Each hash slot stores a 16-bit group position and a 16-bit fingerprint.
-A fingerprint match compares the original text in the group's first row.
-The table grows before inserting past three-quarters occupancy.
+The first compact table stored a 16-bit group position and a 16-bit
+fingerprint. A fingerprint match compared the original text in the group's
+first row. The table grows before inserting past three-quarters occupancy.
 
 A heap profile of the 2,500-group extrema page attributed about 64% of
 sampled allocation bytes to creating and growing the previous string map.
@@ -518,6 +518,23 @@ With one group per row, the same fixture measured 1,013,381 → 308,895 B/op,
 by calling `benchmarkParityAggregateExtremaPage(b, parityRows, 100)`.
 The 64- and 256-group controls kept their allocation counts, with median
 time changes of +1.2% and +2.9%.
+
+### Chain tails in text hash slots
+
+Each text hash slot now holds the last row position and a fingerprint. A
+fingerprint match compares text in that row and appends the incoming row to
+its chain. The encounter-order list holds only the first row of each group.
+
+A heap profile against `e2f310f` attributed about 23% of sampled allocation
+bytes to creating and growing the previous list of first and last positions.
+The ranked 2,500-group page went from 102,790 to 82,308 B/op and from 173 to
+171 allocations. SQLite took 6.141 ms and used 2,728 B/op at 175 Go
+allocations.
+
+Four interleaved 180 ms checks measured a median of 723 → 720 µs for the
+2,500-group page and 551 → 545 µs for the 256-group control. With one group
+per row, the same fixture measured 308,895 → 247,322 B/op and
+1.174 → 1.138 ms.
 
 ### Direct column arguments in JOIN aggregates
 
