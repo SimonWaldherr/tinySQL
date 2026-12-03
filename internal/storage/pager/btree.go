@@ -389,8 +389,9 @@ func (bt *BTree) insertIntoTree(txID TxID, key []byte, entry LeafEntry) error {
 			bt.pager.UnpinPage(leafID)
 			return bt.insertWithSplit(txID, path, entry)
 		}
+		err := bt.pager.writeTreePage(txID, leafID, buf)
 		bt.pager.UnpinPage(leafID)
-		return bt.pager.writeTreePage(txID, leafID, buf)
+		return err
 	}
 
 	// New key — try inserting.
@@ -400,14 +401,12 @@ func (bt *BTree) insertIntoTree(txID TxID, key []byte, entry LeafEntry) error {
 		return bt.insertWithSplit(txID, path, entry)
 	}
 
-	bt.pager.UnpinPage(leafID)
-	if err := bt.pager.writeTreePage(txID, leafID, buf); err != nil {
-		return err
-	}
-	if bt.packRightEdge && bp.NextLeaf() == InvalidPageID {
+	err = bt.pager.writeTreePage(txID, leafID, buf)
+	if err == nil && bt.packRightEdge && bp.NextLeaf() == InvalidPageID {
 		bt.appendLeaf = leafID
 	}
-	return nil
+	bt.pager.UnpinPage(leafID)
+	return err
 }
 
 // tryCachedAppend avoids traversing internal pages for a new maximum that
@@ -826,8 +825,9 @@ func (bt *BTree) Delete(txID TxID, key []byte) (bool, error) {
 		return false, err
 	}
 
+	err = bt.pager.writeTreePage(txID, leafID, buf)
 	bt.pager.UnpinPage(leafID)
-	if err := bt.pager.writeTreePage(txID, leafID, buf); err != nil {
+	if err != nil {
 		return false, err
 	}
 	return true, nil

@@ -131,7 +131,7 @@ func (bp *PageBufferPool) put(f *PageFrame) {
 	}
 	// Evict if at capacity.
 	for len(bp.pages) >= bp.maxPages {
-		if !bp.evictOne() {
+		if bp.evictOne() == nil {
 			break // all pages pinned — cannot evict
 		}
 	}
@@ -143,7 +143,7 @@ func (bp *PageBufferPool) put(f *PageFrame) {
 // cached frames are pinned, track the new frame separately until its pins
 // are released. Waiting here could deadlock on a pinned BLOB's overflow.
 func (bp *PageBufferPool) putReadOnly(f *PageFrame) {
-	if len(bp.pages) >= bp.maxPages && !bp.evictOne() {
+	if len(bp.pages) >= bp.maxPages && bp.evictOne() == nil {
 		bp.transient[f.id] = f
 		return
 	}
@@ -188,21 +188,21 @@ func (bp *PageBufferPool) markDirty(f *PageFrame) {
 }
 
 // evictOne removes the least-recently-used clean, unpinned page.
-// Returns false if no page can be evicted.
+// Returns the detached frame, or nil if no page can be evicted.
 //
 // A dirty page is the only in-memory copy of a committed WAL page until the
 // next checkpoint. Dropping it would make a later B-Tree read fall back to an
 // older/truncated main file. Read-only serving has no dirty pages, so its
 // cache remains strictly bounded; mutable imports may temporarily exceed the
 // target while a transaction is being built, but never lose durability.
-func (bp *PageBufferPool) evictOne() bool {
+func (bp *PageBufferPool) evictOne() *PageFrame {
 	for f := bp.tail; f != nil; f = f.prev {
 		if f.pinned == 0 && !f.dirty {
 			bp.remove(f.id)
-			return true
+			return f
 		}
 	}
-	return false
+	return nil
 }
 
 func (bp *PageBufferPool) pushFront(f *PageFrame) {
@@ -737,13 +737,23 @@ func (p *Pager) AllocPage() (PageID, []byte) {
 		p.sb.NextPageID++
 		p.sb.PageCount++
 	}
-	buf := make([]byte, p.pageSize)
-	// Put in pool pinned.
-	f := &PageFrame{id: pid, buf: buf, pinned: 1}
 	p.pool.mu.Lock()
-	p.pool.put(f)
+	var frame *PageFrame
+	// An artifact builder can use the clean, unpinned frame it would evict
+	// for this allocation. Batches that already exceed the cache still use
+	// the normal admission path.
+	if p.wal == nil && len(p.pool.pages) == p.pool.maxPages {
+		frame = p.pool.evictOne()
+	}
+	if frame == nil {
+		frame = &PageFrame{buf: make([]byte, p.pageSize)}
+	} else {
+		clear(frame.buf)
+	}
+	*frame = PageFrame{id: pid, buf: frame.buf, pinned: 1}
+	p.pool.put(frame)
 	p.pool.mu.Unlock()
-	return pid, buf
+	return pid, frame.buf
 }
 
 // FreePage marks a page as free for reuse.

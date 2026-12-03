@@ -1,6 +1,7 @@
 package pager
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -74,6 +75,60 @@ func TestArtifactCheckpointTrimsCleanPages(t *testing.T) {
 		data := WrapOverflowPage(buf).Data()
 		if len(data) != 2 || data[0] != byte(i) || data[1] != byte(i>>8) {
 			t.Fatalf("page %d data = %v", id, data)
+		}
+		reader.UnpinPage(id)
+	}
+}
+
+func TestArtifactAllocReusesCleanUnpinnedFrame(t *testing.T) {
+	const cachePages = 2
+	path := filepath.Join(t.TempDir(), "reused.pages")
+	p, first := stagePrivateArtifactPages(t, path, cachePages, cachePages)
+	t.Cleanup(func() { _ = p.Close() })
+	if err := p.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	second := first + 1
+	oldBuffer := &p.pool.pages[second].buf[0]
+	txID, err := p.BeginTx()
+	if err != nil {
+		t.Fatal(err)
+	}
+	third, buf := p.AllocPage()
+	if &buf[0] != oldBuffer || p.pageCached(second) || !p.pageCached(first) {
+		t.Fatal("allocation did not reuse the unpinned frame while retaining the pinned page")
+	}
+	if bytes.Count(buf, []byte{0}) != len(buf) {
+		t.Fatal("reused allocation was not zeroed")
+	}
+	if err := InitOverflowPage(buf, third).SetData([]byte{9, 8}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.writeTreePage(txID, third, buf); err != nil {
+		t.Fatal(err)
+	}
+	p.UnpinPage(third)
+	p.UnpinPage(first)
+	if err := p.CommitTx(txID); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reader, err := OpenPager(PagerConfig{DBPath: path, MaxCachePages: cachePages, ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	for i, want := range [][]byte{{0, 0}, {1, 0}, {9, 8}} {
+		id := first + PageID(i)
+		buf, err := reader.ReadPage(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if data := WrapOverflowPage(buf).Data(); !bytes.Equal(data, want) {
+			t.Fatalf("page %d data = %v, want %v", id, data, want)
 		}
 		reader.UnpinPage(id)
 	}

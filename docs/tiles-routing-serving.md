@@ -184,6 +184,23 @@ worker, peak RSS fell from 151.2 to 87.5 MB for flat destinations and from
 145.9 to 92.2 MB for normalized destinations. These measurements include
 validation and publication. Import times varied between samples.
 
+When its page cache is full, the private builder can clear and reuse the
+clean, unpinned frame it would otherwise evict for a new allocation. A
+pinned or dirty frame remains resident until it becomes eligible for eviction.
+
+Five alternating single-import processes per version against `4556a8b`
+on the same host used the flat mixed-payload fixture and included the audit
+and publication. These are medians.
+
+| Tiles | Go B/op | Allocations | Import time |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 39,846,536 → 35,793,128 | 33,790 → 32,810 | 84.6 → 87.8 ms |
+| 32,768 | 265,798,776 → 175,432,904 | 255,957 → 234,073 | 493.8 → 488.7 ms |
+
+The archive size was the same in both variants. The 32,768-tile peak process
+RSS was 64.7 → 63.9 MB, including SQLite fixture creation. The byte counts
+in the table measure Go allocation traffic during import.
+
 With an additional `(tile_column, tile_row)` index, a source-only scan of
 4,096 tiles with 3,200-byte payloads fell from 293 to 17.5 ms. The full import
 with mixed payload sizes fell from 304 to 154 ms, including the same audit
