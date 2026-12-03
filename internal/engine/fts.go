@@ -2346,12 +2346,15 @@ func ftsIDFLookup(entry ftsDocCacheEntry) ftsIDFFunc {
 	}
 	n := float64(entry.numDocs)
 	return func(term string) float64 {
-		df := entry.docFreq(term)
-		if df == 0 {
-			return 0
-		}
-		return math.Log(1 + (n-float64(df)+0.5)/(float64(df)+0.5))
+		return ftsBM25IDF(n, entry.docFreq(term))
 	}
+}
+
+func ftsBM25IDF(numDocs float64, df int) float64 {
+	if df == 0 {
+		return 0
+	}
+	return math.Log(1 + (numDocs-float64(df)+0.5)/(float64(df)+0.5))
 }
 
 // ftsAutoOrExpandStopWords holds the natural-language stopword list used by

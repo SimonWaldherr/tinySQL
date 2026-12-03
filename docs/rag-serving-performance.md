@@ -264,7 +264,7 @@ GOMAXPROCS=1 go test ./internal/engine -run '^$' \
 
 When a table of at least 1,024 rows has no shared index for the requested
 columns, an ACL of up to 32 rows can search just the authorized text. The
-private build accepts at most 64 KiB of text and computes BM25 statistics
+private path accepts at most 64 KiB of text and computes BM25 statistics
 from those rows. Ranked hits keep their physical row IDs and tie order.
 The cache holds up to 128 immutable results keyed by table version, column
 set, authorization set, and query. A new query can build another private
@@ -291,6 +291,27 @@ Results are medians of five alternating 160 ms runs on Apple M2 Max with Go
 GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
   -bench '^BenchmarkRAGAuthorizedFTS$' -benchmem -benchtime=160ms -count=5
 ```
+
+#### Literal terms in narrow filters
+
+Cold queries with up to eight distinct literal terms count just those terms
+in the authorized rows. All tokens still contribute to document lengths,
+and the existing bound-node scorer uses the authorized document frequencies
+for BM25. Phrase, wildcard, and larger literal queries use the private index.
+The same ranked-hit cache serves exact repeats.
+
+| Workload | Median time before → after | Go B/op before → after | Allocs/op before → after |
+| --- | ---: | ---: | ---: |
+| Cold narrow FTS | 352.38 → 59.52 µs | 505,585 → 11,505 | 2,245 → 73 |
+| Eight distinct narrow queries from a cold start | 2.74 → 0.44 ms | 4,041,958 → 89,429 | 17,915 → 535 |
+| Warm repeat, narrow ACL | 2.52 → 2.55 µs | 4,872 → 4,872 | 40 → 40 |
+| Warm shared index, narrow ACL | 3.06 → 3.02 µs | 5,128 → 5,128 | 42 → 42 |
+| Cold broad FTS | 70.15 → 71.71 ms | 53,669,842 → 53,669,928 | 4,683 → 4,684 |
+
+In the `6e62b1e` cold narrow profile, private index construction accounted
+for 94.5% of sampled Go allocation. The table reports five alternating
+160 ms runs using the SQL fixture and command above on Apple M2 Max with
+Go 1.27.4 and `GOMAXPROCS=2`.
 
 ## Measurements
 

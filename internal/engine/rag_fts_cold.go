@@ -14,6 +14,7 @@ const (
 	ragColdFTSMaxTextBytes  = 64 << 10
 	ragColdFTSMaxKeyBytes   = 1 << 10
 	ragColdFTSCacheEntries  = 128
+	ragColdFTSMaxTerms      = 8
 )
 
 // Retain only ranked hits and their versioned authorization identity. The
@@ -57,19 +58,11 @@ func ragColdFTSResults(ctx context.Context, table *storage.Table, colsKey, query
 
 	node := parseCachedFTSQuery(query)
 	if node != nil {
-		local := storage.Table{Rows: rows}
-		var index storage.FTSIndex
-		ftsExtendPersistent(&local, cols, &index)
-		cache := ftsCacheFromPersistent(&local, &index)
-		node = ftsExpandQuery(node, cache.postings)
-		node = ftsBindIDF(node, ftsIDFLookup(cache), cache.termIDs)
-		// Use the same document scorer as the small allowed-row path on a
-		// shared index. Compact IDs preserve order and map back to source rows.
-		heap, err := ftsScanRange(ctx, cache, node, nil, nil, false, 0, len(rows), len(rows))
+		var err error
+		hits, err = ragColdFTSHits(ctx, node, rows, cols)
 		if err != nil {
 			return nil, true, err
 		}
-		hits = ftsTopKFromHeap(&heap, len(rows))
 		for i := range hits {
 			hits[i].rowIdx = filter.rows[hits[i].rowIdx]
 		}
@@ -88,6 +81,107 @@ func ragColdFTSResults(ctx context.Context, table *storage.Table, colsKey, query
 	ragColdFTSCache.Unlock()
 	n := min(k, len(hits))
 	return hits[:n:n], true, nil
+}
+
+func ragColdFTSHits(ctx context.Context, node *ftsQueryNode, rows [][]any, cols []int) ([]ftsScored, error) {
+	var cache ftsDocCacheEntry
+	var idf ftsIDFFunc
+	termIDs := make(map[string]int32, ragColdFTSMaxTerms)
+	if ragColdFTSLiteralTerms(node, termIDs) {
+		var err error
+		cache, idf, err = ragColdFTSLiteralCache(ctx, rows, cols, termIDs)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// Phrases need token order. Wildcards need the authorized dictionary.
+		local := storage.Table{Rows: rows}
+		var index storage.FTSIndex
+		ftsExtendPersistent(&local, cols, &index)
+		cache = ftsCacheFromPersistent(&local, &index)
+		node = ftsExpandQuery(node, cache.postings)
+		idf = ftsIDFLookup(cache)
+	}
+	node = ftsBindIDF(node, idf, cache.termIDs)
+	// This is the same document scorer as the small allowed-row path on a
+	// shared index. Compact IDs preserve order and map back to source rows.
+	heap, err := ftsScanRange(ctx, cache, node, nil, nil, false, 0, len(rows), len(rows))
+	if err != nil {
+		return nil, err
+	}
+	return ftsTopKFromHeap(&heap, len(rows)), nil
+}
+
+func ragColdFTSLiteralTerms(node *ftsQueryNode, termIDs map[string]int32) bool {
+	if node == nil {
+		return false
+	}
+	switch node.op {
+	case "TERM":
+		if _, exists := termIDs[node.term]; !exists {
+			if len(termIDs) == ragColdFTSMaxTerms {
+				return false
+			}
+			termIDs[node.term] = int32(len(termIDs))
+		}
+		return true
+	case "AND", "OR":
+		return ragColdFTSLiteralTerms(node.left, termIDs) && ragColdFTSLiteralTerms(node.right, termIDs)
+	case "NOT":
+		return ragColdFTSLiteralTerms(node.operand, termIDs)
+	default:
+		return false
+	}
+}
+
+// Literal predicates only need their own term frequencies. All authorized
+// tokens still count towards document length, including terms absent from
+// the query. This gives the bound scorer the same BM25 inputs as the index.
+func ragColdFTSLiteralCache(ctx context.Context, rows [][]any, cols []int, termIDs map[string]int32) (ftsDocCacheEntry, ftsIDFFunc, error) {
+	const maxEntries = ragColdFTSMaxRows * ragColdFTSMaxTerms
+	var docStorage [ragColdFTSMaxRows]ftsCachedDoc
+	var ids, frequencies [maxEntries]int32
+	var docFrequency [ragColdFTSMaxTerms]int
+	cache := ftsDocCacheEntry{docs: docStorage[:len(rows)], termIDs: termIDs, docTermIDs: ids[:0], docTermCounts: frequencies[:0]}
+	totalTokens := 0
+	for i, row := range rows {
+		if err := checkCtx(ctx); err != nil {
+			return ftsDocCacheEntry{}, nil, err
+		}
+		var counts [ragColdFTSMaxTerms]int32
+		tokens := 0
+		ftsVisitRowTokens(row, cols, func(term string) {
+			tokens++
+			if id, ok := termIDs[term]; ok {
+				counts[id]++
+			}
+		})
+		if tokens == 0 {
+			continue
+		}
+		start := len(cache.docTermIDs)
+		for id, count := range counts[:len(termIDs)] {
+			if count > 0 {
+				cache.docTermIDs = append(cache.docTermIDs, int32(id))
+				cache.docTermCounts = append(cache.docTermCounts, count)
+				docFrequency[id]++
+			}
+		}
+		cache.docs[i] = ftsCachedDoc{TermStart: int32(start), TermCount: int32(len(cache.docTermIDs) - start), DocLen: float64(tokens), Valid: true}
+		cache.numDocs++
+		totalTokens += tokens
+	}
+	if cache.numDocs == 0 {
+		return cache, nil, nil
+	}
+	numDocs := float64(cache.numDocs)
+	cache.avgDocLen = float64(totalTokens) / numDocs
+	return cache, func(term string) float64 {
+		if id, ok := termIDs[term]; ok {
+			return ftsBM25IDF(numDocs, docFrequency[id])
+		}
+		return 0
+	}, nil
 }
 
 func ragColdFTSRows(rows [][]any, table *storage.Table, cols, allowed []int) bool {

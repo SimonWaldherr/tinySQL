@@ -28,7 +28,12 @@ func TestColdAuthorizedFTSMatchesSharedScoring(t *testing.T) {
 		purgeRAGPreFilterCachesFor(name)
 	})
 	filters := []*ragRowFilter{{rows: []int{0, 9, 17, 60, 1012}}, {rows: []int{17, 213}}}
-	queries := []string{"alpha", "alpha OR beta OR hidden", "alpha AND beta", `"alpha beta"`, "NOT alpha", "al*", "a?pha", "hidden", ""}
+	queries := []string{
+		"alpha", "alpha OR beta OR hidden", "alpha AND beta", "alpha OR gamma AND NOT beta",
+		"NOT alpha", "NOT absent", "alpha OR beta OR gamma OR alpine OR absent OR hidden OR secret OR omega",
+		"alpha OR beta OR gamma OR alpine OR absent OR hidden OR secret OR omega OR delta",
+		`"alpha beta"`, "al*", "a?pha", "hidden", "",
+	}
 	for _, cols := range [][]int{{0}, {0, 1}} {
 		type request struct {
 			filter *ragRowFilter
@@ -73,6 +78,24 @@ func TestColdAuthorizedFTSMatchesSharedScoring(t *testing.T) {
 	key := ftsDocCacheKey{tenant: tenant, table: name, cols: "0"}
 	if _, warm := currentFTSDocCache(key, table); !warm || table.FTSIndexes["0"] != index {
 		t.Fatal("existing persistent index was not rehydrated")
+	}
+}
+
+func TestColdFTSLiteralTermLimit(t *testing.T) {
+	for _, tc := range []struct {
+		query string
+		want  bool
+	}{
+		{"alpha OR beta AND NOT gamma", true},
+		{"alpha OR beta OR gamma OR delta OR epsilon OR zeta OR eta OR theta OR alpha", true},
+		{"alpha OR beta OR gamma OR delta OR epsilon OR zeta OR eta OR theta OR iota", false},
+		{"alpha OR NOT al*", false},
+		{`alpha AND "beta gamma"`, false},
+	} {
+		termIDs := make(map[string]int32)
+		if got := ragColdFTSLiteralTerms(ftsParseQuery(tc.query), termIDs); got != tc.want {
+			t.Errorf("query %q: literal path = %t, want %t", tc.query, got, tc.want)
+		}
 	}
 }
 
