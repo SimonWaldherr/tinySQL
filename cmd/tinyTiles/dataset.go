@@ -55,12 +55,14 @@ type Dataset struct {
 	artifactPath string
 	info         tiles.ArtifactInfo
 	metadata     map[string]string
-	readers      chan tiles.Reader
+	available    chan struct{}
 	done         chan struct{}
 
-	mu       sync.RWMutex
-	closed   bool
-	inFlight sync.WaitGroup
+	mu          sync.Mutex
+	idleReaders []tiles.Reader // use the most recently returned page cache first
+	waiting     int
+	closed      bool
+	inFlight    sync.WaitGroup
 }
 
 // Keep the narrow application-reader contract compile-checked. It is the
@@ -100,7 +102,8 @@ func Open(ctx context.Context, artifactPath string, options OpenOptions) (*Datas
 		artifactPath: artifactPath,
 		info:         first.Info(),
 		metadata:     make(map[string]string),
-		readers:      make(chan tiles.Reader, readerCount),
+		idleReaders:  make([]tiles.Reader, 0, readerCount),
+		available:    make(chan struct{}, 1),
 		done:         make(chan struct{}),
 	}
 	if err := first.ScanMetadata(ctx, func(name, value string) error {
@@ -113,14 +116,14 @@ func Open(ctx context.Context, artifactPath string, options OpenOptions) (*Datas
 		_ = first.Close()
 		return nil, fmt.Errorf("tinytiles: read artifact metadata: %w", err)
 	}
-	dataset.readers <- first
+	dataset.idleReaders = append(dataset.idleReaders, first)
 	for index := 1; index < readerCount; index++ {
 		reader, err := tiles.OpenArtifact(ctx, artifactPath, tiles.OpenOptions{MaxMemoryBytes: options.MaxMemoryBytes})
 		if err != nil {
 			_ = dataset.Close()
 			return nil, fmt.Errorf("tinytiles: open reader %d: %w", index+1, err)
 		}
-		dataset.readers <- reader
+		dataset.idleReaders = append(dataset.idleReaders, reader)
 	}
 	return dataset, nil
 }
@@ -155,9 +158,10 @@ func (d *Dataset) Metadata() (map[string]string, error) {
 	if d == nil {
 		return nil, ErrClosed
 	}
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	if d.closed {
+	d.mu.Lock()
+	closed := d.closed
+	d.mu.Unlock()
+	if closed {
 		return nil, ErrClosed
 	}
 	return cloneMetadata(d.metadata), nil
@@ -171,8 +175,8 @@ func (d *Dataset) MetadataValue(ctx context.Context, name string) (string, bool,
 	if d == nil {
 		return "", false, ErrClosed
 	}
-	d.mu.RLock()
-	defer d.mu.RUnlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.closed {
 		return "", false, ErrClosed
 	}
@@ -265,17 +269,17 @@ func (d *Dataset) Close() error {
 	d.mu.Unlock()
 
 	d.inFlight.Wait()
+	d.mu.Lock()
+	readers := d.idleReaders
+	d.idleReaders = nil
+	d.mu.Unlock()
 	var closeErr error
-	for {
-		select {
-		case reader := <-d.readers:
-			if err := reader.Close(); err != nil {
-				closeErr = errors.Join(closeErr, err)
-			}
-		default:
-			return closeErr
+	for _, reader := range readers {
+		if err := reader.Close(); err != nil {
+			closeErr = errors.Join(closeErr, err)
 		}
 	}
+	return closeErr
 }
 
 func (d *Dataset) acquire(ctx context.Context) (tiles.Reader, error) {
@@ -285,38 +289,61 @@ func (d *Dataset) acquire(ctx context.Context) (tiles.Reader, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	select {
-	case reader := <-d.readers:
-		d.mu.RLock()
-		if d.closed {
-			d.mu.RUnlock()
-			_ = reader.Close()
-			return nil, ErrClosed
+	d.mu.Lock()
+	for len(d.idleReaders) == 0 && !d.closed {
+		d.waiting++
+		d.mu.Unlock()
+		var err error
+		select {
+		case <-d.available:
+			err = ctx.Err()
+		case <-d.done:
+			err = ErrClosed
+		case <-ctx.Done():
+			err = ctx.Err()
 		}
-		d.inFlight.Add(1)
-		d.mu.RUnlock()
-		return reader, nil
-	case <-d.done:
-		return nil, ErrClosed
-	case <-ctx.Done():
-		return nil, ctx.Err()
+		d.mu.Lock()
+		d.waiting--
+		if err != nil {
+			d.wakeReader()
+			d.mu.Unlock()
+			return nil, err
+		}
 	}
+	if d.closed {
+		d.mu.Unlock()
+		return nil, ErrClosed
+	}
+	last := len(d.idleReaders) - 1
+	reader := d.idleReaders[last]
+	d.idleReaders[last] = nil
+	d.idleReaders = d.idleReaders[:last]
+	d.inFlight.Add(1)
+	d.wakeReader()
+	d.mu.Unlock()
+	return reader, nil
 }
 
 func (d *Dataset) release(reader tiles.Reader) {
 	if d == nil || reader == nil {
 		return
 	}
-	d.mu.RLock()
-	closed := d.closed
-	if !closed {
-		d.readers <- reader
-	}
-	d.mu.RUnlock()
-	if closed {
-		_ = reader.Close()
-	}
+	d.mu.Lock()
+	d.idleReaders = append(d.idleReaders, reader)
+	d.wakeReader()
+	d.mu.Unlock()
 	d.inFlight.Done()
+}
+
+// wakeReader is called under d.mu. The notification asks one waiter to check
+// the stack. A waiter signals again if it leaves more readers available.
+func (d *Dataset) wakeReader() {
+	if d.waiting != 0 && len(d.idleReaders) != 0 && !d.closed {
+		select {
+		case d.available <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // XYZToTMSY converts a valid XYZ row to its MBTiles/TMS row at z.

@@ -3,6 +3,7 @@ package tinytiles
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 	"time"
 
@@ -10,10 +11,15 @@ import (
 )
 
 type memoryReader struct {
-	tiles map[tiles.Key][]byte
+	tiles    map[tiles.Key][]byte
+	closed   int
+	closeErr error
 }
 
-func (r *memoryReader) Close() error { return nil }
+func (r *memoryReader) Close() error {
+	r.closed++
+	return r.closeErr
+}
 
 func (r *memoryReader) Info() tiles.ArtifactInfo { return tiles.ArtifactInfo{} }
 
@@ -48,10 +54,14 @@ func (r *memoryReader) Scan(_ context.Context, tileRange tiles.Range, fn func(ti
 	return nil
 }
 
+func datasetWithReaders(readers ...tiles.Reader) *Dataset {
+	return &Dataset{idleReaders: readers, available: make(chan struct{}, 1), done: make(chan struct{})}
+}
+
 func TestDatasetXYZAdapterAndMetadataCopies(t *testing.T) {
 	reader := &memoryReader{tiles: map[tiles.Key][]byte{{Z: 2, X: 1, Y: 2}: {1, 2, 3}}}
-	dataset := &Dataset{metadata: map[string]string{"name": "fixture"}, readers: make(chan tiles.Reader, 1), done: make(chan struct{})}
-	dataset.readers <- reader
+	dataset := datasetWithReaders(reader)
+	dataset.metadata = map[string]string{"name": "fixture"}
 
 	tile, found, err := dataset.LookupXYZ(t.Context(), 2, 1, 1)
 	if err != nil || !found || tile.Key != (tiles.Key{Z: 2, X: 1, Y: 2}) {
@@ -93,10 +103,38 @@ func TestDatasetXYZAdapterAndMetadataCopies(t *testing.T) {
 	}
 }
 
+func TestDatasetReusesMostRecentlyReturnedReader(t *testing.T) {
+	first, second := &memoryReader{}, &memoryReader{}
+	dataset := datasetWithReaders(first, second)
+	ctx := t.Context()
+	active, err := dataset.acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := dataset.acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active == other {
+		t.Fatal("concurrent requests borrowed the same reader")
+	}
+	dataset.release(other)
+	dataset.release(active)
+	for range 4 {
+		reader, err := dataset.acquire(ctx)
+		if err != nil || reader != active {
+			t.Fatalf("expected the last returned reader, got %v, %v", reader, err)
+		}
+		dataset.release(reader)
+	}
+	if err := dataset.Close(); err != nil || first.closed != 1 || second.closed != 1 {
+		t.Fatalf("close counts = %d and %d, err=%v", first.closed, second.closed, err)
+	}
+}
+
 func TestDatasetCloseUnblocksWaitingLookup(t *testing.T) {
-	reader := &memoryReader{tiles: map[tiles.Key][]byte{}}
-	dataset := &Dataset{readers: make(chan tiles.Reader, 1), done: make(chan struct{})}
-	dataset.readers <- reader
+	reader := &memoryReader{closeErr: errors.New("failed to close reader")}
+	dataset := datasetWithReaders(reader)
 	borrowed, err := dataset.acquire(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -112,10 +150,66 @@ func TestDatasetCloseUnblocksWaitingLookup(t *testing.T) {
 	go func() { closeDone <- dataset.Close() }()
 	lookupErr := <-done
 	dataset.release(borrowed)
-	if err := <-closeDone; err != nil {
-		t.Fatal(err)
+	if err := <-closeDone; !errors.Is(err, reader.closeErr) || reader.closed != 1 {
+		t.Fatalf("close returned %v after closing the active reader %d times", err, reader.closed)
 	}
 	if !errors.Is(lookupErr, ErrClosed) {
 		t.Fatalf("waiting lookup error = %v, want ErrClosed", lookupErr)
+	}
+}
+
+func TestDatasetWakesWaitersAfterReaderReturns(t *testing.T) {
+	dataset := datasetWithReaders(&memoryReader{}, &memoryReader{})
+	defer dataset.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var active [2]tiles.Reader
+	for i := range active {
+		reader, err := dataset.acquire(ctx)
+		if err != nil {
+			for _, borrowed := range active[:i] {
+				dataset.release(borrowed)
+			}
+			t.Fatal(err)
+		}
+		active[i] = reader
+	}
+
+	canceled, stopWaiting := context.WithCancel(ctx)
+	defer stopWaiting()
+	cancelledWait := make(chan error, 1)
+	go func() {
+		reader, err := dataset.acquire(canceled)
+		if reader != nil {
+			dataset.release(reader)
+		}
+		cancelledWait <- err
+	}()
+	returned := make(chan tiles.Reader, len(active))
+	for range active {
+		go func() {
+			reader, _ := dataset.acquire(ctx)
+			returned <- reader
+		}()
+	}
+	for ctx.Err() == nil {
+		dataset.mu.Lock()
+		waiting := dataset.waiting
+		dataset.mu.Unlock()
+		if waiting == len(active)+1 {
+			break
+		}
+		runtime.Gosched()
+	}
+	stopWaiting()
+	err := <-cancelledWait
+	for _, reader := range active {
+		dataset.release(reader)
+	}
+	first, second := <-returned, <-returned
+	dataset.release(first)
+	dataset.release(second)
+	if !errors.Is(err, context.Canceled) || first == nil || second == nil || first == second {
+		t.Fatalf("canceled waiter error=%v, successful readers=%p and %p", err, first, second)
 	}
 }

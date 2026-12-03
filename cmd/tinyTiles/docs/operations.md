@@ -82,10 +82,13 @@ tinytiles-server \
 ```
 
 `-max-memory` is **per reader**, so eight readers at 32 MiB have a 256 MiB
-cache-budget ceiling before process/runtime overhead. The server is a small
-integration: put authentication, TLS termination, rate limits, request
-timeouts, observability and deployment policy in the surrounding application
-or proxy. `-public-base` is strongly recommended behind a reverse proxy.
+cache-budget ceiling before process/runtime overhead. The pool reuses the
+last returned reader first. Serial traffic warms one page cache. Overlapping
+requests can borrow additional readers up to `-readers`.
+
+Put authentication, TLS termination, rate limits, request timeouts,
+observability and deployment policy in the surrounding application or proxy.
+`-public-base` is strongly recommended behind a reverse proxy.
 
 Tile and metadata endpoints support `If-None-Match` on GET and HEAD with a
 single tag, a list of tags, or `*`. Matching uses weak comparison, so a client

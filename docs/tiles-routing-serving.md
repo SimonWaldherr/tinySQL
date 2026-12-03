@@ -739,3 +739,28 @@ GOMAXPROCS=1 go test ./server -run '^$' \
   -bench '^(BenchmarkTileServer(Conditional|Cache|MissingTile)|BenchmarkTileCacheEviction)$' \
   -benchmem -benchtime=130ms -count=5
 ```
+
+The tinyTiles pool borrows the most recently returned reader first. Serial
+requests reuse one hot page cache. A request waits for a notification only
+when every reader is busy.
+
+Five alternating 140 ms samples against `a2b8149` on an Apple M2 Max with
+Go 1.27.4 used 4,093 flat 900-byte tiles. The serial setup reads the full
+working set once per configured reader, then measures additional live Go
+heap after GC. The parallel setup warms all eight caches before timing.
+
+| Workload | Median time | Additional live Go heap |
+| --- | ---: | ---: |
+| Serial, one reader, `GOMAXPROCS=4` | 0.884 → 0.819 µs | 4.11 → 4.11 MiB |
+| Serial, eight readers, `GOMAXPROCS=4` | 1.149 → 0.790 µs | 34.54 → 4.21 MiB |
+| Four workers, eight readers | 0.536 → 0.407 µs | |
+| Eight workers, eight readers | 1.036 → 0.751 µs | |
+| Sixteen workers, eight readers | 2.436 → 1.113 µs | |
+
+Each lookup still allocated one owned payload of 1,024 B in Go.
+
+```sh
+cd cmd/tinyTiles
+GOMAXPROCS=8 go test . -run '^$' -bench '^BenchmarkDatasetReaderPool$' \
+  -benchmem -benchtime=140ms -cpu=4,8 -count=5
+```
