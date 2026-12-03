@@ -536,6 +536,22 @@ Four interleaved 180 ms checks measured a median of 723 → 720 µs for the
 per row, the same fixture measured 308,895 → 247,322 B/op and
 1.174 → 1.138 ms.
 
+### Deferred output projections for ranked text groups
+
+When OFFSET skips at least as many groups as LIMIT returns and the order
+uses only projected group keys, MIN, or MAX, one reusable state computes
+the sort values. The heap retains these values for ranking and output.
+The executor accumulates the remaining projections over the selected groups
+in source order, preserving each aggregate's input sequence.
+
+A heap profile against `755bf10` attributed about 28% of sampled allocation
+bytes to the state arena and ranking entries. Four interleaved 180 ms checks
+on the 2,500-group page at OFFSET 100 measured 82,308 → 61,984 B/op,
+171 → 149 allocations, and 725 → 541 µs. SQLite used 2,728 B/op at 175 Go
+allocations and took 5.989 ms in a separate three-sample run. The same fixture
+at OFFSET 0 measured 665 → 666 µs at 58,912 B/op. The 256-group control
+measured 550 → 546 µs at 74,852 B/op.
+
 ### Direct column arguments in JOIN aggregates
 
 When a JOIN aggregate takes a direct column argument, the plan resolves the

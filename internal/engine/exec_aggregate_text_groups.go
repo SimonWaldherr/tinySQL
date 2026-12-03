@@ -93,13 +93,24 @@ func executeTextGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *simple
 	if err != nil || len(firstRows) < minGroups {
 		return nil, err != nil, err
 	}
+	var positions []int
+	if start >= keep-start {
+		positions = aggregateOrderProjections(plan)
+		if rank, ok := planTextGroupPageProjections(plan.projs, positions); ok {
+			linked := linkedTextGroupRows{rows: rows, next: next, groupCol: groupCol}
+			result, err := executeTextGroupPageProjections(env, plan, source, linked, firstRows, rank, start, keep)
+			return result, true, err
+		}
+	}
 
 	var scanPhase *queryPhase
 	if env.profile != nil {
 		_, scanPhase = startQueryPhase(env, "SCAN/FILTER/AGGREGATE", "bounded page over linked text groups")
 		defer scanPhase.finish(-1)
 	}
-	positions := aggregateOrderProjections(plan)
+	if positions == nil {
+		positions = aggregateOrderProjections(plan)
+	}
 	top := aggregatePageHeap{orderBy: plan.orderBy, entries: make([]*aggregatePageEntry, 0, keep)}
 	var entries aggregatePageEntries
 	arena := newAggregateStateArena(plan.projs, 1)

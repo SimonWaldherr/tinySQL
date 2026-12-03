@@ -31,8 +31,8 @@ func TestLinkedTextGroupPageMatchesCompleteResults(t *testing.T) {
 			value = nil
 		case group%11 == 0:
 			value = [groupSize]int64{math.MaxInt64, 1, -1, 1}[ordinal]
-		case group%7 == 0 && ordinal == 2:
-			value = big.NewRat(int64(group), 3)
+		case group%7 == 0:
+			value = big.NewRat(int64(group+ordinal), 3)
 		}
 		table.Rows = append(table.Rows, []any{keys[group], value})
 	}
@@ -41,16 +41,26 @@ func TestLinkedTextGroupPageMatchesCompleteResults(t *testing.T) {
 	}
 	const query = `SELECT g, COUNT(*) AS n, COUNT(v) AS present, SUM(v) AS total,
 		AVG(v) AS mean, MIN(v) AS low, MAX(v) AS peak FROM text_groups GROUP BY g ORDER BY `
-	for _, order := range []string{"n DESC", "total DESC NULLS FIRST, g DESC NULLS LAST", "g NULLS FIRST, peak"} {
-		sql := query + order
-		page, profile, err := ExecuteWithProfile(t.Context(), db, "default", mustParse(sql+" LIMIT 20 OFFSET 1"))
-		if err != nil || !profiledLinkedTextGroupPage(profile) {
-			t.Fatalf("%s: did not use linked text groups, err = %v", order, err)
+	for _, tc := range []struct {
+		order    string
+		offset   int
+		deferred bool
+	}{
+		{"n DESC", 1, false},
+		{"total DESC NULLS FIRST, g DESC NULLS LAST", 21, false},
+		{"g NULLS FIRST, peak", 21, true},
+		{"peak NULLS FIRST, peak, low DESC", 21, true},
+	} {
+		sql := query + tc.order
+		pageSQL := fmt.Sprintf("%s LIMIT 20 OFFSET %d", sql, tc.offset)
+		page, profile, err := ExecuteWithProfile(t.Context(), db, "default", mustParse(pageSQL))
+		if err != nil || !profiledLinkedTextGroupPage(profile) || profiledDeferredTextGroupPage(profile) != tc.deferred {
+			t.Fatalf("%s: expected linked page with deferred=%t, err = %v", tc.order, tc.deferred, err)
 		}
-		fallback := execSQL(t, db, strings.Replace(sql, "GROUP BY", "WHERE 1=1 GROUP BY", 1)+" LIMIT 20 OFFSET 1")
+		fallback := execSQL(t, db, strings.Replace(pageSQL, "GROUP BY", "WHERE 1=1 GROUP BY", 1))
 		complete := execSQL(t, db, sql)
-		if !reflect.DeepEqual(page, fallback) || !reflect.DeepEqual(page.Rows, complete.Rows[1:21]) {
-			t.Fatalf("%s: linked page differs from hash aggregation or the full result", order)
+		if !reflect.DeepEqual(page, fallback) || !reflect.DeepEqual(page.Rows, complete.Rows[tc.offset:tc.offset+20]) {
+			t.Fatalf("%s: linked page differs from hash aggregation or the full result", tc.order)
 		}
 	}
 
@@ -157,7 +167,16 @@ func TestLinkedTextGroupRowsPreserveChainsAcrossIndexGrowth(t *testing.T) {
 
 func profiledLinkedTextGroupPage(profile QueryProfile) bool {
 	for _, stage := range profile.Stages {
-		if stage.Detail == "bounded page over linked text groups" {
+		if stage.Detail == "bounded page over linked text groups" || stage.Detail == "rank keys over linked text groups" {
+			return true
+		}
+	}
+	return false
+}
+
+func profiledDeferredTextGroupPage(profile QueryProfile) bool {
+	for _, stage := range profile.Stages {
+		if stage.Detail == "accumulate remaining page projections" {
 			return true
 		}
 	}
