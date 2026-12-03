@@ -100,7 +100,7 @@ func captureReplicationSnapshot(ctx context.Context, db *DB, wal *AdvancedWAL) (
 					}
 				}
 				image.Rows[i] = diskRowFromTable(image.Cols, row)
-				cloneMutableCells(image.Rows[i])
+				cloneMutableCells(image.Rows[i], nil)
 			}
 			for j := range image.Cols {
 				image.Cols[j].DefaultValue = cloneCell(image.Cols[j].DefaultValue)

@@ -101,6 +101,9 @@ func TestSharedCloneKeepsMutableRowsIndependent(t *testing.T) {
 		}
 		blob := cloned[i][0].([]byte)
 		original := rows[i][0].([]byte)
+		if cap(blob) != len(blob) {
+			t.Fatalf("row %d BLOB capacity = %d, want %d", i, cap(blob), len(blob))
+		}
 		want := original[0]
 		if blob[0] != want {
 			t.Fatalf("row %d BLOB = %v, want %v", i, blob, original)
@@ -109,6 +112,9 @@ func TestSharedCloneKeepsMutableRowsIndependent(t *testing.T) {
 		if original[0] != want {
 			t.Fatalf("row %d BLOB aliases the original", i)
 		}
+	}
+	if got := append(cloned[2][0].([]byte), byte(7)); got[1] != 7 || cloned[3][0].([]byte)[0] != 9 {
+		t.Fatal("appending to a copied BLOB wrote over a neighboring row")
 	}
 	if &cloned[1][0] != &rows[1][0] {
 		t.Fatal("scalar-only row lost sharing")

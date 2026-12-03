@@ -666,6 +666,43 @@ allocations in both builds.
 The hydration samples used 25 operations, the checkpoint samples used 10,
 and the prepared BLOB INSERT samples used 30,000.
 
+### Copying cold indexes and BLOBs for a transaction
+
+When a transaction first writes a table with a decoded secondary index, the
+private copy packs the index's key bytes and row IDs into bounded blocks.
+Each slice has its own capacity. Editing an entry or appending to it cannot
+change the source or a neighboring entry. Cold copies made for encoding use
+the same layout.
+
+Small BLOB values copied into a transaction's private rows also use bounded
+blocks. The first allocation fits one value. Subsequent allocations grow up
+to 4 KiB, and every copied BLOB has its own capacity. Large values have
+individual buffers.
+
+`BenchmarkParityColdKeyValueUpsert` times one prepared BLOB replacement in a
+committed transaction after opening a checkpoint with 20,000 keys. It uses
+ordinary file sync on each commit for both engines. Reopening, preparing and
+reading back the value are outside the timed interval. Five interleaved
+tinySQL samples of 16 commits against `3dfb918`, followed by five SQLite
+samples, gave these medians on Apple M2 Max with Go 1.27.4 and one Go worker.
+
+| Engine | Time per commit | B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| tinySQL before | 3.81 ms | 3,814,131 | 80,157 |
+| tinySQL with packed indexes | 3.51 ms | 3,814,097 | 40,316 |
+| tinySQL with packed indexes and BLOBs | 3.23 ms | 3,817,130 | 20,479 |
+| SQLite WAL | 0.140 ms | 1,223 | 23 |
+
+Commit times varied across samples. The combined change was faster in three
+of five pairs against the baseline. Allocations fell by about 74% in every
+pair. Warm prepared in-memory UPSERTs used 579 B and ten allocations, and
+the 64-write durable batches used 768 allocations in both builds.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityColdKeyValueUpsert$' -benchmem -benchtime=16x -count=5
+```
+
 ## AdvancedWAL BLOB checksums
 
 AdvancedWAL checksums cover a historical decimal encoding of BLOB values.

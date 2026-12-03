@@ -5,6 +5,7 @@ import (
 	"encoding/gob"
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -41,6 +42,59 @@ func TestColdIndexReadsDoNotHydrate(t *testing.T) {
 	idx.hydrate().Insert(CanonicalIndexKey([]any{"new"}), 1000)
 	if got := idx.lookup(CanonicalIndexKey([]any{"new"})); len(got) != 1 || got[0] != 1000 {
 		t.Fatal(got)
+	}
+}
+
+func TestColdIndexCopiesOwnKeysAndPostings(t *testing.T) {
+	for _, copyIndex := range []struct {
+		name string
+		copy func(*SecondaryIndex) *SecondaryIndex
+	}{
+		{"clone", (*SecondaryIndex).clone},
+		{"borrow", (*SecondaryIndex).borrow},
+		{"encode", func(idx *SecondaryIndex) *SecondaryIndex {
+			return materializeSecondaryIndexesForEncode(map[string]*SecondaryIndex{"cold": idx})["cold"]
+		}},
+	} {
+		t.Run(copyIndex.name, func(t *testing.T) {
+			original := coldIndex(t, 600)
+			original.Entries = append(original.Entries,
+				IndexEntry{Key: bytes.Repeat([]byte{0xff}, 65_536), RowIDs: []int{600, 601}},
+				IndexEntry{Key: []byte{0xff, 0xff}, RowIDs: []int{602}},
+				IndexEntry{Key: []byte{}, RowIDs: []int{}},
+			)
+			cloned := copyIndex.copy(original)
+			if cloned.fast != nil || len(cloned.Entries) != len(original.Entries) {
+				t.Fatal("copy changed the cold representation")
+			}
+			for i, entry := range cloned.Entries {
+				source := original.Entries[i]
+				if !bytes.Equal(entry.Key, source.Key) || !slices.Equal(entry.RowIDs, source.RowIDs) {
+					t.Fatalf("copy changed entry %d", i)
+				}
+			}
+			if empty := cloned.Entries[len(cloned.Entries)-1]; empty.Key != nil || empty.RowIDs != nil {
+				t.Fatal("empty entry was not normalized to nil slices")
+			}
+			cloned.Entries[0].Key[0] ^= 0xff
+			cloned.Entries[0].RowIDs[0] = -1
+			if original.Entries[0].Key[0] == cloned.Entries[0].Key[0] || original.Entries[0].RowIDs[0] == -1 {
+				t.Fatal("copy shares mutable data with its source")
+			}
+			original.Entries[1].Key[0] ^= 0xff
+			original.Entries[1].RowIDs[0] = -2
+			if original.Entries[1].Key[0] == cloned.Entries[1].Key[0] || cloned.Entries[1].RowIDs[0] == -2 {
+				t.Fatal("source shares mutable data with its copy")
+			}
+			grownKey := append(cloned.Entries[2].Key, 0xff)
+			grownPostings := append(cloned.Entries[2].RowIDs, -3)
+			neighbor := cloned.Entries[3]
+			if !bytes.Equal(grownKey[:len(grownKey)-1], original.Entries[2].Key) ||
+				!slices.Equal(grownPostings[:len(grownPostings)-1], original.Entries[2].RowIDs) ||
+				!bytes.Equal(neighbor.Key, original.Entries[3].Key) || !slices.Equal(neighbor.RowIDs, original.Entries[3].RowIDs) {
+				t.Fatal("growing one copied entry modified another")
+			}
+		})
 	}
 }
 

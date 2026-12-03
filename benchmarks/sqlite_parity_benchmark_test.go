@@ -477,6 +477,87 @@ func BenchmarkSQLiteWALPreparedKeyValueUpsert(b *testing.B) {
 	benchmarkPreparedKeyValueUpsertBatch(b, db, "CREATE TABLE kv (key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID")
 }
 
+// Measure the first committed replacement in a fresh connection after opening
+// a 20,000-key store. Opening, preparing, verification and close are untimed.
+func BenchmarkParityColdKeyValueUpsert(b *testing.B) {
+	for _, engine := range []struct{ name, driver, ddl, options string }{
+		{"tinySQL", "tinysql", "CREATE VIRTUAL TABLE kv USING keyvalue",
+			"?tenant=default&mode=advancedwal&wal_sync=normal&checkpoint_every=1000000&checkpoint_interval=1h&checkpoint_max_bytes=-1"},
+		{"SQLite", "sqlite", "CREATE TABLE kv (key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID",
+			"?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=fullfsync(OFF)&_pragma=wal_autocheckpoint(0)"},
+	} {
+		b.Run(engine.name, func(b *testing.B) {
+			const rows = 20_000
+			const key = "k00010000"
+			dsn := "file:" + filepath.Join(b.TempDir(), "kv") + engine.options
+			db := openParity(b, engine.driver, dsn)
+			mustExec(b, db, engine.ddl)
+			tx, err := db.Begin()
+			if err != nil {
+				b.Fatal(err)
+			}
+			seed, err := tx.Prepare("INSERT INTO kv VALUES (?, ?)")
+			if err != nil {
+				b.Fatal(err)
+			}
+			var payload [32]byte
+			for i := range rows {
+				if _, err := seed.Exec(fmt.Sprintf("k%08d", i), payload[:]); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				b.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				b.Fatal(err)
+			}
+
+			const upsertSQL = `INSERT INTO kv VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`
+			var version uint64
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				db, err := sql.Open(engine.driver, dsn)
+				if err != nil {
+					b.Fatal(err)
+				}
+				db.SetMaxOpenConns(1)
+				upsert, err := db.Prepare(upsertSQL)
+				if err != nil {
+					b.Fatal(err)
+				}
+				version++
+				binary.LittleEndian.PutUint64(payload[:], version)
+				b.StartTimer()
+				tx, err := db.Begin()
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, err := tx.Stmt(upsert).Exec(key, payload[:]); err != nil {
+					_ = tx.Rollback()
+					b.Fatal(err)
+				}
+				if err := tx.Commit(); err != nil {
+					b.Fatal(err)
+				}
+				b.StopTimer()
+				var got []byte
+				if err := db.QueryRow(`SELECT value FROM kv WHERE key = ?`, key).Scan(&got); err != nil || len(got) != len(payload) || binary.LittleEndian.Uint64(got) != version {
+					b.Fatalf("committed value version %d: %x, err=%v", version, got, err)
+				}
+				if err := upsert.Close(); err != nil {
+					b.Fatal(err)
+				}
+				if err := db.Close(); err != nil {
+					b.Fatal(err)
+				}
+				b.StartTimer()
+			}
+		})
+	}
+}
+
 func benchmarkPreparedKeyValueUpsertBatch(b *testing.B, db *sql.DB, create string) {
 	b.Helper()
 	const batchSize = 64

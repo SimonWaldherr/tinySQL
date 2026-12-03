@@ -123,10 +123,7 @@ func (idx *SecondaryIndex) clone() *SecondaryIndex {
 		out.fast = idx.fast.Clone()
 		return out
 	}
-	out.Entries = make([]IndexEntry, len(idx.Entries))
-	for i, entry := range idx.Entries {
-		out.Entries[i] = IndexEntry{Key: append([]byte(nil), entry.Key...), RowIDs: append([]int(nil), entry.RowIDs...)}
-	}
+	out.Entries = cloneIndexEntries(idx.Entries)
 	return out
 }
 
@@ -139,12 +136,12 @@ func (idx *SecondaryIndex) borrow() *SecondaryIndex {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	if idx.fast == nil {
-		out := &SecondaryIndex{Name: idx.Name, Columns: append([]string(nil), idx.Columns...), Unique: idx.Unique}
-		out.Entries = make([]IndexEntry, len(idx.Entries))
-		for i, entry := range idx.Entries {
-			out.Entries[i] = IndexEntry{Key: append([]byte(nil), entry.Key...), RowIDs: append([]int(nil), entry.RowIDs...)}
+		return &SecondaryIndex{
+			Name:    idx.Name,
+			Columns: append([]string(nil), idx.Columns...),
+			Unique:  idx.Unique,
+			Entries: cloneIndexEntries(idx.Entries),
 		}
-		return out
 	}
 	if list := idx.takeTwin(); list != nil {
 		list.startJournal()
@@ -845,13 +842,47 @@ func materializeSecondaryIndexesForEncode(in map[string]*SecondaryIndex) map[str
 		if idx.fast != nil {
 			entries = idx.fast.All()
 		} else {
-			entries = make([]IndexEntry, len(idx.Entries))
-			for i, entry := range idx.Entries {
-				entries[i] = IndexEntry{Key: append([]byte(nil), entry.Key...), RowIDs: append([]int(nil), entry.RowIDs...)}
-			}
+			entries = cloneIndexEntries(idx.Entries)
 		}
 		out[key] = &SecondaryIndex{Name: idx.Name, Columns: append([]string(nil), idx.Columns...), Unique: idx.Unique, Entries: entries}
 		idx.mu.RUnlock()
+	}
+	return out
+}
+
+// cloneIndexEntries copies cold keys and postings in bounded blocks. Cap each
+// slice at its own length so growing it cannot overwrite another entry. A
+// single large key or posting list gets its own block.
+func cloneIndexEntries(entries []IndexEntry) []IndexEntry {
+	const (
+		maxBlockEntries  = 256
+		maxBlockKeyBytes = 32 << 10
+		maxBlockRowIDs   = 4 << 10
+	)
+	out := make([]IndexEntry, len(entries))
+	for start := 0; start < len(entries); {
+		end, keyBytes, rowIDs := start, 0, 0
+		for end < len(entries) && end-start < maxBlockEntries {
+			entry := entries[end]
+			if end > start && (len(entry.Key) > maxBlockKeyBytes-keyBytes || len(entry.RowIDs) > maxBlockRowIDs-rowIDs) {
+				break
+			}
+			keyBytes += len(entry.Key)
+			rowIDs += len(entry.RowIDs)
+			end++
+		}
+		keys := make([]byte, keyBytes)
+		postings := make([]int, rowIDs)
+		for i := start; i < end; i++ {
+			entry := entries[i]
+			if n := copy(keys, entry.Key); n != 0 {
+				out[i].Key, keys = keys[:n:n], keys[n:]
+			}
+			if n := copy(postings, entry.RowIDs); n != 0 {
+				out[i].RowIDs, postings = postings[:n:n], postings[n:]
+			}
+		}
+		start = end
 	}
 	return out
 }

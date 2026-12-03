@@ -71,7 +71,8 @@ moved the numbers; the byte counts are the more reliable column.
 * **Lent indexes.** Copying a table no longer copies its indexes.
   * `SecondaryIndex.borrow` shares the skip list; the first side to mutate it
     copies it (`hydrateForWrite`). An UPDATE that changes no indexed column
-    never copies it.
+    keeps the shared skip list. A cold index still copies its decoded entries
+    into private key and row-ID blocks.
   * `constraintIndexEntry.borrow` gives the copy a read-only view of the lender's
     key map plus a private overlay (`base` + `rows`, with a tombstone for deleted
     keys). The lender copies its map before its own next write (`lent` / `own`).
@@ -83,6 +84,8 @@ moved the numbers; the byte counts are the more reliable column.
 * **Scalar-only tables skip the per-cell scan.** `cloneRowsSharedFor` copies the
   row headers with one `copy` when every column type is a plain scalar, instead
   of type-testing every cell of every row for BLOB/JSON/VECTOR values.
+  Copied small BLOBs use private slices in blocks up to 4 KiB. Each slice's
+  capacity ends at its own value, so an append allocates separate storage.
 * **Cheaper conflict base.** The base of a transaction records only each table's
   name and Version (`versionStub`) instead of a full empty table with its maps,
   and the snapshot's tenant maps are sized once.

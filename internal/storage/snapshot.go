@@ -333,7 +333,7 @@ func cloneRowsHeadroom(rows [][]any, headroom int) [][]any {
 		// be able to overwrite the next row in the shared backing array.
 		copyRow := cells[offset:end:end]
 		copy(copyRow, row)
-		cloneMutableCells(copyRow)
+		cloneMutableCells(copyRow, nil)
 		cloned[i] = copyRow
 		offset = end
 	}
@@ -345,7 +345,7 @@ func cloneRowsIndividually(rows [][]any, headroom int) [][]any {
 	for i, row := range rows {
 		copyRow := make([]any, len(row))
 		copy(copyRow, row)
-		cloneMutableCells(copyRow)
+		cloneMutableCells(copyRow, nil)
 		cloned[i] = copyRow
 	}
 	return cloned
@@ -363,6 +363,7 @@ func cloneRowsIndividually(rows [][]any, headroom int) [][]any {
 func cloneRowsShared(rows [][]any, headroom int) [][]any {
 	cloned := make([][]any, len(rows), len(rows)+headroom)
 	var chunk []any // backing store for the private copies, carved per row
+	var blobs snapshotBlobCopier
 	for i, row := range rows {
 		if !hasMutableCell(row) {
 			cloned[i] = row
@@ -381,7 +382,7 @@ func cloneRowsShared(rows [][]any, headroom int) [][]any {
 		private := chunk[:len(row):len(row)]
 		chunk = chunk[len(row):]
 		copy(private, row)
-		cloneMutableCells(private)
+		cloneMutableCells(private, &blobs)
 		cloned[i] = private
 	}
 	return cloned
@@ -438,13 +439,38 @@ func hasMutableCell(row []any) bool {
 // scalar cells that make up nearly every row were already copied by the caller
 // with one memmove, so this is only a type test per cell: calling cloneCell for
 // each of them was a third of the cost of cloning a large table.
-func cloneMutableCells(row []any) {
+func cloneMutableCells(row []any, blobs *snapshotBlobCopier) {
 	for j, value := range row {
-		switch value.(type) {
-		case []byte, []float64, map[string]any, []any:
+		switch value := value.(type) {
+		case []byte:
+			row[j] = blobs.clone(value)
+		case []float64, map[string]any, []any:
 			row[j] = cloneCell(value)
 		}
 	}
+}
+
+// Small BLOBs occupy bounded blocks in transaction snapshots. Start with one
+// value's size so a table with a few BLOBs does not reserve a full block.
+type snapshotBlobCopier struct {
+	remaining []byte
+	blockSize int
+}
+
+func (c *snapshotBlobCopier) clone(value []byte) []byte {
+	const maxBlockSize = 4 << 10
+	n := len(value)
+	if c == nil || n == 0 || n > maxBlockSize/2 {
+		return append([]byte(nil), value...)
+	}
+	if len(c.remaining) < n {
+		c.blockSize = min(max(n, 2*c.blockSize), maxBlockSize)
+		c.remaining = make([]byte, c.blockSize)
+	}
+	cloned := c.remaining[:n:n]
+	copy(cloned, value)
+	c.remaining = c.remaining[n:]
+	return cloned
 }
 
 // cloneCell preserves snapshot isolation for mutable reference-typed values.
