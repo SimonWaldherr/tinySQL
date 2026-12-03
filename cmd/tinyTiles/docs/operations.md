@@ -86,6 +86,11 @@ cache-budget ceiling before process/runtime overhead. The pool reuses the
 last returned reader first. Serial traffic warms one page cache. Overlapping
 requests can borrow additional readers up to `-readers`.
 
+Startup checks every opened pager against the same audited revision. If a
+publication replaces the artifact while the pool is opening and a reader
+would use a different page file, startup returns an error. A running pool
+continues to serve the revision it opened.
+
 Put authentication, TLS termination, rate limits, request timeouts,
 observability and deployment policy in the surrounding application or proxy.
 `-public-base` is strongly recommended behind a reverse proxy.

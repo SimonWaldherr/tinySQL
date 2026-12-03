@@ -23,3 +23,8 @@ func ValidateArtifact(context.Context, string) (ArtifactInfo, error) {
 func OpenArtifact(context.Context, string, OpenOptions) (Reader, error) {
 	return nil, ErrArtifactReaderUnavailable
 }
+
+// OpenArtifactReaders is unavailable on browser and bare-metal targets.
+func OpenArtifactReaders(context.Context, string, OpenOptions, int) ([]MetadataScanner, error) {
+	return nil, ErrArtifactReaderUnavailable
+}

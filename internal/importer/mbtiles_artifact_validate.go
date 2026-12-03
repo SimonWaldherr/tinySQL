@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -27,6 +28,15 @@ type artifactValidationFingerprint struct {
 	directories map[string]os.FileInfo
 	manifest    *MBTilesArtifactManifest // private decoded result of a complete audit
 }
+
+type artifactSnapshot struct {
+	manifest *MBTilesArtifactManifest
+	pageFile os.FileInfo
+}
+
+const artifactPageFile = "database/tinysql.pages"
+
+var errArtifactChanged = errors.New("tile artifact changed during validation or open")
 
 type artifactFileChangeTime struct{ seconds, nanoseconds int64 }
 
@@ -121,18 +131,18 @@ func ValidateMBTilesArtifact(ctx context.Context, artifactPath string) (*MBTiles
 }
 
 func OpenMBTilesArtifact(ctx context.Context, artifactPath string, maxMemoryBytes int64) (*storage.DB, *MBTilesArtifactManifest, error) {
-	manifest, err := ValidateMBTilesArtifact(ctx, artifactPath)
+	snapshot, err := validateArtifactSnapshot(ctx, artifactPath, auditPublishedArtifact)
 	if err != nil {
 		return nil, nil, err
 	}
-	db, err := openArtifactDatabase(artifactPath, maxMemoryBytes)
+	db, err := openArtifactDatabase(artifactPath, maxMemoryBytes, snapshot.pageFile)
 	if err != nil {
 		return nil, nil, err
 	}
-	return db, manifest, nil
+	return db, snapshot.manifest, nil
 }
 
-func openArtifactDatabase(artifactPath string, maxMemoryBytes int64) (*storage.DB, error) {
+func openArtifactDatabase(artifactPath string, maxMemoryBytes int64, expected os.FileInfo) (*storage.DB, error) {
 	if maxMemoryBytes <= 0 {
 		maxMemoryBytes = defaultArtifactMaxMemoryBytes
 	}
@@ -140,56 +150,47 @@ func openArtifactDatabase(artifactPath string, maxMemoryBytes int64) (*storage.D
 	if err != nil {
 		return nil, fmt.Errorf("open validated MBTiles artifact: %w", err)
 	}
+	if expected != nil {
+		info, err := db.PagedIndexFileInfo()
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("stat opened tile page file: %w", err)
+		}
+		if !sameArtifactFileInfo(expected, info, false) {
+			_ = db.Close()
+			return nil, fmt.Errorf("%w: %s", errArtifactChanged, artifactPageFile)
+		}
+	}
 	return db, nil
 }
 
 // Tile readers may share an audited manifest. When the result would leave
 // the reader, hand out a copy only if the cache shares that result.
-func validateArtifact(ctx context.Context, root string, mode artifactValidationMode) (result *MBTilesArtifactManifest, err error) {
+func validateArtifact(ctx context.Context, root string, mode artifactValidationMode) (*MBTilesArtifactManifest, error) {
+	snapshot, err := validateArtifactSnapshot(ctx, root, mode)
+	return snapshot.manifest, err
+}
+
+func validateArtifactSnapshot(ctx context.Context, root string, mode artifactValidationMode) (result artifactSnapshot, err error) {
 	if err := checkContext(ctx); err != nil {
-		return nil, err
+		return artifactSnapshot{}, err
 	}
 	root = filepath.Clean(root)
 	requireComplete := mode != auditPrivateBuild
-	if requireComplete {
-		if manifest := cachedArtifactManifest(root); manifest != nil {
-			if err := checkContext(ctx); err != nil {
-				return nil, err
-			}
-			if mode == auditPublishedArtifact {
-				return cloneReaderManifest(manifest), nil
-			}
-			return manifest, nil
-		}
-		if info, err := os.Stat(filepath.Join(root, "COMPLETE")); err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
-			return nil, errors.New("artifact is not complete")
-		}
-	}
-	for _, dir := range []string{"database", "indexes"} {
-		info, err := os.Stat(filepath.Join(root, dir))
-		if err != nil || !info.IsDir() {
-			return nil, fmt.Errorf("artifact directory %s is missing", dir)
-		}
-	}
-	manifestBytes, err := os.ReadFile(filepath.Join(root, "manifest.json"))
-	if err != nil {
-		return nil, fmt.Errorf("read manifest: %w", err)
-	}
-	var manifest MBTilesArtifactManifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
-		return nil, fmt.Errorf("decode manifest: %w", err)
-	}
-	if manifest.FormatVersion != mbtilesArtifactFormatVersion {
-		return nil, fmt.Errorf("unsupported artifact format version %d", manifest.FormatVersion)
-	}
-	if manifest.Schema != MBTilesSchemaFlat && manifest.Schema != MBTilesSchemaNormalized {
-		return nil, fmt.Errorf("invalid artifact schema %q", manifest.Schema)
-	}
-	if len(manifest.Tables) == 0 {
-		return nil, errors.New("manifest contains no tables")
-	}
 	var fingerprint artifactValidationFingerprint
 	if requireComplete {
+		if cached := cachedArtifactSnapshot(root); cached.manifest != nil {
+			if err := checkContext(ctx); err != nil {
+				return artifactSnapshot{}, err
+			}
+			if mode == auditPublishedArtifact {
+				cached.manifest = cloneReaderManifest(cached.manifest)
+			}
+			return cached, nil
+		}
+		if info, err := os.Stat(filepath.Join(root, "COMPLETE")); err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+			return artifactSnapshot{}, errors.New("artifact is not complete")
+		}
 		artifactValidationCache.Lock()
 		cached := artifactValidationCache.entries[root]
 		artifactValidationCache.Unlock()
@@ -198,49 +199,86 @@ func validateArtifact(ctx context.Context, root string, mode artifactValidationM
 		} else {
 			fingerprint, err = artifactFingerprint(root)
 			if err != nil {
-				return nil, err
+				return artifactSnapshot{}, err
 			}
 		}
+		if complete := fingerprint.files["COMPLETE"]; complete == nil || complete.Size() != 0 {
+			return artifactSnapshot{}, errors.New("artifact is not complete")
+		}
+		if fingerprint.files[artifactPageFile] == nil {
+			return artifactSnapshot{}, fmt.Errorf("artifact page file %s is missing", artifactPageFile)
+		}
+	}
+	for _, dir := range []string{"database", "indexes"} {
+		info, err := os.Stat(filepath.Join(root, dir))
+		if err != nil || !info.IsDir() {
+			return artifactSnapshot{}, fmt.Errorf("artifact directory %s is missing", dir)
+		}
+	}
+	manifestBytes, err := fingerprint.readFile(root, "manifest.json")
+	if err != nil {
+		return artifactSnapshot{}, fmt.Errorf("read manifest: %w", err)
+	}
+	var manifest MBTilesArtifactManifest
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		return artifactSnapshot{}, fmt.Errorf("decode manifest: %w", err)
+	}
+	if manifest.FormatVersion != mbtilesArtifactFormatVersion {
+		return artifactSnapshot{}, fmt.Errorf("unsupported artifact format version %d", manifest.FormatVersion)
+	}
+	if manifest.Schema != MBTilesSchemaFlat && manifest.Schema != MBTilesSchemaNormalized {
+		return artifactSnapshot{}, fmt.Errorf("invalid artifact schema %q", manifest.Schema)
+	}
+	if len(manifest.Tables) == 0 {
+		return artifactSnapshot{}, errors.New("manifest contains no tables")
+	}
+	if requireComplete {
 		// Share a complete audit among readers of the same artifact. An
 		// independent tileset can finish even while this one is being audited.
 		pending, beginErr := beginArtifactValidation(ctx, root, fingerprint)
 		if beginErr != nil {
-			return nil, beginErr
+			return artifactSnapshot{}, beginErr
 		}
 		if pending == nil {
-			return &manifest, nil
+			return artifactSnapshot{manifest: &manifest, pageFile: fingerprint.files[artifactPageFile]}, nil
 		}
 		defer func() {
-			passed := err == nil && result != nil
+			passed := err == nil && result.manifest != nil
 			if passed {
-				fingerprint.retainManifest(result)
+				fingerprint.retainManifest(result.manifest)
 				if fingerprint.manifest != nil && mode == auditPublishedArtifact {
-					result = cloneReaderManifest(result)
+					result.manifest = cloneReaderManifest(result.manifest)
 				}
 			}
 			finishArtifactValidation(root, pending, fingerprint, passed)
 		}()
 	}
-	if err := auditArtifactFiles(ctx, root, manifest, manifestBytes); err != nil {
-		return nil, err
+	if err := auditArtifactFiles(ctx, root, manifest, manifestBytes, fingerprint); err != nil {
+		return artifactSnapshot{}, err
 	}
-	return &manifest, nil
+	if requireComplete && !fingerprint.matchesKnownPaths(root) {
+		current, err := artifactFingerprint(root)
+		if err != nil || !sameArtifactFingerprint(fingerprint, current) {
+			return artifactSnapshot{}, errArtifactChanged
+		}
+	}
+	return artifactSnapshot{manifest: &manifest, pageFile: fingerprint.files[artifactPageFile]}, nil
 }
 
-func auditArtifactFiles(ctx context.Context, root string, manifest MBTilesArtifactManifest, manifestBytes []byte) error {
-	var pagePath string
+func auditArtifactFiles(ctx context.Context, root string, manifest MBTilesArtifactManifest, manifestBytes []byte, fingerprint artifactValidationFingerprint) error {
+	pagePath := filepath.Join(root, artifactPageFile)
 	var pageInfo os.FileInfo
 	if runtime.GOMAXPROCS(0) > 1 {
-		pagePath = filepath.Join(root, "database", "tinysql.pages")
-		if info, err := os.Stat(pagePath); err == nil && info.Mode().IsRegular() && info.Size() >= parallelArtifactAuditMinBytes {
-			pageInfo = info
+		pageInfo = fingerprint.files[artifactPageFile]
+		if pageInfo == nil {
+			pageInfo, _ = os.Stat(pagePath)
 		}
 	}
-	if pageInfo == nil {
-		if err := verifyArtifactChecksums(ctx, root, manifest, manifestBytes); err != nil {
+	if pageInfo == nil || !pageInfo.Mode().IsRegular() || pageInfo.Size() < parallelArtifactAuditMinBytes {
+		if err := verifyArtifactChecksums(ctx, root, manifest, manifestBytes, fingerprint); err != nil {
 			return err
 		}
-		return verifyArtifactContents(ctx, root, manifest)
+		return verifyArtifactContents(ctx, root, manifest, fingerprint)
 	}
 
 	// The raw SHA-256 pass and the logical pager audit share no buffers.
@@ -249,13 +287,13 @@ func auditArtifactFiles(ctx context.Context, root string, manifest MBTilesArtifa
 	defer cancel()
 	checksums := make(chan error, 1)
 	go func() {
-		err := verifyArtifactChecksums(auditCtx, root, manifest, manifestBytes)
+		err := verifyArtifactChecksums(auditCtx, root, manifest, manifestBytes, fingerprint)
 		if err != nil {
 			cancel()
 		}
 		checksums <- err
 	}()
-	contentErr := verifyArtifactContents(auditCtx, root, manifest)
+	contentErr := verifyArtifactContents(auditCtx, root, manifest, fingerprint)
 	if err := <-checksums; err != nil {
 		// Report the checksum failure that stopped the logical audit.
 		return err
@@ -269,11 +307,11 @@ func auditArtifactFiles(ctx context.Context, root string, manifest MBTilesArtifa
 	return checkContext(ctx)
 }
 
-func verifyArtifactContents(ctx context.Context, root string, manifest MBTilesArtifactManifest) (err error) {
+func verifyArtifactContents(ctx context.Context, root string, manifest MBTilesArtifactManifest, fingerprint artifactValidationFingerprint) (err error) {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	indexConfig, err := os.ReadFile(filepath.Join(root, "indexes", "config.json"))
+	indexConfig, err := fingerprint.readFile(root, "indexes/config.json")
 	if err != nil {
 		return fmt.Errorf("read index configuration: %w", err)
 	}
@@ -284,7 +322,7 @@ func verifyArtifactContents(ctx context.Context, root string, manifest MBTilesAr
 	if coordinate, _ := config["coordinate_system"].(string); coordinate != "TMS" {
 		return errors.New("artifact does not declare TMS coordinates")
 	}
-	db, err := storage.OpenDB(storage.StorageConfig{Mode: storage.ModePagedIndex, Path: filepath.Join(root, "database"), MaxMemoryBytes: artifactValidationMemoryBytes, ReadOnly: true})
+	db, err := openArtifactDatabase(root, artifactValidationMemoryBytes, fingerprint.files[artifactPageFile])
 	if err != nil {
 		return fmt.Errorf("open artifact database for validation: %w", err)
 	}
@@ -318,28 +356,29 @@ func verifyArtifactContents(ctx context.Context, root string, manifest MBTilesAr
 	return nil
 }
 
-func cachedArtifactManifest(root string) *MBTilesArtifactManifest {
+func cachedArtifactSnapshot(root string) artifactSnapshot {
 	artifactValidationCache.Lock()
 	cached := artifactValidationCache.entries[root]
 	pending := artifactValidationCache.pending[root]
 	artifactValidationCache.Unlock()
 	if cached.manifest == nil || pending != nil || !cached.matchesKnownPaths(root) {
-		return nil
+		return artifactSnapshot{}
 	}
 	// An audit or publication may have replaced the entry during the stat
 	// calls. Use the private result only while it is still the accepted one.
 	artifactValidationCache.Lock()
 	defer artifactValidationCache.Unlock()
 	if artifactValidationCache.pending[root] == nil && artifactValidationCache.entries[root].manifest == cached.manifest {
-		return cached.manifest
+		return artifactSnapshot{manifest: cached.manifest, pageFile: cached.files[artifactPageFile]}
 	}
-	return nil
+	return artifactSnapshot{}
 }
 
 func (fingerprint *artifactValidationFingerprint) retainManifest(manifest *MBTilesArtifactManifest) {
 	info := fingerprint.files["manifest.json"]
 	complete := fingerprint.files["COMPLETE"]
 	if info == nil || info.Size() > maxCachedArtifactManifestBytes || complete == nil || complete.Size() != 0 ||
+		fingerprint.files[artifactPageFile] == nil ||
 		fingerprint.directories["database"] == nil || fingerprint.directories["indexes"] == nil {
 		return
 	}
@@ -354,25 +393,69 @@ func (fingerprint *artifactValidationFingerprint) retainManifest(manifest *MBTil
 	fingerprint.manifest = manifest
 }
 
+func (fingerprint artifactValidationFingerprint) open(root, name string) (*os.File, error) {
+	expected := fingerprint.files[name]
+	if fingerprint.files != nil && expected == nil {
+		return nil, fmt.Errorf("%w: %s", errArtifactChanged, name)
+	}
+	file, err := os.Open(filepath.Join(root, name))
+	if err != nil || expected == nil {
+		return file, err
+	}
+	info, err := file.Stat()
+	if err == nil {
+		if sameArtifactFileInfo(expected, info, false) {
+			return file, nil
+		}
+		err = fmt.Errorf("%w: %s", errArtifactChanged, name)
+	}
+	_ = file.Close()
+	return nil, err
+}
+
+func (fingerprint artifactValidationFingerprint) readFile(root, name string) (_ []byte, err error) {
+	file, err := fingerprint.open(root, name)
+	if err != nil {
+		return nil, err
+	}
+	defer errutil.Close(file, &err, "close artifact file")
+	return io.ReadAll(file)
+}
+
+func (fingerprint artifactValidationFingerprint) checksum(ctx context.Context, root, name string, buffer []byte) (_ string, err error) {
+	file, err := fingerprint.open(root, name)
+	if err != nil {
+		return "", err
+	}
+	defer errutil.Close(file, &err, "close checksum source")
+	return checksumOpenFileContext(ctx, file, buffer)
+}
+
 func artifactFingerprint(root string) (artifactValidationFingerprint, error) {
 	fingerprint := artifactValidationFingerprint{
 		files:       make(map[string]os.FileInfo, 6),
 		directories: make(map[string]os.FileInfo, 2),
 	}
 	for _, name := range [...]string{"COMPLETE", "manifest.json", "checksums.sha256"} {
-		info, err := os.Stat(filepath.Join(root, name))
+		path := filepath.Join(root, name)
+		info, err := os.Stat(path)
 		if err != nil {
 			return artifactValidationFingerprint{}, fmt.Errorf("stat artifact file %s: %w", name, err)
 		}
-		if !info.Mode().IsRegular() {
-			return artifactValidationFingerprint{}, fmt.Errorf("artifact file %s is not regular", name)
+		info, err = captureArtifactFileInfo(path, info)
+		if err != nil {
+			return artifactValidationFingerprint{}, err
 		}
 		fingerprint.files[name] = info
 	}
-	if err := walkArtifactDataTree(root, func(name string, info os.FileInfo) {
+	if err := walkArtifactDataTree(root, func(name string, info os.FileInfo) error {
 		if !info.IsDir() {
+			info, err := captureArtifactFileInfo(filepath.Join(root, name), info)
+			if err != nil {
+				return err
+			}
 			fingerprint.files[name] = info
-			return
+			return nil
 		}
 		if len(fingerprint.directories) == 32 {
 			// Archive trees beyond the small inventory use a fresh walk.
@@ -381,10 +464,35 @@ func artifactFingerprint(root string) (artifactValidationFingerprint, error) {
 		if fingerprint.directories != nil {
 			fingerprint.directories[name] = info
 		}
+		return nil
 	}); err != nil {
 		return artifactValidationFingerprint{}, err
 	}
 	return fingerprint, nil
+}
+
+func captureArtifactFileInfo(path string, info os.FileInfo) (_ os.FileInfo, err error) {
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("artifact file %s is not regular", path)
+	}
+	if runtime.GOOS != "windows" {
+		return info, nil
+	}
+	// On Windows a pathname stat can defer resolving the file ID until
+	// SameFile. Capture the ID now from a handle so it survives a rename.
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer errutil.Close(file, &err, "close artifact identity file")
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !opened.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s", errArtifactChanged, path)
+	}
+	return opened, nil
 }
 
 // Match known names without enumerating directories again when the OS can
@@ -459,8 +567,8 @@ func validateArtifactImages(ctx context.Context, db *storage.DB, expectedRows in
 	return nil
 }
 
-func verifyArtifactChecksums(ctx context.Context, root string, manifest MBTilesArtifactManifest, manifestBytes []byte) error {
-	b, err := os.ReadFile(filepath.Join(root, "checksums.sha256"))
+func verifyArtifactChecksums(ctx context.Context, root string, manifest MBTilesArtifactManifest, manifestBytes []byte, fingerprint artifactValidationFingerprint) error {
+	b, err := fingerprint.readFile(root, "checksums.sha256")
 	if err != nil {
 		return fmt.Errorf("read checksums: %w", err)
 	}
@@ -484,7 +592,7 @@ func verifyArtifactChecksums(ctx context.Context, root string, manifest MBTilesA
 	}
 	buffer := make([]byte, artifactChecksumBufferSize)
 	for name, expected := range listed {
-		got, err := checksumFileContext(ctx, filepath.Join(root, name), buffer)
+		got, err := fingerprint.checksum(ctx, root, name, buffer)
 		if err != nil {
 			return fmt.Errorf("checksum file %s: %w", name, err)
 		}
@@ -499,6 +607,20 @@ func verifyArtifactChecksums(ctx context.Context, root string, manifest MBTilesA
 		if listed[name] != expected {
 			return fmt.Errorf("manifest checksum %s is missing or different", name)
 		}
+	}
+	if fingerprint.files != nil {
+		// Check the inventory captured for the audit, even if the pathname
+		// briefly names another publication while the checksums are read.
+		for name := range fingerprint.files {
+			switch name {
+			case "COMPLETE", "manifest.json", "checksums.sha256":
+				continue
+			}
+			if _, ok := listed[name]; !ok {
+				return fmt.Errorf("artifact data file %s is not checksummed", name)
+			}
+		}
+		return nil
 	}
 	names, err := artifactDataFileNames(root)
 	if err != nil {

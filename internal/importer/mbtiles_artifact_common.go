@@ -71,16 +71,17 @@ func validateTileCoordinate(z, x, y int) error {
 
 func artifactDataFileNames(root string) ([]string, error) {
 	var names []string
-	err := walkArtifactDataTree(root, func(name string, info os.FileInfo) {
+	err := walkArtifactDataTree(root, func(name string, info os.FileInfo) error {
 		if info.Mode().IsRegular() {
 			names = append(names, name)
 		}
+		return nil
 	})
 	sort.Strings(names)
 	return names, err
 }
 
-func walkArtifactDataTree(root string, visit func(string, os.FileInfo)) error {
+func walkArtifactDataTree(root string, visit func(string, os.FileInfo) error) error {
 	for _, dir := range []string{"database", "indexes"} {
 		if err := filepath.Walk(filepath.Join(root, dir), func(path string, info os.FileInfo, err error) error {
 			if err != nil {
@@ -91,7 +92,7 @@ func walkArtifactDataTree(root string, visit func(string, os.FileInfo)) error {
 				if err != nil {
 					return err
 				}
-				visit(filepath.ToSlash(name), info)
+				return visit(filepath.ToSlash(name), info)
 			}
 			return nil
 		}); err != nil {
@@ -109,6 +110,10 @@ func checksumFileContext(ctx context.Context, path string, buffer []byte) (sum s
 		return "", err
 	}
 	defer errutil.Close(f, &err, "close checksum source")
+	return checksumOpenFileContext(ctx, f, buffer)
+}
+
+func checksumOpenFileContext(ctx context.Context, f *os.File, buffer []byte) (string, error) {
 	h := sha256.New()
 	if _, err := io.CopyBuffer(h, artifactChecksumReader{ctx, f}, buffer); err != nil {
 		return "", err

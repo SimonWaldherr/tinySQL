@@ -37,6 +37,7 @@ tile, found, err := reader.Lookup(ctx, tiles.Key{Z: 12, X: 2184, Y: 1381})
 | Immutable publication | `ImportMBTiles` | Preflight resource gates, bounded batches, complete validation, atomic publish. |
 | Promotion audit | `ValidateArtifact` | Checks marker, checksums, schema, keys, indexes, and logical digests. |
 | Serving handle | `OpenArtifact` | Validates before returning one concurrent reader. |
+| Serving pool | `OpenArtifactReaders` | Audits once and opens independent readers for that revision. |
 | Tile read | `Lookup` / `LookupFunc` | Exact TMS key and caller-owned byte slice. |
 | Tile presence | `TileExistenceReader.HasTile` | Exact TMS key and a presence check that skips loading the payload. |
 | Spatial read | `Scan` | Ordered, bounded TMS range; callback errors propagate. |

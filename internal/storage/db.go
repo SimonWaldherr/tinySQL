@@ -15,6 +15,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -650,6 +651,15 @@ func (db *DB) LocatePagedIndex(tenant, table, indexName string) (*PagedIndexLoca
 		return nil, false, nil
 	}
 	return backend.LocateIndex(tenant, table, indexName)
+}
+
+// PagedIndexFileInfo reports the identity of the open pager file.
+func (db *DB) PagedIndexFileInfo() (os.FileInfo, error) {
+	backend, ok := db.backend.(*PagedIndexBackend)
+	if !ok {
+		return nil, errors.New("database has no paged index file")
+	}
+	return backend.page.Pager().FileInfo()
 }
 
 // ScanPagedIndexRange streams rows selected by an ordered composite index.

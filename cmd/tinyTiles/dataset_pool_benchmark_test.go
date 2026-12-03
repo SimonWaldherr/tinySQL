@@ -34,6 +34,34 @@ func (s readerPoolTileSource) ScanTiles(ctx context.Context, visit func(tiles.Ti
 
 func readerPoolTileKey(i int) tiles.Key { return tiles.Key{Z: 12, X: i / 64, Y: i % 64} }
 
+func BenchmarkDatasetOpenPool(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "readers.ttiles")
+	if _, err := tiles.ImportTiles(b.Context(), readerPoolTileSource{data: bytes.Repeat([]byte{123}, 900)}, path, nil); err != nil {
+		b.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name    string
+		readers int
+	}{
+		{"one_reader", 1},
+		{"eight_readers", 8},
+	} {
+		b.Run(tt.name, func(b *testing.B) {
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				dataset, err := Open(ctx, path, OpenOptions{Readers: tt.readers})
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := dataset.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkDatasetReaderPool(b *testing.B) {
 	data := bytes.Repeat([]byte{123}, 900)
 	path := filepath.Join(b.TempDir(), "readers.ttiles")

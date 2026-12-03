@@ -90,6 +90,138 @@ func TestTileArtifactCachedManifestIsPrivate(t *testing.T) {
 	}
 }
 
+func TestTileReaderRejectsArchiveReplacementAfterAudit(t *testing.T) {
+	ctx := t.Context()
+	parent := t.TempDir()
+	current := filepath.Join(parent, "tiles.ttiles")
+	replacement := filepath.Join(parent, "next.ttiles")
+	for _, fixture := range []struct{ path, payload string }{{current, "before"}, {replacement, "after!"}} {
+		source := tileRangeFixture{{Z: 0, Data: []byte(fixture.payload)}}
+		if _, err := ImportTileArtifact(ctx, source, fixture.path, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info, err := os.Stat(filepath.Join(current, artifactPageFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(replacement, artifactPageFile), info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := validateArtifactSnapshot(ctx, current, auditTileReader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := filepath.Join(parent, "old.ttiles")
+	if err := os.Rename(current, previous); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, current); err != nil {
+		t.Fatal(err)
+	}
+	if reader, err := snapshot.openReader(ctx, current, 4<<20); !errors.Is(err, errArtifactChanged) {
+		if reader != nil {
+			_ = reader.Close()
+		}
+		t.Fatalf("open with the old audit returned %v", err)
+	}
+	readers, err := OpenMBTilesReaders(ctx, current, 4<<20, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reader := range readers {
+		t.Cleanup(func() { _ = reader.Close() })
+		data, found, err := reader.LookupTile(ctx, 0, 0, 0)
+		if err != nil || !found || string(data) != "after!" {
+			t.Fatalf("replacement tile = %q, %t, %v", data, found, err)
+		}
+		if reader.manifest == snapshot.manifest || reader.manifest != readers[0].manifest {
+			t.Fatal("replacement readers did not share the new revision")
+		}
+	}
+}
+
+func TestTileAuditChecksTheCapturedInventory(t *testing.T) {
+	ctx := t.Context()
+	parent := t.TempDir()
+	current := filepath.Join(parent, "tiles.ttiles")
+	replacement := filepath.Join(parent, "next.ttiles")
+	built, err := ImportTileArtifact(ctx, tileRangeFixture{{Z: 0, Data: []byte("tile")}}, current, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := artifactDataFileNames(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Give the two directories identical checked files. Only the original
+	// directory will contain an extra file absent from the checksums.
+	for _, name := range append(names, "COMPLETE", "manifest.json", "checksums.sha256") {
+		to := filepath.Join(replacement, name)
+		if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.Join(current, name), to); err != nil {
+			t.Skipf("could not create fixture hard links: %v", err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(current, "indexes", "extra"), []byte("unlisted"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, err := artifactFingerprint(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestBytes, err := fingerprint.readFile(current, "manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(current, filepath.Join(parent, "old.ttiles")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, current); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyArtifactChecksums(ctx, current, built.Manifest, manifestBytes, fingerprint); err == nil || !strings.Contains(err.Error(), "indexes/extra is not checksummed") {
+		t.Fatalf("verification after directory replacement returned %v", err)
+	}
+}
+
+func TestTileAuditRejectsReplacedPageFile(t *testing.T) {
+	ctx := t.Context()
+	parent := t.TempDir()
+	current := filepath.Join(parent, "tiles.ttiles")
+	replacement := filepath.Join(parent, "next.ttiles")
+	for _, fixture := range []struct{ path, payload string }{{current, "one"}, {replacement, "two"}} {
+		source := tileRangeFixture{{Z: 0, Data: []byte(fixture.payload)}}
+		if _, err := ImportTileArtifact(ctx, source, fixture.path, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fingerprint, err := artifactFingerprint(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestBytes, err := fingerprint.readFile(current, "manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := ValidateMBTilesArtifact(ctx, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pagePath := filepath.Join(current, artifactPageFile)
+	if err := os.Rename(pagePath, filepath.Join(parent, "old.pages")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(replacement, artifactPageFile), pagePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := auditArtifactFiles(ctx, current, *manifest, manifestBytes, fingerprint); !errors.Is(err, errArtifactChanged) {
+		t.Fatalf("audit after page replacement returned %v", err)
+	}
+}
+
 func TestTileArtifactLargeManifestStaysCallerLocal(t *testing.T) {
 	ctx := t.Context()
 	root := filepath.Join(t.TempDir(), "dataset.ttiles")
@@ -206,7 +338,7 @@ func TestTileArtifactParallelAuditRequiresChecksumsAndContents(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := auditArtifactFiles(ctx, root, manifest, manifestBytes); !errors.Is(err, context.Canceled) {
+	if err := auditArtifactFiles(ctx, root, manifest, manifestBytes, artifactValidationFingerprint{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("parallel audit with canceled context: %v", err)
 	}
 }

@@ -14,15 +14,45 @@ import (
 
 // OpenMBTilesReader validates the complete artifact before returning a reader.
 func OpenMBTilesReader(ctx context.Context, artifactPath string, maxMemoryBytes int64) (*MBTilesReader, error) {
-	manifest, err := validateArtifact(ctx, artifactPath, auditTileReader)
+	snapshot, err := validateArtifactSnapshot(ctx, artifactPath, auditTileReader)
 	if err != nil {
 		return nil, err
 	}
-	db, err := openArtifactDatabase(artifactPath, maxMemoryBytes)
+	return snapshot.openReader(ctx, artifactPath, maxMemoryBytes)
+}
+
+// OpenMBTilesReaders opens independent readers for one audited revision.
+func OpenMBTilesReaders(ctx context.Context, artifactPath string, maxMemoryBytes int64, count int) ([]*MBTilesReader, error) {
+	if count < 1 {
+		return nil, errors.New("tile reader count must be positive")
+	}
+	snapshot, err := validateArtifactSnapshot(ctx, artifactPath, auditTileReader)
 	if err != nil {
 		return nil, err
 	}
-	reader := &MBTilesReader{db: db, manifest: manifest}
+	readers := make([]*MBTilesReader, 0, count)
+	for i := range count {
+		reader, err := snapshot.openReader(ctx, artifactPath, maxMemoryBytes)
+		if err != nil {
+			for _, opened := range readers {
+				err = errors.Join(err, opened.Close())
+			}
+			return nil, fmt.Errorf("open tile reader %d: %w", i+1, err)
+		}
+		readers = append(readers, reader)
+	}
+	return readers, nil
+}
+
+func (snapshot artifactSnapshot) openReader(ctx context.Context, artifactPath string, maxMemoryBytes int64) (*MBTilesReader, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	db, err := openArtifactDatabase(artifactPath, maxMemoryBytes, snapshot.pageFile)
+	if err != nil {
+		return nil, err
+	}
+	reader := &MBTilesReader{db: db, manifest: snapshot.manifest}
 	if err := reader.prepareIndexes(); err != nil {
 		_ = db.Close()
 		return nil, err

@@ -105,6 +105,21 @@ func OpenArtifact(ctx context.Context, artifactPath string, opts OpenOptions) (M
 	return &artifactReader{reader: reader, info: artifactInfo(manifest)}, nil
 }
 
+// OpenArtifactReaders validates artifactPath once and opens count independent
+// readers of that revision. An error opening any reader closes the pool.
+func OpenArtifactReaders(ctx context.Context, artifactPath string, opts OpenOptions, count int) ([]MetadataScanner, error) {
+	opened, err := importer.OpenMBTilesReaders(ctx, artifactPath, opts.MaxMemoryBytes, count)
+	if err != nil {
+		return nil, err
+	}
+	info := artifactInfo(opened[0].Manifest())
+	readers := make([]MetadataScanner, len(opened))
+	for i, reader := range opened {
+		readers[i] = &artifactReader{reader: reader, info: info}
+	}
+	return readers, nil
+}
+
 type artifactReader struct {
 	reader *importer.MBTilesReader
 	info   ArtifactInfo

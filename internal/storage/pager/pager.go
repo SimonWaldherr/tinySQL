@@ -1035,5 +1035,8 @@ func (p *Pager) Close() error {
 // Path returns the database file path.
 func (p *Pager) Path() string { return p.path }
 
+// FileInfo reports the opened database file, even if its path was replaced.
+func (p *Pager) FileInfo() (os.FileInfo, error) { return p.file.Stat() }
+
 // WALPath returns the WAL file path.
 func (p *Pager) WALPath() string { return p.walPath }

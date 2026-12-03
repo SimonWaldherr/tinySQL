@@ -133,6 +133,27 @@ An immediate open in the importing process can reuse the audit if the file
 identities, sizes and modification times still match. A separate serving
 process runs its own first-open audit.
 
+The audit checks the identity of the files it reads, including the pager
+used for the logical checks. A reader pool reuses one audit and compares
+each opened pager's file identity against that revision. A replacement
+during startup can cause the open to fail before any reader is published.
+
+After import has cached a valid audit, `BenchmarkDatasetOpenPool` opens and
+closes a pool on the same artifact with 4,093 flat 900-byte tiles. Five
+alternating 140 ms samples against `755bf10` on Apple M2 Max with Go 1.27.4
+and one Go worker gave these medians.
+
+| Pool size | Open and close | Go B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| One reader | 63.3 → 66.4 µs | 16,350 → 16,582 | 152 → 155 |
+| Eight readers | 463.0 → 292.1 µs | 112,844 → 76,168 | 1,020 → 722 |
+
+```sh
+cd cmd/tinyTiles
+GOMAXPROCS=1 go test . -run '^$' -bench '^BenchmarkDatasetOpenPool$' \
+  -benchmem -benchtime=140ms -cpu=1 -count=5
+```
+
 When opening a paged file, the reader uses the stored page size to verify
 the complete superblock and convert the cache's byte budget into frames.
 The pager needs at least one frame at the stored size.

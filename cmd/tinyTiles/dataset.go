@@ -74,9 +74,8 @@ var _ interface {
 	Close() error
 } = (*Dataset)(nil)
 
-// Open validates artifactPath before making it available. It opens every
-// reader eagerly: a partially unreadable deployment fails at startup instead
-// of under production traffic.
+// Open validates artifactPath and eagerly opens every reader for that revision
+// before making the dataset available.
 func Open(ctx context.Context, artifactPath string, options OpenOptions) (*Dataset, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -94,36 +93,30 @@ func Open(ctx context.Context, artifactPath string, options OpenOptions) (*Datas
 	if readerCount == 0 {
 		readerCount = defaultReaderCount()
 	}
-	first, err := tiles.OpenArtifact(ctx, artifactPath, tiles.OpenOptions{MaxMemoryBytes: options.MaxMemoryBytes})
+	readers, err := tiles.OpenArtifactReaders(ctx, artifactPath, tiles.OpenOptions{MaxMemoryBytes: options.MaxMemoryBytes}, readerCount)
 	if err != nil {
 		return nil, fmt.Errorf("tinytiles: open artifact: %w", err)
 	}
 	dataset := &Dataset{
 		artifactPath: artifactPath,
-		info:         first.Info(),
+		info:         readers[0].Info(),
 		metadata:     make(map[string]string),
 		idleReaders:  make([]tiles.Reader, 0, readerCount),
 		available:    make(chan struct{}, 1),
 		done:         make(chan struct{}),
 	}
-	if err := first.ScanMetadata(ctx, func(name, value string) error {
+	for _, reader := range readers {
+		dataset.idleReaders = append(dataset.idleReaders, reader)
+	}
+	if err := readers[0].ScanMetadata(ctx, func(name, value string) error {
 		if _, exists := dataset.metadata[name]; exists {
 			return fmt.Errorf("tinytiles: duplicate metadata name %q", name)
 		}
 		dataset.metadata[name] = value
 		return nil
 	}); err != nil {
-		_ = first.Close()
+		_ = dataset.Close()
 		return nil, fmt.Errorf("tinytiles: read artifact metadata: %w", err)
-	}
-	dataset.idleReaders = append(dataset.idleReaders, first)
-	for index := 1; index < readerCount; index++ {
-		reader, err := tiles.OpenArtifact(ctx, artifactPath, tiles.OpenOptions{MaxMemoryBytes: options.MaxMemoryBytes})
-		if err != nil {
-			_ = dataset.Close()
-			return nil, fmt.Errorf("tinytiles: open reader %d: %w", index+1, err)
-		}
-		dataset.idleReaders = append(dataset.idleReaders, reader)
 	}
 	return dataset, nil
 }
