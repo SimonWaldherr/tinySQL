@@ -84,7 +84,7 @@ func (arg *aggregateBinaryArg) accumulate(raw []any, state *simpleAggregateState
 		}
 		if ok {
 			state.sumAt(projection).addInt(value)
-			state.counts[projection]++
+			*state.countAt(projection)++
 			return true
 		}
 		// An overflowing integer operation becomes REAL before accumulation,
@@ -114,6 +114,6 @@ func (arg *aggregateBinaryArg) accumulate(raw []any, state *simpleAggregateState
 	// does. An explicit conversion prevents fused multiply-add from changing
 	// the result when addFloat is inlined.
 	state.sumAt(projection).addFloat(float64(value))
-	state.counts[projection]++
+	*state.countAt(projection)++
 	return true
 }

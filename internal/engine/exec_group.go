@@ -566,7 +566,7 @@ func accumulateSimpleAggregateStateFromRow(r Row, state *simpleAggregateState, p
 			continue
 		case aggCount:
 			if !args[i].hasArg {
-				state.counts[i]++
+				*state.countAt(i)++
 				continue
 			}
 			v, err := aggregateProjectionArgValue(r, args[i])
@@ -574,7 +574,7 @@ func accumulateSimpleAggregateStateFromRow(r Row, state *simpleAggregateState, p
 				return err
 			}
 			if v != nil {
-				state.counts[i]++
+				*state.countAt(i)++
 			}
 		case aggSum, aggAvg:
 			v, err := aggregateProjectionArgValue(r, args[i])

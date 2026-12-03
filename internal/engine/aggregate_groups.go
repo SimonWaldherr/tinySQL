@@ -34,11 +34,16 @@ func newAggregateGroups(projs []simpleAggregateProjection, groupCount int) aggre
 func newAggregateStateArena(projs []simpleAggregateProjection, groupCount int) aggregateStateArena {
 	arena := aggregateStateArena{projections: len(projs), groupCount: groupCount}
 	sumStart, sumEnd := len(projs), 0
+	countStart, countEnd := len(projs), 0
 	for i, proj := range projs {
 		switch proj.kind {
 		case aggSum, aggAvg:
 			sumStart = min(sumStart, i)
 			sumEnd = i + 1
+			fallthrough // SUM and AVG also track their non-NULL input counts.
+		case aggCount, aggCountDistinct:
+			countStart = min(countStart, i)
+			countEnd = i + 1
 		case aggMin, aggMax:
 			arena.needMinMax = true
 		}
@@ -48,6 +53,10 @@ func newAggregateStateArena(projs []simpleAggregateProjection, groupCount int) a
 		// the first and after the last numeric accumulator.
 		arena.sumStart = sumStart
 		arena.sumCount = sumEnd - sumStart
+	}
+	if countEnd > countStart {
+		arena.countStart = countStart
+		arena.countCount = countEnd - countStart
 	}
 	return arena
 }
@@ -243,18 +252,21 @@ func (g *aggregateGroups) newState(raw []any, cols []int) *simpleAggregateState 
 type aggregateStateArena struct {
 	projections, groupCount int
 	sumStart, sumCount      int
+	countStart, countCount  int
 	needMinMax              bool
 	remaining               []simpleAggregateState
 	nextBlockSize           int
 }
 
 // All states in a block share the backing slices and their layout. A state
-// keeps its position in that block instead of two separate slice headers.
+// keeps its position in that block instead of separate slice headers.
 type aggregateStateValues struct {
 	groups                 []any
 	sums                   []sumAccumulator
+	counts                 []int // COUNT results and SUM/AVG sample counts
 	groupCount, groupWidth int
 	sumStart, sumCount     int
+	countStart, countCount int
 }
 
 func (a *aggregateStateArena) allocateValues(size int) aggregateStateValues {
@@ -265,10 +277,13 @@ func (a *aggregateStateArena) allocateValues(size int) aggregateStateValues {
 	return aggregateStateValues{
 		groups:     make([]any, size*groupWidth),
 		sums:       make([]sumAccumulator, size*a.sumCount),
+		counts:     make([]int, size*a.countCount),
 		groupCount: a.groupCount,
 		groupWidth: groupWidth,
 		sumStart:   a.sumStart,
 		sumCount:   a.sumCount,
+		countStart: a.countStart,
+		countCount: a.countCount,
 	}
 }
 
@@ -287,14 +302,12 @@ func (a *aggregateStateArena) next() *simpleAggregateState {
 			a.nextBlockSize = min(64, blockSize*2)
 		}
 		a.remaining = make([]simpleAggregateState, blockSize)
-		counts := make([]int, blockSize*a.projections)
 		values := a.allocateValues(blockSize)
 		for i := range a.remaining {
 			state := &a.remaining[i]
-			start, end := i*a.projections, (i+1)*a.projections
-			state.counts = counts[start:end:end]
 			state.values = &values
 			state.position = i
+			state.countBase = i*a.countCount - a.countStart
 		}
 	}
 	state := &a.remaining[0]

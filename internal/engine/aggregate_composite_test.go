@@ -15,20 +15,25 @@ func TestAggregateStateBlockKeepsGroupsSeparate(t *testing.T) {
 		{kind: aggSum},
 		{kind: aggMin},
 		{kind: aggAvg},
+		{kind: aggMax},
 	}
 	groups := newAggregateGroups(projs, 1)
 	var states []*simpleAggregateState
 	for i := range 12 {
 		state := groups.state([]any{i}, []int{0})
-		state.counts[1] = i + 1
+		*state.countAt(1) = i + 1
+		*state.countAt(4) = i + 2
 		state.addSum(2, 2*i+1, len(projs))
 		state.addSum(4, 3*i+1, len(projs))
 		state.addMinMax(3, aggMin, i+10)
 		states = append(states, state)
 	}
+	if count := len(states[0].countValues()); count != 4 {
+		t.Fatalf("count span width = %d, want four slots from COUNT through AVG", count)
+	}
 	states[1].reset()
 	states[1].groupValues()[0] = 100
-	if states[1].counts[1] != 0 || *states[1].minMaxAt(3) != nil ||
+	if *states[1].countAt(1) != 0 || *states[1].countAt(2) != 0 || *states[1].countAt(4) != 0 || *states[1].minMaxAt(3) != nil ||
 		states[1].sumAt(2).sum() != 0 || states[1].sumAt(4).sum() != 0 {
 		t.Fatal("reset left part of the old group state")
 	}
@@ -36,7 +41,7 @@ func TestAggregateStateBlockKeepsGroupsSeparate(t *testing.T) {
 		if i == 1 {
 			continue
 		}
-		if state.groupValues()[0] != i || state.counts[1] != i+1 ||
+		if state.groupValues()[0] != i || *state.countAt(1) != i+1 || *state.countAt(2) != 1 || *state.countAt(4) != i+3 ||
 			state.sumAt(2).sum() != 2*i+1 || state.sumAt(4).sum() != 3*i+1 || *state.minMaxAt(3) != i+10 {
 			t.Errorf("group %d was overwritten", i)
 		}
@@ -57,7 +62,7 @@ func BenchmarkAggregateCompositeLookup(b *testing.B) {
 			for b.Loop() {
 				groups := newAggregateGroups(projs, len(cols))
 				for _, row := range rows {
-					groups.state(row, cols).counts[0]++
+					*groups.state(row, cols).countAt(0)++
 				}
 				if len(groups.order) != cardinality {
 					b.Fatalf("got %d groups, want %d", len(groups.order), cardinality)
@@ -97,8 +102,8 @@ func TestCompositeGroupLookupMatchesEncodedKeys(t *testing.T) {
 				for _, left := range values {
 					for _, right := range values {
 						raw := []any{left, right, "constant"}
-						got.state(raw, cols).counts[0]++
-						want.encodedState(raw, cols).counts[0]++
+						*got.state(raw, cols).countAt(0)++
+						*want.encodedState(raw, cols).countAt(0)++
 					}
 				}
 			}
@@ -113,7 +118,7 @@ func TestCompositeGroupLookupMatchesEncodedKeys(t *testing.T) {
 				return string(key)
 			}
 			for i, state := range got.order {
-				if encode(state.groupValues()) != encode(want.order[i].groupValues()) || !reflect.DeepEqual(state.counts, want.order[i].counts) {
+				if encode(state.groupValues()) != encode(want.order[i].groupValues()) || !reflect.DeepEqual(state.countValues(), want.order[i].countValues()) {
 					t.Fatalf("group %d: changed equivalence, encounter order or aggregate values", i)
 				}
 			}

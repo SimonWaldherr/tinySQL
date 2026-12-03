@@ -426,6 +426,29 @@ GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
   -benchmem -benchtime=250ms -count=3
 ```
 
+### Shared counters in aggregate blocks
+
+The arena block also shares the slice header for counts. Each group stores
+its count offset within the block. The stored count span covers the first
+through last projection that tracks a count, including numeric sample
+counts for SUM and AVG. Leading and trailing projections such as group keys
+and MIN/MAX need no count slots.
+
+The following medians use the workloads above. Three interleaved 250 ms
+runs per binary used `f43938e` for the baseline aggregate code. Allocation
+counts per operation were the same in both variants.
+
+| tinySQL workload | B/op before → after | Time before → after |
+| --- | ---: | ---: |
+| Ranked JOIN aggregate page | 11,766 → 10,215 | 514 → 528 µs |
+| Single-table aggregate | 20,395 → 18,842 | 149 → 156 µs |
+| Shallow ordered group page | 42,185 → 39,272 | 2.101 → 2.079 ms |
+| Shuffled group page | 69,561 → 66,648 | 419 → 410 µs |
+| Deep ordered group page | 139,776 → 128,702 | 623 → 638 µs |
+
+SQLite used 1,184 B/op and 63 Go allocations on the ranked JOIN page in
+the separate parity run.
+
 ## Ordered JOIN pages
 
 For an unfiltered two-table inner equi-join with a positive `LIMIT`, the

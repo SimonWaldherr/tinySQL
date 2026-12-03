@@ -83,10 +83,10 @@ type simpleAggregateProjection struct {
 // groups that never see a decimal value, avoiding the allocation entirely
 // for the common all-numeric case.
 type simpleAggregateState struct {
-	counts   []int // COUNT result, or non-null sample count for SUM/AVG
-	values   *aggregateStateValues
-	position int // position in the shared values block
-	optional *aggregateOptionalState
+	values    *aggregateStateValues
+	position  int // position in the shared values block
+	countBase int // index in the shared count span minus its first projection
+	optional  *aggregateOptionalState
 }
 
 // Numeric COUNT/SUM/AVG groups need none of this state. Keeping the headers
@@ -169,7 +169,7 @@ func executeUnfilteredCount(env ExecEnv, plan *simpleAggregatePlan) (*ResultSet,
 	state := newSimpleAggregateState(nil, plan.projs)
 	for i, proj := range plan.projs {
 		if arg, ok := proj.arg.(*Literal); !ok || !isNull(arg.Val) {
-			state.counts[i] = len(plan.table.Rows)
+			*state.countAt(i) = len(plan.table.Rows)
 		}
 	}
 	phase.finish(1)
@@ -416,7 +416,7 @@ func newSimpleAggregateState(groupValues []any, projs []simpleAggregateProjectio
 	single.values = arena.allocateValues(1)
 	copy(single.values.groups, groupValues)
 	single.state.values = &single.values
-	single.state.counts = make([]int, len(projs))
+	single.state.countBase = -arena.countStart
 	return &single.state
 }
 
@@ -432,13 +432,28 @@ func (state *simpleAggregateState) sumAt(projection int) *sumAccumulator {
 	return &values.sums[start : start+values.sumCount][projection-values.sumStart]
 }
 
+func (state *simpleAggregateState) countValues() []int {
+	values := state.values
+	start := state.countBase + values.countStart
+	return values.counts[start : start+values.countCount : start+values.countCount]
+}
+
+func (state *simpleAggregateState) countAt(projection int) *int {
+	values := state.values
+	column := projection - values.countStart
+	if uint(column) >= uint(values.countCount) {
+		panic("aggregate projection has no counter")
+	}
+	return &values.counts[state.countBase+projection]
+}
+
 func (state *simpleAggregateState) minMaxAt(projection int) *any {
 	values := state.groupValues()
 	return &values[:cap(values)][len(values)+projection]
 }
 
 func (state *simpleAggregateState) reset() {
-	clear(state.counts)
+	clear(state.countValues())
 	values := state.values
 	start := state.position * values.groupWidth
 	clear(values.groups[start : start+values.groupWidth])
@@ -467,14 +482,15 @@ func (state *simpleAggregateState) addMinMax(projection int, kind aggKind, v any
 // projection to an exact rational, mirroring evalAggregateSumAvg. Values of
 // other types are ignored, as before.
 func (state *simpleAggregateState) addSum(i int, v any, projections int) {
+	count := state.countAt(i)
 	if state.optional != nil && state.optional.useRat != nil && state.optional.useRat[i] {
 		if r, ok := ratFromNumeric(v); ok {
 			state.optional.sumRat[i].Add(state.optional.sumRat[i], r)
-			state.counts[i]++
+			*count++
 			return
 		}
 	} else if state.sumAt(i).add(v) {
-		state.counts[i]++
+		*count++
 		return
 	}
 	rv, ok := storage.DecimalFromAny(v)
@@ -494,7 +510,7 @@ func (state *simpleAggregateState) addSum(i int, v any, projections int) {
 		state.optional.useRat[i] = true
 	}
 	state.optional.sumRat[i].Add(state.optional.sumRat[i], new(big.Rat).Set(rv))
-	state.counts[i]++
+	*count++
 }
 
 func evalSimpleAggregateArg(rawPlan *simpleSelectPlan, raw []any, proj simpleAggregateProjection) (any, error) {
@@ -527,7 +543,7 @@ func accumulateSimpleAggregateState(env ExecEnv, rawPlan *simpleSelectPlan, raw 
 			continue
 		case aggCount:
 			if proj.arg == nil {
-				state.counts[i]++
+				*state.countAt(i)++
 				continue
 			}
 			v, err := evalSimpleAggregateArg(rawPlan, raw, proj)
@@ -535,7 +551,7 @@ func accumulateSimpleAggregateState(env ExecEnv, rawPlan *simpleSelectPlan, raw 
 				return err
 			}
 			if v != nil {
-				state.counts[i]++
+				*state.countAt(i)++
 			}
 		case aggCountDistinct:
 			v, err := evalSimpleAggregateArg(rawPlan, raw, proj)
@@ -552,7 +568,7 @@ func accumulateSimpleAggregateState(env ExecEnv, rawPlan *simpleSelectPlan, raw 
 				state.optional.distinct = make([]distinctCountSet, len(projs))
 			}
 			if state.optional.distinct[i].add(v) {
-				state.counts[i]++
+				*state.countAt(i)++
 			}
 		case aggSum, aggAvg:
 			if proj.argBinary != nil && proj.argBinary.accumulate(raw, state, i) {
@@ -844,13 +860,13 @@ func simpleAggregateProjectionValue(state *simpleAggregateState, proj simpleAggr
 	case aggGroupCol:
 		return state.groupValues()[proj.groupIndex]
 	case aggCount, aggCountDistinct:
-		return state.counts[i]
+		return *state.countAt(i)
 	case aggSum:
 		// Match evalAggregateSumAvg: SUM over no non-NULL input values is
 		// NULL, not the float accumulator's zero value. In particular this
 		// keeps the raw aggregate fast paths consistent with PIVOT and the
 		// general aggregate evaluator.
-		if state.counts[i] == 0 {
+		if *state.countAt(i) == 0 {
 			return nil
 		}
 		if state.optional != nil && state.optional.useRat != nil && state.optional.useRat[i] {
@@ -858,13 +874,14 @@ func simpleAggregateProjectionValue(state *simpleAggregateState, proj simpleAggr
 		}
 		return state.sumAt(i).sum()
 	case aggAvg:
-		if state.counts[i] == 0 {
+		count := *state.countAt(i)
+		if count == 0 {
 			return nil
 		}
 		if state.optional != nil && state.optional.useRat != nil && state.optional.useRat[i] {
-			return new(big.Rat).Quo(state.optional.sumRat[i], big.NewRat(int64(state.counts[i]), 1))
+			return new(big.Rat).Quo(state.optional.sumRat[i], big.NewRat(int64(count), 1))
 		}
-		return state.sumAt(i).average(state.counts[i])
+		return state.sumAt(i).average(count)
 	case aggMin, aggMax:
 		return *state.minMaxAt(i)
 	}

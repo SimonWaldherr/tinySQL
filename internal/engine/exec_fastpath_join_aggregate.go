@@ -302,7 +302,7 @@ func accumulateSimpleJoinAggregateState(join *simpleJoinPlan, left, right []any,
 			continue
 		case aggCount:
 			if proj.arg == nil {
-				state.counts[i]++
+				*state.countAt(i)++
 				continue
 			}
 			v, err := evalJoinRawExpr(join, left, right, proj.arg)
@@ -310,7 +310,7 @@ func accumulateSimpleJoinAggregateState(join *simpleJoinPlan, left, right []any,
 				return err
 			}
 			if v != nil {
-				state.counts[i]++
+				*state.countAt(i)++
 			}
 		case aggSum, aggAvg:
 			v, err := evalJoinRawExpr(join, left, right, proj.arg)

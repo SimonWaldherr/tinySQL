@@ -33,9 +33,9 @@ func aggregatePageKey(state *simpleAggregateState, projections []simpleAggregate
 			return aggregatePageValue{bits: uint64(key), kind: aggregatePageInteger}
 		}
 	case aggCount, aggCountDistinct:
-		return aggregatePageValue{bits: uint64(state.counts[position]), kind: aggregatePageInteger}
+		return aggregatePageValue{bits: uint64(*state.countAt(position)), kind: aggregatePageInteger}
 	case aggSum, aggAvg:
-		count := state.counts[position]
+		count := *state.countAt(position)
 		if count == 0 {
 			return aggregatePageValue{}
 		}

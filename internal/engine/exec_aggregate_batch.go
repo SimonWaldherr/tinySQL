@@ -301,7 +301,7 @@ func copyAggregateBatchStates(states []*simpleAggregateState, ops []aggregateBat
 			continue
 		}
 		for _, state := range states {
-			state.counts[op.projection] = state.counts[op.copyFrom-1]
+			*state.countAt(op.projection) = *state.countAt(op.copyFrom - 1)
 			if op.kind != aggCount {
 				*state.sumAt(op.projection) = *state.sumAt(op.copyFrom - 1)
 			}
@@ -354,8 +354,9 @@ func extractAggregateColumns(rows [][]any, cols []aggregateBatchColumn, numbers 
 
 func accumulateWholeBatch(state *simpleAggregateState, n int, cols []aggregateBatchColumn, numbers []aggregateBatchNumbers, op aggregateBatchOp) {
 	p := op.projection
+	countSlot := state.countAt(p)
 	if op.column < 0 {
-		state.counts[p] += n
+		*countSlot += n
 		return
 	}
 	col := &cols[op.column]
@@ -364,12 +365,12 @@ func accumulateWholeBatch(state *simpleAggregateState, n int, cols []aggregateBa
 		// of this column. Count its words instead of rescanning each row.
 		// Unused bits in a partial batch are zeroed during extraction.
 		for _, word := range col.valid[:(n+63)/64] {
-			state.counts[p] += bits.OnesCount64(word)
+			*countSlot += bits.OnesCount64(word)
 		}
 		return
 	}
 	typed := &numbers[col.numberSlot-1]
-	count, acc := state.counts[p], state.sumAt(p)
+	count, acc := *countSlot, state.sumAt(p)
 	switch {
 	case !typed.hasInt && !typed.hasFloat:
 		return // all cells are NULL
@@ -400,14 +401,14 @@ func accumulateWholeBatch(state *simpleAggregateState, n int, cols []aggregateBa
 			}
 		}
 	}
-	state.counts[p] = count
+	*countSlot = count
 }
 
 func accumulateGroupedBatch(states []*simpleAggregateState, cols []aggregateBatchColumn, numbers []aggregateBatchNumbers, op aggregateBatchOp) {
 	p := op.projection
 	if op.column < 0 {
 		for _, state := range states {
-			state.counts[p]++
+			*state.countAt(p)++
 		}
 		return
 	}
@@ -421,7 +422,7 @@ func accumulateGroupedBatch(states []*simpleAggregateState, cols []aggregateBatc
 		if col.valid[i/64]&bit == 0 {
 			continue
 		}
-		state.counts[p]++
+		*state.countAt(p)++
 		if typed == nil {
 			continue
 		}
