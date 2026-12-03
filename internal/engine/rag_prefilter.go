@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -78,8 +79,10 @@ type ragRowFilter struct {
 	// publication pattern for lazy state shared across goroutines: it is not
 	// a cache keyed by re-derived data (no hashing, no marshaling), just one
 	// memoized field on the one object that already *is* the authorized set.
-	rows32Once sync.Once
-	rows32     []int32
+	rows32Once  sync.Once
+	rows32      []int32
+	vectorNorms atomic.Pointer[ragFilteredVectorNormMemo]
+	cacheSpec   ragPreFilterCacheSpec
 }
 
 func (f *ragRowFilter) empty() bool { return f != nil && len(f.rows) == 0 }
@@ -344,6 +347,7 @@ func ragBuildRowFilterContext(ctx context.Context, tenant string, table *storage
 		if len(ragRowFilterCache) >= ragRowFilterCacheMaxEntries {
 			evictOverCap(ragRowFilterCache, ragRowFilterCacheMaxEntries)
 		}
+		filter.cacheSpec = key.ragPreFilterCacheSpec
 		ragRowFilterCache[key] = filter
 		ragRowFilterCacheMu.Unlock()
 	}
@@ -1091,10 +1095,18 @@ func ragVecSearchCandidatesFiltered(ctx context.Context, env ExecEnv, a vecSearc
 		// instead of copying and normalizing every embedding in the corpus.
 		key := vecSearchColumnCacheKey{source: table, tenant: tenant, table: table.Name, colIdx: vecColIdx}
 		cache, warm := currentVecColumnCache(key, needNorm)
-		// TEXT columns use the cache to amortize parsing JSON vectors.
-		if !warm && table.Cols[vecColIdx].Type == storage.VectorType && len(filter.rows) <= min(64, len(table.Rows)/16) {
-			rows, err = ragVecTopKTableRows(searchCtx, table, vecColIdx, filter.rows, len(a.queryVec), a.k, distFn, needNorm)
-		} else {
+		allowed := len(filter.rows)
+		direct := !warm && table.Cols[vecColIdx].Type == storage.VectorType
+		handled := false
+		switch {
+		case direct && allowed <= min(64, len(table.Rows)/16):
+			rows, handled, err = ragVecTopKTableRows(searchCtx, table, vecColIdx, filter.rows, len(a.queryVec), a.k, distFn, ragVecTableScanOptions{needNorm: needNorm})
+		case direct && allowed > 64 && allowed <= min(ragDirectFilteredVectorMaxRows, len(table.Rows)/8):
+			// Keep only the selected norms across requests. A legacy JSON
+			// cell falls through to the shared cache to amortize parsing.
+			rows, handled, err = ragVecTopKWithAllowedNorms(searchCtx, table, vecColIdx, filter, len(a.queryVec), a.k, distFn, needNorm)
+		}
+		if !handled {
 			if !warm {
 				cache = getVecColumnCache(tenant, table, vecColIdx, needNorm)
 			}
@@ -1109,30 +1121,6 @@ func ragVecSearchCandidatesFiltered(ctx context.Context, env ExecEnv, a vecSearc
 		recordVecQuery(VectorQueryEvent{At: time.Now(), Table: table.Name, Column: a.colName, Metric: a.metric, Index: index, K: a.k, Duration: time.Since(started)})
 	}
 	return rows, nil
-}
-
-func ragVecTopKTableRows(ctx context.Context, table *storage.Table, colIdx int, allowed []int, dims, k int, distance vecDistanceFunc, needNorm bool) ([]vecScoredRow, error) {
-	h := newScoredHeap(k, len(allowed))
-	for _, id := range allowed {
-		if err := checkCtx(ctx); err != nil {
-			return nil, err
-		}
-		if id < 0 || id >= len(table.Rows) || colIdx >= len(table.Rows[id]) {
-			continue
-		}
-		v, ok := vecRowValue(table.Rows[id][colIdx])
-		if !ok || len(v) != dims {
-			continue
-		}
-		var norm float64
-		if needNorm {
-			norm = vectorL2Norm(v)
-		}
-		if d, ok := distance(v, norm); ok {
-			pushTopK(h, id, d, k)
-		}
-	}
-	return topKFromHeap(h, k), nil
 }
 
 func ragVecTopKAllowed(ctx context.Context, allowed []int, queryLen, k int, cache vecSearchColumnCacheEntry, distFn vecDistanceFunc, needNorm bool) ([]vecScoredRow, error) {
@@ -1554,8 +1542,9 @@ func ragFilteredFTSDocFrequency(postings []int32, allowed []int) int {
 // tenant may be evicted too; that only causes a harmless lazy rebuild.
 func purgeRAGPreFilterCachesFor(table string) {
 	ragRowFilterCacheMu.Lock()
-	for key := range ragRowFilterCache {
+	for key, filter := range ragRowFilterCache {
 		if key.table != nil && strings.EqualFold(key.table.Name, table) {
+			filter.vectorNorms.Store(nil)
 			delete(ragRowFilterCache, key)
 		}
 	}

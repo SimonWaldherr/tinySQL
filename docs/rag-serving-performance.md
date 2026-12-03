@@ -93,10 +93,10 @@ TINYSQL_RAG_CACHE_VECTOR_COLUMN_BYTES=8388608 GOMAXPROCS=2 \
 ## Selective vector filters
 
 An exact `RAG_SEARCH` or `VEC_SEARCH_FILTERED` on a native `VECTOR` column
-can score the eligible rows directly. This applies when the filter admits at
-most 64 rows and at most one sixteenth of the table. A current column cache
-still takes precedence. Applications that repeatedly query the same corpus
-can use `VEC_WARM` to amortize cosine norms.
+can score the eligible rows directly. The small-filter path applies when
+the filter admits at most 64 rows and at most one sixteenth of the table.
+A current column cache still takes precedence. Applications that
+repeatedly query the same corpus can use `VEC_WARM` to amortize cosine norms.
 
 `BenchmarkRAGSparseVectorSQL` retrieves six hits from 8,192 vectors of 128
 dimensions. An already resolved, indexed region filter admits 32 rows. The
@@ -132,6 +132,43 @@ In `BenchmarkRetrievalSpatialPolygonWarm`, six hits are selected from
 1,024 rows. The polygon has 3,000 vertices. Across five paired runs the
 median dropped from 6.55 to 2.82 ms and from 490,026 to 207,585 B/op.
 Timings varied between runs, while the allocation reduction was consistent.
+
+### Direct scans for medium vector filters
+
+Cold exact retrieval can also score 65 to 2,048 native vectors directly
+when they cover at most one eighth of the table. For cosine, the first
+request stores the allowed rows' norms, and repeats reuse them by table
+version, column, dimension, and authorization set. Each filter holds one
+norm array of at most 16 KiB. The 256 primary filter-cache entries can
+therefore hold up to 4 MiB of norms. The existing filter-cache key validates
+the source identity and version. A compatible warm column takes
+precedence. Legacy JSON values and broader filters use the shared column
+cache, and approximate index selection keeps its existing path.
+
+The SQL fixture ranks six hits among 16,384 vectors of 128 dimensions.
+The small, medium, and broad filters admit 32, 1,024, and 4,096 rows,
+respectively. The shared control explicitly warms the full column.
+
+| Workload | Median time before → after | Go B/op before → after | Allocs/op before → after |
+| --- | ---: | ---: | ---: |
+| Cold medium filter | 1,412.02 → 115.43 µs | 17,335,078 → 22,678 | 74 → 50 |
+| Warm medium filter | 83.89 → 60.71 µs | 5,976 → 5,976 | 35 → 35 |
+| Warm shared column | 82.06 → 84.37 µs | 5,976 → 5,976 | 35 → 35 |
+| Cold small filter | 14.02 → 14.19 µs | 6,578 → 6,578 | 54 → 54 |
+| Cold broad filter | 1,545.05 → 1,518.55 µs | 17,360,304 → 17,360,346 | 79 → 79 |
+
+The initial direct-scan comparison used five alternating 160 ms runs on
+Apple M2 Max with Go 1.27.4 and `GOMAXPROCS=2`, against `f5bf4b1`. In three
+additional alternating 140 ms runs, moving the norm memo onto the filter
+gave 107.52 µs and 22,802 B/op for the cold medium filter. The independent
+memo measured 108.74 µs and 22,690 B/op in that pair. For the warm medium
+filter, the medians were 57.70 and 60.16 µs respectively, with 5,976 B/op
+in both arms.
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^BenchmarkRAGAuthorizedVectorSQL$' -benchmem -benchtime=160ms -count=5
+```
 
 ### Spatial filters over a small subset
 
