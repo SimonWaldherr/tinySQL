@@ -17,7 +17,9 @@ func TestWALBlobChecksumPreservesByteStream(t *testing.T) {
 	for i := range payload {
 		payload[i] = byte(i)
 	}
-	for _, blob := range [][]byte{nil, {}, payload[:1], payload[:99], payload[:]} {
+	var zeros [513]byte
+	mixed := append(bytes.Clone(payload[:13]), zeros[:]...)
+	for _, blob := range [][]byte{nil, {}, payload[:1], payload[:99], payload[:], zeros[:8], zeros[:9], zeros[:], mixed} {
 		var got bytes.Buffer
 		var scratch [40]byte
 		hashWALValue(&got, blob, &scratch)

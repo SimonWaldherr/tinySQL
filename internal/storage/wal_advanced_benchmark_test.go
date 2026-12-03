@@ -64,9 +64,20 @@ func benchWALBlobRow(i int) []any {
 // BenchmarkAdvancedWALCalculateChecksumBlob isolates calculateChecksum for a
 // row carrying both a narrow-int and a BLOB column (see benchWALBlobCols).
 func BenchmarkAdvancedWALCalculateChecksumBlob(b *testing.B) {
-	wal := &AdvancedWAL{}
+	benchmarkAdvancedWALBlobChecksum(b, benchWALBlobRow(1), benchWALBlobRow(2))
+}
+
+func BenchmarkAdvancedWALCalculateChecksumPaddedBlob(b *testing.B) {
 	before := benchWALBlobRow(1)
 	after := benchWALBlobRow(2)
+	clear(before[2].([]byte)[8:])
+	clear(after[2].([]byte)[8:])
+	benchmarkAdvancedWALBlobChecksum(b, before, after)
+}
+
+func benchmarkAdvancedWALBlobChecksum(b *testing.B, before, after []any) {
+	b.Helper()
+	wal := &AdvancedWAL{}
 	record := &WALRecord{
 		LSN:         1,
 		TxID:        1,

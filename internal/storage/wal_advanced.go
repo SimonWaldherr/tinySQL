@@ -1279,6 +1279,8 @@ var walBlobByteTokens = func() [256]walBlobByteToken {
 	return tokens
 }()
 
+var walBlobZeroTokens = bytes.Repeat([]byte(" 0"), 256)
+
 // calculateChecksum computes a CRC32-Castagnoli checksum over every record
 // field — including the before/after row images, which the legacy checksum
 // did not cover, so image corruption previously went undetected. The caller
@@ -1440,10 +1442,16 @@ func hashWALValue(h io.Writer, v any, scratch *[40]byte) {
 		// Preserve the historical %T%v; representation without letting a
 		// large BLOB allocate a buffer for its entire decimal expansion.
 		b := append(scratch[:0], "[]uint8["...)
+		end := len(t)
 		if len(t) != 0 {
+			// A zero suffix can use preformatted tokens. Leave at least
+			// the first byte for the token that has no leading space.
+			for end > 8 && binary.LittleEndian.Uint64(t[end-8:end]) == 0 {
+				end -= 8
+			}
 			first := &walBlobByteTokens[t[0]]
 			b = append(b, first.text[1:first.size]...)
-			for _, value := range t[1:] {
+			for _, value := range t[1:end] {
 				if len(b) > len(scratch)-4 {
 					_, _ = h.Write(b)
 					b = scratch[:0]
@@ -1455,6 +1463,15 @@ func hashWALValue(h io.Writer, v any, scratch *[40]byte) {
 				copy(b[n:n+4], token.text[:])
 				b = b[:n+int(token.size)]
 			}
+		}
+		if zeros := len(t) - end; zeros != 0 {
+			_, _ = h.Write(b)
+			for zeros > 0 {
+				n := min(zeros, len(walBlobZeroTokens)/2)
+				_, _ = h.Write(walBlobZeroTokens[:2*n])
+				zeros -= n
+			}
+			b = scratch[:0]
 		}
 		if len(b) > len(scratch)-2 {
 			_, _ = h.Write(b)

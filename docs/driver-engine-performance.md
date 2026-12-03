@@ -691,6 +691,31 @@ GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -bench '^BenchmarkAdvancedWALPreparedKeyValueUpsert$' -benchmem -benchtime=80x -count=7
 ```
 
+### Zero-padded payloads
+
+The checksum writer emits trailing groups of zero bytes from a fixed buffer
+of preformatted tokens that match the legacy decimal checksum stream.
+
+Seven alternating 100 ms pairs against `9b21547` on Apple M2 Max with Go
+1.27.4 and one Go worker reduced the median from 760.7 to 277.4 ns for a
+record whose before and after BLOBs each contain 248 trailing zero bytes.
+The fully populated 256-byte BLOB control used 902.6 → 901.6 ns. The paired
+median change was −0.4 ns for the scalar control. All three fixtures had
+zero heap allocations in both builds.
+
+Seven alternating pairs of 250 durable batches gave medians of 291.0 →
+262.9 µs for 64 prepared UPSERTs of the padded BLOB per batch. The paired
+median reduction was 29.7 µs, and all seven pairs were faster. The SQLite
+WAL control took 107.5 µs per batch. The paired median allocation count
+difference was zero.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/storage -run '^$' \
+  -bench '^BenchmarkAdvancedWALCalculateChecksum(Blob|PaddedBlob)?$' -benchmem -benchtime=100ms -count=7
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^Benchmark(AdvancedWAL|SQLiteWAL)PreparedKeyValueUpsert$' -benchmem -benchtime=250x -count=7
+```
+
 ### WAL write scratch
 
 AdvancedWAL reuses one Gob record and one CRC scratch buffer per open log
