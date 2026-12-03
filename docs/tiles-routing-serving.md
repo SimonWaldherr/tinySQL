@@ -121,6 +121,32 @@ indexes and checks the logical digests. For conversion from normalized
 MBTiles to a flat archive, the disk estimate counts the image bytes for
 every coordinate that will store them.
 
+A native source passed to `tiles.ImportTiles` can select
+`tiles.SchemaNormalized` to share identical encoded payloads across
+coordinates. The writer uses the hex SHA-256 digest of the bytes as the
+image ID and verifies the bytes before it reuses an ID. It tracks new
+images for one batch in memory and looks up earlier images in the
+destination index. Preflight plans for one image per tile. The manifest
+records the actual image count, and import progress counts written image
+bytes once and written coordinates individually. The zero schema and
+`SchemaAuto` use the flat layout.
+
+`BenchmarkDirectTileArtifactLayout` imports and audits 2,048 tiles of
+4,097 bytes in batches of 128. The shared fixture uses 32 distinct
+payloads. The medians below use five four-import samples on Apple M2 Max
+with Go 1.27.4 and one Go worker. Pager size excludes the manifest and
+other small archive files.
+
+| Payloads | Import time flat → normalized | Pager bytes flat → normalized | Go B/op flat → normalized |
+| --- | ---: | ---: | ---: |
+| Shared | 100.3 → 33.8 ms | 17,014,784 → 696,320 | 10,682,116 → 2,979,140 |
+| Distinct | 110.0 → 119.1 ms | 17,014,784 → 17,530,880 | 10,682,076 → 13,290,516 |
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/importer -run '^$' \
+  -bench '^BenchmarkDirectTileArtifactLayout$' -benchmem -benchtime=4x -count=5
+```
+
 The publisher syncs the archive files and, on Unix, the directories inside
 the archive and its parent. When replacing an archive, it holds the previous
 version at `<target>.rollback` until the new version is installed and synced.

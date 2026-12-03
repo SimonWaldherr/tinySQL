@@ -11,15 +11,26 @@ import (
 )
 
 func TestImportTilesWithoutSQLiteBuildTag(t *testing.T) {
+	for _, tc := range []struct {
+		request, want tiles.Schema
+	}{{tiles.SchemaAuto, tiles.SchemaFlat}, {tiles.SchemaNormalized, tiles.SchemaNormalized}} {
+		t.Run(string(tc.request), func(t *testing.T) {
+			checkNativeTileImport(t, tc.request, tc.want)
+		})
+	}
+}
+
+func checkNativeTileImport(t *testing.T, schema, want tiles.Schema) {
+	t.Helper()
 	ctx := context.Background()
 	artifact := filepath.Join(t.TempDir(), "direct.ttiles")
 	source := directTestSource{tiles: []tiles.Tile{{Key: tiles.Key{Z: 0, X: 0, Y: 0}, Data: []byte("tile")}}}
 
-	result, err := tiles.ImportTiles(ctx, source, artifact, &tiles.ImportOptions{BatchSize: 1, MaxMemoryBytes: 8 << 20})
+	result, err := tiles.ImportTiles(ctx, source, artifact, &tiles.ImportOptions{Schema: schema, BatchSize: 1, MaxMemoryBytes: 8 << 20})
 	if err != nil {
 		t.Fatalf("direct import: %v", err)
 	}
-	if result.Info.Schema != tiles.SchemaFlat || result.Info.Source != "direct.fixture" {
+	if result.Info.Schema != want || result.Info.Source != "direct.fixture" {
 		t.Fatalf("unexpected artifact info: %#v", result.Info)
 	}
 

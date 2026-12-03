@@ -117,8 +117,8 @@ type SourceInfo struct {
 }
 
 // Source is a repeatable, bounded producer of TMS tiles. ScanTiles may emit
-// tiles in any order, but every key must be unique. Tile data is only retained
-// for the duration of visit; ImportTiles copies it into its bounded batch.
+// tiles in any order, but every key must be unique. The source may reuse tile
+// data after visit returns. ImportTiles copies any bytes needed for later writes.
 type Source interface {
 	Info(context.Context) (SourceInfo, error)
 	ScanTiles(context.Context, func(Tile) error) error
@@ -177,7 +177,7 @@ type OpenOptions struct {
 	MaxMemoryBytes int64
 }
 
-// ImportOptions controls a bounded, atomically published MBTiles import.
+// ImportOptions controls a bounded, atomically published tile archive import.
 // Provenance must be JSON-compatible; it is copied and checksummed into the
 // published manifest without interpretation by tinySQL.
 type ImportOptions struct {

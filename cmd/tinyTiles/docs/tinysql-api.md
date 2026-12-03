@@ -35,6 +35,7 @@ tile, found, err := reader.Lookup(ctx, tiles.Key{Z: 12, X: 2184, Y: 1381})
 | Need | Public API | Contract |
 | --- | --- | --- |
 | Immutable publication | `ImportMBTiles` | Preflight resource gates, bounded batches, complete validation, atomic publish. |
+| Native tile stream | `ImportTiles` | Builds the same archive directly from a repeatable TMS source. |
 | Promotion audit | `ValidateArtifact` | Checks marker, checksums, schema, keys, indexes, and logical digests. |
 | Serving handle | `OpenArtifact` | Validates before returning one concurrent reader. |
 | Serving pool | `OpenArtifactReaders` | Audits once and opens independent readers for that revision. |
@@ -48,6 +49,13 @@ tile, found, err := reader.Lookup(ctx, tiles.Key{Z: 12, X: 2184, Y: 1381})
 use only the published artifact on supported native targets; only
 `ImportMBTiles` needs the optional `sqliteimport` build tag. The reader CLI and
 server are therefore tested SQLite-free, while the builder retains the tag.
+
+For a native producer implementing `tiles.Source`, call
+`tiles.ImportTiles(ctx, source, "region.ttiles", opts)`. The default is
+`SchemaFlat`. Choose `SchemaNormalized` when many coordinates share the same
+encoded payload. The importer writes one image per distinct byte sequence
+and references it from every matching coordinate. It preserves the exact
+source bytes and accepts any order of unique TMS keys.
 
 `ArtifactInfo` exposes schema, tables, checksums, logical digests, coordinate
 system, and semantic index names. It does not make `storage.DB`, paged-index

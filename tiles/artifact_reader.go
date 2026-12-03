@@ -34,6 +34,8 @@ func ImportMBTiles(ctx context.Context, sourcePath, artifactPath string, opts *I
 
 // ImportTiles streams a repeatable tile source directly into a validated,
 // immutable artifact without creating an intermediate MBTiles database.
+// Use SchemaNormalized to share byte-identical payloads across coordinates.
+// SchemaAuto and the zero value use SchemaFlat.
 func ImportTiles(ctx context.Context, source Source, artifactPath string, opts *ImportOptions) (*ImportResult, error) {
 	if source == nil {
 		return nil, errors.New("tiles: source is nil")

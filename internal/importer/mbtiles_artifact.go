@@ -285,7 +285,7 @@ func estimateArtifactResources(ctx context.Context, db *sql.DB, schema artifactS
 	}
 	memory, disk, err := estimateDirectTileResources(TileArtifactInfo{
 		TileCount: outputRows, MaxTileBytes: maxTile, TileBytes: totalTileBytes,
-	}, opts.BatchSize)
+	}, opts.BatchSize, MBTilesSchemaFlat)
 	if err != nil {
 		return MBTilesResourceEstimate{}, fmt.Errorf("estimate MBTiles resources: %w", err)
 	}

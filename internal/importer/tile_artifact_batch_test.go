@@ -64,13 +64,16 @@ func (s reusedTileArtifactSource) ScanTiles(_ context.Context, emit func(TileArt
 }
 
 func TestTileArtifactBatchReusePreservesPayloads(t *testing.T) {
-	for _, batchSize := range []int{1, 2, 3} {
-		t.Run(fmt.Sprint(batchSize), func(t *testing.T) {
+	for _, tc := range []struct {
+		schema MBTilesArtifactSchema
+		batch  int
+	}{{MBTilesSchemaFlat, 1}, {MBTilesSchemaFlat, 2}, {MBTilesSchemaFlat, 3}, {MBTilesSchemaNormalized, 3}} {
+		t.Run(fmt.Sprintf("%s/%d", tc.schema, tc.batch), func(t *testing.T) {
 			source := reusedTileArtifactSource{sizes: []int{0, 1, 300, 8193, 2}}
 			target := filepath.Join(t.TempDir(), "dataset.tinysql")
 			var published MBTilesProgress
 			result, err := ImportTileArtifact(context.Background(), source, target, &MBTilesArtifactOptions{
-				BatchSize: batchSize, MaxMemoryBytes: 16 << 20,
+				Schema: tc.schema, BatchSize: tc.batch, MaxMemoryBytes: 16 << 20,
 				Progress: func(p MBTilesProgress) {
 					if p.Phase == "published" {
 						published = p
@@ -80,7 +83,7 @@ func TestTileArtifactBatchReusePreservesPayloads(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if result.Manifest.Schema != MBTilesSchemaFlat || published.RowsRead != 5 || published.RowsWritten != 5 {
+			if result.Manifest.Schema != tc.schema || published.RowsRead != 5 || published.RowsWritten != 5 {
 				t.Fatalf("schema/progress changed: %s, %+v", result.Manifest.Schema, published)
 			}
 			reader, err := OpenMBTilesReader(context.Background(), target, 4<<20)
@@ -105,13 +108,20 @@ func TestTileArtifactBatchReusePreservesPayloads(t *testing.T) {
 }
 
 func TestTileArtifactBatchFailureDoesNotPublish(t *testing.T) {
-	for _, mode := range []string{"source-error", "cancel", "duplicate-in-batch", "duplicate-after-batch", "sorted-duplicate-after-batch"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		schema MBTilesArtifactSchema
+		mode   string
+	}{
+		{MBTilesSchemaFlat, "source-error"}, {MBTilesSchemaFlat, "cancel"}, {MBTilesSchemaFlat, "duplicate-in-batch"},
+		{MBTilesSchemaFlat, "duplicate-after-batch"}, {MBTilesSchemaFlat, "sorted-duplicate-after-batch"},
+		{MBTilesSchemaNormalized, "source-error"}, {MBTilesSchemaNormalized, "duplicate-after-batch"},
+	} {
+		t.Run(string(tc.schema)+"/"+tc.mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			source := reusedTileArtifactSource{sizes: []int{8, 8, 8, 8, 8}}
 			var wantErr error
-			switch mode {
+			switch tc.mode {
 			case "source-error":
 				wantErr = errors.New("source failed")
 				source.scanErr, source.failAt = wantErr, 3
@@ -131,7 +141,7 @@ func TestTileArtifactBatchFailureDoesNotPublish(t *testing.T) {
 			}
 			parent := t.TempDir()
 			target := filepath.Join(parent, "dataset.tinysql")
-			if _, err := ImportTileArtifact(ctx, source, target, &MBTilesArtifactOptions{BatchSize: 2, MaxMemoryBytes: 16 << 20}); err == nil || (wantErr != nil && !errors.Is(err, wantErr)) {
+			if _, err := ImportTileArtifact(ctx, source, target, &MBTilesArtifactOptions{Schema: tc.schema, BatchSize: 2, MaxMemoryBytes: 16 << 20}); err == nil || (wantErr != nil && !errors.Is(err, wantErr)) {
 				t.Fatalf("import error = %v, want %v", err, wantErr)
 			}
 			entries, err := os.ReadDir(parent)

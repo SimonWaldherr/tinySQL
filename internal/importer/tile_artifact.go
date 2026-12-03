@@ -36,8 +36,8 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 	if opts.Schema == "" || opts.Schema == MBTilesSchemaAuto {
 		opts.Schema = MBTilesSchemaFlat
 	}
-	if opts.Schema != MBTilesSchemaFlat {
-		return nil, fmt.Errorf("direct tile stream requires flat artifact schema, got %q", opts.Schema)
+	if opts.Schema != MBTilesSchemaFlat && opts.Schema != MBTilesSchemaNormalized {
+		return nil, fmt.Errorf("unsupported tile stream artifact schema %q", opts.Schema)
 	}
 	if err := checkContext(ctx); err != nil {
 		return nil, err
@@ -55,7 +55,7 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 	if info.MaxTileBytes > info.TileBytes {
 		return nil, errors.New("tile source max tile size exceeds total tile bytes")
 	}
-	estimatedMemory, estimatedDisk, err := estimateDirectTileResources(info, opts.BatchSize)
+	estimatedMemory, estimatedDisk, err := estimateDirectTileResources(info, opts.BatchSize, opts.Schema)
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +101,7 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 			errutil.Close(db, &err, "close temporary artifact database")
 		}
 	}()
-	if err := createArtifactTables(db, MBTilesSchemaFlat); err != nil {
+	if err := createArtifactTables(db, opts.Schema); err != nil {
 		return nil, err
 	}
 	metadataRows, metadataDigest := directMetadataRows(info.Metadata)
@@ -114,6 +114,28 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 	if err != nil {
 		return nil, err
 	}
+	table := "tiles"
+	var images *directTileImages
+	if opts.Schema == MBTilesSchemaNormalized {
+		table = "map"
+		images, err = newDirectTileImages(opts.BatchSize)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if images != nil {
+				images.closeLookup()
+			}
+		}()
+	}
+	flush := func() error {
+		if images != nil {
+			if err := images.flush(ctx, db, progress, opts); err != nil {
+				return err
+			}
+		}
+		return batch.flush(ctx, db, table, progress, opts)
+	}
 	var actualBytes, actualMax int64
 	err = source.ScanTiles(ctx, func(tile TileArtifactTile) error {
 		if err := checkContext(ctx); err != nil {
@@ -125,37 +147,54 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 		if progress.read >= info.TileCount {
 			return fmt.Errorf("tile source emitted more than declared %d tiles", info.TileCount)
 		}
-		data := batch.copyPayload(tile.Data)
-		size := int64(len(data))
+		size := int64(len(tile.Data))
+		if size > info.MaxTileBytes || size > info.TileBytes-actualBytes {
+			return fmt.Errorf("tile source exceeded declared byte counts at %d/%d/%d", tile.Z, tile.X, tile.Y)
+		}
 		actualBytes += size
 		if size > actualMax {
 			actualMax = size
 		}
-		tileDigest.add(tile.Z, tile.X, tile.Y, data)
+		tileDigest.add(tile.Z, tile.X, tile.Y, tile.Data)
 		progress.read++
 		progress.bytesRead += size
 		row := batch.row()
-		row[0], row[1], row[2], row[3] = tile.Z, tile.X, tile.Y, data
+		row[0], row[1], row[2] = tile.Z, tile.X, tile.Y
+		if images == nil {
+			row[3] = batch.copyPayload(tile.Data)
+		} else {
+			id, err := images.tileID(db, tile.Data)
+			if err != nil {
+				return err
+			}
+			row[3] = id
+		}
 		if len(batch.rows) == opts.BatchSize {
-			return batch.flush(ctx, db, "tiles", progress, opts)
+			return flush()
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("scan tile source: %w", err)
 	}
-	if err := batch.flush(ctx, db, "tiles", progress, opts); err != nil {
+	if err := flush(); err != nil {
 		return nil, err
 	}
 	if progress.read != info.TileCount || actualBytes != info.TileBytes || actualMax != info.MaxTileBytes {
 		return nil, fmt.Errorf("tile source changed during import: tiles=%d/%d bytes=%d/%d max=%d/%d", progress.read, info.TileCount, actualBytes, info.TileBytes, actualMax, info.MaxTileBytes)
+	}
+	imageRows := info.TileCount
+	if images != nil {
+		imageRows = images.written
+		images.closeLookup()
+		images = nil
 	}
 	if err := db.Close(); err != nil {
 		return nil, fmt.Errorf("close imported database: %w", err)
 	}
 	db = nil
 	debug.FreeOSMemory()
-	indexConfig := artifactIndexConfig(MBTilesSchemaFlat)
+	indexConfig := artifactIndexConfig(opts.Schema)
 	if err := writeJSONFile(filepath.Join(tmp, "indexes", "config.json"), indexConfig); err != nil {
 		return nil, err
 	}
@@ -166,13 +205,13 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 	manifest := MBTilesArtifactManifest{
 		FormatVersion:  mbtilesArtifactFormatVersion,
 		TinySQLVersion: "v0.29.0",
-		Schema:         MBTilesSchemaFlat,
+		Schema:         opts.Schema,
 		CreatedAt:      time.Now().UTC(),
 		Source:         sourceName,
 		SourceBytes:    info.SourceBytes,
 		Resources:      estimate,
 		Provenance:     opts.Provenance,
-		Tables:         artifactTableManifest(MBTilesSchemaFlat, info.TileCount, info.TileCount, int64(len(metadataRows))),
+		Tables:         artifactTableManifest(opts.Schema, info.TileCount, imageRows, int64(len(metadataRows))),
 		IndexConfig:    indexConfig,
 		Checksums:      map[string]string{},
 	}
@@ -201,24 +240,31 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 	return &MBTilesArtifactResult{ArtifactPath: artifactPath, Manifest: manifest, Estimate: estimate}, nil
 }
 
-func estimateDirectTileResources(info TileArtifactInfo, batchSize int) (memory, disk int64, err error) {
+func estimateDirectTileResources(info TileArtifactInfo, batchSize int, schema MBTilesArtifactSchema) (memory, disk int64, err error) {
 	const maxInt64 = int64(^uint64(0) >> 1)
 	batch := int64(batchSize)
 	if batch <= 0 {
 		return 0, 0, errors.New("tile stream batch size must be positive")
 	}
-	if batch > (maxInt64-importBatchFixedBytes)/importBatchRowBytes {
+	batchRowBytes, artifactRowBytes := importBatchRowBytes, importArtifactRowBytes
+	if schema == MBTilesSchemaNormalized {
+		// Budget an image and a coordinate row per tile, even when many
+		// coordinates ultimately share the same image.
+		batchRowBytes *= 2
+		artifactRowBytes *= 2
+	}
+	if batch > (maxInt64-importBatchFixedBytes)/batchRowBytes {
 		return 0, 0, errors.New("tile stream memory estimate overflows")
 	}
-	overhead := batch*importBatchRowBytes + importBatchFixedBytes
+	overhead := batch*batchRowBytes + importBatchFixedBytes
 	if info.MaxTileBytes > (maxInt64-overhead)/batch {
 		return 0, 0, errors.New("tile stream memory estimate overflows")
 	}
 	memory = info.MaxTileBytes*batch + overhead
-	if info.TileCount > (maxInt64-importArtifactFixedBytes-info.TileBytes)/importArtifactRowBytes {
+	if info.TileCount > (maxInt64-importArtifactFixedBytes-info.TileBytes)/artifactRowBytes {
 		return 0, 0, errors.New("tile stream disk estimate overflows")
 	}
-	disk = info.TileBytes + info.TileCount*importArtifactRowBytes + importArtifactFixedBytes
+	disk = info.TileBytes + info.TileCount*artifactRowBytes + importArtifactFixedBytes
 	return memory, disk, nil
 }
 
