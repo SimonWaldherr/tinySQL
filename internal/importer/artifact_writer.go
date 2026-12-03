@@ -168,7 +168,9 @@ func (p *artifactProgress) emit(phase string) {
 
 const (
 	artifactPayloadChunkBytes = 64 << 10
-	artifactPayloadChunks     = 16
+	// Retain up to 2 MiB per batch, allocated on demand. A 512-tile
+	// batch averaging 3 KiB per tile fits without per-tile allocations.
+	artifactPayloadChunks = 32
 )
 
 // artifactRowBatch owns reusable row cells for the paged artifact writer.

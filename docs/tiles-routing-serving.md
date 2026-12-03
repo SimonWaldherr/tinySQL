@@ -966,6 +966,26 @@ GOMAXPROCS=1 go test -p 1 -tags sqliteimport ./benchmarks -run '^$' \
   -bench '^BenchmarkMBTilesArtifactAgainstSQLite32K$/tinySQL' -benchmem -benchtime=1x -count=5
 ```
 
+### Reusable tile payload buffers
+
+Each import batch can reuse up to 2 MiB of payload storage, allocated on
+demand in 64 KiB chunks. Individual payloads larger than 32 KiB and tiles
+that arrive after the buffer fills still receive their own copies. A batch
+reuses its chunks only after the pager finishes encoding the rows.
+
+Five paired runs against `d5dfac1` on an Apple M2 Max with Go 1.27.4 and
+`GOMAXPROCS=1` used batches of 512 tiles. Small samples imported three
+archives each and large samples imported two. Peak RSS includes SQLite
+fixture creation. Values are medians.
+
+| Tiles | Go B/op before → after | Allocations/op before → after | Peak RSS before → after | Import time before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 26,757,882 → 24,060,090 | 22,853 → 21,812 | 42.8 → 43.9 MB | 78 → 74 ms |
+| 32,768 | 145,178,664 → 116,163,256 | 164,696 → 161,618 | 60.5 → 61.8 MB | 473 → 482 ms |
+
+Paired import times varied in both directions. Use the same benchmarks as
+above with `-benchtime=3x` for 4,096 tiles and `-benchtime=2x` for 32,768.
+
 For a read-only `paged_index` database, a prepared point lookup on a complete
 unique key seeks directly to its row in the B-tree. This covers both steps
 in a normalized MBTiles read, from `(zoom_level, tile_column, tile_row)` in

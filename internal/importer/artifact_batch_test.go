@@ -58,6 +58,7 @@ func TestArtifactPayloadBatchReusesBoundedStorage(t *testing.T) {
 	}
 	size := artifactPayloadChunkBytes / 2
 	input := make([]byte, size)
+	var fallback []byte
 	for i := 1; i <= 2*artifactPayloadChunks+1; i++ {
 		input[0] = byte(i)
 		payload := batch.copyPayload(input)
@@ -68,11 +69,16 @@ func TestArtifactPayloadBatchReusesBoundedStorage(t *testing.T) {
 		if i <= 2*artifactPayloadChunks && cap(payload) != size {
 			t.Fatalf("payload %d exposes other tiles in its chunk", i)
 		}
+		fallback = payload
 	}
 	firstChunk := batch.payloads[0]
 	batch.reset()
+	input[0] = 255
 	payload := batch.copyPayload(input)
 	if &payload[0] != &firstChunk[0] {
 		t.Fatal("new batch did not reuse the first chunk")
+	}
+	if fallback[0] != byte(2*artifactPayloadChunks+1) {
+		t.Fatal("reusing the batch changed the fallback copy")
 	}
 }
