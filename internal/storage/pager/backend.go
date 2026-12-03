@@ -659,53 +659,74 @@ func (pb *PageBackend) LookupUniqueIndexRowBytesColumnByRoot(tableRoot, indexRoo
 	return pb.lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot, indexName, key, column, nil, visit)
 }
 
-// NewSequentialUniqueIndexBytesLookup can keep the read-only index and table
-// leaves pinned between lookups. Call release after the last lookup, before
-// closing the backend. Use both functions from one goroutine outside the
-// visitor. If borrow is set, the visitor's read-only bytes are valid only
-// during the call. Otherwise the visitor owns them.
-func (pb *PageBackend) NewSequentialUniqueIndexBytesLookup(tableRoot, indexRoot PageID, indexName string, column int, borrow bool) (lookup func([]byte, func([]byte) error) (bool, error), release func()) {
-	var scratch *overflowReadScratch
+// SequentialIndexBytesLookup keeps read-only index and table leaves pinned
+// between lookups. Use it from one goroutine and do not copy it after use.
+type SequentialIndexBytesLookup struct {
+	backend      *PageBackend
+	index, table btreeLeafLookup
+	indexName    string
+	column       int
+	scratch      overflowReadScratch
+	borrow       bool
+}
+
+func (pb *PageBackend) NewSequentialUniqueIndexBytesLookup(tableRoot, indexRoot PageID, indexName string, column int, borrow bool) SequentialIndexBytesLookup {
+	lookup := SequentialIndexBytesLookup{
+		backend:   pb,
+		index:     btreeLeafLookup{tree: *NewBTree(pb.pager, indexRoot)},
+		table:     btreeLeafLookup{tree: *NewBTree(pb.pager, tableRoot)},
+		indexName: indexName,
+		column:    column,
+		borrow:    borrow,
+	}
 	if borrow {
-		buffer := pb.pager.auditOverflowScratch()
-		scratch = &buffer
+		lookup.scratch = pb.pager.auditOverflowScratch()
 	}
+	return lookup
+}
+
+// Lookup passes owned bytes to visit, or a read-only view valid until visit
+// returns when borrow was requested. Do not call Lookup or Close from visit.
+func (lookup *SequentialIndexBytesLookup) Lookup(key []byte, visit func([]byte) error) (bool, error) {
+	pb := lookup.backend
+	var scratch *overflowReadScratch
+	if lookup.borrow {
+		scratch = &lookup.scratch
+	}
+	tableRoot, indexRoot := lookup.table.tree.root, lookup.index.tree.root
 	if !pb.pager.readOnly {
-		return func(key []byte, visit func([]byte) error) (bool, error) {
-			return pb.lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot, indexName, key, column, scratch, visit)
-		}, func() {}
+		return pb.lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot, lookup.indexName, key, lookup.column, scratch, visit)
 	}
-	index := btreeLeafLookup{tree: *NewBTree(pb.pager, indexRoot)}
-	table := btreeLeafLookup{tree: *NewBTree(pb.pager, tableRoot)}
-	return func(key []byte, visit func([]byte) error) (bool, error) {
-			pb.mu.RLock()
-			defer pb.mu.RUnlock()
-			if tableRoot == InvalidPageID || indexRoot == InvalidPageID {
-				return false, nil
-			}
-			var rowID int64
-			found, err := index.visitValue(key, nil, func(value []byte, _ bool) error {
-				var err error
-				rowID, err = uniqueIndexRowID(value, indexName)
-				return err
-			})
-			if err != nil || !found {
-				return found, err
-			}
-			var rowKey [8]byte
-			binary.BigEndian.PutUint64(rowKey[:], uint64(rowID))
-			found, err = table.visitValue(rowKey[:], scratch, func(encoded []byte, owned bool) error {
-				value, err := unmarshalRowBytesColumn(encoded, column, !borrow && !owned)
-				if err != nil {
-					return err
-				}
-				return visit(value)
-			})
-			return checkedUniqueIndexRow(found, err, indexName, rowID)
-		}, func() {
-			index.close()
-			table.close()
+	pb.mu.RLock()
+	defer pb.mu.RUnlock()
+	if tableRoot == InvalidPageID || indexRoot == InvalidPageID {
+		return false, nil
+	}
+	var rowID int64
+	found, err := lookup.index.visitValue(key, nil, func(value []byte, _ bool) error {
+		var err error
+		rowID, err = uniqueIndexRowID(value, lookup.indexName)
+		return err
+	})
+	if err != nil || !found {
+		return found, err
+	}
+	var rowKey [8]byte
+	binary.BigEndian.PutUint64(rowKey[:], uint64(rowID))
+	found, err = lookup.table.visitValue(rowKey[:], scratch, func(encoded []byte, owned bool) error {
+		value, err := unmarshalRowBytesColumn(encoded, lookup.column, !lookup.borrow && !owned)
+		if err != nil {
+			return err
 		}
+		return visit(value)
+	})
+	return checkedUniqueIndexRow(found, err, lookup.indexName, rowID)
+}
+
+// Close releases the retained leaves. Call it before closing the backend.
+func (lookup *SequentialIndexBytesLookup) Close() {
+	lookup.index.close()
+	lookup.table.close()
 }
 
 func (pb *PageBackend) lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot PageID, indexName string, key []byte, column int, scratch *overflowReadScratch, visit func([]byte) error) (bool, error) {

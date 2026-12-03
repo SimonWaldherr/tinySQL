@@ -124,11 +124,11 @@ func TestIndexLookupsReleaseReusedLeaves(t *testing.T) {
 		}
 	}
 	t.Run("borrowed points", func(t *testing.T) {
-		lookup, release := reader.NewSequentialUniqueIndexBytesLookup(meta.RootPageID, meta.Indexes[0].RootPageID, "by_key", 1, true)
-		defer release()
+		lookup := reader.NewSequentialUniqueIndexBytesLookup(meta.RootPageID, meta.Indexes[0].RootPageID, "by_key", 1, true)
+		defer lookup.Close()
 		for i := count - 1; i >= 0; i-- {
 			key := []byte(fmt.Sprintf("%04d", i))
-			found, err := lookup(key, func(got []byte) error {
+			found, err := lookup.Lookup(key, func(got []byte) error {
 				if !bytes.Equal(got, want[i]) {
 					return fmt.Errorf("wrong borrowed payload at key %d", i)
 				}
@@ -139,28 +139,28 @@ func TestIndexLookupsReleaseReusedLeaves(t *testing.T) {
 			}
 		}
 		stop := errors.New("stop")
-		found, err := lookup([]byte("0000"), func([]byte) error { return stop })
+		found, err := lookup.Lookup([]byte("0000"), func([]byte) error { return stop })
 		if found || !errors.Is(err, stop) {
 			t.Fatalf("visitor error: found=%v err=%v", found, err)
 		}
-		found, err = lookup([]byte("missing"), func([]byte) error { return stop })
+		found, err = lookup.Lookup([]byte("missing"), func([]byte) error { return stop })
 		if found || err != nil {
 			t.Fatalf("missing lookup: found=%v err=%v", found, err)
 		}
-		release()
+		lookup.Close()
 		stats := reader.Pager().CacheStats()
 		if stats.PinnedPages != 0 || stats.TransientFrames != 0 {
 			t.Fatalf("released lookup left page pins: %+v", stats)
 		}
 	})
 	t.Run("owned points", func(t *testing.T) {
-		lookup, release := reader.NewSequentialUniqueIndexBytesLookup(meta.RootPageID, meta.Indexes[0].RootPageID, "by_key", 1, false)
-		defer release()
+		lookup := reader.NewSequentialUniqueIndexBytesLookup(meta.RootPageID, meta.Indexes[0].RootPageID, "by_key", 1, false)
+		defer lookup.Close()
 		for _, n := range []int{0, 1} { // Overflow and inline payloads.
 			key := []byte(fmt.Sprintf("%04d", n))
 			var payloads [][]byte
 			for range 2 {
-				found, err := lookup(key, func(got []byte) error {
+				found, err := lookup.Lookup(key, func(got []byte) error {
 					payloads = append(payloads, got)
 					return nil
 				})
@@ -182,7 +182,7 @@ func TestIndexLookupsReleaseReusedLeaves(t *testing.T) {
 				t.Fatalf("lookup key %d: found=%v err=%v", n, found, err)
 			}
 		}
-		release()
+		lookup.Close()
 		stats := reader.Pager().CacheStats()
 		if stats.PinnedPages != 0 || stats.TransientFrames != 0 {
 			t.Fatalf("released lookup left page pins: %+v", stats)

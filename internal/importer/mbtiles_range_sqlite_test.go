@@ -74,6 +74,39 @@ func TestSparseNormalizedTileRange(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+
+	t.Run("small rectangle", func(t *testing.T) {
+		var rows []int
+		var tiles [][]byte
+		err := r.ScanTileRange(ctx, 30, 0, 1, 5, 6, func(z, x, y int, data []byte) bool {
+			if z != 30 || x != 0 {
+				t.Fatalf("unexpected tile %d/%d/%d", z, x, y)
+			}
+			rows, tiles = append(rows, y), append(tiles, data)
+			return true
+		})
+		if err != nil || !slices.Equal(rows, []int{5, 6}) {
+			t.Fatalf("range: rows=%v, err=%v", rows, err)
+		}
+		if !bytes.Equal(tiles[0], []byte{1, 2, 3}) {
+			t.Fatalf("first tile: got %v", tiles[0])
+		}
+		tiles[0][0] = 88
+		if !bytes.Equal(tiles[1], []byte{1, 2, 3}) {
+			t.Fatalf("shared image was mutated: %v", tiles[1])
+		}
+		calls := 0
+		stopping, stop := context.WithCancel(ctx)
+		defer stop()
+		err = r.ScanTileRange(stopping, 30, 0, 1, 5, 6, func(_, _, _ int, _ []byte) bool {
+			calls++
+			stop()
+			return false
+		})
+		if err != nil || calls != 1 {
+			t.Fatalf("early stop: calls=%d, err=%v", calls, err)
+		}
+	})
 }
 
 func BenchmarkSparseTileRangeSQLite(b *testing.B) {
@@ -305,6 +338,54 @@ func BenchmarkNormalizedTileRange(b *testing.B) {
 					}
 				}
 			})
+		})
+	}
+}
+
+func BenchmarkSmallNormalizedTileRange(b *testing.B) {
+	source, payloads := normalizedTileBenchmarkFixture(b)
+	target := filepath.Join(b.TempDir(), "normalized.ttiles")
+	if _, err := ImportMBTilesArtifact(b.Context(), source, target, nil); err != nil {
+		b.Fatal(err)
+	}
+	reader, err := OpenMBTilesReader(b.Context(), target, 4<<20)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer reader.Close()
+	for _, window := range []struct {
+		name        string
+		xMin, width int
+		height      int
+		count       int
+	}{
+		{"1x1", 4, 1, 1, 1},
+		{"2x1", 4, 2, 1, 2},
+		{"1x2", 4, 1, 2, 2},
+		{"2x2", 4, 2, 2, 4},
+		{"4x4", 4, 4, 4, 16},
+		{"8x8", 4, 8, 8, 64},
+		{"edge8x8", normalizedBenchColumns - 2, 8, 8, 16},
+		{"empty8x8", normalizedBenchColumns, 8, 8, 0},
+	} {
+		b.Run(window.name, func(b *testing.B) {
+			const yMin = 7
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				count := 0
+				err := reader.ScanTileRange(ctx, normalizedBenchZoom, window.xMin, window.xMin+window.width-1, yMin, yMin+window.height-1, func(_, x, y int, data []byte) bool {
+					expected := payloads[(x*normalizedBenchColumns+y)%normalizedBenchImages]
+					if x != window.xMin+count/window.height || y != yMin+count%window.height || !bytes.Equal(data, expected) {
+						b.Fatalf("tile %d has position %d/%d or mismatched payload", count, x, y)
+					}
+					count++
+					return true
+				})
+				if err != nil || count != window.count {
+					b.Fatalf("range: count=%d, err=%v", count, err)
+				}
+			}
 		})
 	}
 }

@@ -571,7 +571,7 @@ func validateArtifactMetadata(ctx context.Context, db *storage.DB, expectedRows 
 func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesArtifactSchema, expectedRows map[string]int64) (string, error) {
 	table, index := "tiles", "tiles_zxy"
 	kind := storage.BlobType
-	var lookupImage func([]byte, func([]byte) error) (bool, error)
+	var imageLookup storage.SequentialIndexBytesLookup
 	if schema == MBTilesSchemaNormalized {
 		table, index = "map", "map_zxy"
 		kind = storage.TextType
@@ -579,9 +579,8 @@ func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesAr
 		if err != nil || !found {
 			return "", fmt.Errorf("validate tiles: locate image index: found=%v err=%v", found, err)
 		}
-		var release func()
-		lookupImage, release = imageIndex.NewSequentialBytesLookup(1, true)
-		defer release()
+		imageLookup = imageIndex.NewSequentialBytesLookup(1, true)
+		defer imageLookup.Close()
 	}
 	tileIndex, found, err := db.LocatePagedIndex("default", table, index)
 	if err != nil || !found {
@@ -609,12 +608,12 @@ func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesAr
 		if err := validateTileCoordinate(z, x, y); err != nil {
 			return nil, err
 		}
-		if lookupImage == nil {
+		if kind == storage.BlobType {
 			digest.add(z, x, y, payload)
 		} else {
 			imageKey = storage.AppendCanonicalIndexText(imageKey[:0], payload)
 			imageZ, imageX, imageY = z, x, y
-			found, err := lookupImage(imageKey, hashImage)
+			found, err := imageLookup.Lookup(imageKey, hashImage)
 			if err != nil {
 				return nil, fmt.Errorf("look up tile_id %q: %w", payload, err)
 			}

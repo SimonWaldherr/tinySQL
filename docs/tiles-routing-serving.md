@@ -429,6 +429,36 @@ GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
   -benchmem -benchtime=160ms -count=5
 ```
 
+Rectangles of three or more coordinate positions use the ordered scan, so
+holes do not require individual lookups. A window of one or two positions
+uses exact lookups. Normalized scans keep the image lookup state local to the
+scan, and tile coordinates use the typed encoder for the same on-disk keys.
+
+Five alternating 130 ms samples against `6bd6a4e` on an Apple M2 Max with
+one Go worker measured the following warm scans. The flat fixture uses
+900-byte tiles at zoom 12 with X and Y above 255. The normalized fixture
+contains both inline and overflow images.
+
+| Window | Median time | Go B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| Flat 1×1 | 0.63 → 0.61 µs | 1,040 → 1,024 | 3 → 1 |
+| Flat 8×8 | 42.4 → 17.4 µs | 66,560 → 65,600 | 192 → 65 |
+| Flat sparse 8×8 | 21.8 → 4.99 µs | 17,408 → 16,448 | 144 → 17 |
+| Flat empty 8×8 | 12.0 → 0.24 µs | 1,024 → 64 | 128 → 1 |
+| Normalized 2×1 | 2.37 → 2.34 µs | 2,048 → 2,048 | 2 → 2 |
+| Normalized 8×8 | 89.6 → 37.6 µs | 133,178 → 133,208 | 64 → 65 |
+| Normalized empty 8×8 | 11.4 → 0.30 µs | 0 → 64 | 0 → 1 |
+
+The wide flat sparse control went from 126 to 65 allocations per scan and
+from 31.6 to 32.5 µs. The 128-tile normalized controls dropped to 129 median
+allocations per scan, from 135 for inline tiles and 136 for mixed tiles.
+
+```sh
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+  -bench '^(BenchmarkSmall(Flat|Normalized)TileRange|BenchmarkSparseTileRange)$' \
+  -benchmem -benchtime=130ms -count=5
+```
+
 The archive audit decodes coordinates and borrows image IDs and BLOBs
 directly from stored rows. It checks row framing, exact index locators,
 payload digests, and file checksums. Overflow rows use the scan's reusable

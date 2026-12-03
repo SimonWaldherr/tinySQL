@@ -129,3 +129,54 @@ func BenchmarkSparseTileRange(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkSmallFlatTileRange(b *testing.B) {
+	const zoom, startX, startY = 12, 1024, 3072
+	payload := bytes.Repeat([]byte{123}, 900)
+	var fixture tileRangeFixture
+	for x := range 16 {
+		for y := range 16 {
+			fixture = append(fixture, TileArtifactTile{Z: zoom, X: startX + x, Y: startY + y, Data: payload})
+		}
+	}
+	for x := 16; x < 32; x += 2 {
+		for y := 0; y < 16; y += 2 {
+			fixture = append(fixture, TileArtifactTile{Z: zoom, X: startX + x, Y: startY + y, Data: payload})
+		}
+	}
+	reader := newTileRangeReader(b, fixture)
+	for _, window := range []struct {
+		name         string
+		xMin, width  int
+		yMin, height int
+		count        int
+	}{
+		{"1x1", 4, 1, 4, 1, 1},
+		{"2x1", 4, 2, 4, 1, 2},
+		{"1x2", 4, 1, 4, 2, 2},
+		{"2x2", 4, 2, 4, 2, 4},
+		{"4x4", 4, 4, 4, 4, 16},
+		{"8x8", 4, 8, 4, 8, 64},
+		{"sparse8x8", 16, 8, 4, 8, 16},
+		{"empty8x8", 32, 8, 4, 8, 0},
+	} {
+		b.Run(window.name, func(b *testing.B) {
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				count := 0
+				x, y := startX+window.xMin, startY+window.yMin
+				err := reader.ScanTileRange(ctx, zoom, x, x+window.width-1, y, y+window.height-1, func(_, _, _ int, data []byte) bool {
+					if !bytes.Equal(data, payload) {
+						b.Fatalf("payload does not match (%d bytes)", len(data))
+					}
+					count++
+					return true
+				})
+				if err != nil || count != window.count {
+					b.Fatalf("range: count=%d, err=%v", count, err)
+				}
+			}
+		})
+	}
+}

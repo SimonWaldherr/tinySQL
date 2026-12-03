@@ -229,15 +229,15 @@ func (r *MBTilesReader) LookupTileFunc(ctx context.Context, z, x, y int, fn func
 }
 
 func appendTileIndexKey(dst []byte, z, x, y int) []byte {
-	dst = storage.AppendCanonicalIndexValue(dst, z)
-	dst = storage.AppendCanonicalIndexValue(dst, x)
-	return storage.AppendCanonicalIndexValue(dst, y)
+	dst = storage.AppendCanonicalIndexInt(dst, int64(z))
+	dst = storage.AppendCanonicalIndexInt(dst, int64(x))
+	return storage.AppendCanonicalIndexInt(dst, int64(y))
 }
 
-// ScanTileRange streams a TMS rectangle in x/y order. Larger windows walk
-// the ordered index, seeking past keys outside the Y interval before reading
-// the table or image records. The callback may retain each payload and
-// return false to stop the scan.
+// ScanTileRange streams a TMS rectangle in x/y order. Windows of at least
+// three positions walk the ordered index, seeking past keys outside the Y
+// interval before reading records. The callback may retain each payload and
+// return false to stop the scan successfully.
 func (r *MBTilesReader) ScanTileRange(ctx context.Context, z, xMin, xMax, yMin, yMax int, fn func(z, x, y int, data []byte) bool) error {
 	if r == nil || r.db == nil || r.manifest == nil {
 		return errors.New("MBTiles reader is closed")
@@ -254,8 +254,8 @@ func (r *MBTilesReader) ScanTileRange(ctx context.Context, z, xMin, xMax, yMin, 
 	if err := validateTileCoordinate(z, xMax, yMax); err != nil {
 		return err
 	}
-	width, height := xMax-xMin+1, yMax-yMin+1
-	if width <= 8 && height <= 8 && width*height <= 64 {
+	// Up to two tiles can reuse the point path without setting up a cursor.
+	if xMax-xMin+yMax-yMin <= 1 {
 		for x := xMin; x <= xMax; x++ {
 			for y := yMin; y <= yMax; y++ {
 				keepGoing := true
@@ -263,11 +263,8 @@ func (r *MBTilesReader) ScanTileRange(ctx context.Context, z, xMin, xMax, yMin, 
 					keepGoing = fn(z, x, y, data)
 					return nil
 				})
-				if err != nil {
+				if err != nil || !keepGoing {
 					return err
-				}
-				if !keepGoing {
-					return nil
 				}
 			}
 		}
@@ -280,35 +277,16 @@ func (r *MBTilesReader) ScanTileRange(ctx context.Context, z, xMin, xMax, yMin, 
 	start := appendTileIndexKey(startBuffer[:0], z, xMin, yMin)
 	end := appendTileIndexKey(endBuffer[:0], z, xMax, yMax)
 	var callbackErr error
+	keepGoing := true
 	var x, y int
 	var coordinates [3]int64
-	var readImage func(id []byte) ([]byte, error)
+	var imageLookup storage.SequentialIndexBytesLookup
+	var imageKeyBuffer [128]byte
 	kind := storage.BlobType
 	if r.manifest.Schema == MBTilesSchemaNormalized {
 		kind = storage.TextType
-		lookup, release := r.imageIndex.NewSequentialBytesLookup(1, false)
-		defer release()
-		var image struct {
-			data []byte
-			key  [128]byte
-		}
-		visit := func(data []byte) error {
-			image.data = data
-			return nil
-		}
-		readImage = func(id []byte) ([]byte, error) {
-			key := storage.AppendCanonicalIndexText(image.key[:0], id)
-			found, err := lookup(key, visit)
-			data := image.data
-			image.data = nil
-			if err != nil {
-				return nil, err
-			}
-			if !found {
-				return nil, fmt.Errorf("image index has no row for tile_id %q", id)
-			}
-			return data, nil
-		}
+		imageLookup = r.imageIndex.NewSequentialBytesLookup(1, false)
+		defer imageLookup.Close()
 	}
 	err := r.tileIndex.ScanIntegerPrefixPayloadsSeeking(start, end, coordinates[:], kind, func(key []byte) ([]byte, bool) {
 		if callbackErr = checkContext(ctx); callbackErr != nil {
@@ -334,24 +312,34 @@ func (r *MBTilesReader) ScanTileRange(ctx context.Context, z, xMin, xMax, yMin, 
 		if coordinates != [3]int64{int64(z), int64(x), int64(y)} {
 			return false, errors.New("tile range index key does not match its row")
 		}
-		if readImage != nil {
-			var err error
-			payload, err = readImage(payload)
+		if kind == storage.TextType {
+			key := storage.AppendCanonicalIndexText(imageKeyBuffer[:0], payload)
+			var tile []byte
+			found, err := imageLookup.Lookup(key, func(data []byte) error {
+				tile = data
+				return nil
+			})
 			if err != nil {
 				return false, err
 			}
+			if !found {
+				return false, fmt.Errorf("image index has no row for tile_id %q", payload)
+			}
+			payload = tile
 		}
-		return fn(z, x, y, payload), nil
+		keepGoing = fn(z, x, y, payload)
+		return keepGoing, nil
 	})
 	if err != nil {
 		return err
 	}
-	if callbackErr != nil {
+	if callbackErr != nil || !keepGoing {
 		return callbackErr
 	}
 	return checkContext(ctx)
 }
 
+// Close releases the reader. Wait for in-flight lookups and scans before closing it.
 func (r *MBTilesReader) Close() error {
 	if r == nil || r.db == nil {
 		return nil

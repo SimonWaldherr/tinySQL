@@ -556,11 +556,12 @@ func (locator *PagedIndexLocator) LookupUniqueBytesColumn(key []byte, column int
 	return locator.page.LookupUniqueIndexRowBytesColumnByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, key, column, visit)
 }
 
-// NewSequentialBytesLookup prepares repeated BLOB lookups. Release retained
-// read-only leaves before closing the backend. If borrow is set, the visitor
-// receives a read-only view valid until it returns. Otherwise it owns the bytes.
-// Use both functions from one goroutine outside the visitor.
-func (locator *PagedIndexLocator) NewSequentialBytesLookup(column int, borrow bool) (lookup func([]byte, func([]byte) error) (bool, error), release func()) {
+type SequentialIndexBytesLookup = pager.SequentialIndexBytesLookup
+
+// NewSequentialBytesLookup prepares repeated BLOB lookups. Close the lookup
+// before closing the backend. If borrow is set, the visitor receives a read-only
+// view valid until it returns. Otherwise it owns the bytes.
+func (locator *PagedIndexLocator) NewSequentialBytesLookup(column int, borrow bool) SequentialIndexBytesLookup {
 	return locator.page.NewSequentialUniqueIndexBytesLookup(locator.tableRoot, locator.indexRoot, locator.indexName, column, borrow)
 }
 
