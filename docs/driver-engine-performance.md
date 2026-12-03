@@ -691,6 +691,27 @@ GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -bench '^BenchmarkAdvancedWALPreparedKeyValueUpsert$' -benchmem -benchtime=80x -count=7
 ```
 
+### WAL write scratch
+
+AdvancedWAL reuses one Gob record and one CRC scratch buffer per open log
+under its existing writer lock. Each synchronous encode releases its row
+image and column references as it returns, including on an encoding error.
+Recovery and replication reads continue to use local checksum scratch.
+
+Seven alternating pairs against `6e62b1e` on Apple M2 Max with Go 1.27.4 and
+one Go worker reduced the median for the 64-write durable BLOB UPSERT batch
+from 300.9 to 273.1 µs. The paired median reduction was 22.8 µs. Median
+allocation fell from 84,597 to 68,490 B/batch and from 1,096 to 898
+allocations per batch, saving three allocations per WAL record. The
+in-memory prepared INSERT and UPSERT controls kept their allocation counts.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^BenchmarkAdvancedWALPreparedKeyValueUpsert$' -benchmem -benchtime=80x -count=7
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityKeyValue(Insert|Upsert)$/^(tinySQL|SQLite)$' -benchmem -benchtime=20000x -count=7
+```
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

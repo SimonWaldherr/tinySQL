@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -80,6 +81,33 @@ func TestAdvancedWALBasic(t *testing.T) {
 	}
 	if lsn3 <= lsn2 {
 		t.Error("commit LSN should be greater than insert LSN")
+	}
+}
+
+func TestAdvancedWALWriteRecordReleasesImages(t *testing.T) {
+	wal, err := OpenAdvancedWAL(AdvancedWALConfig{
+		Path: filepath.Join(t.TempDir(), "scratch.wal"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+
+	cols := []Column{{Name: "payload", Type: BlobType}}
+	before := []any{[]byte("before")}
+	if _, err := wal.LogUpdate(1, "default", "kv", 1, before, []any{[]byte("after")}, cols); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.ValueOf(wal.writeRecordScratch).IsZero() {
+		t.Fatal("successful write retained record scratch")
+	}
+
+	// Gob rejects channel values carried inside an interface.
+	if _, err := wal.LogUpdate(1, "default", "other", 1, before, []any{make(chan int)}, cols); err == nil {
+		t.Fatal("expected Gob encoding error")
+	}
+	if !reflect.ValueOf(wal.writeRecordScratch).IsZero() {
+		t.Fatal("failed write retained record scratch")
 	}
 }
 

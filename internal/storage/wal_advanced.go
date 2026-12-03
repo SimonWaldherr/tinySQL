@@ -130,8 +130,11 @@ type AdvancedWAL struct {
 	// slower than a freshly opened database.
 	bufferSize int
 
-	// GOB encoder
-	encoder *gob.Encoder
+	// Gob encoder and scratch for writes under mu.
+	encoder            *gob.Encoder
+	writeRecordScratch WALRecord
+	writeChecksum      walChecksumWriter
+	writeChecksumBytes [64]byte
 
 	// Next LSN to assign
 	nextLSN LSN
@@ -491,13 +494,12 @@ func (w *AdvancedWAL) LogBegin(txID TxID) (LSN, error) {
 	lsn := w.nextLSN
 	w.nextLSN++
 
-	record := &WALRecord{
+	record := WALRecord{
 		LSN:       lsn,
 		TxID:      txID,
 		OpType:    WALOpBegin,
 		Timestamp: time.Now(),
 	}
-	record.Checksum = w.calculateChecksum(record)
 
 	if err := w.writeRecord(record); err != nil {
 		return 0, err
@@ -563,7 +565,7 @@ func (w *AdvancedWAL) LogInsert(txID TxID, tenant, table string, rowID int64, da
 	lsn := w.nextLSN
 	w.nextLSN++
 
-	record := &WALRecord{
+	record := WALRecord{
 		LSN:        lsn,
 		TxID:       txID,
 		OpType:     WALOpInsert,
@@ -574,7 +576,6 @@ func (w *AdvancedWAL) LogInsert(txID TxID, tenant, table string, rowID int64, da
 		Columns:    w.loggedColumnsFor(tenant, table, cols),
 		Timestamp:  time.Now(),
 	}
-	record.Checksum = w.calculateChecksum(record)
 
 	if err := w.writeRecord(record); err != nil {
 		return 0, err
@@ -594,7 +595,7 @@ func (w *AdvancedWAL) LogUpdate(txID TxID, tenant, table string, rowID int64, be
 	lsn := w.nextLSN
 	w.nextLSN++
 
-	record := &WALRecord{
+	record := WALRecord{
 		LSN:         lsn,
 		TxID:        txID,
 		OpType:      WALOpUpdate,
@@ -606,7 +607,6 @@ func (w *AdvancedWAL) LogUpdate(txID TxID, tenant, table string, rowID int64, be
 		Columns:     w.loggedColumnsFor(tenant, table, cols),
 		Timestamp:   time.Now(),
 	}
-	record.Checksum = w.calculateChecksum(record)
 
 	if err := w.writeRecord(record); err != nil {
 		return 0, err
@@ -633,7 +633,7 @@ func (w *AdvancedWAL) LogDelete(txID TxID, tenant, table string, rowID int64, be
 	lsn := w.nextLSN
 	w.nextLSN++
 
-	record := &WALRecord{
+	record := WALRecord{
 		LSN:         lsn,
 		TxID:        txID,
 		OpType:      WALOpDelete,
@@ -643,7 +643,6 @@ func (w *AdvancedWAL) LogDelete(txID TxID, tenant, table string, rowID int64, be
 		BeforeImage: before,
 		Timestamp:   time.Now(),
 	}
-	record.Checksum = w.calculateChecksum(record)
 
 	if err := w.writeRecord(record); err != nil {
 		return 0, err
@@ -688,13 +687,12 @@ func (w *AdvancedWAL) LogCommit(txID TxID) (LSN, error) {
 	lsn := w.nextLSN
 	w.nextLSN++
 
-	record := &WALRecord{
+	record := WALRecord{
 		LSN:       lsn,
 		TxID:      txID,
 		OpType:    WALOpCommit,
 		Timestamp: time.Now(),
 	}
-	record.Checksum = w.calculateChecksum(record)
 
 	if err := w.writeRecord(record); err != nil {
 		return 0, err
@@ -725,13 +723,12 @@ func (w *AdvancedWAL) LogAbort(txID TxID) (LSN, error) {
 	lsn := w.nextLSN
 	w.nextLSN++
 
-	record := &WALRecord{
+	record := WALRecord{
 		LSN:       lsn,
 		TxID:      txID,
 		OpType:    WALOpAbort,
 		Timestamp: time.Now(),
 	}
-	record.Checksum = w.calculateChecksum(record)
 
 	if err := w.writeRecord(record); err != nil {
 		return 0, err
@@ -810,13 +807,12 @@ func (w *AdvancedWAL) checkpointWithContentReadLock(db *DB) error {
 	// Log checkpoint marker.
 	lsn := w.nextLSN
 	w.nextLSN++
-	record := &WALRecord{
+	record := WALRecord{
 		LSN:       lsn,
 		TxID:      0,
 		OpType:    WALOpCheckpoint,
 		Timestamp: time.Now(),
 	}
-	record.Checksum = w.calculateChecksum(record)
 	if err := w.writeRecord(record); err != nil {
 		return err
 	}
@@ -1218,12 +1214,18 @@ func rowsEqual(a, b []any) bool {
 	return true
 }
 
-// writeRecord writes a single WAL record.
-func (w *AdvancedWAL) writeRecord(record *WALRecord) error {
+// writeRecord checksums and encodes a WAL record while holding w.mu.
+func (w *AdvancedWAL) writeRecord(record WALRecord) error {
 	if w.closed || w.encoder == nil {
 		return fmt.Errorf("advanced WAL is closed")
 	}
-	return w.encoder.Encode(record)
+	scratch := &w.writeRecordScratch
+	*scratch = record
+	// Gob consumes the record synchronously. Release row images and column
+	// descriptors even when an encoding error ends the write early.
+	defer func() { *scratch = WALRecord{} }()
+	scratch.Checksum = calculateWALChecksum(scratch, &w.writeChecksum, &w.writeChecksumBytes)
+	return w.encoder.Encode(scratch)
 }
 
 // flush flushes the write buffer and syncs to disk.
@@ -1279,10 +1281,15 @@ var walBlobByteTokens = func() [256]walBlobByteToken {
 // field — including the before/after row images, which the legacy checksum
 // did not cover, so image corruption previously went undetected.
 func (w *AdvancedWAL) calculateChecksum(record *WALRecord) uint32 {
-	h := &walChecksumWriter{}
-	// The fixed fields and names form one contiguous CRC fragment. Ordinary
-	// identifiers fit in the shared scratch; oversized names grow without truncation.
+	var h walChecksumWriter
 	var scratch [64]byte
+	return calculateWALChecksum(record, &h, &scratch)
+}
+
+func calculateWALChecksum(record *WALRecord, h *walChecksumWriter, scratch *[64]byte) uint32 {
+	h.crc = 0
+	// The fixed fields and names form one contiguous CRC fragment. Ordinary
+	// identifiers fit in the scratch buffer; oversized names grow without truncation.
 	b := binary.LittleEndian.AppendUint64(scratch[:0], uint64(record.LSN))
 	b = binary.LittleEndian.AppendUint64(b, uint64(record.TxID))
 	b = append(b, byte(record.OpType))
@@ -1293,7 +1300,7 @@ func (w *AdvancedWAL) calculateChecksum(record *WALRecord) uint32 {
 	b = binary.LittleEndian.AppendUint64(b, uint64(record.RowID))
 	b = binary.LittleEndian.AppendUint64(b, uint64(record.Timestamp.UnixNano()))
 	_, _ = h.Write(b)
-	// Header, row scalars and descriptors share one query-local allocation.
+	// Header, row scalars and descriptors reuse the same scratch buffer.
 	valueScratch := (*[40]byte)(scratch[:40])
 	hashWALImage(h, record.BeforeImage, valueScratch)
 	hashWALImage(h, record.AfterImage, valueScratch)
