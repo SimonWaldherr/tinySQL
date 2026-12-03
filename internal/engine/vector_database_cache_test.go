@@ -11,7 +11,7 @@ func TestVectorCachesRetainIndependentDatabaseEntries(t *testing.T) {
 	// Reuse is guaranteed below capacity, not after legitimate eviction.
 	// Leave room for both databases even when earlier tests filled the caches.
 	vecSearchColumnCacheMu.Lock()
-	evictOverCap(vecSearchColumnCache, vecColumnCacheMaxEntries-2)
+	trimVecColumnCacheLocked(vecColumnCacheMaxEntries-2, vecSearchColumnCacheMaxBytes/2)
 	publishVecSearchColumnCacheSnapshotLocked()
 	vecSearchColumnCacheMu.Unlock()
 	vecIVFCacheMu.Lock()

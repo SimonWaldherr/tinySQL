@@ -58,6 +58,38 @@ GOMAXPROCS=1 go test ./internal/engine -run '^$' \
   -benchmem -benchtime=140ms -count=5
 ```
 
+### Vector-column retention
+
+The packed vector-column cache has a 256 MiB estimated byte budget and a
+256-entry limit across databases. Set `TINYSQL_RAG_CACHE_VECTOR_COLUMN_BYTES`
+to an unsigned decimal byte count at startup. Zero disables retention.
+The estimate includes packed vector capacity, row metadata, norms and
+update overrides. Warm lookups read the immutable snapshot without locking.
+
+An oversized column remains available to the request that built it and
+waiting callers that need the same table version and compatible norms.
+Later requests can rebuild it. This budget applies to published column
+entries. Builds use private memory, and a compact graph can hold shared
+packed vectors after their column cache entry is evicted.
+
+In the pressure benchmark, sixteen SQL searches visit distinct 4,096-row
+corpora with 64-dimensional vectors. With an 8 MiB budget, retained columns
+fell from 16 to 3 and their packed arrays fell from 32 MiB to 6 MiB. The
+benchmark clears the caches before each cold batch and includes a control
+that repeatedly searches one warm column. The median cold batch went from
+3.26 to 3.39 ms. The warm control took 50.25 to 50.52 µs and used 3,288 B/op
+and 26 allocations in both versions.
+
+These are medians of five 200 ms runs on Apple M2 Max with Go 1.27.4 and
+`GOMAXPROCS=2`. The baseline uses the same fixture with the column-cache
+implementation from `47bf522` supplied through a Go overlay.
+
+```sh
+TINYSQL_RAG_CACHE_VECTOR_COLUMN_BYTES=8388608 GOMAXPROCS=2 \
+  go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^BenchmarkVecColumnCachePressure$' -benchmem -benchtime=200ms -count=5
+```
+
 ## Selective vector filters
 
 An exact `RAG_SEARCH` or `VEC_SEARCH_FILTERED` on a native `VECTOR` column

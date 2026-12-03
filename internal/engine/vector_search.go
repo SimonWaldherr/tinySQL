@@ -31,13 +31,16 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"os"
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/SimonWaldherr/tinySQL/internal/engine/search"
 	"github.com/SimonWaldherr/tinySQL/internal/engine/sqlval"
@@ -397,7 +400,15 @@ func (c vecSearchColumnCacheEntry) adjacentSegments(start, end int) bool {
 	return next == c.rows
 }
 
-type vecColumnBuildCall struct{ done chan struct{} }
+type vecColumnBuildCall struct {
+	done  chan struct{}
+	entry vecSearchColumnCacheEntry // published to waiters by closing done
+}
+
+type vecColumnCacheRecord struct {
+	entry vecSearchColumnCacheEntry
+	bytes uint64
+}
 
 // vecColumnCacheMaxEntries bounds the column cache. Entries are keyed by
 // (source identity, tenant, table, column) and each one pins its table,
@@ -406,11 +417,16 @@ type vecColumnBuildCall struct{ done chan struct{} }
 // behind. Without a cap those entries would remain for the life of the
 // process. At capacity, arbitrary entries are evicted; the cost of a bad
 // eviction is one lazy rebuild scan on the next query.
-const vecColumnCacheMaxEntries = 256
+const (
+	vecColumnCacheMaxEntries   = 256
+	vecColumnCacheDefaultBytes = 256 << 20
+)
 
 var (
-	vecSearchColumnCacheMu sync.RWMutex
-	vecSearchColumnCache   = make(map[vecSearchColumnCacheKey]vecSearchColumnCacheEntry)
+	vecSearchColumnCacheMu       sync.RWMutex
+	vecSearchColumnCache         = make(map[vecSearchColumnCacheKey]vecColumnCacheRecord)
+	vecSearchColumnCacheBytes    uint64
+	vecSearchColumnCacheMaxBytes = vecColumnCacheLimit()
 	// vecSearchColumnBuilds coalesces concurrent cold reads for the same
 	// vector column. Without it, a RAG request burst can make every caller
 	// scan and normalize the whole column before any one cache entry wins.
@@ -425,6 +441,13 @@ var (
 	// VEC_SEARCH/RAG_SEARCH call still contends on the same single mutex).
 	vecSearchColumnCacheSnapshot atomic.Pointer[map[vecSearchColumnCacheKey]vecSearchColumnCacheEntry]
 )
+
+func vecColumnCacheLimit() uint64 {
+	if bytes, err := strconv.ParseUint(os.Getenv("TINYSQL_RAG_CACHE_VECTOR_COLUMN_BYTES"), 10, 64); err == nil {
+		return bytes
+	}
+	return vecColumnCacheDefaultBytes
+}
 
 func init() {
 	empty := make(map[vecSearchColumnCacheKey]vecSearchColumnCacheEntry)
@@ -442,8 +465,8 @@ func init() {
 // copy here is cheap relative to the cache-miss rebuild that triggered it.
 func publishVecSearchColumnCacheSnapshotLocked() {
 	snap := make(map[vecSearchColumnCacheKey]vecSearchColumnCacheEntry, len(vecSearchColumnCache))
-	for k, v := range vecSearchColumnCache {
-		snap[k] = v
+	for k, record := range vecSearchColumnCache {
+		snap[k] = record.entry
 	}
 	vecSearchColumnCacheSnapshot.Store(&snap)
 }
@@ -455,12 +478,15 @@ func publishVecSearchColumnCacheSnapshotLocked() {
 // written again — which for a dropped name may be never.
 func purgeVectorCachesFor(tenant, table string) {
 	vecSearchColumnCacheMu.Lock()
-	for k := range vecSearchColumnCache {
+	before := len(vecSearchColumnCache)
+	for k, entry := range vecSearchColumnCache {
 		if k.tenant == tenant && k.table == table {
-			delete(vecSearchColumnCache, k)
+			deleteVecColumnCacheEntryLocked(k, entry)
 		}
 	}
-	publishVecSearchColumnCacheSnapshotLocked()
+	if before != len(vecSearchColumnCache) {
+		publishVecSearchColumnCacheSnapshotLocked()
+	}
 	vecSearchColumnCacheMu.Unlock()
 
 	vecIVFCacheMu.Lock()
@@ -495,11 +521,15 @@ func evictOverCap[K comparable, V any](m map[K]V, maxEntries int) {
 // can return a ready column without committing the caller to a cache build.
 func currentVecColumnCache(key vecSearchColumnCacheKey, includeNorms bool) (vecSearchColumnCacheEntry, bool) {
 	if snap := vecSearchColumnCacheSnapshot.Load(); snap != nil {
-		if cached, ok := (*snap)[key]; ok && cached.table == key.source && cached.version == key.source.Version && (!includeNorms || cached.normsReady) {
+		if cached := (*snap)[key]; cached.matchesColumn(key.source, includeNorms) {
 			return cached, true
 		}
 	}
 	return vecSearchColumnCacheEntry{}, false
+}
+
+func (entry vecSearchColumnCacheEntry) matchesColumn(table *storage.Table, includeNorms bool) bool {
+	return entry.table == table && entry.version == table.Version && (!includeNorms || entry.normsReady)
 }
 
 func getVecColumnCache(tenant string, table *storage.Table, colIdx int, includeNorms bool) vecSearchColumnCacheEntry {
@@ -510,35 +540,39 @@ func getVecColumnCache(tenant string, table *storage.Table, colIdx int, includeN
 
 	for {
 		vecSearchColumnCacheMu.RLock()
-		if cached, ok := vecSearchColumnCache[key]; ok && cached.table == table && cached.version == table.Version && (!includeNorms || cached.normsReady) {
+		if cached := vecSearchColumnCache[key].entry; cached.matchesColumn(table, includeNorms) {
 			vecSearchColumnCacheMu.RUnlock()
 			return cached
 		}
 		vecSearchColumnCacheMu.RUnlock()
 
 		vecSearchColumnCacheMu.Lock()
-		if cached, ok := vecSearchColumnCache[key]; ok && cached.table == table && cached.version == table.Version && (!includeNorms || cached.normsReady) {
+		if cached := vecSearchColumnCache[key].entry; cached.matchesColumn(table, includeNorms) {
 			vecSearchColumnCacheMu.Unlock()
 			return cached
 		}
 		if call := vecSearchColumnBuilds[key]; call != nil {
 			vecSearchColumnCacheMu.Unlock()
 			<-call.done
+			if entry := call.entry; entry.matchesColumn(table, includeNorms) {
+				return entry
+			}
 			continue
 		}
 		// Capture the stale entry while holding the cache lock.  It remains
 		// immutable after we release the lock, so an append extension can share
 		// its segments safely without doing a speculative full rebuild first.
-		cached, exists := vecSearchColumnCache[key]
+		record, exists := vecSearchColumnCache[key]
+		cached := record.entry
 		call := &vecColumnBuildCall{done: make(chan struct{})}
 		vecSearchColumnBuilds[key] = call
 		vecSearchColumnCacheMu.Unlock()
 
 		// A panic in a build below must not leave the call registered: every
 		// later search of this column would wait for it forever.
-		published := false
+		finished := false
 		defer func() {
-			if !published {
+			if !finished {
 				vecSearchColumnCacheMu.Lock()
 				delete(vecSearchColumnBuilds, key)
 				close(call.done)
@@ -592,18 +626,79 @@ func getVecColumnCache(tenant string, table *storage.Table, colIdx int, includeN
 		} else {
 			entry = buildVecColumnCache(table, colIdx, includeNorms)
 		}
+		bytes := vecColumnCacheBytes(key, entry)
 		vecSearchColumnCacheMu.Lock()
-		if _, exists := vecSearchColumnCache[key]; !exists {
-			evictOverCap(vecSearchColumnCache, vecColumnCacheMaxEntries)
-		}
-		vecSearchColumnCache[key] = entry
-		publishVecSearchColumnCacheSnapshotLocked()
-		delete(vecSearchColumnBuilds, key)
-		close(call.done)
-		published = true
+		finishVecColumnBuildLocked(key, call, entry, bytes)
+		finished = true
 		vecSearchColumnCacheMu.Unlock()
 		return entry
 	}
+}
+
+func finishVecColumnBuildLocked(key vecSearchColumnCacheKey, call *vecColumnBuildCall, entry vecSearchColumnCacheEntry, bytes uint64) {
+	if entry.matchesColumn(key.source, false) {
+		putVecColumnCacheEntryLocked(key, vecColumnCacheRecord{entry: entry, bytes: bytes})
+	}
+	// A completed column can serve requests already waiting on this build,
+	// even when the column is too large to publish to the cache.
+	call.entry = entry
+	delete(vecSearchColumnBuilds, key)
+	close(call.done)
+}
+
+func putVecColumnCacheEntryLocked(key vecSearchColumnCacheKey, record vecColumnCacheRecord) {
+	prior, exists := vecSearchColumnCache[key]
+	if record.bytes > vecSearchColumnCacheMaxBytes {
+		// A same-version column without norms can still serve other metrics.
+		// Retire an obsolete version when its replacement cannot be retained.
+		if exists && prior.entry.version != record.entry.version {
+			deleteVecColumnCacheEntryLocked(key, prior)
+			publishVecSearchColumnCacheSnapshotLocked()
+		}
+		return
+	}
+	if exists {
+		deleteVecColumnCacheEntryLocked(key, prior)
+	}
+	trimVecColumnCacheLocked(vecColumnCacheMaxEntries-1, vecSearchColumnCacheMaxBytes-record.bytes)
+	vecSearchColumnCache[key] = record
+	vecSearchColumnCacheBytes += record.bytes
+	publishVecSearchColumnCacheSnapshotLocked()
+}
+
+func trimVecColumnCacheLocked(maxEntries int, maxBytes uint64) {
+	if len(vecSearchColumnCache) <= maxEntries && vecSearchColumnCacheBytes <= maxBytes {
+		return
+	}
+	for key, record := range vecSearchColumnCache {
+		deleteVecColumnCacheEntryLocked(key, record)
+		if len(vecSearchColumnCache) <= maxEntries && vecSearchColumnCacheBytes <= maxBytes {
+			break
+		}
+	}
+}
+
+func deleteVecColumnCacheEntryLocked(key vecSearchColumnCacheKey, record vecColumnCacheRecord) {
+	delete(vecSearchColumnCache, key)
+	vecSearchColumnCacheBytes -= record.bytes
+}
+
+// Each column owns packed segments and separate UPDATE overrides. Charge the
+// capacities, including space for deleted rows still held by a packed array.
+func vecColumnCacheBytes(key vecSearchColumnCacheKey, entry vecSearchColumnCacheEntry) uint64 {
+	const mapSlots = uint64(2*(unsafe.Sizeof(key)+16) + unsafe.Sizeof(vecColumnCacheRecord{}) + unsafe.Sizeof(entry))
+	const overrideSlot = 2 * uint64(unsafe.Sizeof(int(0))+unsafe.Sizeof(vecColumnOverride{})+8)
+	bytes := mapSlots + uint64(len(key.tenant)) + uint64(len(key.table)) + uint64(unsafe.Sizeof(vecColumnShapeCache{}))
+	bytes += uint64(cap(entry.segments)) * uint64(unsafe.Sizeof(vecColumnSegment{}))
+	for _, segment := range entry.segments {
+		bytes += uint64(cap(segment.data))*8 + uint64(cap(segment.vectors))*uint64(unsafe.Sizeof([]float64(nil))) +
+			uint64(cap(segment.norms))*8 + uint64(cap(segment.valid))
+	}
+	bytes += uint64(cap(entry.overrideRows))*uint64(unsafe.Sizeof(int(0))) + uint64(len(entry.overrides))*overrideSlot
+	for _, override := range entry.overrides {
+		bytes += uint64(cap(override.vector)) * 8
+	}
+	return bytes
 }
 
 func refreshVecColumnCache(cached vecSearchColumnCacheEntry, table *storage.Table, colIdx int, includeNorms bool, rows []int) vecSearchColumnCacheEntry {

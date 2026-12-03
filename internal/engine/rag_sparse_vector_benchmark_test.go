@@ -54,8 +54,10 @@ func BenchmarkRAGSparseVectorSQL(b *testing.B) {
 		for b.Loop() {
 			b.StopTimer()
 			vecSearchColumnCacheMu.Lock()
-			delete(vecSearchColumnCache, key)
-			publishVecSearchColumnCacheSnapshotLocked()
+			if entry, ok := vecSearchColumnCache[key]; ok {
+				deleteVecColumnCacheEntryLocked(key, entry)
+				publishVecSearchColumnCacheSnapshotLocked()
+			}
 			vecSearchColumnCacheMu.Unlock()
 			b.StartTimer()
 			run(b)
