@@ -77,7 +77,7 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 		// path that can claim that shape. Trying it first is not load-bearing
 		// for correctness -- the other two already reject this shape either
 		// way -- but keeps the more specific check first.
-		if rs, ok, err := executeSimpleJoinAggregateFastPath(cteEnv, s); ok || err != nil {
+		if rs, ok, err := executeSimpleJoinAggregateFastPath(cteEnv, s, columns); ok || err != nil {
 			return rs, err
 		}
 		if rs, ok, err := executeSimpleJoinFastPath(cteEnv, s, columns); ok || err != nil {

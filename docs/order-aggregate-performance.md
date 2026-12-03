@@ -377,6 +377,25 @@ allocs/op. Median time fell from 697 to 510 µs. SQLite used 1,184 B/op and
 63 Go allocations at 3.24 ms. Allocation counts were stable in the
 unordered join, ordered join page and single-table aggregate controls.
 
+### Columnar output for ranked aggregate JOIN pages
+
+The bounded aggregate sorter can project the selected groups directly into
+columns for `database/sql` and `ExecuteColumnar`. Pages that use the full sort
+still apply ordering and pagination to row results. Prepared-query tests
+cover prefix, suffix, empty and full-sort pages.
+
+On the same ranked join fixture, three matched samples against `d8996da`
+reduced Go allocations from 16,822 to 13,990 B/op and from 153 to 137 allocs/op.
+Median tinySQL time was 501 µs before and 514 µs after. SQLite used
+1,184 B/op and 63 Go allocations at 3.27 ms. The ungrouped join, ordered join
+page and single-table aggregate controls retained their allocation counts.
+
+```sh
+GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
+  -bench '^BenchmarkParity(JoinAggregatePage|Join|OrderedJoinPage|Aggregate)$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```
+
 ## Ordered JOIN pages
 
 For an unfiltered two-table inner equi-join with a positive `LIMIT`, the

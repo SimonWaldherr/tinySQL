@@ -161,8 +161,8 @@ func prefersColumnarResult(s *engine.Select) bool {
 	if len(s.CTEs) != 0 {
 		return false
 	}
-	if len(s.GroupBy) != 0 {
-		return len(s.Joins) == 0 && len(s.OrderBy) == 0
+	if len(s.Joins) == 0 {
+		return len(s.GroupBy) != 0 && len(s.OrderBy) == 0
 	}
 	return len(s.Joins) == 1 && len(s.OrderBy) != 0 && s.Limit != nil && *s.Limit > 0 && s.Where == nil
 }

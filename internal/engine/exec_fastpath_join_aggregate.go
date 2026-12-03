@@ -22,7 +22,7 @@ type simpleJoinAggregatePlan struct {
 	outputCols         []string
 }
 
-func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select) (*ResultSet, bool, error) {
+func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select, columns *ColumnarResultSet) (*ResultSet, bool, error) {
 	plan, ok, err := buildSimpleJoinAggregatePlan(env, s)
 	if !ok || err != nil {
 		return nil, ok, err
@@ -118,6 +118,7 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select) (*ResultSet, boo
 			orderBy:    s.OrderBy,
 			limit:      s.Limit,
 			offset:     s.Offset,
+			columns:    columns,
 		}, groups.order)
 		return result, true, err
 	}

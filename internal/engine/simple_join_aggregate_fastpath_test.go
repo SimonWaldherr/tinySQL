@@ -132,10 +132,11 @@ func TestRankedJoinAggregatePageMatchesGeneric(t *testing.T) {
 		"total DESC NULLS FIRST, label LIMIT 10 OFFSET 2",
 		"total DESC NULLS LAST, label DESC LIMIT 5 OFFSET 120",
 		"label NULLS FIRST LIMIT 10 OFFSET 200",
+		"total DESC NULLS LAST, label DESC LIMIT 140",
 	} {
 		t.Run(tail, func(t *testing.T) {
 			sql := query + tail
-			page, used, err := executeSimpleJoinAggregateFastPath(env, mustParse(sql).(*Select))
+			page, used, err := executeSimpleJoinAggregateFastPath(env, mustParse(sql).(*Select), nil)
 			if err != nil || !used {
 				t.Fatalf("ranked join page handled=%t, err=%v", used, err)
 			}
@@ -143,6 +144,10 @@ func TestRankedJoinAggregatePageMatchesGeneric(t *testing.T) {
 			actual := execSQL(t, db, sql)
 			if !reflect.DeepEqual(page, generic) || !reflect.DeepEqual(actual, generic) {
 				t.Fatalf("ranked page = %#v, actual = %#v, generic = %#v", page, actual, generic)
+			}
+			columns, err := ExecuteColumnar(t.Context(), db, "default", mustParse(sql))
+			if err != nil || columns == nil || !reflect.DeepEqual(*columns, columnarFromRows(generic)) {
+				t.Fatalf("columnar execute differs from the generic result: %v", err)
 			}
 		})
 	}
@@ -164,7 +169,7 @@ func TestRankedJoinAggregatePageMatchesGeneric(t *testing.T) {
 			case "non-native key":
 				orders.Rows = append(orders.Rows, []any{big.NewRat(1, 1), 5.0})
 			}
-			if _, used, err := executeSimpleJoinAggregateFastPath(env, mustParse(tt.sql).(*Select)); used || err != nil {
+			if _, used, err := executeSimpleJoinAggregateFastPath(env, mustParse(tt.sql).(*Select), nil); used || err != nil {
 				t.Fatalf("ineligible ranked join page handled=%t, err=%v", used, err)
 			}
 		})
@@ -173,11 +178,11 @@ func TestRankedJoinAggregatePageMatchesGeneric(t *testing.T) {
 	// Reuse a parsed statement after in-place schema changes to check that
 	// the qualified column bindings are resolved against the new schema.
 	s := mustParse(query + "n LIMIT 2").(*Select)
-	if _, used, err := executeSimpleJoinAggregateFastPath(env, s); !used || err != nil {
+	if _, used, err := executeSimpleJoinAggregateFastPath(env, s, nil); !used || err != nil {
 		t.Fatalf("initial ranked join page handled=%t, err=%v", used, err)
 	}
 	execSQL(t, db, "ALTER TABLE orders RENAME COLUMN amount TO price")
-	if _, used, err := executeSimpleJoinAggregateFastPath(env, s); used || err != nil {
+	if _, used, err := executeSimpleJoinAggregateFastPath(env, s, nil); used || err != nil {
 		t.Fatalf("renamed column ranked join page handled=%t, err=%v", used, err)
 	}
 	if _, err := Execute(t.Context(), db, "default", s); err == nil || !strings.Contains(err.Error(), "o.amount") {

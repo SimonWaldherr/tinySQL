@@ -649,7 +649,9 @@ func finalizeSimpleAggregateResultSet(env ExecEnv, plan *simpleAggregatePlan, or
 	if env.profile != nil {
 		_, projectPhase = startQueryPhase(env, "PROJECT", "materialize aggregate results")
 	}
-	if plan.columns != nil {
+	// A bounded aggregate page already has its final order. Large ordered
+	// pages still use the full row sorter before OFFSET and LIMIT.
+	if plan.columns != nil && len(orderBy) == 0 {
 		result := newColumnarResult(plan.outputCols, len(order))
 		for i, proj := range plan.projs {
 			values := result.Values[i]

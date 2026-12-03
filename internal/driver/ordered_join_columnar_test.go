@@ -77,3 +77,68 @@ func TestOrderedJoinPageColumnarDriver(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRankedJoinAggregateColumnarDriver(t *testing.T) {
+	db := openStreamingDriverDB(t, 520)
+	if _, err := db.Exec(`CREATE TABLE details (id INT, kind TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO details VALUES (514,'a'), (515,'b'), (516,'c'), (517,'d'), (518,'e'), (519,'f')`); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	connection, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+
+	const query = `SELECT d.kind AS "Label", COUNT(*) AS n, SUM(s.id) AS total
+		FROM stream_rows AS s JOIN details AS d ON s.id = d.id
+		GROUP BY d.kind ORDER BY total DESC, "Label" `
+	for _, tt := range []struct {
+		name     string
+		page     string
+		labels   string
+		columnar bool
+	}{
+		{"prefix", "LIMIT 2 OFFSET 1", "ed", true},
+		{"suffix", "LIMIT 2 OFFSET 4", "ba", true},
+		{"empty", "LIMIT 2 OFFSET 8", "", true},
+		{"full sorter", "LIMIT 6", "fedcba", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := connection.Raw(func(raw any) error {
+				prepared, err := raw.(*conn).PrepareContext(ctx, query+tt.page)
+				if err != nil {
+					return err
+				}
+				defer prepared.Close()
+				result, err := prepared.(driver.StmtQueryContext).QueryContext(ctx, nil)
+				if err != nil {
+					return err
+				}
+				defer result.Close()
+				if got := result.(*rows).columnar.Load() != nil; got != tt.columnar {
+					t.Fatalf("columnar result = %t, want %t", got, tt.columnar)
+				}
+				if got := result.Columns(); !reflect.DeepEqual(got, []string{"Label", "n", "total"}) {
+					t.Fatalf("columns = %v", got)
+				}
+				var values [3]driver.Value
+				for _, label := range tt.labels {
+					want := [3]driver.Value{string(label), int64(1), int64(label-'a') + 514}
+					if err := result.Next(values[:]); err != nil || !reflect.DeepEqual(values, want) {
+						t.Fatalf("values = %v, want %v, err = %v", values, want, err)
+					}
+				}
+				if err := result.Next(values[:]); !errors.Is(err, io.EOF) {
+					t.Fatalf("end of result = %v, want EOF", err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
