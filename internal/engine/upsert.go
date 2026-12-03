@@ -200,6 +200,21 @@ func (p *preparedOnConflict) findConflictRow(t *storage.Table, row []any) (int, 
 	return -1, false, nil
 }
 
+func upsertTouchesSecondaryIndex(t *storage.Table, changedCols []int) bool {
+	for _, index := range t.Indexes {
+		if index == nil || len(index.Columns) == 0 {
+			return true
+		}
+		for _, column := range index.Columns {
+			col, err := t.ColIndex(column)
+			if err != nil || slices.Contains(changedCols, col) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func applyOnConflictUpdate(
 	env ExecEnv,
 	s *Insert,
@@ -268,8 +283,16 @@ func applyOnConflictUpdate(
 	if err := validateRowConstraintsWith(env, t, nextRow, conflictRowID, changedCols, fks); err != nil {
 		return false, nil, err
 	}
-	if err := t.CheckSecondaryIndexConstraints(nextRow, conflictRowID); err != nil {
-		return false, nil, err
+	// The compact snapshot guarantees that this is a single-row UPSERT with
+	// no trigger or foreign-key writes. A full-width row also copies every
+	// cell outside SET unchanged, so its existing index keys remain valid.
+	plan := env.planFor(s)
+	updateIndexes := plan == nil || plan.singleUpsertSnapshot == nil ||
+		len(before) != len(nextRow) || upsertTouchesSecondaryIndex(t, changedCols)
+	if updateIndexes {
+		if err := t.CheckSecondaryIndexConstraints(nextRow, conflictRowID); err != nil {
+			return false, nil, err
+		}
 	}
 	var oldRowMap, newRowMap Row
 	if beforeUpdateRunner != nil || afterUpdateRunner != nil {
@@ -283,13 +306,13 @@ func applyOnConflictUpdate(
 			return false, nil, err
 		}
 	}
-	if plan := env.planFor(s); plan != nil && plan.singleUpsertSnapshot != nil {
+	if plan != nil && plan.singleUpsertSnapshot != nil {
 		plan.singleUpsertSnapshot.RecordUpsertRow(conflictRowID)
 	}
 	t.Rows[conflictRowID] = nextRow
 	t.MarkRowUpdated(conflictRowID)
 	patchConstraintIndexRow(t, conflictRowID, before, nextRow)
-	if len(indexNames) > 0 {
+	if updateIndexes && len(indexNames) > 0 {
 		if err := t.UpdateSecondaryIndexRow(conflictRowID, before, nextRow, indexNames); err != nil {
 			return false, nil, err
 		}

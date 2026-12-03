@@ -453,6 +453,17 @@ GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -bench '^BenchmarkParityKeyValueUpsert$' -benchmem -benchtime=350ms -count=7
 ```
 
+Single-row UPSERTs eligible for the compact rollback snapshot compare their
+`SET` columns with secondary-index columns. Replacing an unindexed value in a
+full-width row reuses its already validated index keys. Assignments to indexed
+columns run the normal duplicate checks and update the index entries.
+
+Seven alternating 300 ms samples against `bcdcf97` on the same fixture gave
+medians of 2.64 → 2.31 µs, with 1,332 B/op and 18 allocations in both builds.
+The paired latency reduction was 347 ns. SQLite used 2.29 µs, 236 B/op and
+nine allocations in the current runs. The baseline uses `upsert.go` from
+`bcdcf97` through a Go overlay.
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

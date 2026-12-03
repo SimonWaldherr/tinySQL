@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -60,6 +61,46 @@ func TestOnConflictKeepsOwnedExcludedBlob(t *testing.T) {
 	rs := mustExec(t, db, ctx, `SELECT value FROM kv WHERE key = 'a'`)
 	if got := rs.Rows[0]["value"].([]byte); !bytes.Equal(got, []byte{1, 255}) {
 		t.Fatalf("stored BLOB after clearing the input = %x, want 01ff", got)
+	}
+}
+
+func TestOnConflictMaintainsAssignedSecondaryIndexColumns(t *testing.T) {
+	db := storage.NewDB()
+	defer db.Close()
+	ctx := t.Context()
+	mustExec(t, db, ctx, `CREATE TABLE stock (id INT PRIMARY KEY, category TEXT, sku TEXT, qty INT)`)
+	mustExec(t, db, ctx, `CREATE UNIQUE INDEX stock_sku ON stock(category, sku)`)
+	mustExec(t, db, ctx, `INSERT INTO stock VALUES (1, 'a', 'one', 5), (2, 'a', 'two', 10)`)
+	const setQty = `INSERT INTO stock VALUES (1, 'b', 'two', 7)
+		ON CONFLICT (id) DO UPDATE SET qty = excluded.qty`
+	mustExec(t, db, ctx, setQty)
+	const setSKU = `ON CONFLICT (id) DO UPDATE SET sku = excluded.sku`
+	duplicate := mustParse(`INSERT INTO stock VALUES (1, 'b', 'two', 0) ` + setSKU)
+	if _, err := Execute(ctx, db, "default", duplicate); err == nil || !strings.Contains(err.Error(), "duplicate key") {
+		t.Fatalf("expected duplicate secondary index key, got %v", err)
+	}
+	read := func(sql string, want []Row) {
+		t.Helper()
+		if got := mustExec(t, db, ctx, sql).Rows; !slices.EqualFunc(got, want, func(a, b Row) bool { return reflect.DeepEqual(a, b) }) {
+			t.Fatalf("%s: rows = %v, want %v", sql, got, want)
+		}
+	}
+	const original = `SELECT id, qty FROM stock WHERE category = 'a' AND sku = 'one'`
+	want := []Row{{"id": 1, "qty": 7}}
+	read(original, want)
+	mustExec(t, db, ctx, `INSERT INTO stock VALUES (1, 'b', 'three', 0) `+setSKU)
+	read(original, nil)
+	read(`SELECT id, qty FROM stock WHERE category = 'a' AND sku = 'three'`, want)
+
+	table, err := db.Get("default", "stock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Embedders can submit row slices directly. Keep the existing index
+	// error if a stored row is missing an indexed cell.
+	table.Rows[0] = table.Rows[0][:2]
+	if _, err := Execute(ctx, db, "default", mustParse(setQty)); err == nil || !strings.Contains(err.Error(), "row lacks indexed column") {
+		t.Fatalf("expected ragged row index error, got %v", err)
 	}
 }
 
