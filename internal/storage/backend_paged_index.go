@@ -29,9 +29,8 @@ type PagedIndexBackend struct {
 	memoryLimitBytes int64
 	readOnly         atomic.Bool
 
-	// metadata contains schema and index roots only (never rows/BLOBs). It is
-	// immutable after a published read-only open and avoids a catalog B+Tree
-	// traversal plus JSON decode on every prepared point lookup.
+	// metadata caches index roots and the catalog schema. Only SQL callers
+	// that request a schema need to construct a Table.
 	metadataMu sync.RWMutex
 	metadata   map[string]*pagedIndexTableMetadata
 
@@ -50,13 +49,12 @@ type PagedIndexBackend struct {
 	versions   map[string]int
 }
 
-// pagedIndexTableMetadata is the immutable serving descriptor cached per
-// table. It intentionally contains no rows or BLOBs: only schema and B+Tree
-// locators needed to avoid re-reading the catalog on every point lookup.
 type pagedIndexTableMetadata struct {
-	table     *Table
 	tableRoot pager.PageID
 	indexRoot map[string]pager.PageID
+	schema    sync.Once
+	entry     *pager.CatalogEntry // owned by schema.Do until converted to table
+	table     *Table
 }
 
 const pagedIndexFilename = "tinysql.pages"
@@ -417,37 +415,50 @@ func (b *PagedIndexBackend) Stats() BackendStats {
 // is a cheap operation (catalog B+Tree only) and lets the SQL planner choose a
 // page index before calling LoadTable.
 func (b *PagedIndexBackend) IndexMetadata(tenant, name string) (*Table, error) {
+	metadata, err := b.indexCatalog(tenant, name)
+	if err != nil || metadata == nil {
+		return nil, err
+	}
+	metadata.schema.Do(func() {
+		entry := metadata.entry
+		t := NewTable(entry.Table, pagerCatalogColumnsToStorage(entry.Columns), false)
+		t.Version = entry.Version
+		t.structVersion = entry.StructVersion
+		if len(entry.FTSIndexes) > 0 {
+			_ = json.Unmarshal(entry.FTSIndexes, &t.FTSIndexes)
+		}
+		if len(entry.VectorIndexes) > 0 {
+			_ = json.Unmarshal(entry.VectorIndexes, &t.VectorIndexes)
+		}
+		for _, index := range entry.Indexes {
+			t.Indexes[strings.ToLower(index.Name)] = &SecondaryIndex{
+				Name:    index.Name,
+				Columns: index.Columns,
+				Unique:  index.Unique,
+			}
+		}
+		metadata.table = t
+		metadata.entry = nil
+	})
+	return metadata.table, nil
+}
+
+func (b *PagedIndexBackend) indexCatalog(tenant, name string) (*pagedIndexTableMetadata, error) {
 	key := pagedMetadataKey(tenant, name)
 	b.metadataMu.RLock()
 	cached := b.metadata[key]
 	b.metadataMu.RUnlock()
 	if cached != nil {
-		return cached.table, nil
+		return cached, nil
 	}
 	entry, err := b.page.TableEntry(tenant, name)
 	if err != nil || entry == nil {
 		return nil, err
 	}
-	t := NewTable(entry.Table, pagerCatalogColumnsToStorage(entry.Columns), false)
-	t.Version = entry.Version
-	t.structVersion = entry.StructVersion
-	if len(entry.FTSIndexes) > 0 {
-		_ = json.Unmarshal(entry.FTSIndexes, &t.FTSIndexes)
-	}
-	if len(entry.VectorIndexes) > 0 {
-		_ = json.Unmarshal(entry.VectorIndexes, &t.VectorIndexes)
-	}
-	for _, index := range entry.Indexes {
-		t.Indexes[strings.ToLower(index.Name)] = &SecondaryIndex{
-			Name:    index.Name,
-			Columns: append([]string(nil), index.Columns...),
-			Unique:  index.Unique,
-		}
-	}
 	metadata := &pagedIndexTableMetadata{
-		table:     t,
 		tableRoot: entry.RootPageID,
 		indexRoot: make(map[string]pager.PageID, len(entry.Indexes)),
+		entry:     entry,
 	}
 	for _, index := range entry.Indexes {
 		metadata.indexRoot[strings.ToLower(index.Name)] = index.RootPageID
@@ -455,32 +466,20 @@ func (b *PagedIndexBackend) IndexMetadata(tenant, name string) (*Table, error) {
 	b.metadataMu.Lock()
 	if existing := b.metadata[key]; existing != nil {
 		b.metadataMu.Unlock()
-		return existing.table, nil
+		return existing, nil
 	}
 	b.metadata[key] = metadata
 	b.metadataMu.Unlock()
-	return t, nil
+	return metadata, nil
 }
 
 // LookupIndexRows resolves a complete canonical composite key through the
 // on-disk index and returns only matching rows. The caller owns the returned
 // slices and can safely project/copy BLOBs without exposing page-cache memory.
 func (b *PagedIndexBackend) LookupIndexRows(tenant, table, indexName string, values []any) ([][]any, bool, error) {
-	key := pagedMetadataKey(tenant, table)
-	b.metadataMu.RLock()
-	metadata := b.metadata[key]
-	b.metadataMu.RUnlock()
-	if metadata == nil {
-		// Populate the immutable locator cache once.
-		if _, err := b.IndexMetadata(tenant, table); err != nil {
-			return nil, false, err
-		}
-		b.metadataMu.RLock()
-		metadata = b.metadata[key]
-		b.metadataMu.RUnlock()
-	}
-	if metadata == nil {
-		return nil, false, nil
+	metadata, err := b.indexCatalog(tenant, table)
+	if err != nil || metadata == nil {
+		return nil, false, err
 	}
 	root, ok := metadata.indexRoot[strings.ToLower(indexName)]
 	if !ok || root == pager.InvalidPageID {
@@ -501,20 +500,9 @@ type PagedIndexLocator struct {
 
 // LocateIndex resolves one physical index without reading table rows.
 func (b *PagedIndexBackend) LocateIndex(tenant, table, indexName string) (*PagedIndexLocator, bool, error) {
-	key := pagedMetadataKey(tenant, table)
-	b.metadataMu.RLock()
-	metadata := b.metadata[key]
-	b.metadataMu.RUnlock()
-	if metadata == nil {
-		if _, err := b.IndexMetadata(tenant, table); err != nil {
-			return nil, false, err
-		}
-		b.metadataMu.RLock()
-		metadata = b.metadata[key]
-		b.metadataMu.RUnlock()
-	}
-	if metadata == nil {
-		return nil, false, nil
+	metadata, err := b.indexCatalog(tenant, table)
+	if err != nil || metadata == nil {
+		return nil, false, err
 	}
 	root, ok := metadata.indexRoot[strings.ToLower(indexName)]
 	if !ok || root == pager.InvalidPageID {

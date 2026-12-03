@@ -466,6 +466,30 @@ above.
 | Open and read, cached audit | 146 → 95 µs | 125,894 → 110,363 | 272 → 196 |
 | SQLite immutable open and read | 97 µs | 24,743 | 88 |
 
+Read-only pagers share a reserve of up to 32 default-size page buffers
+(256 KiB). Eviction and close return unpinned buffers to the reserve. Cold
+read waiters reserve their pins before the loader publishes the frame, and
+pages that cannot enter a full cache stay readable until their last unpin.
+Physical index locators cache catalog roots and defer constructing a SQL
+table schema until a caller requests it.
+
+Five alternating 140 ms samples against `886a0bb` on the same host gave these
+medians. The allocation counts measure Go allocations per operation and the
+pagers reuse buffers across opens. The warm point and range timings stayed
+within a few percent of their baselines.
+
+| Audit or first read | Time | Go B/op | Allocations |
+| --- | ---: | ---: | ---: |
+| Open and read, uncached audit | 6.02 → 5.85 ms | 2,065,198 → 1,716,768 | 1,419 → 1,328 |
+| Open and read, cached audit | 101 → 81 µs | 110,356 → 24,073 | 196 → 141 |
+| SQLite immutable open and read | 93 µs | 24,488 | 87 |
+
+```sh
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+  -bench '^(BenchmarkFirstNormalizedTileRead|BenchmarkNormalizedTilePoint|BenchmarkNormalizedTileRange|BenchmarkValidateNormalizedMBTilesArtifact)$' \
+  -benchmem -benchtime=140ms -count=5
+```
+
 Ordered imports can leave a nearly full rightmost B-tree leaf intact when
 starting a new one.
 Importing the repository's `cmd/query_files_wasm/demo.mbtiles` (341 PNG tiles,

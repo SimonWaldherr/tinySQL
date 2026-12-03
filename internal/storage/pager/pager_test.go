@@ -483,6 +483,74 @@ func TestPager_ReadOnlyConcurrentColdReadSingleflight(t *testing.T) {
 	}
 }
 
+func TestReadOnlyPagerSharesTransientPageUntilLastUnpin(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pages.db")
+	sb := NewSuperblock(DefaultPageSize)
+	sb.PageCount, sb.NextPageID = 4, 4
+	data := MarshalSuperblock(sb, DefaultPageSize)
+	for id := PageID(1); id <= 3; id++ {
+		page := NewPage(DefaultPageSize, PageTypeBTreeLeaf, id)
+		page[PageHeaderSize] = byte(id)
+		SetPageCRC(page)
+		data = append(data, page...)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	open := func() *Pager {
+		p, err := OpenPager(PagerConfig{DBPath: path, ReadOnly: true, MaxCachePages: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+		return p
+	}
+	read := func(p *Pager, id PageID) []byte {
+		buf, err := p.ReadPage(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if buf[PageHeaderSize] != byte(id) {
+			t.Fatalf("page %d contains marker %d", id, buf[PageHeaderSize])
+		}
+		return buf
+	}
+	reader := open()
+	resident := read(reader, 1)
+	transient := read(reader, 2)
+	second := read(reader, 2)
+	if &transient[0] != &second[0] {
+		t.Fatal("concurrent pins must share a transient page's bytes")
+	}
+	if stats := reader.CacheStats(); stats.PageReads != 2 || stats.PinnedPages != 1 || stats.TransientFrames != 2 {
+		t.Fatalf("unexpected page stats before close: %+v", stats)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.ReadPage(1); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("closed pager read: got %v, want closed error", err)
+	}
+	reader.UnpinPage(2)
+	other := open()
+	read(other, 3)
+	other.UnpinPage(3)
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if stats := other.CacheStats(); stats.CachedPages != 0 {
+		t.Fatalf("closed pager retained an unpinned cache entry: %+v", stats)
+	}
+	if resident[PageHeaderSize] != 1 || transient[PageHeaderSize] != 2 {
+		t.Fatal("close or another pager's read reused a pinned buffer")
+	}
+	reader.UnpinPage(1)
+	reader.UnpinPage(2)
+	if stats := reader.CacheStats(); stats.CachedPages != 0 || stats.TransientFrames != 0 {
+		t.Fatalf("closed pager retained released buffers: %+v", stats)
+	}
+}
+
 func TestPager_Checkpoint(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "test.db")

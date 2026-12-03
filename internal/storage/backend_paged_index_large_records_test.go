@@ -90,6 +90,14 @@ func TestPagedIndexLargeMBTilesProjectionRoundTrip(t *testing.T) {
 		t.Fatalf("read-only reopen: %v", err)
 	}
 	defer reader.Close()
+	imageLocator, found, err := reader.LocateIndex("default", "images", "images_tile_id")
+	if err != nil || !found {
+		t.Fatalf("locate image index: found=%v err=%v", found, err)
+	}
+	imageCatalog := reader.metadata[pagedMetadataKey("default", "images")]
+	if imageCatalog == nil || imageCatalog.table != nil || imageCatalog.entry == nil {
+		t.Fatal("resolving a locator should cache its roots without building a SQL table")
+	}
 	for _, name := range []string{"map", "images", "metadata"} {
 		metadata, err := reader.IndexMetadata("default", name)
 		if err != nil {
@@ -102,9 +110,8 @@ func TestPagedIndexLargeMBTilesProjectionRoundTrip(t *testing.T) {
 	if reader.Stats().LoadCount != 0 {
 		t.Fatalf("metadata lookup materialized a table: LoadCount=%d", reader.Stats().LoadCount)
 	}
-	imageLocator, found, err := reader.LocateIndex("default", "images", "images_tile_id")
-	if err != nil || !found {
-		t.Fatalf("locate image index: found=%v err=%v", found, err)
+	if imageCatalog.entry != nil || imageCatalog.table == nil || imageCatalog.table.Cols[1].Type != BlobType {
+		t.Fatal("schema lookup did not convert the cached image catalog")
 	}
 	present, err := imageLocator.ContainsUnique(CanonicalIndexKey([]any{"tile-00000-00000000"}))
 	if err != nil || !present {

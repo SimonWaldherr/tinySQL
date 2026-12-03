@@ -41,6 +41,8 @@ type PageBufferPool struct {
 	mu       sync.Mutex
 	maxPages int
 	pages    map[PageID]*PageFrame
+	readOnly bool
+	closed   bool
 	// dirty mirrors the subset of pages that currently have dirty == true, so
 	// Checkpoint (and anything else that needs the dirty set) doesn't have to
 	// scan every resident frame -- an append-heavy workload calls Checkpoint
@@ -51,24 +53,46 @@ type PageBufferPool struct {
 	// a PageID, so unrelated cold pages still issue I/O in parallel while a
 	// stampede for one tile/index page performs exactly one physical read.
 	loads map[PageID]*pageLoad
-	// transient tracks uncached read-only page buffers. A page in this map
-	// must not be admitted until every caller that received its raw buffer has
-	// unpinned it; UnpinPage identifies frames only by PageID.
-	transient map[PageID]int
+	// Transient read-only frames serve callers until their last unpin when
+	// the bounded cache cannot admit them. One frame owns each PageID.
+	transient map[PageID]*PageFrame
 	// LRU doubly-linked list: head = most recent, tail = least recent.
 	head *PageFrame
 	tail *PageFrame
 }
 
 // pageLoad is published under PageBufferPool.mu and completed by closing done.
-// Waiters never hold a mutex while waiting for disk I/O. transient means the
-// result could not enter the bounded cache because all frames were pinned; the
-// shared raw buffer remains valid until every waiter calls UnpinPage.
+// Waiters reserve a pin on the result before the leader publishes it. They
+// can then take the same buffer even if the leader unpins before they wake.
 type pageLoad struct {
-	done      chan struct{}
-	buf       []byte
-	err       error
-	transient bool
+	done    chan struct{}
+	buf     []byte
+	err     error
+	waiters int
+}
+
+// Keep a small reserve of common-sized read-only pages across open handles.
+// ReadAt fills the complete buffer before a new frame can publish it.
+var readOnlyPageBuffers = make(chan *[DefaultPageSize]byte, 32)
+
+func takeReadOnlyPageBuffer(size int) []byte {
+	if size == DefaultPageSize {
+		select {
+		case buf := <-readOnlyPageBuffers:
+			return buf[:]
+		default:
+		}
+	}
+	return make([]byte, size)
+}
+
+func recycleReadOnlyPageBuffer(buf []byte) {
+	if len(buf) == DefaultPageSize && cap(buf) == DefaultPageSize {
+		select {
+		case readOnlyPageBuffers <- (*[DefaultPageSize]byte)(buf):
+		default:
+		}
+	}
 }
 
 func newPageBufferPool(maxPages int, readOnly bool) *PageBufferPool {
@@ -84,9 +108,10 @@ func newPageBufferPool(maxPages int, readOnly bool) *PageBufferPool {
 	pool := &PageBufferPool{
 		maxPages:  maxPages,
 		pages:     make(map[PageID]*PageFrame, initialPages),
+		readOnly:  readOnly,
 		dirty:     make(map[PageID]*PageFrame),
 		loads:     make(map[PageID]*pageLoad),
-		transient: make(map[PageID]int),
+		transient: make(map[PageID]*PageFrame),
 	}
 	return pool
 }
@@ -114,41 +139,32 @@ func (bp *PageBufferPool) put(f *PageFrame) {
 	bp.pushFront(f)
 }
 
-// putReadOnly admits one frame without ever exceeding maxPages. Callers
-// must hold bp.mu. If all resident frames are pinned, it returns false:
-// the caller may use its just-read buffer as query-local scratch but must
-// not retain it in the cache. Waiting here can deadlock when a BLOB leaf is
-// pinned while the same query needs an overflow page.
-func (bp *PageBufferPool) putReadOnly(f *PageFrame) (*PageFrame, bool) {
-	if bp.transient[f.id] > 0 {
-		bp.transient[f.id]++
-		return nil, false
-	}
-	if existing, exists := bp.pages[f.id]; exists {
-		existing.pinned++
-		bp.moveToFront(existing)
-		return existing, true
-	}
+// putReadOnly inserts a just-loaded page while bp.mu is held. When all
+// cached frames are pinned, track the new frame separately until its pins
+// are released. Waiting here could deadlock on a pinned BLOB's overflow.
+func (bp *PageBufferPool) putReadOnly(f *PageFrame) {
 	if len(bp.pages) >= bp.maxPages && !bp.evictOne() {
-		bp.transient[f.id]++
-		return nil, false
+		bp.transient[f.id] = f
+		return
 	}
 	bp.pages[f.id] = f
 	bp.pushFront(f)
-	return f, true
 }
 
 func (bp *PageBufferPool) unpin(id PageID) {
-	if count := bp.transient[id]; count > 0 {
-		if count == 1 {
+	if f := bp.transient[id]; f != nil {
+		f.pinned--
+		if f.pinned == 0 {
 			delete(bp.transient, id)
-		} else {
-			bp.transient[id] = count - 1
+			recycleReadOnlyPageBuffer(f.buf)
 		}
 		return
 	}
 	if f, ok := bp.get(id); ok && f.pinned > 0 {
 		f.pinned--
+		if bp.closed && f.pinned == 0 {
+			bp.remove(id)
+		}
 	}
 }
 
@@ -160,6 +176,9 @@ func (bp *PageBufferPool) remove(id PageID) {
 	bp.unlink(f)
 	delete(bp.pages, id)
 	delete(bp.dirty, id)
+	if bp.readOnly && f.pinned == 0 {
+		recycleReadOnlyPageBuffer(f.buf)
+	}
 }
 
 // markDirty flags f as dirty and records it in the incremental dirty set.
@@ -179,8 +198,7 @@ func (bp *PageBufferPool) markDirty(f *PageFrame) {
 func (bp *PageBufferPool) evictOne() bool {
 	for f := bp.tail; f != nil; f = f.prev {
 		if f.pinned == 0 && !f.dirty {
-			bp.unlink(f)
-			delete(bp.pages, f.id)
+			bp.remove(f.id)
 			return true
 		}
 	}
@@ -417,14 +435,18 @@ func (p *Pager) readSuperblock() (*Superblock, error) {
 // readPageRaw reads a page directly from the database file (no cache).
 func (p *Pager) readPageRaw(id PageID) ([]byte, error) {
 	buf := make([]byte, p.pageSize)
-	off := int64(id) * int64(p.pageSize)
-	if _, err := p.file.ReadAt(buf, off); err != nil {
-		return nil, fmt.Errorf("read page %d: %w", id, err)
-	}
-	if err := VerifyPageCRC(buf); err != nil {
+	if err := p.readPageInto(id, buf); err != nil {
 		return nil, err
 	}
 	return buf, nil
+}
+
+func (p *Pager) readPageInto(id PageID, buf []byte) error {
+	off := int64(id) * int64(p.pageSize)
+	if _, err := p.file.ReadAt(buf, off); err != nil {
+		return fmt.Errorf("read page %d: %w", id, err)
+	}
+	return VerifyPageCRC(buf)
 }
 
 // readContiguousPagesRaw reads a bounded physical run with one ReadAt call.
@@ -486,11 +508,14 @@ func (p *Pager) writePageRaw(id PageID, buf []byte) error {
 
 // ── Public page I/O ───────────────────────────────────────────────────────
 
-// ReadPage returns a page by ID, using the buffer pool cache.
-// The page is pinned in the cache; call UnpinPage when done.
+// ReadPage returns a page by ID. The bytes are valid until UnpinPage and
+// must be treated as immutable when the pager is read-only.
 func (p *Pager) ReadPage(id PageID) ([]byte, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	if p.closed {
+		return nil, os.ErrClosed
+	}
 	return p.readPageCached(id)
 }
 
@@ -502,33 +527,21 @@ func (p *Pager) readPageCached(id PageID) ([]byte, error) {
 		p.cacheHits.Add(1)
 		return f.buf, nil
 	}
+	if f := p.pool.transient[id]; f != nil {
+		f.pinned++
+		p.pool.mu.Unlock()
+		p.cacheHits.Add(1)
+		return f.buf, nil
+	}
 	if loading := p.pool.loads[id]; loading != nil {
+		loading.waiters++
 		p.pool.mu.Unlock()
 		<-loading.done
 		if loading.err != nil {
 			return nil, loading.err
 		}
-		p.pool.mu.Lock()
-		if loading.transient {
-			// The leader already counted itself. Each waiter shares the same
-			// query-local bytes and owns one matching transient pin.
-			p.pool.transient[id]++
-			buf := loading.buf
-			p.pool.mu.Unlock()
-			p.cacheHits.Add(1)
-			return buf, nil
-		}
-		if f, ok := p.pool.get(id); ok {
-			f.pinned++
-			p.pool.mu.Unlock()
-			p.cacheHits.Add(1)
-			return f.buf, nil
-		}
-		// A completed loader normally leaves either a cache frame or a
-		// transient result. Retrying is safer than returning bytes whose
-		// ownership cannot be proven if a future cache policy changes.
-		p.pool.mu.Unlock()
-		return p.readPageCached(id)
+		p.cacheHits.Add(1)
+		return loading.buf, nil
 	}
 	loading := &pageLoad{done: make(chan struct{})}
 	p.pool.loads[id] = loading
@@ -537,53 +550,55 @@ func (p *Pager) readPageCached(id PageID) ([]byte, error) {
 	// Cache miss — read from file.
 	p.cacheMisses.Add(1)
 	p.pageReads.Add(1)
-	buf, err := p.readPageRaw(id)
-	if err != nil {
-		p.finishPageLoad(id, loading, nil, err, false)
+	var buf []byte
+	if p.readOnly {
+		buf = takeReadOnlyPageBuffer(p.pageSize)
+	} else {
+		buf = make([]byte, p.pageSize)
+	}
+	if err := p.readPageInto(id, buf); err != nil {
+		if p.readOnly {
+			recycleReadOnlyPageBuffer(buf)
+		}
+		p.finishPageLoad(id, loading, nil, err)
 		return nil, err
 	}
-	f := &PageFrame{id: id, buf: buf, pinned: 1}
 	p.pool.mu.Lock()
+	f := &PageFrame{id: id, buf: buf, pinned: 1 + loading.waiters}
 	if p.readOnly {
-		canonical, admitted := p.pool.putReadOnly(f)
-		if !admitted {
-			p.finishPageLoadLocked(id, loading, buf, nil, true)
-			p.pool.mu.Unlock()
-			return buf, nil
-		}
-		p.finishPageLoadLocked(id, loading, canonical.buf, nil, false)
+		p.pool.putReadOnly(f)
+		p.finishPageLoadLocked(id, loading, buf, nil)
 		p.pool.mu.Unlock()
-		return canonical.buf, nil
+		return buf, nil
 	}
 	// Another reader may have fetched this page while we were in ReadAt.
 	// Use that canonical frame; otherwise its pin count and the LRU links
 	// would diverge from the bytes returned to the caller.
 	if existing, ok := p.pool.get(id); ok {
-		existing.pinned++
-		p.finishPageLoadLocked(id, loading, existing.buf, nil, false)
+		existing.pinned += f.pinned
+		p.finishPageLoadLocked(id, loading, existing.buf, nil)
 		p.pool.mu.Unlock()
 		return existing.buf, nil
 	}
 	p.pool.put(f)
-	p.finishPageLoadLocked(id, loading, buf, nil, false)
+	p.finishPageLoadLocked(id, loading, buf, nil)
 	p.pool.mu.Unlock()
 	return buf, nil
 }
 
 // finishPageLoad publishes the result of a cold read. It is split from the
 // locked helper for the error path, where no buffer-pool mutation is pending.
-func (p *Pager) finishPageLoad(id PageID, loading *pageLoad, buf []byte, err error, transient bool) {
+func (p *Pager) finishPageLoad(id PageID, loading *pageLoad, buf []byte, err error) {
 	p.pool.mu.Lock()
-	p.finishPageLoadLocked(id, loading, buf, err, transient)
+	p.finishPageLoadLocked(id, loading, buf, err)
 	p.pool.mu.Unlock()
 }
 
 // finishPageLoadLocked must be called with p.pool.mu held. Channel close is
 // the happens-before edge for all pageLoad fields observed by waiters.
-func (p *Pager) finishPageLoadLocked(id PageID, loading *pageLoad, buf []byte, err error, transient bool) {
+func (p *Pager) finishPageLoadLocked(id PageID, loading *pageLoad, buf []byte, err error) {
 	loading.buf = buf
 	loading.err = err
-	loading.transient = transient
 	delete(p.pool.loads, id)
 	close(loading.done)
 }
@@ -957,8 +972,8 @@ func (p *Pager) CacheStats() PagerCacheStats {
 		}
 	}
 	transientFrames := 0
-	for _, count := range p.pool.transient {
-		transientFrames += count
+	for _, frame := range p.pool.transient {
+		transientFrames += frame.pinned
 	}
 	maxPages := p.pool.maxPages
 	transientPages := len(p.pool.transient)
@@ -985,6 +1000,16 @@ func (p *Pager) Close() error {
 		return nil
 	}
 	p.closed = true
+	if p.readOnly {
+		p.pool.mu.Lock()
+		p.pool.closed = true
+		for id, frame := range p.pool.pages {
+			if frame.pinned == 0 {
+				p.pool.remove(id)
+			}
+		}
+		p.pool.mu.Unlock()
+	}
 	p.mu.Unlock()
 
 	// Final checkpoint to ensure all data is on disk.
