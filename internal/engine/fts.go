@@ -2205,6 +2205,17 @@ func getFTSDocCache(tenant string, table *storage.Table, cols []int) ftsDocCache
 	return getFTSDocCacheKeyed(tenant, table, ftsColsCacheKey(cols), cols)
 }
 
+// currentFTSDocCache reads the shared document snapshot without starting a
+// corpus build. The table identity and version must both match.
+func currentFTSDocCache(key ftsDocCacheKey, table *storage.Table) (ftsDocCacheEntry, bool) {
+	if snap := ftsDocCacheSnapshot.Load(); snap != nil {
+		if e, ok := (*snap)[key]; ok && e.table == table && e.version == table.Version {
+			return e, true
+		}
+	}
+	return ftsDocCacheEntry{}, false
+}
+
 // getFTSDocCacheKeyed is getFTSDocCache with colsKey already computed by the
 // caller. ftsSearchCandidates and ragFTSSearchCandidatesFiltered need the
 // same (tenant, table, cols) cache-key identity here, in prepareFTSQuery's
@@ -2218,10 +2229,8 @@ func getFTSDocCacheKeyed(tenant string, table *storage.Table, colsKey string, co
 	// every repeated question. A miss (or a stale entry) falls through to the
 	// locked path below, whose build-coalescing and persistent-index logic is
 	// untouched. See publishFTSDocCacheSnapshotLocked.
-	if snap := ftsDocCacheSnapshot.Load(); snap != nil {
-		if e, ok := (*snap)[key]; ok && e.table == table && e.version == table.Version {
-			return e
-		}
+	if e, ok := currentFTSDocCache(key, table); ok {
+		return e
 	}
 
 	var call *ftsDocCacheBuildCall

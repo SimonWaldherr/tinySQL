@@ -1275,7 +1275,17 @@ func ragFTSSearchCandidatesFiltered(ctx context.Context, tenant string, table *s
 		return nil, nil
 	}
 	colsKey := ftsColsCacheKey(searchCols)
-	cache := getFTSDocCacheKeyed(tenant, table, colsKey, searchCols)
+	docKey := ftsDocCacheKey{tenant: tenant, table: table.Name, cols: colsKey}
+	cache, warm := currentFTSDocCache(docKey, table)
+	if !warm {
+		if hits, handled, err := ragColdFTSResults(ctx, table, colsKey, query, k, searchCols, filter); handled {
+			if err != nil {
+				return nil, fmt.Errorf("FTS_SEARCH: %w", err)
+			}
+			return hits, nil
+		}
+		cache = getFTSDocCacheKeyed(tenant, table, colsKey, searchCols)
+	}
 	prepared := ragPrepareFilteredFTSQuery(tenant, table, colsKey, query, cache, filter)
 	if len(prepared.rows) == 0 {
 		return nil, nil
@@ -1558,6 +1568,14 @@ func purgeRAGPreFilterCachesFor(table string) {
 		}
 	}
 	ragFilteredFTSQueryCacheMu.Unlock()
+
+	ragColdFTSCache.Lock()
+	for key := range ragColdFTSCache.hits {
+		if strings.EqualFold(key.table.Name, table) {
+			delete(ragColdFTSCache.hits, key)
+		}
+	}
+	ragColdFTSCache.Unlock()
 
 	ragFilteredFTSStatsCacheMu.Lock()
 	for key := range ragFilteredFTSStatsCache {

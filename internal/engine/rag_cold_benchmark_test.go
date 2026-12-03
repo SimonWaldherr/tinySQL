@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -14,6 +15,69 @@ func resetColdFTSBenchmark(table *storage.Table) {
 	table.DerivedLock()
 	table.FTSIndexes = nil
 	table.DerivedUnlock()
+}
+
+func BenchmarkRAGAuthorizedFTS(b *testing.B) {
+	db := ragBenchCorpus(b)
+	b.Cleanup(func() { _ = db.Close() })
+	table, err := db.Get("default", "rag_chunks")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { resetColdFTSBenchmark(table) })
+	for _, col := range []string{"doc_id", "document_type"} {
+		if err := table.CreateSecondaryIndex("fts_acl_"+col, []string{col}, false); err != nil {
+			b.Fatal(err)
+		}
+	}
+	const narrow = `'{"pre_filter":{"equals":{"doc_id":"doc-10"}}}'`
+	const broad = `'{"pre_filter":{"equals":{"document_type":"guide"}}}'`
+	for _, tc := range []struct {
+		name, options string
+		cold, shared  bool
+		queries       int
+	}{
+		{name: "cold_narrow", options: narrow, cold: true, queries: 1},
+		{name: "cold_narrow_eight_queries", options: narrow, cold: true, queries: 8},
+		{name: "warm_narrow", options: narrow, queries: 1},
+		{name: "warm_shared_index", options: narrow, shared: true, queries: 1},
+		{name: "cold_broad", options: broad, cold: true, queries: 1},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			resetColdFTSBenchmark(table)
+			statements := make([]Statement, tc.queries)
+			for i := range statements {
+				statements[i] = mustParse(fmt.Sprintf(`SELECT chunk_id, _fts_score FROM FTS_SEARCH_FILTERED(
+ 'rag_chunks', 'term0 OR term%d OR needle42', 6, %s, 'search_text')`, 20+i, tc.options))
+			}
+			if tc.shared {
+				getFTSDocCache("default", table, []int{5})
+			}
+			run := func() {
+				for _, stmt := range statements {
+					rows, err := Execute(b.Context(), db, "default", stmt)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if len(rows.Rows) != 6 {
+						b.Fatalf("got %d hits, want 6", len(rows.Rows))
+					}
+				}
+			}
+			if !tc.cold {
+				run()
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if tc.cold {
+					b.StopTimer()
+					resetColdFTSBenchmark(table)
+					b.StartTimer()
+				}
+				run()
+			}
+		})
+	}
 }
 
 func BenchmarkRAGHybridColdCache(b *testing.B) {

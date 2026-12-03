@@ -223,6 +223,38 @@ GOMAXPROCS=1 go test ./internal/engine -run '^$' \
   -bench '^BenchmarkRAGFilteredFTSColdPlan$' -benchmem -benchtime=150ms -count=3
 ```
 
+### Cold FTS with a narrow authorization set
+
+When a table of at least 1,024 rows has no shared index for the requested
+columns, an ACL of up to 32 rows can search just the authorized text. The
+private build accepts at most 64 KiB of text and computes BM25 statistics
+from those rows. Ranked hits keep their physical row IDs and tie order.
+The cache holds up to 128 immutable results keyed by table version, column
+set, authorization set, and query. A new query can build another private
+answer, while exact repeats reuse the ranked hits across different result
+limits. A persistent index can still rehydrate through the shared path,
+which also handles broader ACLs.
+
+The SQL fixture has 20,000 chunks. The narrow request authorizes 12 chunks
+from one document and the broad control authorizes 5,000. The eight-query
+workload starts cold and issues eight distinct queries over the same ACL.
+
+| Workload | Median time before → after | Go B/op before → after | Allocs/op before → after |
+| --- | ---: | ---: | ---: |
+| Cold narrow FTS | 70.45 → 0.36 ms | 53,612,320 → 505,523 | 4,749 → 2,245 |
+| Eight distinct narrow queries from a cold start | 70.29 → 2.76 ms | 53,659,861 → 4,041,892 | 5,183 → 17,915 |
+| Warm repeat, narrow ACL | 3.03 → 2.46 µs | 5,128 → 4,872 | 42 → 40 |
+| Warm shared index, narrow ACL | 3.01 → 3.00 µs | 5,128 → 5,128 | 42 → 42 |
+| Cold broad FTS | 70.00 → 70.75 ms | 53,669,506 → 53,669,672 | 4,683 → 4,684 |
+
+Results are medians of five alternating 160 ms runs on Apple M2 Max with Go
+1.27.4 and `GOMAXPROCS=2`. The baseline used `755bf10`.
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^BenchmarkRAGAuthorizedFTS$' -benchmem -benchtime=160ms -count=5
+```
+
 ## Measurements
 
 Measured locally on Apple M2 Max, darwin/arm64, Go 1.27.3, GOMAXPROCS=12.
