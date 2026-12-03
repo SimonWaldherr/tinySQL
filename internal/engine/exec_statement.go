@@ -10,6 +10,10 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
+var singleUpsertSnapshotPool = sync.Pool{
+	New: func() any { return new(storage.StatementSnapshot) },
+}
+
 // executeStatement owns the statement-level infrastructure: authorization,
 // content locking, atomic-DML rollback, panic isolation, auditing, and WAL
 // finalization. Keeping it separate from execStmt lets statement handlers
@@ -164,7 +168,7 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 	}
 
 	var appendOnlySnapshot storage.StatementSnapshot
-	var snapshot *storage.StatementSnapshot
+	var snapshot, pooledUpsertSnapshot *storage.StatementSnapshot
 	switch {
 	case needsStatementRollbackWithProc(stmt, procedure):
 		var snapshotErr error
@@ -176,10 +180,10 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 			db.CaptureInsertTableStatement(&appendOnlySnapshot, tenant, plan.table)
 			snapshot = &appendOnlySnapshot
 		} else if canSnapshotSingleUpsert(plan) {
-			upsertSnapshot := new(storage.StatementSnapshot)
-			db.CaptureInsertTableStatement(upsertSnapshot, tenant, plan.table)
-			plan.singleUpsertSnapshot = upsertSnapshot
-			snapshot = upsertSnapshot
+			pooledUpsertSnapshot = singleUpsertSnapshotPool.Get().(*storage.StatementSnapshot)
+			db.CaptureInsertTableStatement(pooledUpsertSnapshot, tenant, plan.table)
+			plan.singleUpsertSnapshot = pooledUpsertSnapshot
+			snapshot = pooledUpsertSnapshot
 		} else if table, ok := rowsOnlySnapshotTarget(plan); ok {
 			snapshot, snapshotErr = db.SnapshotForRowsOnlyStatement(tenant, table)
 		} else if table, ok := tableScopedSnapshotTarget(plan); ok {
@@ -216,7 +220,14 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 	// when the next statement mutated the catalog, and would capture that
 	// statement's pre-image instead. See storage.ReleaseStatementSnapshot.
 	statementWAL := newStatementWAL(db)
-	defer db.ReleaseStatementSnapshot(snapshot)
+	defer func() {
+		db.ReleaseStatementSnapshot(snapshot)
+		if pooledUpsertSnapshot != nil {
+			// Drop the captured table, row and catalog before reuse.
+			*pooledUpsertSnapshot = storage.StatementSnapshot{}
+			singleUpsertSnapshotPool.Put(pooledUpsertSnapshot)
+		}
+	}()
 	defer func() { recordAudit(ctx, db, tenant, auditStmt, err) }()
 	defer func() {
 		if err == nil || snapshot == nil {

@@ -464,6 +464,17 @@ The paired latency reduction was 347 ns. SQLite used 2.29 µs, 236 B/op and
 nine allocations in the current runs. The baseline uses `upsert.go` from
 `bcdcf97` through a Go overlay.
 
+The compact rollback snapshot for a single-row UPSERT comes from a pool.
+The executor returns it after statement cleanup and clears the table, row,
+and catalog references first.
+
+Seven alternating 300 ms runs on the same fixture used 1,333 → 1,125 B/op
+and 18 → 17 allocations per UPSERT. The baseline restores the rollback
+allocation from `47bf522` through a Go overlay. SQLite used 236 B/op and nine
+allocations. Timing varied across pairs, with a median paired change of
+−58 ns for tinySQL. The plain INSERT control used 772 B/op and nine
+allocations in each build.
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

@@ -104,6 +104,33 @@ func TestOnConflictMaintainsAssignedSecondaryIndexColumns(t *testing.T) {
 	}
 }
 
+func TestCompactUpsertRollbackAcrossDatabases(t *testing.T) {
+	for _, seed := range []byte{0x10, 0x20} {
+		t.Run(fmt.Sprintf("%x", seed), func(t *testing.T) {
+			t.Parallel()
+			db := storage.NewDB()
+			defer db.Close()
+			ctx := t.Context()
+			mustExec(t, db, ctx, `CREATE VIRTUAL TABLE kv USING keyvalue`)
+			mustExec(t, db, ctx, `INSERT INTO kv VALUES ('key', X'00')`)
+			const upsert = `INSERT INTO kv VALUES ('key', X'%02x')
+				ON CONFLICT (key) DO UPDATE SET value = excluded.value`
+			fail := mustParse(fmt.Sprintf(upsert, 0xff) + ` RETURNING missing`)
+			for i := range 8 {
+				want := seed + byte(i)
+				mustExec(t, db, ctx, fmt.Sprintf(upsert, want))
+				if _, err := Execute(ctx, db, "default", fail); err == nil || !strings.Contains(err.Error(), "missing") {
+					t.Fatalf("expected RETURNING error, got %v", err)
+				}
+				rs := mustExec(t, db, ctx, `SELECT value FROM kv WHERE key = 'key'`)
+				if len(rs.Rows) != 1 || !bytes.Equal(rs.Rows[0]["value"].([]byte), []byte{want}) {
+					t.Fatalf("stored row after failed UPSERT = %v, want %02x", rs.Rows, want)
+				}
+			}
+		})
+	}
+}
+
 func TestUpsertBatchReturningOwnsEachVersion(t *testing.T) {
 	db := storage.NewDB()
 	defer db.Close()
