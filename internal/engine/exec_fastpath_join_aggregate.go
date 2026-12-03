@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -96,7 +97,7 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select, columns *Columna
 				if position := groupPositions[slot]; position != 0 {
 					state = groups.order[position-1]
 				} else {
-					state = groups.newState(right, groupCols[:])
+					state = newSlottedJoinAggregateState(&groups, right, groupCols[:], len(rightByKey.groupSlots))
 					groupPositions[slot] = uint16(len(groups.order))
 				}
 			case plan.groupSide == 1:
@@ -129,6 +130,16 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select, columns *Columna
 	result := simpleAggregateResultSet(plan.projs, plan.outputCols, groups.order)
 	projectPhase.finish(int64(len(result.Rows)))
 	return result, true, nil
+}
+
+func newSlottedJoinAggregateState(groups *aggregateGroups, right []any, groupCols []int, rightRows int) *simpleAggregateState {
+	// Use the dimension row count as an upper bound after several
+	// distinct groups have matched. Sparse joins keep growing lazily.
+	if len(groups.order) == 8 {
+		capacity := min(rightRows, 64)
+		groups.order = slices.Grow(groups.order, capacity-len(groups.order))
+	}
+	return groups.newState(right, groupCols)
 }
 
 const maxRightJoinTextRows = 1 << 8 // every group slot must fit in a byte

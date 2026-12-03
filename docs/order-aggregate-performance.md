@@ -471,6 +471,20 @@ GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
   -benchmem -benchtime=250ms -count=3
 ```
 
+### Encounter order for right-side text groups
+
+The ordered list of matched right-side text groups grows on demand through
+the first eight groups. On a ninth distinct match, the executor uses the
+dimension row count to reserve up to 64 positions. The list continues to
+record first-match order for ties.
+
+On the same ranked JOIN fixture, three interleaved 250 ms samples against
+`4556a8b` reduced median Go allocation volume from 10,209 to 9,825 B/op
+and allocation count from 142 to 140. Median time was 341 µs before and
+331 µs after. SQLite used 1,185 B/op and 63 Go allocations at 3.186 ms.
+The unordered JOIN, ordered JOIN page, and single-table aggregate controls
+varied by at most 2.3% in time and had the same allocation counts.
+
 ## Ordered JOIN pages
 
 For an unfiltered two-table inner equi-join with a positive `LIMIT`, the

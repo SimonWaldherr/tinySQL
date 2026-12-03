@@ -246,6 +246,39 @@ func TestRankedJoinAggregateRightTextGroups(t *testing.T) {
 	}
 }
 
+func TestRankedJoinAggregateLastRightTextSlot(t *testing.T) {
+	db := setupJoinAggTables(t)
+	t.Cleanup(func() { _ = db.Close() })
+	orders, err := db.Get("default", "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	custs, err := db.Get("default", "custs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orders.Rows, custs.Rows = nil, nil
+	for i := range maxRightJoinTextRows {
+		custs.Rows = append(custs.Rows, []any{i, strconv.Itoa(i)})
+	}
+	// Encounter groups in the reverse of their indexed order, with equal counts.
+	for i := range 3 * maxRightJoinTextRows {
+		key := maxRightJoinTextRows - 1 - i%maxRightJoinTextRows
+		orders.Rows = append(orders.Rows, []any{i, key, 1.0})
+	}
+	const query = `SELECT c.name AS label, COUNT(*) AS n FROM orders AS o JOIN custs AS c
+		ON o.cust_id = c.id GROUP BY c.name ORDER BY n LIMIT 1 OFFSET 255`
+	env := ExecEnv{ctx: t.Context(), tenant: "default", db: db}
+	page, used, err := executeSimpleJoinAggregateFastPath(env, mustParse(query).(*Select), nil)
+	if err != nil || !used {
+		t.Fatalf("ranked join page handled=%t, err=%v", used, err)
+	}
+	generic := execSQL(t, db, strings.Replace(query, "GROUP BY", "WHERE 1=1 GROUP BY", 1))
+	if !reflect.DeepEqual(page, generic) || len(page.Rows) != 1 || page.Rows[0]["label"] != "0" {
+		t.Fatalf("last text group page = %#v, generic = %#v", page, generic)
+	}
+}
+
 func TestRightJoinTextGroupSlots(t *testing.T) {
 	slots := rightJoinTextGroupSlots([][]any{{"x"}, {nil}, {"x"}, {""}, {nil}}, 0)
 	if !reflect.DeepEqual(slots, []uint8{0, 1, 0, 2, 1}) {
