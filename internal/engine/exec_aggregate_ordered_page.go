@@ -7,10 +7,9 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-// A confirmed ordered input contains every group's rows in one run. A dense
-// integer input can also form runs by linking row positions. In both cases
-// accumulate a group at a time, keeping state for only the page and its heap.
-func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *simpleSelectPlan) (*ResultSet, bool, error) {
+// For ordered or linked groups, keep aggregate state for only the page heap
+// and its current candidate.
+func executeBoundedGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *simpleSelectPlan) (*ResultSet, bool, error) {
 	rows := plan.table.Rows
 	if len(rows) < aggregateBatchMinRows || len(plan.groupCols) != 1 || len(plan.groupExprs) != 0 ||
 		plan.where != nil || source.rowIDs != nil || plan.having != nil || plan.resultEvals != nil ||
@@ -18,9 +17,18 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 		return nil, false, nil
 	}
 	groupCol := plan.groupCols[0]
-	if plan.table.Cols[groupCol].Type != storage.IntType {
+	switch plan.table.Cols[groupCol].Type {
+	case storage.IntType:
+		return executeIntegerGroupPage(env, plan, source, groupCol)
+	case storage.TextType:
+		return executeTextGroupPage(env, plan, source, groupCol)
+	default:
 		return nil, false, nil
 	}
+}
+
+func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *simpleSelectPlan, groupCol int) (*ResultSet, bool, error) {
+	rows := plan.table.Rows
 	offset := 0
 	if plan.offset != nil {
 		offset = max(*plan.offset, 0)
@@ -130,7 +138,10 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 		start = nextStart
 	}
 	scanPhase.finish(int64(groupCount))
+	return projectBoundedGroupPage(env, plan, &top, pageSize, keep, suffix), true, nil
+}
 
+func projectBoundedGroupPage(env ExecEnv, plan *simpleAggregatePlan, top *aggregatePageHeap, pageSize, keep int, suffix bool) *ResultSet {
 	var sortPhase *queryPhase
 	if env.profile != nil {
 		_, sortPhase = startQueryPhase(env, "SORT", "order retained aggregate states")
@@ -141,7 +152,7 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 		if suffix {
 			position = i
 		}
-		page[position] = heap.Pop(&top).(*aggregatePageEntry).state
+		page[position] = heap.Pop(top).(*aggregatePageEntry).state
 	}
 	sortPhase.finish(int64(keep))
 	var projectPhase *queryPhase
@@ -150,7 +161,7 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 	}
 	result := simpleAggregateResultSet(plan.projs, plan.outputCols, page)
 	projectPhase.finish(int64(len(result.Rows)))
-	return result, true, nil
+	return result
 }
 
 func countOrderedIntegerGroups(ctx context.Context, rows [][]any, col, minGroups int) (int, error) {

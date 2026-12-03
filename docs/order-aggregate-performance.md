@@ -470,6 +470,36 @@ GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
   -benchmem -benchtime=250ms -count=3
 ```
 
+### Bounded pages over text groups
+
+For a full scan with one text grouping column and a small ordered prefix,
+the executor can link matching row positions using 16-bit integers. It
+visits groups at their first encounter and accumulates each chain in source
+order. Only the bounded heap and its current candidate keep aggregate state.
+NULL and empty text occupy separate chains.
+
+Before allocating links, the executor samples enough distinct keys to show
+that groups account for at least one eighth of source rows and outnumber
+the requested prefix by at least two to one. The path covers inputs of
+2,048–65,535 rows and direct COUNT, SUM, AVG, MIN, and MAX projections.
+
+On the 2,500-group extrema page, three interleaved 250 ms samples per variant
+against `40270a1` reduced Go allocation volume from 617,901 to 250,249 B/op
+and allocation count from 402 to 186. Median time fell from 954 to 770 µs.
+SQLite took 6.109 ms and used 2,731 B/op at 175 Go allocations in a separate
+three-sample run.
+
+Five control-only pairs on the 64- and 256-group extrema fixtures measured
+508 → 518 µs and 537 → 542 µs, respectively. Their allocation counts were
+200 and 201 in both variants. Ranked JOIN latency varied in both directions
+across the two rounds.
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityAggregateExtrema(Page|FewGroups|MediumGroups)$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```
+
 ### Direct column arguments in JOIN aggregates
 
 When a JOIN aggregate takes a direct column argument, the plan resolves the

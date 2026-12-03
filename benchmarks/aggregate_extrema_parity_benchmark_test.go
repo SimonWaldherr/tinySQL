@@ -6,11 +6,26 @@ import (
 )
 
 func BenchmarkParityAggregateExtremaPage(b *testing.B) {
-	const groupSize, limit, offset = 4, 20, 100
-	const groupCount = parityRows / groupSize
-	const query = `SELECT name, COUNT(*) AS n, SUM(score) AS total,
+	benchmarkParityAggregateExtremaPage(b, parityRows/4, 100)
+}
+
+func BenchmarkParityAggregateExtremaFewGroups(b *testing.B) {
+	benchmarkParityAggregateExtremaPage(b, 64, 5)
+}
+
+func BenchmarkParityAggregateExtremaMediumGroups(b *testing.B) {
+	benchmarkParityAggregateExtremaPage(b, 256, 5)
+}
+
+func benchmarkParityAggregateExtremaPage(b *testing.B, groupCount, offset int) {
+	b.Helper()
+	const limit = 20
+	groupSize := parityRows / groupCount
+	query := fmt.Sprintf(`SELECT name, COUNT(*) AS n, SUM(score) AS total,
 		MIN(score) AS low, MAX(score) AS peak FROM bench
-		GROUP BY name ORDER BY peak DESC, name LIMIT 20 OFFSET 100`
+		GROUP BY name ORDER BY peak DESC, name LIMIT %d OFFSET %d`, limit, offset)
+	peakDelta := float64(groupSize-1) * 0.25
+	totalDelta := peakDelta * float64(groupSize) / 2
 	labels := make([]string, groupCount)
 	for i := range labels {
 		labels[i] = fmt.Sprintf("device-%04d", i)
@@ -23,7 +38,7 @@ func BenchmarkParityAggregateExtremaPage(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			for i := range parityRows {
+			for i := range groupCount * groupSize {
 				group := (i * 1723) % groupCount
 				score := float64(group) + float64(i/groupCount)*0.25
 				if _, err := tx.Exec(`INSERT INTO bench (id, name, score, bucket) VALUES (?, ?, ?, ?)`,
@@ -53,7 +68,7 @@ func BenchmarkParityAggregateExtremaPage(b *testing.B) {
 					wantGroup := groupCount - 1 - offset - read
 					wantLow := float64(wantGroup)
 					if read >= limit || label != labels[wantGroup] || count != groupSize ||
-						total != wantLow*groupSize+1.5 || low != wantLow || peak != wantLow+0.75 {
+						total != wantLow*float64(groupSize)+totalDelta || low != wantLow || peak != wantLow+peakDelta {
 						_ = rows.Close()
 						b.Fatalf("unexpected page row %d: %s %d %g %g %g", read, label, count, total, low, peak)
 					}
