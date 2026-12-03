@@ -39,4 +39,41 @@ func BenchmarkUpsertBatch(b *testing.B) {
 			})
 		}
 	}
+	b.Run("ValueOnlyIndexed", func(b *testing.B) {
+		db := storage.NewDB()
+		b.Cleanup(func() { _ = db.Close() })
+		for _, sql := range []string{
+			"CREATE TABLE inventory (id INT PRIMARY KEY, qty INT, sku TEXT, bin TEXT, seller TEXT)",
+			"CREATE INDEX stock_sku ON inventory (sku)",
+			"CREATE INDEX stock_bin ON inventory (bin)",
+			"CREATE INDEX stock_seller ON inventory (seller)",
+			"CREATE UNIQUE INDEX stock_sku_bin ON inventory (sku, bin)",
+			"CREATE INDEX stock_sku_seller ON inventory (sku, seller)",
+			"CREATE INDEX stock_bin_seller ON inventory (bin, seller)",
+			"INSERT INTO inventory VALUES (1, 1, 'SKU1', 'A1', 'S1')",
+		} {
+			if _, err := Execute(b.Context(), db, "default", mustParse(sql)); err != nil {
+				b.Fatal(err)
+			}
+		}
+		statements := []Statement{
+			mustParse("INSERT INTO inventory (id, qty) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET qty = excluded.qty"),
+			mustParse("INSERT INTO inventory (id, qty) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET qty = excluded.qty"),
+		}
+		b.ReportAllocs()
+		i := 1
+		for b.Loop() {
+			i ^= 1
+			if _, err := Execute(b.Context(), db, "default", statements[i]); err != nil {
+				b.Fatal(err)
+			}
+		}
+		result, err := Execute(b.Context(), db, "default", mustParse("SELECT qty FROM inventory WHERE id = 1"))
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(result.Rows) != 1 || result.Rows[0]["qty"] != i+2 {
+			b.Fatalf("qty after repeated updates = %v, want %d", result.Rows, i+2)
+		}
+	})
 }

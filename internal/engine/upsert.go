@@ -35,14 +35,14 @@ type upsertAssign struct {
 	excludedCol int // used only when every assignment is a direct excluded reference
 }
 
-func prepareInsertOnConflict(env ExecEnv, s *Insert, t *storage.Table, prep *preparedOnConflict) (*preparedOnConflict, *triggerListRunner, *triggerListRunner, error) {
+func prepareInsertOnConflict(env ExecEnv, s *Insert, t *storage.Table, prep *preparedOnConflict, compactUpsert bool) (*preparedOnConflict, *triggerListRunner, *triggerListRunner, error) {
 	if s.OnConflict == nil {
 		return nil, nil, nil, nil
 	}
 	if err := prep.prepare(t, s.OnConflict); err != nil {
 		return nil, nil, nil, err
 	}
-	if s.OnConflict.DoNothing {
+	if s.OnConflict.DoNothing || compactUpsert {
 		return prep, nil, nil, nil
 	}
 	var beforeUpdateRunner, afterUpdateRunner *triggerListRunner
@@ -255,8 +255,9 @@ func applyOnConflictUpdate(
 	}
 	assignments, changedCols := prep.assignmentColumns()
 	plan := env.planFor(s)
+	compactUpsert := plan != nil && plan.singleUpsertSnapshot != nil
 	var nextRow []any
-	if plan != nil && plan.singleUpsertSnapshot != nil && prep.directExcluded &&
+	if compactUpsert && prep.directExcluded &&
 		len(assignments) == 1 && assignments[0].colIdx == assignments[0].excludedCol && len(before) == len(t.Cols) {
 		// The conflict consumes this private VALUES row. Preserve its sole
 		// assignment source and fill the untouched cells from the old row.
@@ -298,7 +299,7 @@ func applyOnConflictUpdate(
 	// The compact snapshot guarantees that this is a single-row UPSERT with
 	// no trigger or foreign-key writes. A full-width row also copies every
 	// cell outside SET unchanged, so its existing index keys remain valid.
-	updateIndexes := plan == nil || plan.singleUpsertSnapshot == nil ||
+	updateIndexes := !compactUpsert ||
 		len(before) != len(nextRow) || upsertTouchesSecondaryIndex(t, changedCols)
 	if updateIndexes {
 		if err := t.CheckSecondaryIndexConstraints(nextRow, conflictRowID); err != nil {
@@ -317,15 +318,21 @@ func applyOnConflictUpdate(
 			return false, nil, err
 		}
 	}
-	if plan != nil && plan.singleUpsertSnapshot != nil {
+	if compactUpsert {
 		plan.singleUpsertSnapshot.RecordUpsertRow(conflictRowID)
 	}
 	t.Rows[conflictRowID] = nextRow
 	t.MarkRowUpdated(conflictRowID)
 	patchConstraintIndexRow(t, conflictRowID, before, nextRow)
-	if updateIndexes && len(indexNames) > 0 {
-		if err := t.UpdateSecondaryIndexRow(conflictRowID, before, nextRow, indexNames); err != nil {
-			return false, nil, err
+	if updateIndexes {
+		if compactUpsert {
+			indexNames = rawIndexNames(t)
+			slices.Sort(indexNames)
+		}
+		if len(indexNames) != 0 {
+			if err := t.UpdateSecondaryIndexRow(conflictRowID, before, nextRow, indexNames); err != nil {
+				return false, nil, err
+			}
 		}
 	}
 	if err := wal.logUpdate(env, conflictRowID, before, nextRow, t.Cols); err != nil {

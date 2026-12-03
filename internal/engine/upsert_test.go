@@ -122,6 +122,12 @@ func TestOnConflictMaintainsAssignedSecondaryIndexColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mustExec(t, db, ctx, `INSERT INTO stock VALUES (3, 'a', 'fresh', 11)
+		ON CONFLICT (id) DO UPDATE SET qty = excluded.qty`)
+	fresh, err := table.LookupSecondaryIndexPoint(table.Indexes["stock_sku"], []any{"a", "fresh"})
+	if err != nil || len(fresh) != 1 || table.Rows[fresh[0]][0] != 3 {
+		t.Fatalf("secondary index after UPSERT append = %v, err %v", fresh, err)
+	}
 	// Embedders can submit row slices directly. Keep the existing index
 	// error if a stored row is missing an indexed cell.
 	table.Rows[0] = table.Rows[0][:2]

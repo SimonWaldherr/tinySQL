@@ -520,6 +520,29 @@ SQLite used 2.13 µs, 236 B/op and nine allocations in the current runs.
 The paired UPSERT latency dropped by 97 ns. The plain INSERT control
 recorded a paired increase of 41 ns and used nine allocations in each build.
 
+Compact UPSERT planning already checks for INSERT and UPDATE triggers. The
+executor reuses that check and gathers sorted secondary-index names only when
+it appends a row or must maintain index entries after a conflict.
+
+Seven alternating 350 ms samples against `f43938e` on the same fixture gave
+medians of 1,855 → 1,796 ns and 644–645 B/op at 13 allocations per UPSERT.
+The paired median reduction was 49 ns. SQLite used 2,119 ns, 236 B/op and
+nine allocations in the current runs. Nine alternating 15,000-operation
+in-memory plain INSERT samples gave a paired median change of −5 ns for
+tinySQL and +27 ns for SQLite. Both tinySQL builds used nine allocations
+per INSERT. The baseline uses `exec_dml_insert.go` and `upsert.go` from
+`f43938e` through a Go overlay.
+
+With six secondary indexes, a benchmark that alternates one unindexed value
+in an existing row used 1,676 → 1,435 ns, 300 → 204 B/op and 5 → 4
+allocations per UPSERT. The paired median reduction was 225 ns across
+seven alternating 300 ms samples against the same baseline.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/engine -run '^$' \
+  -bench '^BenchmarkUpsertBatch$/^ValueOnlyIndexed$' -benchmem -benchtime=300ms -count=7
+```
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

@@ -162,7 +162,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, tmp Row, 
 	rowCount := rows.len()
 	expected := len(t.Cols)
 	plan := env.planFor(s)
-	adoptBlob := plan != nil && plan.singleUpsertSnapshot != nil
+	compactUpsert := plan != nil && plan.singleUpsertSnapshot != nil
 	beforeTriggers, afterTriggers := planTriggers(plan, env, s.Table, storage.TriggerInsert)
 	hasBefore := len(beforeTriggers) > 0
 	hasAfter := len(afterTriggers) > 0
@@ -174,7 +174,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, tmp Row, 
 		afterRunner = &triggerListRunner{triggers: afterTriggers}
 	}
 	var conflictStorage preparedOnConflict
-	onConflictPrep, beforeUpdateRunner, afterUpdateRunner, err := prepareInsertOnConflict(env, s, t, &conflictStorage)
+	onConflictPrep, beforeUpdateRunner, afterUpdateRunner, err := prepareInsertOnConflict(env, s, t, &conflictStorage, compactUpsert)
 	if err != nil {
 		return nil, err
 	}
@@ -197,13 +197,13 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, tmp Row, 
 	if !hasBefore && !hasAfter && !canUpdate {
 		fks = &fkTargetCache{}
 	}
-	// The index set cannot change mid-statement, so its sorted name list is
-	// computed once here instead of being rebuilt and re-sorted on every row.
-	// rawIndexNames is deliberately called (not storage.Table.SortedIndexNames)
-	// so this stays inlined and allocation-free at the call site; see its doc
-	// comment in exec_dml_update.go.
-	indexNames := rawIndexNames(t)
-	sort.Strings(indexNames)
+	// Batches reuse the list across rows. A compact UPSERT needs it only
+	// when it appends a row or changes an index key.
+	var indexNames []string
+	if !compactUpsert {
+		indexNames = rawIndexNames(t)
+		sort.Strings(indexNames)
+	}
 	// Which columns can ever fail validateOneRowConstraint is a pure function
 	// of the schema; computed once here instead of validateRowConstraintsWith
 	// visiting every column of the table (constrained or not) on every row.
@@ -277,7 +277,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, tmp Row, 
 					return nil, err
 				}
 				var cv any
-				if adoptBlob {
+				if compactUpsert {
 					cv, err = coerceCompactUpsertColumnValue(e, v, t.Cols[i])
 				} else {
 					cv, err = coerceColumnValue(v, t.Cols[i])
@@ -339,6 +339,10 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, tmp Row, 
 				return nil, err
 			}
 		}
+		if compactUpsert {
+			indexNames = rawIndexNames(t)
+			sort.Strings(indexNames)
+		}
 		if err := appendInsertRow(&env, t, row, indexNames, wal); err != nil {
 			return nil, err
 		}
@@ -366,7 +370,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, tmp 
 		colIdx[i] = idx
 	}
 	plan := env.planFor(s)
-	adoptBlob := plan != nil && plan.singleUpsertSnapshot != nil
+	compactUpsert := plan != nil && plan.singleUpsertSnapshot != nil
 	beforeTriggers, afterTriggers := planTriggers(plan, env, s.Table, storage.TriggerInsert)
 	hasBefore := len(beforeTriggers) > 0
 	hasAfter := len(afterTriggers) > 0
@@ -378,7 +382,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, tmp 
 		afterRunner = &triggerListRunner{triggers: afterTriggers}
 	}
 	var conflictStorage preparedOnConflict
-	onConflictPrep, beforeUpdateRunner, afterUpdateRunner, err := prepareInsertOnConflict(env, s, t, &conflictStorage)
+	onConflictPrep, beforeUpdateRunner, afterUpdateRunner, err := prepareInsertOnConflict(env, s, t, &conflictStorage, compactUpsert)
 	if err != nil {
 		return nil, err
 	}
@@ -398,13 +402,11 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, tmp 
 	if !hasBefore && !hasAfter && !canUpdate {
 		fks = &fkTargetCache{}
 	}
-	// The index set cannot change mid-statement, so its sorted name list is
-	// computed once here instead of being rebuilt and re-sorted on every row.
-	// rawIndexNames is deliberately called (not storage.Table.SortedIndexNames)
-	// so this stays inlined and allocation-free at the call site; see its doc
-	// comment in exec_dml_update.go.
-	indexNames := rawIndexNames(t)
-	sort.Strings(indexNames)
+	var indexNames []string
+	if !compactUpsert {
+		indexNames = rawIndexNames(t)
+		sort.Strings(indexNames)
+	}
 	// See executeInsertAllColumns: both are pure functions of the schema,
 	// computed once per statement instead of per row.
 	var constrainedBuf [16]int
@@ -454,7 +456,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, tmp 
 				return nil, err
 			}
 			var cv any
-			if adoptBlob {
+			if compactUpsert {
 				cv, err = coerceCompactUpsertColumnValue(vals[i], v, t.Cols[idx])
 			} else {
 				cv, err = coerceColumnValue(v, t.Cols[idx])
@@ -514,6 +516,10 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, tmp 
 			if err := beforeRunner.fireWithBinding(env, binding); err != nil {
 				return nil, err
 			}
+		}
+		if compactUpsert {
+			indexNames = rawIndexNames(t)
+			sort.Strings(indexNames)
 		}
 		if err := appendInsertRow(&env, t, row, indexNames, wal); err != nil {
 			return nil, err
