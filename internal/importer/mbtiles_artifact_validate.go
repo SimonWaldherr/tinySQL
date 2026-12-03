@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -100,6 +101,8 @@ func cacheArtifactFingerprintLocked(root string, fingerprint artifactValidationF
 // the larger interactive-reader cache. Keep first-open RSS bounded even for
 // multi-gigabyte artifacts.
 const artifactValidationMemoryBytes int64 = 32 << 20
+
+const parallelArtifactAuditMinBytes int64 = 16 << 20
 
 // The path cache can hold 128 inventories. Bound the encoded size of each
 // retained manifest so large provenance records stay caller-local.
@@ -218,52 +221,101 @@ func validateArtifact(ctx context.Context, root string, mode artifactValidationM
 			finishArtifactValidation(root, pending, fingerprint, passed)
 		}()
 	}
-	if err := verifyArtifactChecksums(ctx, root, manifest, manifestBytes); err != nil {
+	if err := auditArtifactFiles(ctx, root, manifest, manifestBytes); err != nil {
 		return nil, err
+	}
+	return &manifest, nil
+}
+
+func auditArtifactFiles(ctx context.Context, root string, manifest MBTilesArtifactManifest, manifestBytes []byte) error {
+	var pagePath string
+	var pageInfo os.FileInfo
+	if runtime.GOMAXPROCS(0) > 1 {
+		pagePath = filepath.Join(root, "database", "tinysql.pages")
+		if info, err := os.Stat(pagePath); err == nil && info.Mode().IsRegular() && info.Size() >= parallelArtifactAuditMinBytes {
+			pageInfo = info
+		}
+	}
+	if pageInfo == nil {
+		if err := verifyArtifactChecksums(ctx, root, manifest, manifestBytes); err != nil {
+			return err
+		}
+		return verifyArtifactContents(ctx, root, manifest)
+	}
+
+	// The raw SHA-256 pass and the logical pager audit share no buffers.
+	// Join both before accepting the archive or publishing its fingerprint.
+	auditCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	checksums := make(chan error, 1)
+	go func() {
+		err := verifyArtifactChecksums(auditCtx, root, manifest, manifestBytes)
+		if err != nil {
+			cancel()
+		}
+		checksums <- err
+	}()
+	contentErr := verifyArtifactContents(auditCtx, root, manifest)
+	if err := <-checksums; err != nil {
+		// Report the checksum failure that stopped the logical audit.
+		return err
+	}
+	if contentErr != nil {
+		return contentErr
+	}
+	if info, err := os.Stat(pagePath); err != nil || !sameArtifactFileInfo(pageInfo, info, false) {
+		return errors.New("artifact page file changed during validation")
+	}
+	return checkContext(ctx)
+}
+
+func verifyArtifactContents(ctx context.Context, root string, manifest MBTilesArtifactManifest) (err error) {
+	if err := checkContext(ctx); err != nil {
+		return err
 	}
 	indexConfig, err := os.ReadFile(filepath.Join(root, "indexes", "config.json"))
 	if err != nil {
-		return nil, fmt.Errorf("read index configuration: %w", err)
+		return fmt.Errorf("read index configuration: %w", err)
 	}
 	var config map[string]any
 	if err := json.Unmarshal(indexConfig, &config); err != nil {
-		return nil, fmt.Errorf("decode index configuration: %w", err)
+		return fmt.Errorf("decode index configuration: %w", err)
 	}
 	if coordinate, _ := config["coordinate_system"].(string); coordinate != "TMS" {
-		return nil, errors.New("artifact does not declare TMS coordinates")
+		return errors.New("artifact does not declare TMS coordinates")
 	}
 	db, err := storage.OpenDB(storage.StorageConfig{Mode: storage.ModePagedIndex, Path: filepath.Join(root, "database"), MaxMemoryBytes: artifactValidationMemoryBytes, ReadOnly: true})
 	if err != nil {
-		return nil, fmt.Errorf("open artifact database for validation: %w", err)
+		return fmt.Errorf("open artifact database for validation: %w", err)
 	}
 	defer errutil.Close(db, &err, "close artifact validation database")
 	tableRows := make(map[string]int64, len(manifest.Tables))
 	for _, table := range manifest.Tables {
 		if err := validateArtifactTable(ctx, db, table); err != nil {
-			return nil, err
+			return err
 		}
 		tableRows[table.Name] = table.Rows
 	}
 	metadataDigest, err := validateArtifactMetadata(ctx, db, tableRows["metadata"])
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if expected, _ := manifest.IndexConfig["metadata_digest_sha256"].(string); expected != "" && expected != metadataDigest {
-		return nil, fmt.Errorf("metadata digest mismatch: got %s want %s", metadataDigest, expected)
+		return fmt.Errorf("metadata digest mismatch: got %s want %s", metadataDigest, expected)
 	}
 	digest, err := validateArtifactTiles(ctx, db, manifest.Schema, tableRows)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if manifest.Schema == MBTilesSchemaNormalized {
 		if err := validateArtifactImages(ctx, db, tableRows["images"]); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if expected, _ := manifest.IndexConfig["tile_digest_sha256"].(string); expected != "" && expected != digest {
-		return nil, fmt.Errorf("tile digest mismatch: got %s want %s", digest, expected)
+		return fmt.Errorf("tile digest mismatch: got %s want %s", digest, expected)
 	}
-	return &manifest, nil
+	return nil
 }
 
 func cachedArtifactManifest(root string) *MBTilesArtifactManifest {

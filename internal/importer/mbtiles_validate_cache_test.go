@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -133,6 +134,80 @@ func TestTileArtifactValidationWaitIsScopedAndInterruptible(t *testing.T) {
 	defer stop()
 	if _, err := beginArtifactValidation(waiting, root, fingerprint); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waiting audit returned %v, want deadline exceeded", err)
+	}
+}
+
+func TestTileArtifactParallelAuditRequiresChecksumsAndContents(t *testing.T) {
+	previous := runtime.GOMAXPROCS(2)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+	ctx := t.Context()
+	root := filepath.Join(t.TempDir(), "dataset.ttiles")
+	fixture := make(tileRangeFixture, 256)
+	payload := bytes.Repeat([]byte{123}, 80<<10)
+	for i := range fixture {
+		fixture[i] = TileArtifactTile{Z: 8, X: i, Data: payload}
+	}
+	built, err := ImportTileArtifact(ctx, fixture, root, &MBTilesArtifactOptions{BatchSize: 64, MinFreeBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pagePath := filepath.Join(root, "database", "tinysql.pages")
+	if info, err := os.Stat(pagePath); err != nil || info.Size() < parallelArtifactAuditMinBytes {
+		t.Fatalf("fixture does not reach the parallel audit threshold: %v, %v", info, err)
+	}
+	if _, err := validateArtifact(ctx, root, auditPrivateBuild); err != nil {
+		t.Fatalf("fresh audit of valid archive: %v", err)
+	}
+
+	manifest := built.Manifest
+	path := filepath.Join(root, "manifest.json")
+	const digestKey = "tile_digest_sha256"
+	originalDigest := manifest.IndexConfig[digestKey]
+	writeDigest := func(digest any) {
+		t.Helper()
+		manifest.IndexConfig[digestKey] = digest
+		if err := writeJSONFile(path, manifest); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeChecksumsFile(ctx, root, manifest.Checksums); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeDigest(strings.Repeat("0", 64))
+	if _, err := ValidateMBTilesArtifact(ctx, root); err == nil || !strings.Contains(err.Error(), "tile digest mismatch") {
+		t.Fatalf("archive with valid file checksums and wrong tile digest: %v", err)
+	}
+
+	file, err := os.OpenFile(pagePath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	var first [1]byte
+	if _, err := file.ReadAt(first[:], 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt([]byte{first[0] ^ 0xff}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateMBTilesArtifact(ctx, root); err == nil || !strings.Contains(err.Error(), "checksum mismatch for database/tinysql.pages") {
+		t.Fatalf("archive with a bad page checksum and tile digest: %v", err)
+	}
+	if _, err := file.WriteAt(first[:], 0); err != nil {
+		t.Fatal(err)
+	}
+	writeDigest(originalDigest)
+	if _, err := ValidateMBTilesArtifact(ctx, root); err != nil {
+		t.Fatalf("audit after repairing the archive: %v", err)
+	}
+	manifestBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := auditArtifactFiles(ctx, root, manifest, manifestBytes); !errors.Is(err, context.Canceled) {
+		t.Fatalf("parallel audit with canceled context: %v", err)
 	}
 }
 

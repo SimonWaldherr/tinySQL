@@ -518,6 +518,35 @@ GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
   -benchmem -benchtime=160ms -count=5
 ```
 
+### Concurrent file and content checks
+
+With at least two Go workers and a page file of at least 16 MiB, the audit
+can hash the archive files while it checks the table records and indexes.
+It accepts the result after both checks succeed and the page file still
+matches its identity at the start of the audit. A checksum error cancels
+the content check and takes precedence in the returned error. Smaller
+archives and single-worker runs check the files first.
+
+Five alternating 140 ms samples against `f43938e` on the same host measured
+the following medians at `GOMAXPROCS=2`.
+
+| Workload | Time | Go B/op |
+| --- | ---: | ---: |
+| Normalized full audit | 33.47 → 22.70 ms | 10,507,462 → 10,509,878 |
+| Flat full audit with overflow | 27.22 → 16.59 ms | 9,325,249 → 9,329,151 |
+| Flat full audit with inline tiles | 11.77 → 11.67 ms | 9,175,728 → 9,175,336 |
+| Open and read, uncached audit | 6.06 → 6.06 ms | 1,722,273 → 1,721,216 |
+
+With one Go worker, the two large audits measured 31.36 → 30.99 ms and
+25.03 → 25.20 ms. Corruption tests cover mismatched tile digests with valid
+file hashes, bad file hashes, cancellation and successful revalidation.
+
+```sh
+GOMAXPROCS=2 go test -tags sqliteimport ./internal/importer -run '^$' \
+  -bench '^(BenchmarkValidate(TileArtifact|TileArtifactOverflow|NormalizedMBTilesArtifact)|BenchmarkFirstNormalizedTileRead)$' \
+  -benchmem -benchtime=140ms -count=5
+```
+
 Ordered imports can leave a nearly full rightmost B-tree leaf intact when
 starting a new one.
 Importing the repository's `cmd/query_files_wasm/demo.mbtiles` (341 PNG tiles,
