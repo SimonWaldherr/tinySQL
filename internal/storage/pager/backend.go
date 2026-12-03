@@ -337,49 +337,20 @@ func (pb *PageBackend) SaveTable(tenant string, td *TableData) error {
 		}
 	}
 
-	// Create a new B+Tree for the table.
-	bt, err := CreateBTree(pb.pager, txID)
+	root, err := pb.rebuildTableRows(txID, td.Rows)
 	if err != nil {
 		_ = pb.pager.AbortTx(txID)
 		return err
 	}
 
-	// Row IDs increase monotonically during a rebuild. Pack the right edge
-	// and store medium-sized records inline to avoid overflow pages and
-	// their corresponding WAL images.
-	bt.overflowThresh = btreeRecordCapacity(pb.pager.pageSize) / 2
-	bt.packRightEdge = true
-
-	// Insert all rows using compact binary encoding.
-	var encBuf []byte
-	var key [8]byte
-	for i, row := range td.Rows {
-		binary.BigEndian.PutUint64(key[:], uint64(i))
-		encBuf = MarshalRow(row, encBuf)
-		if err := bt.Insert(txID, key[:], encBuf); err != nil {
-			_ = pb.pager.AbortTx(txID)
-			return fmt.Errorf("insert row %d: %w", i, err)
-		}
-	}
-
 	indexes := make([]IndexInfo, 0, len(td.Indexes))
 	for _, index := range td.Indexes {
-		indexTree, createErr := CreateBTree(pb.pager, txID)
-		if createErr != nil {
+		indexRoot, err := pb.rebuildIndex(txID, index)
+		if err != nil {
 			_ = pb.pager.AbortTx(txID)
-			return fmt.Errorf("create index %s: %w", index.Name, createErr)
+			return fmt.Errorf("rebuild index %s: %w", index.Name, err)
 		}
-		for _, entry := range index.Entries {
-			if len(entry.Key) == 0 || len(entry.RowIDs) == 0 {
-				_ = pb.pager.AbortTx(txID)
-				return fmt.Errorf("index %s has invalid entry", index.Name)
-			}
-			if err := indexTree.Insert(txID, entry.Key, marshalRowIDs(entry.RowIDs)); err != nil {
-				_ = pb.pager.AbortTx(txID)
-				return fmt.Errorf("insert index %s: %w", index.Name, err)
-			}
-		}
-		index.RootPageID = indexTree.Root()
+		index.RootPageID = indexRoot
 		index.Entries = nil
 		indexes = append(indexes, index)
 	}
@@ -392,7 +363,7 @@ func (pb *PageBackend) SaveTable(tenant string, td *TableData) error {
 	catEntry := CatalogEntry{
 		Tenant:        tenant,
 		Table:         td.Name,
-		RootPageID:    bt.Root(),
+		RootPageID:    root,
 		Columns:       columnsToCatalog(td.Columns),
 		Indexes:       indexes,
 		RowCount:      int64(len(td.Rows)),
@@ -415,6 +386,61 @@ func (pb *PageBackend) SaveTable(tenant string, td *TableData) error {
 	}
 
 	return nil
+}
+
+func (pb *PageBackend) rebuildTableRows(txID TxID, rows [][]any) (PageID, error) {
+	builder := newOrderedTreeBuilder(pb.pager, txID)
+	defer builder.releaseLeaf()
+	builder.tree.overflowThresh = btreeRecordCapacity(pb.pager.pageSize) / 2
+	var encBuf []byte
+	var key [8]byte
+	for i, row := range rows {
+		binary.BigEndian.PutUint64(key[:], uint64(i))
+		encBuf = MarshalRow(row, encBuf)
+		if err := builder.append(key[:], encBuf); err != nil {
+			return InvalidPageID, fmt.Errorf("insert row %d: %w", i, err)
+		}
+	}
+	return builder.tree.Root(), builder.finish()
+}
+
+func (pb *PageBackend) rebuildIndex(txID TxID, index IndexInfo) (PageID, error) {
+	ordered := true
+	for i, entry := range index.Entries {
+		if len(entry.Key) == 0 || len(entry.RowIDs) == 0 {
+			return InvalidPageID, fmt.Errorf("invalid entry at position %d", i)
+		}
+		if i > 0 && bytes.Compare(index.Entries[i-1].Key, entry.Key) >= 0 {
+			ordered = false
+		}
+	}
+
+	var tree *BTree
+	var builder *orderedTreeBuilder
+	var insert func([]byte, []byte) error
+	if ordered {
+		builder = newOrderedTreeBuilder(pb.pager, txID)
+		defer builder.releaseLeaf()
+		tree, insert = builder.tree, builder.append
+	} else {
+		var err error
+		tree, err = CreateBTree(pb.pager, txID)
+		if err != nil {
+			return InvalidPageID, err
+		}
+		insert = func(key, value []byte) error { return tree.Insert(txID, key, value) }
+	}
+	for _, entry := range index.Entries {
+		if err := insert(entry.Key, marshalRowIDs(entry.RowIDs)); err != nil {
+			return InvalidPageID, err
+		}
+	}
+	if builder != nil {
+		if err := builder.finish(); err != nil {
+			return InvalidPageID, err
+		}
+	}
+	return tree.Root(), nil
 }
 
 // AppendRows inserts newRows into an existing table's B+Tree in place,
@@ -571,7 +597,7 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 	// Checkpoint after each batch so dirty pages become eligible for eviction.
 	// Retaining every dirty page would grow the cache and make eviction scan
 	// more unevictable pages as the import proceeds.
-	if err := pb.Sync(); err != nil {
+	if err := pb.syncLocked(); err != nil {
 		return firstRowID, fmt.Errorf("checkpoint after append: %w", err)
 	}
 
@@ -1186,6 +1212,12 @@ func (pb *PageBackend) TableExists(tenant, name string) bool {
 
 // Sync performs a checkpoint.
 func (pb *PageBackend) Sync() error {
+	pb.mu.RLock()
+	defer pb.mu.RUnlock()
+	return pb.syncLocked()
+}
+
+func (pb *PageBackend) syncLocked() error {
 	pb.syncCount.Add(1)
 	return pb.pager.Checkpoint()
 }

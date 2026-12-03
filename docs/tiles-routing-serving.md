@@ -115,6 +115,38 @@ flush dirty pages after each batch, writing adjacent pages in runs of up to
 32. The builder syncs the completed database before validation. Mutable
 paged-index databases use WAL-backed writes.
 
+### WAL space during mutable table rebuilds
+
+A full `SaveTable` rebuild appends increasing row IDs to a new B-tree.
+Its builder writes each leaf to the WAL once, after filling the leaf and
+setting its sibling links. Secondary indexes use the same path for strictly
+increasing keys. Their ordered-builder WAL records are ordinary full-page
+images. Recovery applies the completed leaves after the transaction commits.
+The pager also skips LRU rescans while every cached frame is dirty or pinned.
+
+`BenchmarkPageBackendSaveTileTable` rebuilds and checkpoints a 1,536-row
+BLOB table with a secondary index and a 4 MiB page cache. Five alternating
+samples of three rebuilds against `9352616` on Apple M2 Max with Go 1.27.4
+and one Go worker measured 44,497,414 → 19,230,214 WAL bytes just before
+checkpoint. Both runs produced an 18,079,744-byte page file. Median time
+was 664 → 247 ms, with 326–2,049 ms before and 238–439 ms after. The
+file sizes were identical across the samples within each build.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/storage/pager -run '^$' \
+  -bench '^BenchmarkPageBackendSaveTileTable$' -benchmem -benchtime=3x -count=5
+```
+
+The regional regression uses 6,646 map rows and 11,465 image rows. It
+checkpoints the initial rebuild, runs SQL UPDATE, DELETE and INSERT, then
+reopens the database and verifies the remaining tiles byte for byte.
+
+```sh
+go test ./internal/engine -run '^TestPagedIndexRegionalMBTilesReplaceDeleteInsert$' -count=1
+```
+
+### Archive validation
+
 The manifest and checksum sidecar share the initial file digests. The
 publication audit independently recomputes them from disk, verifies the
 indexes and checks the logical digests. For conversion from normalized

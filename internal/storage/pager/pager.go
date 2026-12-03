@@ -49,6 +49,9 @@ type PageBufferPool struct {
 	// once per AppendRows batch (see backend.go), and that scan previously
 	// cost O(MaxCachePages) even when only a handful of frames were dirty.
 	dirty map[PageID]*PageFrame
+	// A failed eviction remains conclusive until a clean page becomes
+	// unpinned, a page is cleaned, or an evictable frame enters the cache.
+	noEvictable bool
 	// loads coordinates a cold read of one page. It is intentionally scoped to
 	// a PageID, so unrelated cold pages still issue I/O in parallel while a
 	// stampede for one tile/index page performs exactly one physical read.
@@ -137,6 +140,9 @@ func (bp *PageBufferPool) put(f *PageFrame) {
 	}
 	bp.pages[f.id] = f
 	bp.pushFront(f)
+	if f.pinned == 0 && !f.dirty {
+		bp.noEvictable = false
+	}
 }
 
 // putReadOnly inserts a just-loaded page while bp.mu is held. When all
@@ -149,6 +155,9 @@ func (bp *PageBufferPool) putReadOnly(f *PageFrame) {
 	}
 	bp.pages[f.id] = f
 	bp.pushFront(f)
+	if f.pinned == 0 {
+		bp.noEvictable = false
+	}
 }
 
 func (bp *PageBufferPool) unpin(id PageID) {
@@ -162,8 +171,12 @@ func (bp *PageBufferPool) unpin(id PageID) {
 	}
 	if f, ok := bp.get(id); ok && f.pinned > 0 {
 		f.pinned--
-		if bp.closed && f.pinned == 0 {
-			bp.remove(id)
+		if f.pinned == 0 {
+			if bp.closed {
+				bp.remove(id)
+			} else if bp.noEvictable && !f.dirty {
+				bp.noEvictable = false
+			}
 		}
 	}
 }
@@ -187,6 +200,14 @@ func (bp *PageBufferPool) markDirty(f *PageFrame) {
 	bp.dirty[f.id] = f
 }
 
+func (bp *PageBufferPool) markClean(f *PageFrame) {
+	f.dirty = false
+	delete(bp.dirty, f.id)
+	if f.pinned == 0 {
+		bp.noEvictable = false
+	}
+}
+
 // evictOne removes the least-recently-used clean, unpinned page.
 // Returns the detached frame, or nil if no page can be evicted.
 //
@@ -196,12 +217,16 @@ func (bp *PageBufferPool) markDirty(f *PageFrame) {
 // cache remains strictly bounded; mutable imports may temporarily exceed the
 // target while a transaction is being built, but never lose durability.
 func (bp *PageBufferPool) evictOne() *PageFrame {
+	if bp.noEvictable {
+		return nil
+	}
 	for f := bp.tail; f != nil; f = f.prev {
 		if f.pinned == 0 && !f.dirty {
 			bp.remove(f.id)
 			return f
 		}
 	}
+	bp.noEvictable = true
 	return nil
 }
 
@@ -884,8 +909,7 @@ func (p *Pager) flushDirtyPages() error {
 		if err := p.writePageRaw(id, f.buf); err != nil {
 			return fmt.Errorf("checkpoint flush page %d: %w", id, err)
 		}
-		f.dirty = false
-		delete(p.pool.dirty, id)
+		p.pool.markClean(f)
 	}
 	return nil
 }
@@ -926,8 +950,7 @@ func (p *Pager) flushArtifactPages() error {
 			}
 		}
 		for _, id := range ids[:n] {
-			p.pool.dirty[id].dirty = false
-			delete(p.pool.dirty, id)
+			p.pool.markClean(p.pool.dirty[id])
 		}
 		ids = ids[n:]
 	}
