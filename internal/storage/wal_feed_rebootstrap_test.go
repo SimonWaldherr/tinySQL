@@ -9,7 +9,14 @@ import (
 )
 
 func TestAdvancedWALRepairsTornTailBeforeAppending(t *testing.T) {
+	t.Run("small", func(t *testing.T) { testAdvancedWALRepairsTornTail(t, 0) })
+	t.Run("large", func(t *testing.T) { testAdvancedWALRepairsTornTail(t, 144<<10) })
+}
+
+func testAdvancedWALRepairsTornTail(t *testing.T, payloadSize int) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "primary.wal")
+	payload := bytes.Repeat([]byte("x"), payloadSize)
 	open := func() *AdvancedWAL {
 		t.Helper()
 		wal, err := OpenAdvancedWAL(AdvancedWALConfig{Path: path, SyncMode: WALSyncNormal})
@@ -24,8 +31,8 @@ func TestAdvancedWALRepairsTornTailBeforeAppending(t *testing.T) {
 		if _, err := wal.LogBegin(tx); err != nil {
 			t.Fatal(err)
 		}
-		cols := []Column{{Name: "id", Type: IntType}}
-		if _, err := wal.LogInsert(tx, "default", "events", int64(tx)-1, []any{int(tx)}, cols); err != nil {
+		cols := []Column{{Name: "id", Type: IntType}, {Name: "payload", Type: BlobType}}
+		if _, err := wal.LogInsert(tx, "default", "events", int64(tx)-1, []any{int(tx), payload}, cols); err != nil {
 			t.Fatal(err)
 		}
 		commit, err := wal.LogCommit(tx)
@@ -66,8 +73,16 @@ func TestAdvancedWALRepairsTornTailBeforeAppending(t *testing.T) {
 		t.Fatalf("expected WAL to end exactly at the last complete record: len=%d counter=%d err=%v", len(repaired), wal.bytes.n, err)
 	}
 	appendRow(wal, 2)
-	if records, _, err := ReadCommittedSince(wal, uint64(cursor)); err != nil || len(records) != 1 {
+	records, _, err := ReadCommittedSince(wal, uint64(cursor))
+	if err != nil || len(records) != 1 {
 		t.Fatalf("feed after repair: records=%d err=%v", len(records), err)
+	}
+	image := records[0].AfterImage
+	if len(image) != 2 || image[0] != 2 {
+		t.Fatalf("feed returned the wrong appended row: %v", image)
+	}
+	if got, _ := image[1].([]byte); !bytes.Equal(got, payload) {
+		t.Fatal("feed changed the appended payload")
 	}
 	if err := wal.Close(); err != nil {
 		t.Fatal(err)

@@ -93,7 +93,7 @@ func ReadCommittedSince(wal *AdvancedWAL, sinceLSN uint64) ([]WALRecord, uint64,
 	}
 	defer func() { _ = file.Close() }()
 
-	dec := newWALRecordDecoder(file)
+	dec := wal.newRecordDecoder(file)
 
 	// As in Recover, each transaction buffers operations until its COMMIT.
 	pending := make(map[TxID][]WALRecord)

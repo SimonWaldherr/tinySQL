@@ -20,8 +20,14 @@ type walRecordDecoder struct {
 	hitEOF bool
 }
 
-func newWALRecordDecoder(file *os.File) *walRecordDecoder {
-	d := &walRecordDecoder{file: file, reader: bufio.NewReader(file)}
+func (w *AdvancedWAL) newRecordDecoder(file *os.File) *walRecordDecoder {
+	bufferSize := 4096
+	// Coalesce reads during larger WAL scans. The byte count only sizes
+	// the buffer and never limits the range the decoder can read.
+	if w.bytes != nil && w.bytes.n >= 128<<10 {
+		bufferSize = 32 << 10
+	}
+	d := &walRecordDecoder{file: file, reader: bufio.NewReaderSize(file, bufferSize)}
 	d.gob = gob.NewDecoder(d)
 	return d
 }

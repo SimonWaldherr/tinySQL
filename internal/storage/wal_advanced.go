@@ -130,11 +130,13 @@ type AdvancedWAL struct {
 	// slower than a freshly opened database.
 	bufferSize int
 
-	// Gob encoder and scratch for writes under mu.
+	// Gob encoder and record scratch for writes under mu.
 	encoder            *gob.Encoder
 	writeRecordScratch WALRecord
-	writeChecksum      walChecksumWriter
-	writeChecksumBytes [64]byte
+
+	// Checksum scratch for writes, recovery and feed reads under mu.
+	checksum      walChecksumWriter
+	checksumBytes [64]byte
 
 	// Next LSN to assign
 	nextLSN LSN
@@ -955,7 +957,7 @@ func (w *AdvancedWAL) Recover(db *DB) (int, error) {
 	}
 	defer func() { _ = file.Close() }()
 
-	dec := newWALRecordDecoder(file)
+	dec := w.newRecordDecoder(file)
 
 	// Track pending transactions
 	pending := make(map[TxID][]*WALRecord)
@@ -1224,7 +1226,7 @@ func (w *AdvancedWAL) writeRecord(record WALRecord) error {
 	// Gob consumes the record synchronously. Release row images and column
 	// descriptors even when an encoding error ends the write early.
 	defer func() { *scratch = WALRecord{} }()
-	scratch.Checksum = calculateWALChecksum(scratch, &w.writeChecksum, &w.writeChecksumBytes)
+	scratch.Checksum = w.calculateChecksum(scratch)
 	return w.encoder.Encode(scratch)
 }
 
@@ -1279,14 +1281,10 @@ var walBlobByteTokens = func() [256]walBlobByteToken {
 
 // calculateChecksum computes a CRC32-Castagnoli checksum over every record
 // field — including the before/after row images, which the legacy checksum
-// did not cover, so image corruption previously went undetected.
+// did not cover, so image corruption previously went undetected. The caller
+// holds w.mu while using the shared scratch.
 func (w *AdvancedWAL) calculateChecksum(record *WALRecord) uint32 {
-	var h walChecksumWriter
-	var scratch [64]byte
-	return calculateWALChecksum(record, &h, &scratch)
-}
-
-func calculateWALChecksum(record *WALRecord, h *walChecksumWriter, scratch *[64]byte) uint32 {
+	h, scratch := &w.checksum, &w.checksumBytes
 	h.crc = 0
 	// The fixed fields and names form one contiguous CRC fragment. Ordinary
 	// identifiers fit in the scratch buffer; oversized names grow without truncation.

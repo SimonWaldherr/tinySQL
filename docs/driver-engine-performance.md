@@ -775,6 +775,29 @@ GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -bench '^Benchmark(AdvancedWAL|SQLiteWAL)PreparedKeyValueUpsert$' -benchmem -benchtime=1024x -count=7
 ```
 
+### WAL recovery and replication scans
+
+AdvancedWAL recovery and replication reuse the writer's checksum workspace
+while holding the WAL mutex. Logs of at least 128 KiB use a 32 KiB read
+buffer. Smaller logs use 4 KiB. Recovery still tracks offsets by bytes the
+Gob decoder consumes, including when it restarts at a concatenated stream
+or trims an incomplete tail.
+
+Five alternating pairs against `32f0e51` on Apple M2 Max with Go 1.27.4 and
+one Go worker gave these medians. The feed scans 4,000 single-row
+transactions and returns the last 16 rows. Recovery replays 300 single-row
+transactions on top of a 4,000-row indexed table.
+
+| Workload | Time before → after | B/op before → after | Allocations before → after |
+| --- | ---: | ---: | ---: |
+| Read recent committed rows | 6.486 → 6.139 ms | 2,601,201 → 1,805,870 | 84,357 → 60,357 |
+| Recover many small transactions | 2.010 → 1.725 ms | 800,580 → 738,246 | 18,006 → 16,199 |
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/storage -run '^$' \
+  -bench '^BenchmarkAdvancedWAL(ReadRecent|RecoverManySmallTx)$' -benchmem -benchtime=12x -count=5
+```
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads
