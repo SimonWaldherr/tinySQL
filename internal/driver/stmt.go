@@ -26,9 +26,9 @@ type stmt struct {
 // preparedBlob is an argument copy owned by a single positional bind slot.
 type preparedBlob []byte
 
-// preparedUpsertBlob owns the checker copy. A raw driver caller reusing the
+// preparedInsertBlob owns the checker copy. A raw driver caller reusing the
 // checked value gets a new copy for each claim after the first.
-type preparedUpsertBlob struct {
+type preparedInsertBlob struct {
 	value   any // []byte boxed once for the checker and first bind
 	owner   *preparedQuery
 	claimed atomic.Bool
@@ -39,10 +39,10 @@ func (s *stmt) CheckNamedValue(nv *driver.NamedValue) error {
 		// Detach now so later parameter conversions cannot change this value.
 		// A positional BLOB is bound once, so the AST can take this copy.
 		detached := append([]byte(nil), blob...)
-		slots := s.prepared.directUpsertBlobs
+		slots := s.prepared.directInsertBlobs
 		if nv.Ordinal > 0 && nv.Ordinal <= len(slots) && slots[nv.Ordinal-1] &&
 			s.c != nil && s.c.srv != nil && !s.c.srv.embeddedDB {
-			nv.Value = &preparedUpsertBlob{value: detached, owner: s.prepared}
+			nv.Value = &preparedInsertBlob{value: detached, owner: s.prepared}
 		} else {
 			nv.Value = preparedBlob(detached)
 		}
@@ -62,7 +62,7 @@ type preparedQuery struct {
 	markers           []string
 	argOrder          []int // occurrence -> zero-based argument; nil for positional templates
 	inputCount        int
-	directUpsertBlobs []bool // positional slots that appear directly in an UPSERT VALUES row
+	directInsertBlobs []bool // positional slots that appear directly in a compatible VALUES row
 	pool              sync.Pool
 }
 
@@ -241,15 +241,19 @@ func buildPreparedQuery(sqlText string) (*preparedQuery, error) {
 		return nil, err
 	}
 	if argOrder == nil {
-		prepared.directUpsertBlobs = directUpsertBlobSlots(exec.statement, exec.params)
+		prepared.directInsertBlobs = directInsertBlobSlots(exec.statement, exec.params)
 	}
 	prepared.pool.Put(exec)
 	return prepared, nil
 }
 
-func directUpsertBlobSlots(statement engine.Statement, params []*engine.Literal) []bool {
+func directInsertBlobSlots(statement engine.Statement, params []*engine.Literal) []bool {
 	insert, ok := statement.(*engine.Insert)
-	if !ok || insert.OnConflict == nil || insert.OnConflict.DoNothing || len(insert.Rows) != 1 {
+	if !ok || len(insert.Rows) != 1 {
+		return nil
+	}
+	if insert.OnConflict == nil && (insert.Cached || insert.OnConflictDoNothing || len(insert.Returning) > 0) ||
+		insert.OnConflict != nil && insert.OnConflict.DoNothing {
 		return nil
 	}
 	direct := make(map[*engine.Literal]struct{}, len(insert.Rows[0]))
@@ -281,7 +285,7 @@ func (p *preparedQuery) bind(exec *preparedExecution, args []driver.NamedValue) 
 }
 
 func (p *preparedQuery) bindLiteral(literal *engine.Literal, value any) {
-	if blob, ok := value.(*preparedUpsertBlob); ok {
+	if blob, ok := value.(*preparedInsertBlob); ok {
 		owned := blob.value
 		transfer := blob.owner == p
 		if !transfer || blob.claimed.Swap(true) {

@@ -52,6 +52,7 @@ import (
 	"math/rand"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"testing"
 
 	_ "github.com/SimonWaldherr/tinySQL/driver"
@@ -357,6 +358,42 @@ func BenchmarkParityKeyValueLookup(b *testing.B) {
 						}
 					}
 				})
+			}
+		})
+	}
+}
+
+// BenchmarkParityKeyValueInsert measures append-only prepared writes of
+// independent 256-byte BLOBs.
+func BenchmarkParityKeyValueInsert(b *testing.B) {
+	for _, e := range []struct{ name, driver, dsn, ddl string }{
+		{"tinySQL", "tinysql", "mem://?tenant=default", "CREATE VIRTUAL TABLE kv USING keyvalue"},
+		{"SQLite", "sqlite", ":memory:", "CREATE TABLE kv (key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID"},
+	} {
+		b.Run(e.name, func(b *testing.B) {
+			db := openParity(b, e.driver, e.dsn)
+			mustExec(b, db, e.ddl)
+			insert, err := db.Prepare(`INSERT INTO kv (key, value) VALUES (?, ?)`)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer insert.Close()
+			payload := make([]byte, 256)
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				i++
+				binary.LittleEndian.PutUint64(payload, uint64(i))
+				if _, err := insert.Exec(strconv.Itoa(i), payload); err != nil {
+					b.Fatal(err)
+				}
+			}
+			for _, row := range []int{1, i} {
+				var got []byte
+				key := strconv.Itoa(row)
+				if err := db.QueryRow(`SELECT value FROM kv WHERE key = ?`, key).Scan(&got); err != nil || len(got) != len(payload) || binary.LittleEndian.Uint64(got) != uint64(row) {
+					b.Fatalf("read insert for %q: got %d bytes, err %v", key, len(got), err)
+				}
 			}
 		})
 	}

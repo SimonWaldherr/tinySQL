@@ -149,13 +149,32 @@ func evalInsertValue(env *ExecEnv, expr Expr) (any, error) {
 	return evalExpr(*env, expr, nil)
 }
 
-func coerceCompactUpsertColumnValue(expr Expr, value any, column storage.Column) (any, error) {
-	if literal, ok := expr.(*Literal); ok && literal.ownsBlob && isNativeBlobColumn(column) {
-		// Each bound value may be transferred to only one stored cell.
-		literal.ownsBlob = false
-		return coerceBlob(value, true)
+func evalInsertColumnValue(env *ExecEnv, expr Expr, column storage.Column, adoptBlob bool) (any, error) {
+	var value any
+	var err error
+	ownsBlob := false
+	if literal, ok := expr.(*Literal); ok {
+		value = literal.Val
+		if literal.ownsBlob && adoptBlob && isNativeBlobColumn(column) {
+			// Each bound value may be transferred to only one stored cell.
+			literal.ownsBlob = false
+			ownsBlob = true
+		}
+	} else {
+		value, err = evalExpr(*env, expr, nil)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return coerceColumnValue(value, column)
+	if ownsBlob {
+		value, err = coerceBlob(value, true)
+	} else {
+		value, err = coerceColumnValue(value, column)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("column %q: %w", column.Name, err)
+	}
+	return value, nil
 }
 
 func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *insertRowSource) (*ResultSet, error) {
@@ -182,6 +201,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 	// once before the row loop and skip that map entirely when neither triggers
 	// nor RETURNING needs it.
 	needsInsertRow := hasBefore || hasAfter || len(s.Returning) > 0
+	adoptBlob := compactUpsert || (!needsInsertRow && onConflictPrep == nil && !s.OnConflictDoNothing && rowCount == 1)
 	canUpdate := onConflictPrep != nil && !onConflictPrep.clause.DoNothing
 	var returningRows []Row
 	if len(s.Returning) > 0 {
@@ -272,18 +292,9 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 			}
 			row = arena.row(expected)
 			for i, e := range vals {
-				v, err := evalInsertValue(&env, e)
+				cv, err := evalInsertColumnValue(&env, e, t.Cols[i], adoptBlob)
 				if err != nil {
 					return nil, err
-				}
-				var cv any
-				if compactUpsert {
-					cv, err = coerceCompactUpsertColumnValue(e, v, t.Cols[i])
-				} else {
-					cv, err = coerceColumnValue(v, t.Cols[i])
-				}
-				if err != nil {
-					return nil, fmt.Errorf("column %q: %w", t.Cols[i].Name, err)
 				}
 				row[i] = cv
 			}
@@ -387,6 +398,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 		return nil, err
 	}
 	needsInsertRow := hasBefore || hasAfter || len(s.Returning) > 0
+	adoptBlob := compactUpsert || (!needsInsertRow && onConflictPrep == nil && !s.OnConflictDoNothing && rowCount == 1)
 	canUpdate := onConflictPrep != nil && !onConflictPrep.clause.DoNothing
 	var returningRows []Row
 	if len(s.Returning) > 0 {
@@ -451,18 +463,9 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 			}
 		}
 		for i, idx := range colIdx {
-			v, err := evalInsertValue(&env, vals[i])
+			cv, err := evalInsertColumnValue(&env, vals[i], t.Cols[idx], adoptBlob)
 			if err != nil {
 				return nil, err
-			}
-			var cv any
-			if compactUpsert {
-				cv, err = coerceCompactUpsertColumnValue(vals[i], v, t.Cols[idx])
-			} else {
-				cv, err = coerceColumnValue(v, t.Cols[idx])
-			}
-			if err != nil {
-				return nil, fmt.Errorf("column %q: %w", t.Cols[idx].Name, err)
 			}
 			row[idx] = cv
 		}

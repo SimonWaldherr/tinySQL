@@ -53,13 +53,24 @@ func TestPreparedUpsertDetachesBlobDuringArgumentCheck(t *testing.T) {
 	}
 }
 
-func TestPreparedUpsertReusesCheckedArgumentWithoutSharingCells(t *testing.T) {
-	for _, mode := range []string{"managed", "embedded"} {
-		t.Run(mode, func(t *testing.T) {
+func TestPreparedInsertAndUpsertReuseCheckedBlobWithoutSharingCells(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		conflict    string
+		embedded    bool
+		withTrigger bool
+	}{
+		{name: "insert/managed"},
+		{name: "insert/embedded", embedded: true},
+		{name: "insert/trigger", withTrigger: true},
+		{name: "upsert/managed", conflict: " ON CONFLICT (key) DO UPDATE SET value = excluded.value"},
+		{name: "upsert/embedded", conflict: " ON CONFLICT (key) DO UPDATE SET value = excluded.value", embedded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			db := storage.NewDB()
 			defer db.Close()
 			srv := newServer(db, cfg{tenant: "default"})
-			if mode == "embedded" {
+			if tc.embedded {
 				srv = newEmbeddedServer(db)
 			}
 			c := &conn{srv: srv, tenant: "default"}
@@ -67,19 +78,27 @@ func TestPreparedUpsertReusesCheckedArgumentWithoutSharingCells(t *testing.T) {
 			if _, err := c.execSQL(ctx, `CREATE VIRTUAL TABLE kv USING keyvalue`); err != nil {
 				t.Fatal(err)
 			}
-			raw, err := c.Prepare(`INSERT INTO kv VALUES (?, ?)
-				ON CONFLICT (key) DO UPDATE SET value = excluded.value`)
+			raw, err := c.Prepare(`INSERT INTO kv VALUES (?, ?)` + tc.conflict)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer raw.Close()
-			upsert := raw.(*stmt)
+			insert := raw.(*stmt)
+			if tc.withTrigger {
+				if _, err := c.execSQL(ctx, `CREATE TABLE audit (size INT)`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.execSQL(ctx, `CREATE TRIGGER audit_insert AFTER INSERT ON kv
+					BEGIN INSERT INTO audit VALUES (LENGTH(NEW.value)); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
 			input := []byte{1, 2}
 			args := []driver.NamedValue{{Ordinal: 1, Value: "a"}, {Ordinal: 2, Value: input}}
-			if err := upsert.CheckNamedValue(&args[1]); err != nil {
+			if err := insert.CheckNamedValue(&args[1]); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := upsert.ExecContext(ctx, args); err != nil {
+			if _, err := insert.ExecContext(ctx, args); err != nil {
 				t.Fatal(err)
 			}
 			clear(input)
@@ -88,18 +107,37 @@ func TestPreparedUpsertReusesCheckedArgumentWithoutSharingCells(t *testing.T) {
 				t.Fatal(err)
 			}
 			a := table.Rows[0][1].([]byte)
+			checked, marked := args[1].Value.(*preparedInsertBlob)
+			if marked == tc.embedded {
+				t.Fatalf("checked BLOB has transfer marker = %t, embedded = %t", marked, tc.embedded)
+			}
+			if marked {
+				transferred := &checked.value.([]byte)[0] == &a[0]
+				if transferred == tc.withTrigger {
+					t.Fatalf("stored BLOB transferred = %t, trigger = %t", transferred, tc.withTrigger)
+				}
+			}
 			wantFirst := []byte{1, 2}
-			if mode == "embedded" {
+			if tc.embedded {
 				// The embedding API can access the stored cell directly.
 				a[0], wantFirst[0] = 9, 9
 			}
 			args[0].Value = "b"
-			if _, err := upsert.ExecContext(ctx, args); err != nil {
+			if _, err := insert.ExecContext(ctx, args); err != nil {
 				t.Fatal(err)
 			}
 			b := table.Rows[1][1].([]byte)
 			if !bytes.Equal(a, wantFirst) || !bytes.Equal(b, []byte{1, 2}) || &a[0] == &b[0] {
 				t.Fatalf("checked argument did not produce independent values: %x and %x", a, b)
+			}
+			if tc.withTrigger {
+				audit, err := db.Get("default", "audit")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(audit.Rows, [][]any{{2}, {2}}) {
+					t.Fatalf("trigger audit = %v, want both BLOB lengths", audit.Rows)
+				}
 			}
 		})
 	}
@@ -119,7 +157,7 @@ func TestPreparedUpsertBlobHandoffUsesDirectValuesSlots(t *testing.T) {
 		if err := upsert.CheckNamedValue(&arg); err != nil {
 			t.Fatal(err)
 		}
-		if _, marked := arg.Value.(*preparedUpsertBlob); marked != want {
+		if _, marked := arg.Value.(*preparedInsertBlob); marked != want {
 			t.Fatalf("argument %d transfer marker = %t, want %t", i+1, marked, want)
 		}
 	}

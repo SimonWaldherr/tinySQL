@@ -567,6 +567,33 @@ Nine alternating 100,000-operation in-memory plain INSERT samples had
 medians of 1,549 ns, 695 B/op and eight allocations in both tinySQL builds.
 Prepared BLOB point reads used 968 B/op and 14 allocations in both builds.
 
+## Prepared single-row BLOB INSERT
+
+A driver-owned database can also transfer the copy of a positional BLOB
+argument into a native BLOB column for a plain single-row INSERT. The argument
+must appear directly in `VALUES`. The executor checks live trigger metadata
+and uses the copy path if the INSERT fires triggers or has a `RETURNING` clause.
+Each reuse of the checked argument stores an independent value.
+
+The benchmark appends distinct text keys and reuses a 256-byte input buffer.
+It checks the first and last stored BLOBs after timing. Seven alternating
+50,000-operation pairs against `6bd6a4e` on Apple M2 Max with Go 1.27.4 and
+one Go worker gave these medians.
+
+| Engine | Time per write | B/op | Allocations per write |
+| --- | ---: | ---: | ---: |
+| tinySQL before | 2,321 ns | 1,316 | 18 |
+| tinySQL after | 2,306 ns | 1,044 | 16 |
+| SQLite | 2,841 ns | 247 | 9 |
+
+The prepared UPSERT control retained 580 B/op and 10 allocations. The
+numeric/text INSERT control retained 692 B/op and eight allocations.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityKeyValueInsert$' -benchmem -benchtime=50000x -count=7
+```
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads
