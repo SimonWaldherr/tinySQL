@@ -461,6 +461,49 @@ func BenchmarkParityKeyValueUpsert(b *testing.B) {
 	}
 }
 
+// BenchmarkAdvancedWALPreparedKeyValueUpsert measures prepared replacements
+// of a 256-byte BLOB in committed batches of 64 using the AdvancedWAL.
+func BenchmarkAdvancedWALPreparedKeyValueUpsert(b *testing.B) {
+	const batchSize = 64
+	dsn := "file:" + filepath.Join(b.TempDir(), "kv") +
+		"?tenant=default&mode=advancedwal&wal_sync=normal&checkpoint_every=1000000&checkpoint_interval=1h&checkpoint_max_bytes=-1"
+	db := openParity(b, "tinysql", dsn)
+	mustExec(b, db, "CREATE VIRTUAL TABLE kv USING keyvalue")
+	mustExec(b, db, "INSERT INTO kv VALUES ('key', X'00')")
+	upsert, err := db.Prepare(`INSERT INTO kv VALUES (?, ?)
+		ON CONFLICT (key) DO UPDATE SET value = excluded.value`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer upsert.Close()
+
+	payload := make([]byte, 256)
+	var writes uint64
+	b.ReportAllocs()
+	for b.Loop() {
+		tx, err := db.Begin()
+		if err != nil {
+			b.Fatal(err)
+		}
+		stmt := tx.Stmt(upsert)
+		for range batchSize {
+			writes++
+			binary.LittleEndian.PutUint64(payload, writes)
+			if _, err := stmt.Exec("key", payload); err != nil {
+				_ = tx.Rollback()
+				b.Fatal(err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	var got []byte
+	if err := db.QueryRow(`SELECT value FROM kv WHERE key = 'key'`).Scan(&got); err != nil || len(got) != len(payload) || binary.LittleEndian.Uint64(got) != writes {
+		b.Fatalf("last committed BLOB has %d bytes, err %v", len(got), err)
+	}
+}
+
 func BenchmarkParityRangeScan(b *testing.B) {
 	for _, e := range parityEngines() {
 		b.Run(e.name, func(b *testing.B) {

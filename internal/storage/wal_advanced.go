@@ -1260,6 +1260,21 @@ var (
 	walTildeMarker  = []byte("~")
 )
 
+type walBlobByteToken struct {
+	text [4]byte // one space and up to three decimal digits
+	size uint8
+}
+
+var walBlobByteTokens = func() [256]walBlobByteToken {
+	var tokens [256]walBlobByteToken
+	for i := range tokens {
+		token := &tokens[i]
+		token.text[0] = ' '
+		token.size = uint8(len(strconv.AppendUint(token.text[:1], uint64(i), 10)))
+	}
+	return tokens
+}()
+
 // calculateChecksum computes a CRC32-Castagnoli checksum over every record
 // field — including the before/after row images, which the legacy checksum
 // did not cover, so image corruption previously went undetected.
@@ -1420,15 +1435,21 @@ func hashWALValue(h io.Writer, v any, scratch *[40]byte) {
 		// Preserve the historical %T%v; representation without letting a
 		// large BLOB allocate a buffer for its entire decimal expansion.
 		b := append(scratch[:0], "[]uint8["...)
-		for i, value := range t {
-			if len(b) > len(scratch)-4 {
-				_, _ = h.Write(b)
-				b = scratch[:0]
+		if len(t) != 0 {
+			first := &walBlobByteTokens[t[0]]
+			b = append(b, first.text[1:first.size]...)
+			for _, value := range t[1:] {
+				if len(b) > len(scratch)-4 {
+					_, _ = h.Write(b)
+					b = scratch[:0]
+				}
+				token := &walBlobByteTokens[value]
+				// Copy the fixed-width token, keeping only its actual bytes
+				// in the checksum stream.
+				n := len(b)
+				copy(b[n:n+4], token.text[:])
+				b = b[:n+int(token.size)]
 			}
-			if i != 0 {
-				b = append(b, ' ')
-			}
-			b = strconv.AppendUint(b, uint64(value), 10)
 		}
 		if len(b) > len(scratch)-2 {
 			_, _ = h.Write(b)

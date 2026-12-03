@@ -666,6 +666,31 @@ allocations in both builds.
 The hydration samples used 25 operations, the checkpoint samples used 10,
 and the prepared BLOB INSERT samples used 30,000.
 
+## AdvancedWAL BLOB checksums
+
+AdvancedWAL checksums cover a historical decimal encoding of BLOB values.
+The checksum writer uses a table of the 256 byte encodings and reuses the
+bounded row scratch buffer. The checksum stream, record format and commit
+sync mode stay the same.
+
+Seven alternating pairs against `f5bf4b1` on Apple M2 Max with Go 1.27.4 and
+one Go worker reduced the 256-byte BLOB checksum median from 3,369 to 940 ns.
+The scalar checksum control took 214 ns in both builds. Both checksum
+fixtures used 68 B/op and two allocations.
+
+An AdvancedWAL transaction containing 64 prepared UPSERTs of a 256-byte
+BLOB under `wal_sync=normal` fell from 419.5 to 290.7 µs per committed batch.
+The paired median reduction was 121.0 µs. Both builds used roughly 84.6 kB
+and 1,096 allocations per batch. The warm in-memory UPSERT and ordinary
+INSERT controls kept their allocation counts.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/storage -run '^$' \
+  -bench '^BenchmarkAdvancedWALCalculateChecksum(Blob)?$' -benchmem -benchtime=100ms -count=7
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^BenchmarkAdvancedWALPreparedKeyValueUpsert$' -benchmem -benchtime=80x -count=7
+```
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads
