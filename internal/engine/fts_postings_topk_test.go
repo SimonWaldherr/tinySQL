@@ -121,3 +121,53 @@ func TestFTSDisjunctionMergeKeepsTiesAndOverlappingRows(t *testing.T) {
 		}
 	}
 }
+
+func TestFTSIndexedDisjunctionMatchesDocumentScan(t *testing.T) {
+	const tenant, name = "default", "indexed_posting_topk"
+	table := storage.NewTable(name, []storage.Column{{Name: "body", Type: storage.TextType}}, false)
+	for i := range 3072 {
+		var body strings.Builder
+		body.WriteString(strings.Repeat("alpha ", i%8))
+		body.WriteString(strings.Repeat("beta ", i%11))
+		body.WriteString(strings.Repeat("gamma ", i%19))
+		if i%13 == 0 {
+			body.WriteString("rare")
+		}
+		table.Rows = append(table.Rows, []any{body.String()})
+	}
+	t.Cleanup(func() { purgeFTSCachesFor(tenant, name) })
+	cache := getFTSDocCache(tenant, table, []int{0})
+	idf := ftsIDFLookup(cache)
+	allowed := make([]int32, 0, len(cache.docs)/2)
+	for row := 0; row < len(cache.docs); row += 2 {
+		allowed = append(allowed, int32(row))
+	}
+	for _, query := range []string{"rare OR beta OR alpha OR gamma", "alpha OR beta OR alpha", "alpha OR absent", "rare OR absent"} {
+		node := ftsBindIDF(ftsParseQuery(query), idf, cache.termIDs)
+		for _, k := range []int{511, 512, 1024, math.MaxInt} {
+			for _, rows := range [][]int32{nil, allowed} {
+				got, err := ftsDisjunctionTopK(t.Context(), cache, node, k, rows)
+				if err != nil {
+					t.Fatal(err)
+				}
+				count := len(cache.docs)
+				if rows != nil {
+					count = len(rows)
+				}
+				reference, err := ftsScanRange(t.Context(), cache, node, idf, rows, rows != nil, 0, count, k)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want := ftsTopKFromHeap(&reference, k); !reflect.DeepEqual(got, want) {
+					t.Fatalf("%q k=%d authorized=%t: indexed ranking differs from the document scan", query, k, rows != nil)
+				}
+			}
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	node := ftsBindIDF(ftsParseQuery("alpha OR beta"), idf, cache.termIDs)
+	if _, err := ftsDisjunctionTopK(ctx, cache, node, 512, nil); err != context.Canceled {
+		t.Fatalf("indexed scan cancellation: got %v", err)
+	}
+}

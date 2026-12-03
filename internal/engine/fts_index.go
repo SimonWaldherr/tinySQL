@@ -772,7 +772,7 @@ func ftsDisjunctionTopK(ctx context.Context, cache ftsDocCacheEntry, node *ftsQu
 	}
 	if node.op == "TERM" {
 		h := make(ftsScoredHeap, 0, min(capacity, len(cache.postings[node.term])))
-		if err := ftsTermPostingTopK(ctx, &cache, node.term, node.termID, node.termIDF, k, &h, allowed); err != nil {
+		if err := ftsTermPostingTopK(ctx, &cache, node.term, node.termID, node.termIDF, k, &h, allowed, nil); err != nil {
 			return nil, err
 		}
 		return ftsTopKFromHeap(&h, k), nil
@@ -785,21 +785,33 @@ func ftsDisjunctionTopK(ctx context.Context, cache ftsDocCacheEntry, node *ftsQu
 	// to build termIDNs/termIDFs above.
 	terms := node.orTermsBound
 	order := make([]int, len(terms))
-	maxMerged := 0
+	maxMerged, maxPostings, activeTerms := 0, 0, 0
 	for i, term := range terms {
 		order[i] = i
-		maxMerged += min(capacity-maxMerged, len(cache.postings[term]))
+		count := len(cache.postings[term])
+		if count > 0 {
+			activeTerms++
+		}
+		maxMerged += min(capacity-maxMerged, count)
+		maxPostings = max(maxPostings, count)
 	}
 	sort.Slice(order, func(i, j int) bool { return node.termIDFs[order[i]] > node.termIDFs[order[j]] })
-	var merged, scratch []ftsScored
-	var seen map[int]struct{}
-	var local ftsScoredHeap
 	// BM25's frequency factor is bounded by k1+1. Round the bound upward
 	// through each floating-point operation; strict comparison preserves ties.
 	factor := bm25K1 + 1
 	for i := 0; i < 3; i++ {
 		factor = math.Nextafter(factor, math.Inf(1))
 	}
+	// A two-byte slot per document saves scratch when the requested window
+	// is wide and at least one posting list can supply a substantial part of it.
+	if allowed == nil && activeTerms > 1 && maxMerged == capacity && capacity >= 512 && capacity <= math.MaxUint16 &&
+		maxPostings >= capacity/2 && len(cache.docs) <= 24*capacity {
+		return ftsIndexedDisjunctionTopK(ctx, &cache, node, order, capacity, factor)
+	}
+
+	var merged, scratch []ftsScored
+	var seen map[int]struct{}
+	var local ftsScoredHeap
 	for _, i := range order {
 		term := terms[i]
 		upper := math.Nextafter(factor*node.termIDFs[i], math.Inf(1))
@@ -812,7 +824,7 @@ func ftsDisjunctionTopK(ctx context.Context, cache ftsDocCacheEntry, node *ftsQu
 		if limit := min(capacity, len(cache.postings[term])); cap(local) < limit {
 			local = make(ftsScoredHeap, 0, limit)
 		}
-		if err := ftsTermPostingTopK(ctx, &cache, term, node.termIDNs[i], node.termIDFs[i], k, &local, allowed); err != nil {
+		if err := ftsTermPostingTopK(ctx, &cache, term, node.termIDNs[i], node.termIDFs[i], k, &local, allowed, nil); err != nil {
 			return nil, err
 		}
 		if len(local) == 0 {
@@ -836,6 +848,82 @@ func ftsDisjunctionTopK(ctx context.Context, cache ftsDocCacheEntry, node *ftsQu
 		scratch, merged = merged[:0], ftsMergeRankedPostingsTopK(scratch, merged, hits, seen, k)
 	}
 	return merged, nil
+}
+
+// For OR, a document's score is its best term score. Once a document falls
+// outside the global heap, its old score cannot matter again because the
+// cutoff only rises. A better score from a later term can still reenter.
+func ftsIndexedDisjunctionTopK(ctx context.Context, cache *ftsDocCacheEntry, node *ftsQueryNode, order []int, k int, factor float64) ([]ftsScored, error) {
+	slots := make([]uint16, len(cache.docs))
+	heap := make(ftsScoredHeap, 0, k)
+	for _, i := range order {
+		idf := node.termIDFs[i]
+		if len(heap) == k && math.Nextafter(factor*idf, math.Inf(1)) < heap[0].score {
+			break
+		}
+		if err := ftsTermPostingTopK(ctx, cache, node.orTermsBound[i], node.termIDNs[i], idf, k, &heap, nil, slots); err != nil {
+			return nil, err
+		}
+	}
+	if len(heap) < k {
+		for i := len(heap)/2 - 1; i >= 0; i-- {
+			ftsScoredHeapDown(heap, i)
+		}
+	}
+	return ftsTopKFromHeap(&heap, k), nil
+}
+
+func ftsPushIndexedTopK(heap *ftsScoredHeap, slots []uint16, row int, score float64, k int) {
+	rows := *heap
+	full := len(rows) == k
+	hit := ftsScored{rowIdx: row, score: score}
+	if full && !ftsScoredLess(hit, rows[0]) {
+		return
+	}
+	if slot := int(slots[row]) - 1; slot >= 0 {
+		if score > rows[slot].score {
+			rows[slot].score = score
+			if full {
+				ftsIndexedHeapDown(rows, slots, slot)
+			}
+		}
+		return
+	}
+	if full {
+		slots[rows[0].rowIdx] = 0
+		rows[0] = hit
+		ftsIndexedHeapDown(rows, slots, 0)
+		return
+	}
+	rows = append(rows, hit)
+	*heap = rows
+	slots[row] = uint16(len(rows))
+	if len(rows) == k {
+		for i := len(rows)/2 - 1; i >= 0; i-- {
+			ftsIndexedHeapDown(rows, slots, i)
+		}
+	}
+}
+
+func ftsIndexedHeapDown(rows ftsScoredHeap, slots []uint16, parent int) {
+	root := rows[parent]
+	for {
+		child := 2*parent + 1
+		if child >= len(rows) {
+			break
+		}
+		if child+1 < len(rows) && rows.Less(child+1, child) {
+			child++
+		}
+		if !ftsScoredLess(root, rows[child]) {
+			break
+		}
+		rows[parent] = rows[child]
+		slots[rows[parent].rowIdx] = uint16(parent + 1)
+		parent = child
+	}
+	rows[parent] = root
+	slots[root.rowIdx] = uint16(parent + 1)
 }
 
 // Each run is ranked best-first. When a row appears in both, its first
@@ -864,7 +952,7 @@ func ftsCanRankPostings(node *ftsQueryNode, k int) bool {
 
 // ftsTermPostingTopK scores one term with the same conservative block bounds
 // as OR retrieval. Single-term queries need no union map or second heap.
-func ftsTermPostingTopK(ctx context.Context, cache *ftsDocCacheEntry, term string, termID int32, idf float64, k int, local *ftsScoredHeap, allowed []int32) error {
+func ftsTermPostingTopK(ctx context.Context, cache *ftsDocCacheEntry, term string, termID int32, idf float64, k int, local *ftsScoredHeap, allowed []int32, slots []uint16) error {
 	if allowed != nil {
 		return ftsFilteredTermPostingTopK(ctx, cache, term, termID, idf, k, local, allowed)
 	}
@@ -924,7 +1012,11 @@ func ftsTermPostingTopK(ctx context.Context, cache *ftsDocCacheEntry, term strin
 		tf := float64(frequency)
 		lengthNorm := ftsLengthNorm(norm)
 		score := ((tf * (bm25K1 + 1)) / (tf + lengthNorm)) * idf
-		ftsPushTopK(local, ri, score, k)
+		if slots == nil {
+			ftsPushTopK(local, ri, score, k)
+		} else {
+			ftsPushIndexedTopK(local, slots, ri, score, k)
+		}
 	}
 	return nil
 }

@@ -323,6 +323,14 @@ func BenchmarkRAGFTSSearchBranch(b *testing.B) {
 }
 
 func BenchmarkRAGFTSDisjunctionWide(b *testing.B) {
+	benchmarkRAGFTSDisjunctionWide(b, "term7 OR term23 OR term180 OR needle42")
+}
+
+func BenchmarkRAGFTSDisjunctionWideSinglePosting(b *testing.B) {
+	benchmarkRAGFTSDisjunctionWide(b, "term7 OR missingterm")
+}
+
+func benchmarkRAGFTSDisjunctionWide(b *testing.B, query string) {
 	const tenant, name, k = "default", "rag_chunks", 1024
 	db := ragBenchCorpus(b)
 	b.Cleanup(func() {
@@ -334,7 +342,7 @@ func BenchmarkRAGFTSDisjunctionWide(b *testing.B) {
 		b.Fatal(err)
 	}
 	cache := getFTSDocCache(tenant, table, []int{5})
-	node, _ := prepareFTSQuery(tenant, table, []int{5}, "term7 OR term23 OR term180 OR needle42", cache)
+	node, _ := prepareFTSQuery(tenant, table, []int{5}, query, cache)
 	b.ReportAllocs()
 	for b.Loop() {
 		hits, err := ftsDisjunctionTopK(b.Context(), cache, node, k, nil)

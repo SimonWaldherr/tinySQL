@@ -998,10 +998,11 @@ GOMAXPROCS=1 go test ./internal/engine -run '^$' \
 
 ## FTS disjunction ranking
 
-Literal OR queries rank each term's best postings and merge the ranked lists
-until they have `k` distinct rows. The first occurrence of a row in the merge
-carries its highest term score. Ties use ascending row IDs. The deduplication
-set tracks only emitted rows, and the merge reuses its output buffers.
+The ranked-list OR path ranks each term's best postings and merges the
+ranked lists until it has `k` distinct rows. The first occurrence of a row
+in the merge carries its highest term score. Ties use ascending row IDs.
+The deduplication set tracks only emitted rows, and the merge reuses its
+output buffers.
 Filtered queries apply their authorized row set before ranking the postings.
 
 The wide benchmarks request 1,024 candidates over 20,000 documents. The
@@ -1022,5 +1023,32 @@ and the same benchmark fixture.
 ```sh
 GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
   -bench '^Benchmark(RAGFTS(DisjunctionWide|SearchBranch|SelectiveOR|SelectiveTerm)|RAGHybridSearch(Wide|PreFilterSelective)?)$' \
+  -benchmem -benchtime=200ms -count=5
+```
+
+### Indexed heap for wide FTS disjunctions
+
+Wide unfiltered OR queries can rank postings directly in one top-k heap.
+A compact row-to-slot table tracks the current winners and lets a later term
+improve an existing row's score. The heap's cutoff applies across terms,
+so posting blocks can be skipped when their score bound falls below it.
+The indexed path requires at least two populated postings and a candidate
+window of at least 512 rows. The corpus can have up to 24 rows per candidate
+in that window. Smaller, sparse, and filtered queries use the ranked-list
+merge.
+
+| Workload | Go B/op before → after | Allocs/op before → after | Median time before → after |
+| --- | ---: | ---: | ---: |
+| Wide FTS posting ranking | 69,896 → 57,432 | 12 → 5 | 61.88 → 44.10 µs |
+| Wide hybrid SQL | 205,912 → 193,448 | 141 → 134 | 578.48 → 584.19 µs |
+| Wide FTS OR with one populated posting | 16,456 → 16,456 | 4 → 4 | 341.24 → 326.16 µs |
+
+Each workload uses the 20,000-document warm corpus and a 1,024-candidate
+window. Results are medians of five 200 ms runs on Apple M2 Max with Go
+1.27.4 and `GOMAXPROCS=2`. The baseline used `fts_index.go` from `f191d91`.
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^Benchmark(RAGFTSDisjunctionWide(SinglePosting)?|RAGHybridSearchWide)$' \
   -benchmem -benchtime=200ms -count=5
 ```
