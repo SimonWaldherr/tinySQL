@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"runtime"
 	"strings"
@@ -108,6 +109,43 @@ func TestFTSParallelPackedTermRunsMatchSequential(t *testing.T) {
 	}
 }
 
+func TestFTSParallelPromotesWideTokenIDs(t *testing.T) {
+	var text strings.Builder
+	for i := 0; i <= math.MaxUint16; i++ {
+		fmt.Fprintf(&text, " term%d", i)
+	}
+	table := storage.NewTable("fts_wide_token_ids", nil, false)
+	table.Rows = [][]any{
+		{"prefix prefix"}, {text.String()}, {"prefix term65535 term65534"},
+		{"term65535 another"}, {"another term65534"},
+	}
+	cols := []int{0}
+	want := ftsSequentialBuild(table, cols)
+	want.SetVerified(false)
+	want.SetTermNames(nil)
+	got := ftsFreshIndexFor(table)
+	ftsBuildFreshParallel(table, cols, got, 2)
+	got.Format = want.Format
+	got.Version, got.StructVersion, got.BuiltRows = want.Version, want.StructVersion, want.BuiltRows
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("promoted token IDs differ from sequential build")
+	}
+}
+
+func TestFTSParallelTokenizeWrapsRowStamps(t *testing.T) {
+	const start = 3
+	rows := make([][]any, start+math.MaxUint16+2)
+	rows[start] = []any{"alpha alpha"}
+	rows[start+math.MaxUint16-1] = []any{"beta beta"}
+	rows[start+math.MaxUint16] = []any{"alpha alpha gamma"}
+	rows[start+math.MaxUint16+1] = []any{"alpha gamma beta"}
+	chunk := ftsBuildChunk{lo: start, hi: len(rows)}
+	chunk.tokenize(rows, []int{0})
+	if got := chunk.rowTerms[math.MaxUint16-1:]; !reflect.DeepEqual(got, []int32{1, 2, 3}) {
+		t.Fatalf("distinct terms around stamp wrap = %v, want [1 2 3]", got)
+	}
+}
+
 // The parallel build is what ftsExtendPersistent now produces for large fresh
 // indexes; extending it append-only must match a sequential fresh build too.
 func TestFTSParallelBuildExtendsLikeSequential(t *testing.T) {
@@ -139,6 +177,31 @@ func BenchmarkFTSRunChunks(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				ftsRunChunks(chunks, fn)
+			}
+		})
+	}
+}
+
+func BenchmarkFTSParallelHighDistinctTokens(b *testing.B) {
+	const tokensPerRow = 64
+	for _, terms := range []int{math.MaxUint16 + 1, math.MaxUint16 + 2} {
+		b.Run(fmt.Sprint(terms), func(b *testing.B) {
+			rows := make([][]any, 0, (terms+tokensPerRow-1)/tokensPerRow)
+			for start := 0; start < terms; start += tokensPerRow {
+				var text strings.Builder
+				for term := start; term < min(start+tokensPerRow, terms); term++ {
+					fmt.Fprintf(&text, " term%d", term)
+				}
+				rows = append(rows, []any{text.String()})
+			}
+			cols := []int{0}
+			b.ReportAllocs()
+			for b.Loop() {
+				chunk := ftsBuildChunk{hi: len(rows)}
+				chunk.tokenize(rows, cols)
+				if len(chunk.names) != terms {
+					b.Fatalf("got %d distinct terms, want %d", len(chunk.names), terms)
+				}
 			}
 		})
 	}
