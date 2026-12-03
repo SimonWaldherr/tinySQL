@@ -208,6 +208,7 @@ func TestCommandBuildEndToEnd(t *testing.T) {
 		"--mbtiles-out", mbtiles,
 		"--shards", "1",
 		"--concurrency", "1",
+		"--min-free", "0", // This fixture needs only the space estimated by preflight.
 		pbf,
 		artifact,
 	}, &stdout, &stderr)
