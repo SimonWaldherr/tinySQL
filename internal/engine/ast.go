@@ -21,6 +21,7 @@ type (
 	Literal struct {
 		Val       any
 		Parameter bool // bound positional parameter; value may change between executions
+		ownsBlob  bool
 	}
 	// Unary represents unary operators like +, -, NOT.
 	Unary struct {
@@ -123,6 +124,12 @@ type (
 		Select *Select
 	}
 )
+
+// BindValue changes a prepared literal. When ownsBlob is true, the caller
+// gives the literal exclusive ownership of a detached []byte value.
+func (l *Literal) BindValue(value any, ownsBlob bool) {
+	l.Val, l.ownsBlob = value, ownsBlob
+}
 
 // Statement is the root interface for all parsed SQL statements.
 type Statement interface{}

@@ -7,6 +7,8 @@ import (
 	"math"
 	"reflect"
 	"testing"
+
+	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
 type badCompatValuer struct{}
@@ -47,6 +49,78 @@ func TestPreparedUpsertDetachesBlobDuringArgumentCheck(t *testing.T) {
 		var got []byte
 		if err := db.QueryRow(`SELECT value FROM kv WHERE key = 'key'`).Scan(&got); err != nil || !bytes.Equal(got, []byte{value, 255}) {
 			t.Fatalf("stored BLOB after later argument mutated input = %x, err %v", got, err)
+		}
+	}
+}
+
+func TestPreparedUpsertReusesCheckedArgumentWithoutSharingCells(t *testing.T) {
+	for _, mode := range []string{"managed", "embedded"} {
+		t.Run(mode, func(t *testing.T) {
+			db := storage.NewDB()
+			defer db.Close()
+			srv := newServer(db, cfg{tenant: "default"})
+			if mode == "embedded" {
+				srv = newEmbeddedServer(db)
+			}
+			c := &conn{srv: srv, tenant: "default"}
+			ctx := t.Context()
+			if _, err := c.execSQL(ctx, `CREATE VIRTUAL TABLE kv USING keyvalue`); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := c.Prepare(`INSERT INTO kv VALUES (?, ?)
+				ON CONFLICT (key) DO UPDATE SET value = excluded.value`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			upsert := raw.(*stmt)
+			input := []byte{1, 2}
+			args := []driver.NamedValue{{Ordinal: 1, Value: "a"}, {Ordinal: 2, Value: input}}
+			if err := upsert.CheckNamedValue(&args[1]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := upsert.ExecContext(ctx, args); err != nil {
+				t.Fatal(err)
+			}
+			clear(input)
+			table, err := db.Get("default", "kv")
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := table.Rows[0][1].([]byte)
+			wantFirst := []byte{1, 2}
+			if mode == "embedded" {
+				// The embedding API can access the stored cell directly.
+				a[0], wantFirst[0] = 9, 9
+			}
+			args[0].Value = "b"
+			if _, err := upsert.ExecContext(ctx, args); err != nil {
+				t.Fatal(err)
+			}
+			b := table.Rows[1][1].([]byte)
+			if !bytes.Equal(a, wantFirst) || !bytes.Equal(b, []byte{1, 2}) || &a[0] == &b[0] {
+				t.Fatalf("checked argument did not produce independent values: %x and %x", a, b)
+			}
+		})
+	}
+}
+
+func TestPreparedUpsertBlobHandoffUsesDirectValuesSlots(t *testing.T) {
+	c := &conn{srv: &server{}}
+	raw, err := c.Prepare(`INSERT INTO kv VALUES (? || '', ?)
+		ON CONFLICT (key) DO UPDATE SET value = ?`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	upsert := raw.(*stmt)
+	for i, want := range []bool{false, true, false} {
+		arg := driver.NamedValue{Ordinal: i + 1, Value: []byte{1}}
+		if err := upsert.CheckNamedValue(&arg); err != nil {
+			t.Fatal(err)
+		}
+		if _, marked := arg.Value.(*preparedUpsertBlob); marked != want {
+			t.Fatalf("argument %d transfer marker = %t, want %t", i+1, marked, want)
 		}
 	}
 }

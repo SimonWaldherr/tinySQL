@@ -273,7 +273,7 @@ func applyOnConflictUpdate(
 		var v any
 		if prep.directExcluded {
 			v = proposedRow[a.excludedCol]
-			if a.excludedCol == a.colIdx && s.stagedRows == nil && column.Type == storage.BlobType && column.Affinity == storage.AffinityDefault && !column.StrictJSON {
+			if a.excludedCol == a.colIdx && s.stagedRows == nil && isNativeBlobColumn(column) {
 				// Building the proposed row already checked this native BLOB
 				// and took an owned copy. The conflict path consumes it once.
 				nextRow[a.colIdx] = v

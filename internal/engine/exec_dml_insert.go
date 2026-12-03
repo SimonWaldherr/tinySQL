@@ -149,10 +149,21 @@ func evalInsertValue(env *ExecEnv, expr Expr, row Row) (any, error) {
 	return evalExpr(*env, expr, row)
 }
 
+func coerceCompactUpsertColumnValue(expr Expr, value any, column storage.Column) (any, error) {
+	if literal, ok := expr.(*Literal); ok && literal.ownsBlob && isNativeBlobColumn(column) {
+		// Each bound value may be transferred to only one stored cell.
+		literal.ownsBlob = false
+		return coerceBlob(value, true)
+	}
+	return coerceColumnValue(value, column)
+}
+
 func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, tmp Row, rows *insertRowSource) (*ResultSet, error) {
 	rowCount := rows.len()
 	expected := len(t.Cols)
-	beforeTriggers, afterTriggers := planTriggers(env.planFor(s), env, s.Table, storage.TriggerInsert)
+	plan := env.planFor(s)
+	adoptBlob := plan != nil && plan.singleUpsertSnapshot != nil
+	beforeTriggers, afterTriggers := planTriggers(plan, env, s.Table, storage.TriggerInsert)
 	hasBefore := len(beforeTriggers) > 0
 	hasAfter := len(afterTriggers) > 0
 	var beforeRunner, afterRunner *triggerListRunner
@@ -265,7 +276,12 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, tmp Row, 
 				if err != nil {
 					return nil, err
 				}
-				cv, err := coerceColumnValue(v, t.Cols[i])
+				var cv any
+				if adoptBlob {
+					cv, err = coerceCompactUpsertColumnValue(e, v, t.Cols[i])
+				} else {
+					cv, err = coerceColumnValue(v, t.Cols[i])
+				}
 				if err != nil {
 					return nil, fmt.Errorf("column %q: %w", t.Cols[i].Name, err)
 				}
@@ -349,7 +365,9 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, tmp 
 		}
 		colIdx[i] = idx
 	}
-	beforeTriggers, afterTriggers := planTriggers(env.planFor(s), env, s.Table, storage.TriggerInsert)
+	plan := env.planFor(s)
+	adoptBlob := plan != nil && plan.singleUpsertSnapshot != nil
+	beforeTriggers, afterTriggers := planTriggers(plan, env, s.Table, storage.TriggerInsert)
 	hasBefore := len(beforeTriggers) > 0
 	hasAfter := len(afterTriggers) > 0
 	var beforeRunner, afterRunner *triggerListRunner
@@ -435,7 +453,12 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, tmp 
 			if err != nil {
 				return nil, err
 			}
-			cv, err := coerceColumnValue(v, t.Cols[idx])
+			var cv any
+			if adoptBlob {
+				cv, err = coerceCompactUpsertColumnValue(vals[i], v, t.Cols[idx])
+			} else {
+				cv, err = coerceColumnValue(v, t.Cols[idx])
+			}
 			if err != nil {
 				return nil, fmt.Errorf("column %q: %w", t.Cols[idx].Name, err)
 			}

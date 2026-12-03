@@ -121,6 +121,7 @@ func newEmbeddedServer(db *storage.DB) *server {
 		maxWriters:  1,
 		busyTimeout: 250 * time.Millisecond,
 	})
+	s.embeddedDB = true
 	s.usesStorageBackend = db.Backend() != nil && db.StorageMode() != storage.ModeMemory
 	return s
 }

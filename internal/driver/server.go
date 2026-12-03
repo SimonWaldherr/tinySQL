@@ -40,6 +40,7 @@ type server struct {
 	// the same way every one already holds mu for the mutation span alone.
 	writeMu     sync.Mutex
 	db          *storage.DB
+	embeddedDB  bool // The caller can access and mutate cells through the storage API.
 	filePath    string
 	autosave    bool
 	readerPool  chan struct{}

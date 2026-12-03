@@ -508,6 +508,18 @@ per prepared UPSERT, with a median time of 2.11 µs in each build. The
 baseline uses `upsert.go` from `886a0bb` through a Go overlay. SQLite used
 2.25 µs, 236 B/op and nine allocations in the current runs.
 
+A driver-owned database can transfer a detached positional argument into a
+native BLOB cell when the parameter appears directly in `VALUES` and the
+UPSERT qualifies for compact rollback. The BLOB size check still applies.
+Reusing a checked argument creates an independent copy. Embedded databases
+keep the checked argument and the stored cell separate.
+
+Seven alternating 250 ms samples against `6cc3ebe` gave medians of
+1.94 → 1.84 µs, 916 → 644 B/op and 15 → 13 allocations per UPSERT.
+SQLite used 2.13 µs, 236 B/op and nine allocations in the current runs.
+The paired UPSERT latency dropped by 97 ns. The plain INSERT control
+recorded a paired increase of 41 ns and used nine allocations in each build.
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

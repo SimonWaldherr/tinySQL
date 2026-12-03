@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/SimonWaldherr/tinySQL/internal/engine"
 	"github.com/SimonWaldherr/tinySQL/internal/sqlbind"
@@ -25,11 +26,26 @@ type stmt struct {
 // preparedBlob is an argument copy owned by a single positional bind slot.
 type preparedBlob []byte
 
+// preparedUpsertBlob owns the checker copy. A raw driver caller reusing the
+// checked value gets a new copy for each claim after the first.
+type preparedUpsertBlob struct {
+	value   any // []byte boxed once for the checker and first bind
+	owner   *preparedQuery
+	claimed atomic.Bool
+}
+
 func (s *stmt) CheckNamedValue(nv *driver.NamedValue) error {
 	if blob, ok := nv.Value.([]byte); ok && nv.Name == "" && s.prepared != nil && s.prepared.argOrder == nil {
 		// Detach now so later parameter conversions cannot change this value.
 		// A positional BLOB is bound once, so the AST can take this copy.
-		nv.Value = preparedBlob(append([]byte(nil), blob...))
+		detached := append([]byte(nil), blob...)
+		slots := s.prepared.directUpsertBlobs
+		if nv.Ordinal > 0 && nv.Ordinal <= len(slots) && slots[nv.Ordinal-1] &&
+			s.c != nil && s.c.srv != nil && !s.c.srv.embeddedDB {
+			nv.Value = &preparedUpsertBlob{value: detached, owner: s.prepared}
+		} else {
+			nv.Value = preparedBlob(detached)
+		}
 		return nil
 	}
 	return s.c.CheckNamedValue(nv)
@@ -42,11 +58,12 @@ func (s *stmt) CheckNamedValue(nv *driver.NamedValue) error {
 // Close, because engine.ExecuteStream can still dereference bound literals
 // after QueryContext has returned.
 type preparedQuery struct {
-	markerSQL  string
-	markers    []string
-	argOrder   []int // occurrence -> zero-based argument; nil for positional templates
-	inputCount int
-	pool       sync.Pool
+	markerSQL         string
+	markers           []string
+	argOrder          []int // occurrence -> zero-based argument; nil for positional templates
+	inputCount        int
+	directUpsertBlobs []bool // positional slots that appear directly in an UPSERT VALUES row
+	pool              sync.Pool
 }
 
 // preparedExecution is intentionally owned by exactly one goroutine between
@@ -223,20 +240,57 @@ func buildPreparedQuery(sqlText string) (*preparedQuery, error) {
 	if err != nil {
 		return nil, err
 	}
+	if argOrder == nil {
+		prepared.directUpsertBlobs = directUpsertBlobSlots(exec.statement, exec.params)
+	}
 	prepared.pool.Put(exec)
 	return prepared, nil
+}
+
+func directUpsertBlobSlots(statement engine.Statement, params []*engine.Literal) []bool {
+	insert, ok := statement.(*engine.Insert)
+	if !ok || insert.OnConflict == nil || insert.OnConflict.DoNothing || len(insert.Rows) != 1 {
+		return nil
+	}
+	direct := make(map[*engine.Literal]struct{}, len(insert.Rows[0]))
+	for _, expr := range insert.Rows[0] {
+		if literal, ok := expr.(*engine.Literal); ok && literal.Parameter {
+			direct[literal] = struct{}{}
+		}
+	}
+	if len(direct) == 0 {
+		return nil
+	}
+	slots := make([]bool, len(params))
+	for i, literal := range params {
+		_, slots[i] = direct[literal]
+	}
+	return slots
 }
 
 func (p *preparedQuery) bind(exec *preparedExecution, args []driver.NamedValue) {
 	if p.argOrder == nil {
 		for i, arg := range args {
-			exec.params[i].Val = driverValueLiteral(arg.Value)
+			p.bindLiteral(exec.params[i], arg.Value)
 		}
 		return
 	}
 	for i, ordinal := range p.argOrder {
-		exec.params[i].Val = driverValueLiteral(args[ordinal].Value)
+		p.bindLiteral(exec.params[i], args[ordinal].Value)
 	}
+}
+
+func (p *preparedQuery) bindLiteral(literal *engine.Literal, value any) {
+	if blob, ok := value.(*preparedUpsertBlob); ok {
+		owned := blob.value
+		transfer := blob.owner == p
+		if !transfer || blob.claimed.Swap(true) {
+			owned = append([]byte(nil), owned.([]byte)...)
+		}
+		literal.BindValue(owned, transfer)
+		return
+	}
+	literal.BindValue(driverValueLiteral(value), false)
 }
 
 func (p *preparedQuery) acquire() (*preparedExecution, error) {
@@ -252,7 +306,7 @@ func (exec *preparedExecution) release() {
 	}
 	p := exec.owner
 	for _, literal := range exec.params {
-		literal.Val = nil
+		literal.BindValue(nil, false)
 	}
 	p.pool.Put(exec)
 }

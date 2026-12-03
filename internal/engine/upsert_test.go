@@ -72,6 +72,24 @@ func TestOnConflictKeepsOwnedExcludedBlob(t *testing.T) {
 	}
 }
 
+func TestCompactUpsertChecksOwnedBlobLimit(t *testing.T) {
+	db := storage.NewDB()
+	defer db.Close()
+	ctx := t.Context()
+	mustExec(t, db, ctx, `CREATE VIRTUAL TABLE kv USING keyvalue`)
+	mustExec(t, db, ctx, `INSERT INTO kv VALUES ('a', X'01')`)
+	upsert := mustParse(`INSERT INTO kv VALUES ('a', X'00')
+		ON CONFLICT (key) DO UPDATE SET value = excluded.value`).(*Insert)
+	upsert.Rows[0][1].(*Literal).BindValue(make([]byte, MaxBlobBytes+1), true)
+	if _, err := Execute(ctx, db, "default", upsert); err == nil || !strings.Contains(err.Error(), "maximum is") {
+		t.Fatalf("expected BLOB size error, got %v", err)
+	}
+	rs := mustExec(t, db, ctx, `SELECT value FROM kv WHERE key = 'a'`)
+	if got := rs.Rows[0]["value"].([]byte); !bytes.Equal(got, []byte{1}) {
+		t.Fatalf("stored BLOB after rejected UPSERT = %x, want 01", got)
+	}
+}
+
 func TestOnConflictMaintainsAssignedSecondaryIndexColumns(t *testing.T) {
 	db := storage.NewDB()
 	defer db.Close()

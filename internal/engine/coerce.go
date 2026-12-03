@@ -191,6 +191,10 @@ func coerceSQLiteNumeric(v any) (any, error) {
 const MaxBlobBytes = 64 << 20
 
 func coerceToBlob(v any) (any, error) {
+	return coerceBlob(v, false)
+}
+
+func coerceBlob(v any, owned bool) (any, error) {
 	b, ok := v.([]byte)
 	if !ok {
 		return nil, fmt.Errorf("cannot convert %T to BLOB", v)
@@ -198,9 +202,16 @@ func coerceToBlob(v any) (any, error) {
 	if len(b) > MaxBlobBytes {
 		return nil, fmt.Errorf("BLOB is %d bytes; maximum is %d", len(b), MaxBlobBytes)
 	}
+	if owned {
+		return v, nil
+	}
 	// Driver callers commonly reuse their parameter buffer. The database owns
 	// its row bytes, so retain neither the input nor a caller-visible alias.
 	return append([]byte(nil), b...), nil
+}
+
+func isNativeBlobColumn(column storage.Column) bool {
+	return column.Type == storage.BlobType && column.Affinity == storage.AffinityDefault && !column.StrictJSON
 }
 
 func coerceToInt(v any) (any, error) {
