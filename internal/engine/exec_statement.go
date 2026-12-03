@@ -10,8 +10,13 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-var singleUpsertSnapshotPool = sync.Pool{
-	New: func() any { return new(storage.StatementSnapshot) },
+type singleUpsertExecution struct {
+	plan     dmlPlan
+	snapshot storage.StatementSnapshot
+}
+
+var singleUpsertExecutionPool = sync.Pool{
+	New: func() any { return new(singleUpsertExecution) },
 }
 
 // executeStatement owns the statement-level infrastructure: authorization,
@@ -146,10 +151,24 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 		walBefore = db.MetaSnapshot()
 	}
 
-	var planStorage dmlPlan
 	var plan *dmlPlan
+	var compactUpsert *singleUpsertExecution
 	if !readOnly {
-		plan = newDMLPlan(&planStorage, db, tenant, stmt)
+		if insert, ok := stmt.(*Insert); ok && canSnapshotSingleUpsertShape(insert) {
+			// Check live trigger and foreign-key metadata before borrowing.
+			var candidate dmlPlan
+			newDMLPlan(&candidate, db, tenant, insert)
+			if candidate.table != nil && !candidate.tenantFK && !candidate.hasTriggers() {
+				compactUpsert = singleUpsertExecutionPool.Get().(*singleUpsertExecution)
+				plan = &compactUpsert.plan
+			} else {
+				plan = new(dmlPlan)
+			}
+			*plan = candidate
+		} else {
+			var planStorage dmlPlan
+			plan = newDMLPlan(&planStorage, db, tenant, stmt)
+		}
 	}
 	if flush != nil {
 		target := planTable(plan)
@@ -167,7 +186,7 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 	}
 
 	var appendOnlySnapshot storage.StatementSnapshot
-	var snapshot, pooledUpsertSnapshot *storage.StatementSnapshot
+	var snapshot *storage.StatementSnapshot
 	switch {
 	case needsStatementRollbackWithProc(stmt, procedure):
 		var snapshotErr error
@@ -178,11 +197,11 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 		} else if canSnapshotAppendOnly(plan) {
 			db.CaptureInsertTableStatement(&appendOnlySnapshot, tenant, plan.table)
 			snapshot = &appendOnlySnapshot
-		} else if canSnapshotSingleUpsert(plan) {
-			pooledUpsertSnapshot = singleUpsertSnapshotPool.Get().(*storage.StatementSnapshot)
-			db.CaptureInsertTableStatement(pooledUpsertSnapshot, tenant, plan.table)
-			plan.singleUpsertSnapshot = pooledUpsertSnapshot
-			snapshot = pooledUpsertSnapshot
+		} else if compactUpsert != nil {
+			upsertSnapshot := &compactUpsert.snapshot
+			db.CaptureInsertTableStatement(upsertSnapshot, tenant, plan.table)
+			plan.singleUpsertSnapshot = upsertSnapshot
+			snapshot = upsertSnapshot
 		} else if table, ok := rowsOnlySnapshotTarget(plan); ok {
 			snapshot, snapshotErr = db.SnapshotForRowsOnlyStatement(tenant, table)
 		} else if table, ok := tableScopedSnapshotTarget(plan); ok {
@@ -221,10 +240,10 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 	statementWAL := newStatementWAL(db)
 	defer func() {
 		db.ReleaseStatementSnapshot(snapshot)
-		if pooledUpsertSnapshot != nil {
-			// Drop the captured table, row and catalog before reuse.
-			*pooledUpsertSnapshot = storage.StatementSnapshot{}
-			singleUpsertSnapshotPool.Put(pooledUpsertSnapshot)
+		if compactUpsert != nil {
+			// Clear the plan and all captured references before reuse.
+			*compactUpsert = singleUpsertExecution{}
+			singleUpsertExecutionPool.Put(compactUpsert)
 		}
 	}()
 	defer func() { recordAudit(ctx, db, tenant, auditStmt, err) }()
@@ -591,14 +610,10 @@ func canSnapshotAppendOnly(plan *dmlPlan) bool {
 	return ok && (s.OnConflict == nil || s.OnConflict.DoNothing)
 }
 
-func canSnapshotSingleUpsert(plan *dmlPlan) bool {
-	if plan == nil || plan.table == nil || plan.tenantFK || plan.hasTriggers() {
-		return false
-	}
-	s, ok := plan.stmt.(*Insert)
+func canSnapshotSingleUpsertShape(s *Insert) bool {
 	// RETURNING runs after the write. Expressions that may evaluate a
 	// subquery or rebuild a derived search index retain the general snapshot.
-	return ok && s.OnConflict != nil && !s.OnConflict.DoNothing &&
+	return s.OnConflict != nil && !s.OnConflict.DoNothing &&
 		s.Select == nil && s.stagedRows == nil && len(s.Rows) == 1 && directInsertProjections(s.Returning)
 }
 

@@ -475,6 +475,18 @@ allocations. Timing varied across pairs, with a median paired change of
 −58 ns for tinySQL. The plain INSERT control used 772 B/op and nine
 allocations in each build.
 
+The same pooled record also holds the DML plan. The executor checks compact
+rollback eligibility against a stack-local plan before borrowing the record.
+It clears the plan and snapshot together after rollback handling and catalog
+cleanup.
+
+Seven alternating 300 ms runs used 1,125 → 948 B/op and 17 → 16 allocations
+per prepared UPSERT, with median times of 2.01 → 1.97 µs. The baseline uses
+`exec_statement.go` from `0d8ff52` through a Go overlay. SQLite used 2.13 µs,
+236 B/op and nine allocations in the current runs. The plain INSERT control
+used 772 B/op and nine allocations in each build, with a paired median time
+difference of 2 ns.
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

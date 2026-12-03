@@ -113,10 +113,18 @@ func TestCompactUpsertRollbackAcrossDatabases(t *testing.T) {
 			ctx := t.Context()
 			mustExec(t, db, ctx, `CREATE VIRTUAL TABLE kv USING keyvalue`)
 			mustExec(t, db, ctx, `INSERT INTO kv VALUES ('key', X'00')`)
+			mustExec(t, db, ctx, `CREATE TABLE audit (key TEXT)`)
 			const upsert = `INSERT INTO kv VALUES ('key', X'%02x')
 				ON CONFLICT (key) DO UPDATE SET value = excluded.value`
 			fail := mustParse(fmt.Sprintf(upsert, 0xff) + ` RETURNING missing`)
 			for i := range 8 {
+				switch i {
+				case 3:
+					mustExec(t, db, ctx, `CREATE TRIGGER audit_update AFTER UPDATE ON kv
+						BEGIN INSERT INTO audit VALUES (NEW.key); END`)
+				case 4:
+					mustExec(t, db, ctx, `DROP TRIGGER audit_update`)
+				}
 				want := seed + byte(i)
 				mustExec(t, db, ctx, fmt.Sprintf(upsert, want))
 				if _, err := Execute(ctx, db, "default", fail); err == nil || !strings.Contains(err.Error(), "missing") {
@@ -126,6 +134,9 @@ func TestCompactUpsertRollbackAcrossDatabases(t *testing.T) {
 				if len(rs.Rows) != 1 || !bytes.Equal(rs.Rows[0]["value"].([]byte), []byte{want}) {
 					t.Fatalf("stored row after failed UPSERT = %v, want %02x", rs.Rows, want)
 				}
+			}
+			if got := mustExec(t, db, ctx, `SELECT key FROM audit`).Rows; !reflect.DeepEqual(got, []Row{{"key": "key"}}) {
+				t.Fatalf("trigger writes after compact and trigger-backed UPSERTs = %v", got)
 			}
 		})
 	}
