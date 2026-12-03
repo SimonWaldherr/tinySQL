@@ -554,6 +554,19 @@ allocations in the current runs. Seven alternating 15,000-operation
 in-memory plain INSERT samples used 772 → 724 B/op and 9 → 8 allocations.
 The plain INSERT paired median latency decreased by 19 ns for both engines.
 
+Column lookup probes the lower-case name map directly. If a short ASCII name
+needs case normalization, the lookup keeps the folded bytes on the stack.
+Long names and non-ASCII names retain Unicode lowercasing.
+
+On the same prepared BLOB fixture, the two lookups of the `KEY` column avoid
+their temporary lower-case strings. Seven alternating 300 ms samples against
+`4556a8b` gave medians of 1,892 → 1,838 ns, 596 → 581 B/op and 12 → 10
+allocations per UPSERT. The paired median reduction was 61 ns. SQLite used
+2,289 ns, 236 B/op and nine allocations in the current runs.
+Nine alternating 100,000-operation in-memory plain INSERT samples had
+medians of 1,549 ns, 695 B/op and eight allocations in both tinySQL builds.
+Prepared BLOB point reads used 968 B/op and 14 allocations in both builds.
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

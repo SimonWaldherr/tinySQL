@@ -1331,9 +1331,38 @@ func (t *Table) RenameColumn(from, to string) error {
 
 // ColIndex returns the zero-based index of the named column.
 func (t *Table) ColIndex(name string) (int, error) {
-	i, ok := t.colPos[strings.ToLower(name)]
-	if !ok {
-		return -1, fmt.Errorf("unknown column %q on table %q", name, t.Name)
+	if i, ok := t.colPos[name]; ok {
+		return i, nil
 	}
-	return i, nil
+	return t.colIndexFolded(name)
+}
+
+func (t *Table) colIndexFolded(name string) (int, error) {
+	// Most mixed-case identifiers fit in the stack buffer. Use the temporary
+	// string only for the lookup so that its bytes don't escape.
+	var lower [32]byte
+	folded := 0
+	if len(name) <= len(lower) {
+		for ; folded < len(name); folded++ {
+			c := name[folded]
+			if c >= 0x80 {
+				break
+			}
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			lower[folded] = c
+		}
+	}
+	var pos int
+	var ok bool
+	if folded == len(name) {
+		pos, ok = t.colPos[string(lower[:folded])]
+	} else {
+		pos, ok = t.colPos[strings.ToLower(name)]
+	}
+	if ok {
+		return pos, nil
+	}
+	return -1, fmt.Errorf("unknown column %q on table %q", name, t.Name)
 }

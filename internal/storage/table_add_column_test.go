@@ -1,6 +1,34 @@
 package storage
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func TestColIndexFoldsASCIINamesAndUsesUnicodeFallback(t *testing.T) {
+	short := strings.Repeat("n", 32)
+	long := short + "x"
+	tbl := NewTable("kv", []Column{{Name: "key"}, {Name: "Namé"}, {Name: short}, {Name: long}}, false)
+
+	for _, tt := range []struct {
+		name string
+		want int
+	}{
+		{"key", 0},
+		{"KeY", 0},
+		{"KEY", 0},
+		{"NaMÉ", 1},
+		{strings.ToUpper(short), 2},
+		{strings.ToUpper(long), 3},
+	} {
+		if got, err := tbl.ColIndex(tt.name); err != nil || got != tt.want {
+			t.Errorf("ColIndex(%q) = %d, %v, want %d", tt.name, got, err, tt.want)
+		}
+	}
+	if got, err := tbl.ColIndex("Missing"); got != -1 || err == nil || err.Error() != `unknown column "Missing" on table "kv"` {
+		t.Errorf("ColIndex on missing name = %d, %v", got, err)
+	}
+}
 
 // Table.AddColumn exists because Cols and the unexported colPos index ColIndex
 // answers from have to move together. These pin the three properties callers
