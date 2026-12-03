@@ -176,7 +176,11 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 		IndexConfig:    indexConfig,
 		Checksums:      map[string]string{},
 	}
-	manifest.Checksums, err = checksumFiles(ctx, tmp, artifactDataFileNames(tmp))
+	dataNames, err := artifactDataFileNames(tmp)
+	if err != nil {
+		return nil, err
+	}
+	manifest.Checksums, err = checksumFiles(ctx, tmp, dataNames)
 	if err != nil {
 		return nil, err
 	}

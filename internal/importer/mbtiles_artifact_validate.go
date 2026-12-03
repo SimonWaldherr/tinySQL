@@ -22,8 +22,11 @@ import (
 )
 
 type artifactValidationFingerprint struct {
-	files map[string]os.FileInfo
+	files       map[string]os.FileInfo
+	directories map[string]os.FileInfo
 }
+
+type artifactFileChangeTime struct{ seconds, nanoseconds int64 }
 
 var artifactValidationCache = struct {
 	sync.Mutex
@@ -45,6 +48,7 @@ func beginArtifactValidation(ctx context.Context, root string, fingerprint artif
 		pending := artifactValidationCache.pending[root]
 		if pending == nil {
 			if cached, ok := artifactValidationCache.entries[root]; ok && sameArtifactFingerprint(cached, fingerprint) {
+				artifactValidationCache.entries[root] = fingerprint
 				artifactValidationCache.Unlock()
 				return nil, nil
 			}
@@ -149,9 +153,16 @@ func validateArtifact(ctx context.Context, root string, requireComplete bool) (r
 	}
 	var fingerprint artifactValidationFingerprint
 	if requireComplete {
-		fingerprint, err = artifactFingerprint(root)
-		if err != nil {
-			return nil, err
+		artifactValidationCache.Lock()
+		cached := artifactValidationCache.entries[root]
+		artifactValidationCache.Unlock()
+		if cached.matchesKnownPaths(root) {
+			fingerprint = cached
+		} else {
+			fingerprint, err = artifactFingerprint(root)
+			if err != nil {
+				return nil, err
+			}
 		}
 		// Share a complete audit among readers of the same artifact. An
 		// independent tileset can finish even while this one is being audited.
@@ -213,9 +224,11 @@ func validateArtifact(ctx context.Context, root string, requireComplete bool) (r
 }
 
 func artifactFingerprint(root string) (artifactValidationFingerprint, error) {
-	names := append([]string{"COMPLETE", "manifest.json", "checksums.sha256"}, artifactDataFileNames(root)...)
-	fingerprint := artifactValidationFingerprint{files: make(map[string]os.FileInfo, len(names))}
-	for _, name := range names {
+	fingerprint := artifactValidationFingerprint{
+		files:       make(map[string]os.FileInfo, 6),
+		directories: make(map[string]os.FileInfo, 2),
+	}
+	for _, name := range [...]string{"COMPLETE", "manifest.json", "checksums.sha256"} {
 		info, err := os.Stat(filepath.Join(root, name))
 		if err != nil {
 			return artifactValidationFingerprint{}, fmt.Errorf("stat artifact file %s: %w", name, err)
@@ -225,7 +238,47 @@ func artifactFingerprint(root string) (artifactValidationFingerprint, error) {
 		}
 		fingerprint.files[name] = info
 	}
+	if err := walkArtifactDataTree(root, func(name string, info os.FileInfo) {
+		if !info.IsDir() {
+			fingerprint.files[name] = info
+			return
+		}
+		if len(fingerprint.directories) == 32 {
+			// Archive trees beyond the small inventory use a fresh walk.
+			fingerprint.directories = nil
+		}
+		if fingerprint.directories != nil {
+			fingerprint.directories[name] = info
+		}
+	}); err != nil {
+		return artifactValidationFingerprint{}, err
+	}
 	return fingerprint, nil
+}
+
+// Match known names without enumerating directories again when the OS can
+// compare their change times. Check every nested directory so a new regular
+// file still triggers a full walk, even if its parent mtime was restored.
+func (fingerprint artifactValidationFingerprint) matchesKnownPaths(root string) bool {
+	if fingerprint.directories["database"] == nil || fingerprint.directories["indexes"] == nil {
+		return false
+	}
+	for name, old := range fingerprint.directories {
+		if stamp, ok := artifactChangeTime(old); !ok || stamp.nanoseconds == 0 {
+			return false
+		}
+		info, err := os.Lstat(filepath.Join(root, name))
+		if err != nil || !sameArtifactFileInfo(old, info, true) {
+			return false
+		}
+	}
+	for name, old := range fingerprint.files {
+		info, err := os.Stat(filepath.Join(root, name))
+		if err != nil || !sameArtifactFileInfo(old, info, true) {
+			return false
+		}
+	}
+	return true
 }
 
 func sameArtifactFingerprint(a, b artifactValidationFingerprint) bool {
@@ -234,11 +287,23 @@ func sameArtifactFingerprint(a, b artifactValidationFingerprint) bool {
 	}
 	for name, af := range a.files {
 		bf, ok := b.files[name]
-		if !ok || !os.SameFile(af, bf) || af.Size() != bf.Size() || !af.ModTime().Equal(bf.ModTime()) {
+		if !ok || !sameArtifactFileInfo(af, bf, false) {
 			return false
 		}
 	}
 	return true
+}
+
+func sameArtifactFileInfo(a, b os.FileInfo, requireChangeTime bool) bool {
+	if !os.SameFile(a, b) || a.Mode() != b.Mode() || a.Size() != b.Size() || !a.ModTime().Equal(b.ModTime()) {
+		return false
+	}
+	before, beforeOK := artifactChangeTime(a)
+	after, afterOK := artifactChangeTime(b)
+	if beforeOK && afterOK {
+		return before == after && (!requireChangeTime || before.nanoseconds != 0)
+	}
+	return !requireChangeTime
 }
 
 func validateArtifactImages(ctx context.Context, db *storage.DB, expectedRows int64) error {
@@ -303,7 +368,11 @@ func verifyArtifactChecksums(ctx context.Context, root string, manifest MBTilesA
 			return fmt.Errorf("manifest checksum %s is missing or different", name)
 		}
 	}
-	for _, name := range artifactDataFileNames(root) {
+	names, err := artifactDataFileNames(root)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
 		if _, ok := listed[name]; !ok {
 			return fmt.Errorf("artifact data file %s is not checksummed", name)
 		}

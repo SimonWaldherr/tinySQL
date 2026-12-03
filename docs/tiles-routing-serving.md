@@ -437,6 +437,20 @@ to reproduce the sample count.
 
 The longer scans grow their page maps as they read additional leaves.
 
+After a successful audit, an unchanged archive can reuse the list of files
+and directories it already inspected. On Linux and macOS, the validator
+checks file identity, mode, size, modification time and filesystem change
+time. It checks every recorded directory as well, including nested ones, so
+added files trigger a fresh inventory. Platforms without observable
+subsecond change times and larger directory trees use the full walk.
+
+Five alternating 140 ms samples against `47bf522` on the same host measured
+187 → 137 µs and 130,230 → 125,894 Go B/op for opening with a cached audit
+and verifying the first tile. Allocation count fell from 299 to 272. The
+uncached control stayed at 5.87 ms and still ran the full archive audit.
+SQLite's immutable open and first read took 92 µs and 24,741 Go B/op in
+the current runs.
+
 Ordered imports can leave a nearly full rightmost B-tree leaf intact when
 starting a new one.
 Importing the repository's `cmd/query_files_wasm/demo.mbtiles` (341 PNG tiles,

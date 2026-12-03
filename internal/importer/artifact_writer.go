@@ -361,7 +361,11 @@ func finalizeTileArtifact(ctx context.Context, tmp, target string, replace bool)
 }
 
 func syncArtifactTree(root string) (err error) {
-	names := append([]string{"manifest.json"}, artifactDataFileNames(root)...)
+	dataNames, err := artifactDataFileNames(root)
+	if err != nil {
+		return err
+	}
+	names := append([]string{"manifest.json"}, dataNames...)
 	names = append(names, "checksums.sha256", "COMPLETE")
 	for _, name := range names {
 		// Opened O_RDWR (not O_RDONLY) purely so Sync has a handle with write

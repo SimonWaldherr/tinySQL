@@ -180,7 +180,11 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 		IndexConfig:    indexConfig,
 		Checksums:      map[string]string{},
 	}
-	manifest.Checksums, err = checksumFiles(ctx, tmp, artifactDataFileNames(tmp))
+	dataNames, err := artifactDataFileNames(tmp)
+	if err != nil {
+		return nil, err
+	}
+	manifest.Checksums, err = checksumFiles(ctx, tmp, dataNames)
 	if err != nil {
 		return nil, err
 	}

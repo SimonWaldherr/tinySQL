@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -36,7 +37,7 @@ func TestTileArtifactValidationWaitIsScopedAndInterruptible(t *testing.T) {
 	}
 }
 
-func TestTileArtifactValidationCacheRejectsReplacedFile(t *testing.T) {
+func TestTileArtifactValidationCacheRejectsChangedFiles(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "dataset.ttiles")
 	fixture := tileRangeFixture{{Z: 0, Data: []byte("tile")}}
 	ctx := t.Context()
@@ -63,6 +64,39 @@ func TestTileArtifactValidationCacheRejectsReplacedFile(t *testing.T) {
 	if _, err := ValidateMBTilesArtifact(cancelled, target); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cached validation with cancelled context = %v", err)
 	}
+	if stamp, ok := artifactChangeTime(fingerprint.directories["indexes"]); ok && stamp.nanoseconds != 0 {
+		if !fingerprint.matchesKnownPaths(target) {
+			t.Fatal("complete unchanged inventory did not match")
+		}
+	}
+	t.Run("added data file", func(t *testing.T) {
+		indexes := filepath.Join(target, "indexes")
+		info, err := os.Stat(indexes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(indexes, "extra")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.RemoveAll(dir); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := os.WriteFile(filepath.Join(dir, "added"), []byte("extra"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(indexes, info.ModTime(), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ValidateMBTilesArtifact(ctx, target); err == nil || !strings.Contains(err.Error(), "not checksummed") {
+			t.Fatalf("unlisted nested file: got %v, want checksum error", err)
+		}
+	})
+	if _, err := ValidateMBTilesArtifact(ctx, target); err != nil {
+		t.Fatalf("validation after removing the extra file: %v", err)
+	}
 
 	pageFile := filepath.Join(target, "database", "tinysql.pages")
 	info, err := os.Stat(pageFile)
@@ -70,6 +104,42 @@ func TestTileArtifactValidationCacheRejectsReplacedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(pageFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("in-place edit", func(t *testing.T) {
+		before, ok := artifactChangeTime(info)
+		if !ok {
+			t.Skip("filesystem change times are unavailable")
+		}
+		altered := append([]byte(nil), data...)
+		altered[len(altered)-1] ^= 0xff
+		t.Cleanup(func() {
+			if err := os.WriteFile(pageFile, data, info.Mode().Perm()); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := os.WriteFile(pageFile, altered, info.Mode().Perm()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(pageFile, info.ModTime(), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		changed, err := os.Stat(pageFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after, ok := artifactChangeTime(changed); !ok || after == before {
+			t.Skip("filesystem change times did not distinguish the edit")
+		}
+		if _, err := ValidateMBTilesArtifact(ctx, target); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+			t.Fatalf("changed data with restored mtime: got %v, want checksum error", err)
+		}
+	})
+	if _, err := ValidateMBTilesArtifact(ctx, target); err != nil {
+		t.Fatalf("validation after restoring the page file: %v", err)
+	}
+	info, err = os.Stat(pageFile)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -69,21 +69,36 @@ func validateTileCoordinate(z, x, y int) error {
 	return nil
 }
 
-func artifactDataFileNames(root string) []string {
+func artifactDataFileNames(root string) ([]string, error) {
 	var names []string
+	err := walkArtifactDataTree(root, func(name string, info os.FileInfo) {
+		if info.Mode().IsRegular() {
+			names = append(names, name)
+		}
+	})
+	sort.Strings(names)
+	return names, err
+}
+
+func walkArtifactDataTree(root string, visit func(string, os.FileInfo)) error {
 	for _, dir := range []string{"database", "indexes"} {
-		_ = filepath.Walk(filepath.Join(root, dir), func(path string, info os.FileInfo, err error) error {
-			if err == nil && info.Mode().IsRegular() {
-				rel, relErr := filepath.Rel(root, path)
-				if relErr == nil {
-					names = append(names, filepath.ToSlash(rel))
+		if err := filepath.Walk(filepath.Join(root, dir), func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if info.IsDir() || info.Mode().IsRegular() {
+				name, err := filepath.Rel(root, path)
+				if err != nil {
+					return err
 				}
+				visit(filepath.ToSlash(name), info)
 			}
 			return nil
-		})
+		}); err != nil {
+			return fmt.Errorf("list artifact %s files: %w", dir, err)
+		}
 	}
-	sort.Strings(names)
-	return names
+	return nil
 }
 
 func checksumFileContext(ctx context.Context, path string) (sum string, err error) {
