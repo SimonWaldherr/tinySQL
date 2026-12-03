@@ -16,17 +16,27 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select) (*ResultSet, bool, error)
 	if !ok || err != nil {
 		return nil, ok, err
 	}
+	if len(plan.rankedOrder) != 0 {
+		ok, err := canRankSimpleJoin(env, plan)
+		if !ok || err != nil {
+			return nil, ok, err
+		}
+	}
 
 	var lookupPhase *queryPhase
 	if env.profile != nil {
 		_, lookupPhase = startQueryPhase(env, "JOIN LOOKUP", "build or reuse right hash index; distinct keys")
-		defer lookupPhase.finish(-1)
 	}
 	rightByKey, err := plan.rightRowsByKey()
 	if err != nil {
+		lookupPhase.finish(0)
 		return nil, true, err
 	}
 	lookupPhase.finish(int64(len(rightByKey.byKey)))
+	if len(plan.rankedOrder) != 0 {
+		result, err := executeRankedJoinPage(env, s, plan, rightByKey)
+		return result, true, err
+	}
 	var probePhase *queryPhase
 	if env.profile != nil {
 		_, probePhase = startQueryPhase(env, "JOIN PROBE/FILTER/PROJECT", "raw equi-join")
@@ -180,6 +190,10 @@ func buildSimpleJoinPlan(env ExecEnv, s *Select) (*simpleJoinPlan, bool, error) 
 	if !simpleJoinSelectEligible(s) {
 		return nil, false, nil
 	}
+	ranked := len(s.OrderBy) != 0
+	if ranked && env.triggerRow != nil {
+		return nil, false, nil
+	}
 	if isCatalogViewSource(env, s.From.Table) || isCatalogViewSource(env, s.Joins[0].Right.Table) {
 		return nil, false, nil
 	}
@@ -189,6 +203,9 @@ func buildSimpleJoinPlan(env ExecEnv, s *Select) (*simpleJoinPlan, bool, error) 
 
 	left, right, err := loadSimpleJoinTables(env, s)
 	if err != nil {
+		if ranked {
+			return nil, false, nil
+		}
 		return nil, true, err
 	}
 	cache := s.simpleJoinPlanCache
@@ -196,13 +213,23 @@ func buildSimpleJoinPlan(env ExecEnv, s *Select) (*simpleJoinPlan, bool, error) 
 	if cacheable {
 		cache.mu.Lock()
 		defer cache.mu.Unlock()
-		if cache.plan != nil && cache.left == left && cache.right == right {
+		if cache.plan != nil && cache.left == left && cache.right == right &&
+			(!ranked || cache.leftStructVersion == left.StructVersion() && cache.rightStructVersion == right.StructVersion()) {
 			return cache.plan, true, nil
 		}
 	}
 
-	leftIndex := simpleColumnIndex(left, aliasOr(s.From))
-	rightIndex := simpleColumnIndex(right, aliasOr(s.Joins[0].Right))
+	leftAlias, rightAlias := aliasOr(s.From), aliasOr(s.Joins[0].Right)
+	var leftIndex, rightIndex map[string]int
+	if ranked {
+		leftIndex, rightIndex = rankedJoinColumnIndexes(left, right, leftAlias, rightAlias)
+		if leftIndex == nil || rightIndex == nil {
+			return nil, false, nil
+		}
+	} else {
+		leftIndex = simpleColumnIndex(left, leftAlias)
+		rightIndex = simpleColumnIndex(right, rightAlias)
+	}
 	leftKey, rightKey, ok := simpleJoinKeys(s.Joins[0].On, leftIndex, rightIndex)
 	if !ok {
 		return nil, false, nil
@@ -216,7 +243,7 @@ func buildSimpleJoinPlan(env ExecEnv, s *Select) (*simpleJoinPlan, bool, error) 
 		// general Row-map path. Same treatment single-table SELECT * already
 		// gets in loadSimpleSelectPlanTemplate.
 		projs, outputCols = buildSimpleJoinStarProjections(
-			left, right, aliasOr(s.From), aliasOr(s.Joins[0].Right))
+			left, right, leftAlias, rightAlias)
 	} else {
 		var projOk bool
 		projs, outputCols, projOk = buildSimpleJoinProjections(s.Projs, leftIndex, rightIndex)
@@ -227,23 +254,35 @@ func buildSimpleJoinPlan(env ExecEnv, s *Select) (*simpleJoinPlan, bool, error) 
 	if !simpleJoinExprResolvable(s.Where, leftIndex, rightIndex) {
 		return nil, false, nil
 	}
+	var rankedOrder []rankedJoinOrder
+	if ranked {
+		rankedOrder = buildRankedJoinOrder(s.OrderBy, projs)
+		if rankedOrder == nil {
+			return nil, false, nil
+		}
+	}
 
 	plan := &simpleJoinPlan{
-		left:       left,
-		right:      right,
-		leftIndex:  leftIndex,
-		rightIndex: rightIndex,
-		leftKey:    leftKey,
-		rightKey:   rightKey,
-		where:      s.Where,
-		projs:      projs,
-		outputCols: outputCols,
-		rowMapCap:  simpleProjectionMapCap(projs),
+		left:        left,
+		right:       right,
+		leftIndex:   leftIndex,
+		rightIndex:  rightIndex,
+		leftKey:     leftKey,
+		rightKey:    rightKey,
+		where:       s.Where,
+		projs:       projs,
+		outputCols:  outputCols,
+		rankedOrder: rankedOrder,
+		rowMapCap:   simpleProjectionMapCap(projs),
 	}
 	plan.leftFilter, plan.rightFilter, plan.where = buildSimpleJoinFilters(s.Where, leftIndex, rightIndex)
 	if cacheable {
 		cache.left = left
 		cache.right = right
+		if ranked {
+			cache.leftStructVersion = left.StructVersion()
+			cache.rightStructVersion = right.StructVersion()
+		}
 		cache.plan = plan
 	}
 	return plan, true, nil
@@ -438,8 +477,10 @@ func joinAndTerms(terms []Expr) Expr {
 }
 
 func simpleJoinSelectEligible(s *Select) bool {
+	unpaged := len(s.OrderBy) == 0 && s.Limit == nil && s.Offset == nil
+	ranked := len(s.OrderBy) > 0 && s.Limit != nil && *s.Limit > 0 && s.Where == nil
 	if !(!s.Distinct && len(s.DistinctOn) <= 0 && len(s.CTEs) <= 0 && len(s.GroupBy) <= 0 &&
-		s.Having == nil && s.Union == nil && len(s.OrderBy) <= 0 && s.Limit == nil && s.Offset == nil &&
+		s.Having == nil && s.Union == nil && (unpaged || ranked) &&
 		s.From.Table != "" && s.From.Subquery == nil && s.From.TableFunc == nil && len(s.Joins) == 1 &&
 		s.Joins[0].Type == JoinInner && s.Joins[0].Right.Table != "" && s.Pivot == nil &&
 		s.Joins[0].Right.Subquery == nil && s.Joins[0].Right.TableFunc == nil && !isSQLiteSchemaTable(s.From.Table) && !isSQLiteSchemaTable(s.Joins[0].Right.Table)) {

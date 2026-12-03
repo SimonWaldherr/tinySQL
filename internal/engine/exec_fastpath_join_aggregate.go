@@ -3,11 +3,7 @@
 // key equality agree with the materialized hash join.
 package engine
 
-import (
-	"strings"
-
-	"github.com/SimonWaldherr/tinySQL/internal/storage"
-)
+import "strings"
 
 // simpleJoinAggregatePlan combines a two-table equi-join plan with a single
 // group-by column (resolved to a side+index, exactly like a direct-column
@@ -29,7 +25,7 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select) (*ResultSet, boo
 	}
 	ranked := len(s.OrderBy) > 0
 	if ranked {
-		ok, err := canRankSimpleJoinAggregate(env, plan.join)
+		ok, err := canRankSimpleJoin(env, plan.join)
 		if !ok || err != nil {
 			return nil, ok, err
 		}
@@ -115,37 +111,6 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select) (*ResultSet, boo
 	result := simpleAggregateResultSet(plan.projs, plan.outputCols, groups.order)
 	projectPhase.finish(int64(len(result.Rows)))
 	return result, true, nil
-}
-
-func canRankSimpleJoinAggregate(env ExecEnv, join *simpleJoinPlan) (bool, error) {
-	// Tie order and floating-point accumulation depend on probe order. The
-	// generic inner hash join probes the left input only when it is larger.
-	if len(join.left.Rows) <= hashJoinThreshold || len(join.left.Rows) <= len(join.right.Rows) {
-		return false, nil
-	}
-	ok, err := nativeHashJoinKeys(env, join.left.Rows, join.leftKey)
-	if !ok || err != nil {
-		return ok, err
-	}
-	return nativeHashJoinKeys(env, join.right.Rows, join.rightKey)
-}
-
-func nativeHashJoinKeys(env ExecEnv, rows [][]any, col int) (bool, error) {
-	// comparableKeyPart preserves these interface values, so both hash
-	// tables match exactly the same keys even for mixed runtime types.
-	for i, row := range rows {
-		if i&63 == 0 {
-			if err := checkCtx(env.ctx); err != nil {
-				return true, err
-			}
-		}
-		switch row[col].(type) {
-		case nil, int, int64, float64, bool, string:
-		default:
-			return false, nil
-		}
-	}
-	return true, nil
 }
 
 // simpleJoinAggregateCountStarOnly identifies the particularly common
@@ -362,11 +327,7 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 	leftAlias, rightAlias := aliasOr(s.From), aliasOr(s.Joins[0].Right)
 	var leftIndex, rightIndex map[string]int
 	if ranked {
-		if strings.ToLower(leftAlias) == strings.ToLower(rightAlias) {
-			return nil, false, nil
-		}
-		leftIndex = rankedJoinColumnIndex(left, leftAlias)
-		rightIndex = rankedJoinColumnIndex(right, rightAlias)
+		leftIndex, rightIndex = rankedJoinColumnIndexes(left, right, leftAlias, rightAlias)
 		if leftIndex == nil || rightIndex == nil {
 			return nil, false, nil
 		}
@@ -421,24 +382,6 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 		cache.plan = plan
 	}
 	return plan, true, nil
-}
-
-// Use the alias-qualified names present in the materialized join. A column
-// name containing a dot could overwrite a qualified key when rows merge.
-func rankedJoinColumnIndex(table *storage.Table, alias string) map[string]int {
-	index := make(map[string]int, len(table.Cols))
-	prefix := strings.ToLower(alias) + "."
-	for i, col := range table.Cols {
-		if strings.Contains(col.Name, ".") {
-			return nil
-		}
-		name := prefix + strings.ToLower(col.Name)
-		if _, exists := index[name]; exists {
-			return nil
-		}
-		index[name] = i
-	}
-	return index
 }
 
 func rankedJoinAggregateProjections(order []OrderItem, projs []simpleAggregateProjection) bool {

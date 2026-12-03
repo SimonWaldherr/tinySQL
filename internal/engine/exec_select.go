@@ -685,6 +685,7 @@ type simpleJoinPlan struct {
 	rightFilter func([]any) (bool, error)
 	projs       []simpleProjection
 	outputCols  []string
+	rankedOrder []rankedJoinOrder
 	// rowMapCap sizes the output Row map, counting the qualified alternate
 	// keys that SELECT * projections carry in addition to their primary key.
 	rowMapCap int
@@ -700,10 +701,12 @@ type simpleJoinPlan struct {
 // object, while ordinary DML safely updates rows on the same object under the
 // content lock held by executeStatement.
 type simpleJoinPlanCache struct {
-	mu    sync.Mutex
-	left  *storage.Table
-	right *storage.Table
-	plan  *simpleJoinPlan
+	mu                 sync.Mutex
+	left               *storage.Table
+	right              *storage.Table
+	leftStructVersion  int
+	rightStructVersion int
+	plan               *simpleJoinPlan
 }
 
 // simpleJoinAggregatePlanCache holds a compiled join-and-aggregate shape for

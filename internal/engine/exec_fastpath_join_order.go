@@ -1,0 +1,213 @@
+package engine
+
+import (
+	"cmp"
+	"container/heap"
+	"math"
+	"slices"
+	"strings"
+
+	"github.com/SimonWaldherr/tinySQL/internal/storage"
+)
+
+func canRankSimpleJoin(env ExecEnv, join *simpleJoinPlan) (bool, error) {
+	// Tie order and floating-point accumulation depend on probe order. The
+	// generic inner hash join probes the left input only when it is larger.
+	if len(join.left.Rows) <= hashJoinThreshold || len(join.left.Rows) <= len(join.right.Rows) {
+		return false, nil
+	}
+	ok, err := nativeHashJoinKeys(env, join.left.Rows, join.leftKey)
+	if !ok || err != nil {
+		return ok, err
+	}
+	return nativeHashJoinKeys(env, join.right.Rows, join.rightKey)
+}
+
+func nativeHashJoinKeys(env ExecEnv, rows [][]any, col int) (bool, error) {
+	// comparableKeyPart preserves these interface values, so both hash
+	// tables match exactly the same keys even for mixed runtime types.
+	for i, row := range rows {
+		if i&63 == 0 {
+			if err := checkCtx(env.ctx); err != nil {
+				return true, err
+			}
+		}
+		switch row[col].(type) {
+		case nil, int, int64, float64, bool, string:
+		default:
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func rankedJoinColumnIndexes(left, right *storage.Table, leftAlias, rightAlias string) (map[string]int, map[string]int) {
+	leftAlias, rightAlias = strings.ToLower(leftAlias), strings.ToLower(rightAlias)
+	if leftAlias == rightAlias {
+		return nil, nil
+	}
+	return rankedJoinColumnIndex(left, leftAlias), rankedJoinColumnIndex(right, rightAlias)
+}
+
+// Use the alias-qualified names present in the materialized join. A column
+// name containing a dot could overwrite a qualified key when rows merge.
+func rankedJoinColumnIndex(table *storage.Table, alias string) map[string]int {
+	index := make(map[string]int, len(table.Cols))
+	prefix := alias + "."
+	for i, col := range table.Cols {
+		if strings.Contains(col.Name, ".") {
+			return nil
+		}
+		name := prefix + strings.ToLower(col.Name)
+		if _, exists := index[name]; exists {
+			return nil
+		}
+		index[name] = i
+	}
+	return index
+}
+
+type rankedJoinOrder struct {
+	side, column int
+	desc         bool
+	nulls        NullOrder
+}
+
+func buildRankedJoinOrder(order []OrderItem, projections []simpleProjection) []rankedJoinOrder {
+	byName := make(map[string]simpleProjection, len(projections))
+	for _, projection := range projections {
+		if projection.colIdx < 0 || projection.altKey != "" {
+			return nil
+		}
+		if _, duplicate := byName[projection.key]; duplicate {
+			return nil
+		}
+		byName[projection.key] = projection
+	}
+	keys := make([]rankedJoinOrder, len(order))
+	for i, item := range order {
+		projection, ok := byName[strings.ToLower(item.Col)]
+		if !ok {
+			return nil
+		}
+		keys[i] = rankedJoinOrder{side: projection.side, column: projection.colIdx, desc: item.Desc, nulls: item.Nulls}
+	}
+	return keys
+}
+
+type rankedJoinMatch struct {
+	left, right int
+	position    int
+}
+
+type rankedJoinHeap struct {
+	sources [2][][]any
+	order   []rankedJoinOrder
+	items   []rankedJoinMatch
+}
+
+func (h *rankedJoinHeap) compare(a, b rankedJoinMatch) int {
+	positionsA, positionsB := [2]int{a.left, a.right}, [2]int{b.left, b.right}
+	for _, key := range h.order {
+		rows := h.sources[key.side]
+		if order := compareOrderedValueNulls(rows[positionsA[key.side]][key.column], rows[positionsB[key.side]][key.column], key.desc, key.nulls); order != 0 {
+			return order
+		}
+	}
+	return cmp.Compare(a.position, b.position)
+}
+
+func (h *rankedJoinHeap) Len() int           { return len(h.items) }
+func (h *rankedJoinHeap) Less(i, j int) bool { return h.compare(h.items[i], h.items[j]) > 0 }
+func (h *rankedJoinHeap) Swap(i, j int)      { h.items[i], h.items[j] = h.items[j], h.items[i] }
+func (h *rankedJoinHeap) Push(item any)      { h.items = append(h.items, item.(rankedJoinMatch)) }
+func (h *rankedJoinHeap) Pop() any {
+	last := len(h.items) - 1
+	item := h.items[last]
+	h.items = h.items[:last]
+	return item
+}
+
+func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightByKey *simpleJoinRightIndex) (*ResultSet, error) {
+	leftRows := plan.left.Rows
+	keep := boundedLimitRows(s.Limit, s.Offset, math.MaxInt)
+	// Each candidate holds just two source positions and its encounter order.
+	// Read sort keys from the stored rows and project only the final page.
+	page := rankedJoinHeap{
+		sources: [2][][]any{leftRows, rightByKey.rows},
+		order:   plan.rankedOrder,
+		items:   make([]rankedJoinMatch, 0, min(keep, 256)),
+	}
+	var probePhase *queryPhase
+	if env.profile != nil {
+		_, probePhase = startQueryPhase(env, "JOIN PROBE/TOP-N", "rank joined row positions")
+	}
+	position := 0
+	for i, left := range leftRows {
+		if i&63 == 0 {
+			if err := checkCtx(env.ctx); err != nil {
+				probePhase.finish(0)
+				return nil, err
+			}
+		}
+		key := left[plan.leftKey]
+		if key == nil {
+			continue
+		}
+		for rowID := rightByKey.first(key); rowID != 0; rowID = rightByKey.after(rowID) {
+			if position&255 == 0 {
+				if err := checkCtx(env.ctx); err != nil {
+					probePhase.finish(0)
+					return nil, err
+				}
+			}
+			item := rankedJoinMatch{left: i, right: rowID - 1, position: position}
+			position++
+			if len(page.items) < keep {
+				page.items = append(page.items, item)
+				if len(page.items) == keep {
+					heap.Init(&page)
+				}
+			} else if page.compare(item, page.items[0]) < 0 {
+				page.items[0] = item
+				heap.Fix(&page, 0)
+			}
+		}
+	}
+	probePhase.finish(int64(position))
+
+	start := 0
+	if s.Offset != nil {
+		start = min(max(*s.Offset, 0), len(page.items))
+	}
+	result := &ResultSet{Cols: plan.outputCols, Rows: make([]Row, 0, len(page.items)-start)}
+	if start == len(page.items) {
+		return result, nil
+	}
+	var sortPhase *queryPhase
+	if env.profile != nil {
+		_, sortPhase = startQueryPhase(env, "SORT", "order retained join positions")
+	}
+	slices.SortFunc(page.items, page.compare)
+	sortPhase.finish(int64(len(page.items)))
+	var projectPhase *queryPhase
+	if env.profile != nil {
+		_, projectPhase = startQueryPhase(env, "PROJECT", "materialize ordered join page")
+	}
+	for i, item := range page.items[start:] {
+		if i&63 == 0 {
+			if err := checkCtx(env.ctx); err != nil {
+				projectPhase.finish(0)
+				return nil, err
+			}
+		}
+		row, err := projectJoinRawRow(plan, leftRows[item.left], rightByKey.rows[item.right])
+		if err != nil {
+			projectPhase.finish(0)
+			return nil, err
+		}
+		result.Rows = append(result.Rows, row)
+	}
+	projectPhase.finish(int64(len(result.Rows)))
+	return result, nil
+}

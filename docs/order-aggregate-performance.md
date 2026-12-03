@@ -361,3 +361,32 @@ GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -bench '^BenchmarkParityJoin(AggregatePage)?$/^(tinySQL|SQLite)/mem$' \
   -benchmem -benchtime=250ms -count=3
 ```
+
+## Ordered JOIN pages
+
+For an unfiltered two-table inner equi-join with a positive `LIMIT`, the
+executor can keep only the best `LIMIT + OFFSET` pairs of stored row
+positions. It reads sort keys from the stored rows and creates result maps
+for the requested page. The path requires qualified direct projections
+with unique output names and orders by those outputs. It shares the ranked
+aggregate path's native key and left-probe checks, preserving duplicate
+match order, NULL placement and stable ties. Other shapes use the generic
+executor.
+
+`BenchmarkParityOrderedJoinPage` verifies 20 rows after an offset of 100
+from a 10,000-row fact table joined to 64 dimension rows through
+`database/sql`. The table shows medians of three 250 ms samples against
+`bcdcf97` on an Apple M2 Max with Go 1.27.4 and one Go worker. Allocated
+bytes are Go heap allocations per query.
+
+| Engine | Time per query | B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| tinySQL before | 15.102 ms | 13,875,042 | 80,257 |
+| tinySQL after | 1.682 ms | 11,660 | 130 |
+| SQLite | 4.515 ms | 2,169 | 156 |
+
+```sh
+GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
+  -bench '^BenchmarkParity(OrderedJoinPage|Join|JoinAggregatePage)$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```
