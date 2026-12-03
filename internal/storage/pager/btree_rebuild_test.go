@@ -3,6 +3,7 @@ package pager
 import (
 	"bytes"
 	"encoding/binary"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -136,12 +137,38 @@ func TestPagePoolEvictionResumesAfterUnpinAndCheckpoint(t *testing.T) {
 }
 
 func BenchmarkPageBackendSaveTileTable(b *testing.B) {
+	benchmarkSaveTileTable(b, rebuildTileFixture(1536), WALVersion)
+}
+
+func BenchmarkPageBackendSaveRandomTileTable(b *testing.B) {
 	fixture := rebuildTileFixture(1536)
+	random := rand.New(rand.NewSource(42))
+	for _, row := range fixture.Rows {
+		_, _ = random.Read(row[1].([]byte))
+	}
+	b.Run("legacy", func(b *testing.B) { benchmarkSaveTileTable(b, fixture, walVersionFullPages) })
+	b.Run("compact", func(b *testing.B) { benchmarkSaveTileTable(b, fixture, WALVersion) })
+}
+
+func benchmarkSaveTileTable(b *testing.B, fixture *TableData, version uint32) {
 	path := filepath.Join(b.TempDir(), "tiles.pages")
 	var walSize, pageSize int64
 	b.ReportAllocs()
 	for b.Loop() {
 		b.StopTimer()
+		if version != WALVersion {
+			wal, err := OpenWALFile(path+".wal", DefaultPageSize)
+			if err != nil {
+				b.Fatal(err)
+			}
+			wal.version = version
+			if err := wal.writeHeader(); err != nil {
+				b.Fatal(err)
+			}
+			if err := wal.Close(); err != nil {
+				b.Fatal(err)
+			}
+		}
 		pb, err := NewPageBackend(PageBackendConfig{Path: path, MaxCacheBytes: 4 << 20})
 		if err != nil {
 			b.Fatal(err)

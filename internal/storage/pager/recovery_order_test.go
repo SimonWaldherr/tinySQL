@@ -169,7 +169,7 @@ func TestRecoveryAppliesOnlyNewestEligibleImagePerPage(t *testing.T) {
 		}
 	}
 	r := io.NewSectionReader(p.wal.f, WALFileHdrSize, p.wal.writePos-WALFileHdrSize)
-	plan, err := planWALReplay(r, make([]byte, WALRecHdrSize+DefaultPageSize), 10)
+	plan, err := planWALReplay(r, make([]byte, WALRecHdrSize+DefaultPageSize), p.wal.version, 10)
 	if err != nil {
 		t.Fatal(err)
 	}

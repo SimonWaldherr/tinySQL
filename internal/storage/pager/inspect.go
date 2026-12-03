@@ -249,7 +249,7 @@ type WALInfo struct {
 func InspectWAL(walPath string) (*WALInfo, error) {
 	info := &WALInfo{}
 	txSet := make(map[TxID]struct{})
-	pageSize, err := scanWALFile(walPath, func(rec WALRecord, _ int64, _ uint32) {
+	pageSize, err := scanWALFile(walPath, func(rec WALRecord, _ walFrameInfo) error {
 		info.Records++
 		if info.MinLSN == 0 || rec.LSN < info.MinLSN {
 			info.MinLSN = rec.LSN
@@ -267,6 +267,7 @@ func InspectWAL(walPath string) (*WALInfo, error) {
 		case WALRecordPageImage:
 			info.PageImages++
 		}
+		return nil
 	})
 	if err != nil {
 		return nil, err

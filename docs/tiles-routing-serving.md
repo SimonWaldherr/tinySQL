@@ -120,8 +120,8 @@ paged-index databases use WAL-backed writes.
 A full `SaveTable` rebuild appends increasing row IDs to a new B-tree.
 Its builder writes each leaf to the WAL once, after filling the leaf and
 setting its sibling links. Secondary indexes use the same path for strictly
-increasing keys. Their ordered-builder WAL records are ordinary full-page
-images. Recovery applies the completed leaves after the transaction commits.
+increasing keys. Recovery applies the completed full-page images after the
+transaction commits.
 The pager also skips LRU rescans while every cached frame is dirty or pinned.
 
 `BenchmarkPageBackendSaveTileTable` rebuilds and checkpoints a 1,536-row
@@ -153,7 +153,7 @@ latest committed version of each changed page in WAL order. Recovery
 groups consecutive images into reads of at most 128 KiB and verifies their
 checksums again before writing. The page buffers stay bounded as the log
 grows. The replay metadata grows with the number of records and changed
-pages. The WAL format is unchanged.
+pages.
 
 `BenchmarkRecoverTileTable` measures reopening a file with 4,096 tile
 images and a 51,233,623-byte WAL. Five alternating samples of two reopens
@@ -165,6 +165,44 @@ reopen. Median time fell from 403 to 193 ms. Times ranged from 397 to
 ```sh
 GOMAXPROCS=1 go test -p 1 ./internal/storage/pager -run '^$' \
   -bench '^BenchmarkRecoverTileTable$' -benchmem -benchtime=2x -count=5
+```
+
+### Compact page images in new WAL files
+
+New paged-index WAL files use version 2. A page image is stored as a Snappy
+block when that saves at least 256 bytes. Otherwise the writer stores the
+full page. The main database uses the same page format and page checksums.
+WAL records cover the stored bytes with their own CRC. Recovery validates
+the compressed blocks with one page buffer before writing any changes.
+It then checks the CRC again after rereading each chosen frame and
+reconstructs the page for writing.
+
+The current reader accepts version 1 and version 2, and existing version-1
+sidecars continue to use full pages. A writable open with an older tinySQL
+binary rejects a version-2 sidecar at its header.
+
+Five alternating samples of two operations on Apple M2 Max with Go 1.27.4
+and one Go worker measured the following medians. The rebuild and recovery
+benchmarks use their existing patterned fixtures against `9b21547`. The
+random-data control rebuilds the same 1,536 rows with random BLOB bytes
+using both WAL versions in the same build.
+
+| Workload | WAL bytes before → after | Go B/op before → after |
+| --- | ---: | ---: |
+| Rebuild 1,536 tiles | 19,230,214 → 1,727,678 | 18,678,300 → 18,788,380 |
+| Reopen a committed WAL with 4,096 tiles | 51,233,623 → 4,950,424 | 1,706,368 → 2,005,912 |
+| Rebuild 1,536 tiles with random BLOBs | 19,230,214 → 13,748,456 | 18,678,380 → 18,713,836 |
+
+Both rebuilds produced the same 18,079,744-byte database file in each
+version. The random-data control also saves page padding. Median rebuild
+time was 290 → 184 ms for patterned tiles and 261 → 160 ms for random
+tiles. Reopen times varied from 2.25 to 4.55 s before and 0.29 to 1.03 s
+after the change.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/storage/pager -run '^$' \
+  -bench '^(BenchmarkPageBackendSave(TileTable|RandomTileTable)|BenchmarkRecoverTileTable)$' \
+  -benchmem -benchtime=2x -count=5
 ```
 
 ### Archive validation

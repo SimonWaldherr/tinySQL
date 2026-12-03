@@ -15,6 +15,7 @@ type recoveryImage struct {
 	offset   int64
 	lsn      LSN
 	id       PageID
+	size     uint32
 	checksum uint32
 }
 
@@ -32,10 +33,10 @@ type walReplayPlan struct {
 	maxPage PageID
 }
 
-func planWALReplay(r io.Reader, frame []byte, checkpoint LSN) (walReplayPlan, error) {
+func planWALReplay(r io.Reader, frame []byte, version uint32, checkpoint LSN) (walReplayPlan, error) {
 	plan := walReplayPlan{maxLSN: checkpoint}
 	txs := make(map[TxID]*recoverTxEntry)
-	err := scanWALRecords(r, frame, func(rec WALRecord, offset int64, checksum uint32) {
+	err := scanWALRecords(r, frame, version, func(rec WALRecord, info walFrameInfo) error {
 		plan.maxLSN = max(plan.maxLSN, rec.LSN)
 		plan.maxTxID = max(plan.maxTxID, rec.TxID)
 		switch rec.Type {
@@ -49,7 +50,9 @@ func planWALReplay(r io.Reader, frame []byte, checkpoint LSN) (walReplayPlan, er
 			}
 			tx.maxPage = max(tx.maxPage, rec.PageID)
 			if rec.LSN > checkpoint {
-				tx.images = append(tx.images, recoveryImage{offset: offset, lsn: rec.LSN, id: rec.PageID, checksum: checksum})
+				tx.images = append(tx.images, recoveryImage{
+					offset: info.offset, lsn: rec.LSN, id: rec.PageID, size: info.size, checksum: info.checksum,
+				})
 			}
 		case WALRecordCommit:
 			if tx := txs[rec.TxID]; tx != nil {
@@ -60,6 +63,7 @@ func planWALReplay(r io.Reader, frame []byte, checkpoint LSN) (walReplayPlan, er
 				tx.aborted = true
 			}
 		}
+		return nil
 	})
 	if err != nil {
 		return walReplayPlan{}, err
@@ -91,36 +95,55 @@ func planWALReplay(r io.Reader, frame []byte, checkpoint LSN) (walReplayPlan, er
 }
 
 func (p *Pager) replayWAL(r io.ReaderAt, images []recoveryImage, frame []byte) error {
-	recordSize := len(frame)
 	const maxReadBytes = 128 << 10
-	maxRecords := max(1, maxReadBytes/recordSize)
+	var page []byte
 	for len(images) != 0 {
-		segments := 1
-		for segments < min(len(images), maxRecords) && images[segments].offset-images[segments-1].offset == int64(recordSize) {
-			segments++
+		start := images[0].offset
+		count, size := 1, int(images[0].size)
+		for count < len(images) && images[count].offset == start+int64(size) && size+int(images[count].size) <= maxReadBytes {
+			size += int(images[count].size)
+			count++
 		}
-		size := segments * recordSize
 		if cap(frame) < size {
-			frame = make([]byte, size)
+			frame = make([]byte, maxReadBytes)
 		}
 		frames := frame[:size]
-		if _, err := r.ReadAt(frames, images[0].offset); err != nil {
-			return fmt.Errorf("reread WAL images at byte %d: %w", images[0].offset, err)
+		if _, err := r.ReadAt(frames, start); err != nil {
+			return fmt.Errorf("reread WAL images at byte %d: %w", start, err)
 		}
-		for i, image := range images[:segments] {
-			record := frames[i*recordSize : (i+1)*recordSize]
+		for _, image := range images[:count] {
+			record := frames[:image.size]
+			frames = frames[image.size:]
+			// Only compressed page images are shorter than a full frame.
+			var flags uint32
+			if int(image.size) < WALRecHdrSize+p.pageSize {
+				flags = walFlagSnappy
+			}
 			if WALRecordType(record[0]) != WALRecordPageImage ||
+				(p.wal.version == WALVersion && binary.LittleEndian.Uint32(record[1:5]) != flags) ||
 				LSN(binary.LittleEndian.Uint64(record[5:13])) != image.lsn ||
 				PageID(binary.LittleEndian.Uint32(record[21:25])) != image.id ||
+				binary.LittleEndian.Uint32(record[25:29]) != image.size-WALRecHdrSize ||
 				binary.LittleEndian.Uint32(record[29:33]) != image.checksum ||
 				walFrameChecksum(record) != image.checksum {
 				return fmt.Errorf("WAL page image changed at byte %d", image.offset)
 			}
-			if err := p.writePageRaw(image.id, record[WALRecHdrSize:]); err != nil {
+			data := record[WALRecHdrSize:]
+			if flags == walFlagSnappy {
+				if page == nil {
+					page = make([]byte, p.pageSize)
+				}
+				var err error
+				data, err = decodeSnappyWALPage(page, data)
+				if err != nil {
+					return fmt.Errorf("decode WAL page at byte %d: %w", image.offset, err)
+				}
+			}
+			if err := p.writePageRaw(image.id, data); err != nil {
 				return fmt.Errorf("recover apply page %d: %w", image.id, err)
 			}
 		}
-		images = images[segments:]
+		images = images[count:]
 	}
 	return nil
 }
@@ -165,7 +188,7 @@ func (p *Pager) Recover() error {
 	if length >= 128<<10 {
 		r = bufio.NewReaderSize(r, 128<<10)
 	}
-	plan, err := planWALReplay(r, frame, LSN(p.sb.CheckpointLSN))
+	plan, err := planWALReplay(r, frame, wal.version, LSN(p.sb.CheckpointLSN))
 	if err != nil {
 		return fmt.Errorf("recover read WAL: %w", err)
 	}
