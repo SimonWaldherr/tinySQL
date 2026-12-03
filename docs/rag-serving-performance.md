@@ -673,6 +673,42 @@ go test ./internal/engine -run '^$' \
   -bench '^BenchmarkRAGFuseCandidates/candidate_k_256_no_text$' -benchmem
 ```
 
+## Hybrid candidate fusion
+
+Reciprocal-rank fusion stores a pair of branch ranks for each candidate.
+Those ranks point to the source vector distance and text score, so full
+diagnostic records are built only for the selected hits. The ranking heap
+keeps at most `k` entries and uses the original candidate order to break
+ties. Small candidate windows keep the rank pairs on the stack.
+
+The SQL workloads search 20,000 chunks with 96-dimensional vectors and
+return six hits. The wide query requests up to 1,024 candidates per branch.
+The default query and the authorized pre-filter control request 24.
+
+| Workload | Go B/op before → after | Allocs/op before → after | Median time before → after |
+| --- | ---: | ---: | ---: |
+| Hybrid SQL, 24 candidates | 35,416 → 32,704 | 143 → 142 | 295.46 → 288.06 µs |
+| Hybrid SQL, 1,024 candidates | 410,088 → 310,096 | 173 → 173 | 724.99 → 733.67 µs |
+| Filtered hybrid SQL, 24 candidates | 35,432 → 32,720 | 142 → 141 | 130.59 → 134.90 µs |
+| Fusion and output, 4,096 candidates per branch | 837,010 → 445,305 | 232 → 232 | 235.75 → 157.27 µs |
+
+These are medians of five 200 ms runs on Apple M2 Max with Go 1.27.4 and
+`GOMAXPROCS=2`. The baseline uses the same SQL fixtures with the fusion
+implementation from `0d8ff52` supplied through a Go overlay.
+
+| Workload | Go B/op before → after | Allocs/op before → after |
+| --- | ---: | ---: |
+| Hybrid SQL, 24 candidates | 35,592 → 32,704 | 144 → 142 |
+| Hybrid SQL, 24 candidates with pre-filter | 35,608 → 32,720 | 143 → 141 |
+| Hybrid SQL, 1,024 candidates | 410,264 → 310,096 | 174 → 173 |
+| Fusion and result materialization, 4,096 candidates per branch | 837,010 → 445,305 | 232 → 232 |
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^Benchmark(RAGFuseCandidates|RAGHybridSearch(Wide|PreFilterSelective)?)$' \
+  -benchmem -benchtime=200ms -count=5
+```
+
 ## Context index memory
 
 The context index stores document identity in its directory. Each chunk

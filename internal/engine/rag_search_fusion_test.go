@@ -229,29 +229,65 @@ func benchmarkRAGFuseTable(rows int) *storage.Table {
 	return table
 }
 
-func TestRAGTopCandidatesMatchesFullSort(t *testing.T) {
+func TestRAGFusionMatchesFullSort(t *testing.T) {
 	rng := rand.New(rand.NewSource(42))
-	for _, n := range []int{0, 1, 8, 100, 4096} {
-		original := make(ragNativeCandidates, n)
-		for i := range original {
-			// Many equal scores exercise deterministic tie ordering.
-			original[i] = &ragNativeCandidate{rowIdx: i, order: i, rrfScore: float64(rng.Intn(10))}
+	for _, vectors := range []int{0, 1, 8, 100, 4096} {
+		rows := max(8, vectors)
+		table := benchmarkRAGFuseTable(rows)
+		vec := make([]vecScoredRow, vectors)
+		for i := range vec {
+			// Include duplicate IDs and invalid IDs to test rank gaps.
+			vec[i] = vecScoredRow{rowIdx: rng.Intn(rows+2) - 1, distance: rng.Float64()}
 		}
-		rng.Shuffle(n, func(i, j int) { original.Swap(i, j) })
-		expected := append(ragNativeCandidates(nil), original...)
-		sort.Sort(expected)
-		for _, k := range []int{0, 1, 3, 24, n, n + 1} {
-			input := append(ragNativeCandidates(nil), original...)
-			got := ragTopCandidates(input, k)
-			wantLen := min(k, n)
-			if len(got) != wantLen {
-				t.Fatalf("n=%d k=%d: got %d rows", n, k, len(got))
+		for _, text := range []int{0, 1, max(8, vectors)} {
+			fts := make([]ftsScored, text)
+			for i := range fts {
+				fts[i] = ftsScored{rowIdx: rng.Intn(rows+2) - 1, score: rng.Float64()}
 			}
-			for i := range got {
-				if got[i] != expected[i] {
-					t.Fatalf("n=%d k=%d rank=%d: got %+v want %+v", n, k, i, got[i], expected[i])
+			for _, rrfK := range []float64{-3, 60, math.Inf(1)} {
+				expected := fullSortRAGFusion(rows, vec, fts, rrfK)
+				for _, k := range []int{0, 1, 3, 24, vectors + text + 1} {
+					got := ragFuseNativeCandidates(table, vec, fts, rrfK, k)
+					want := expected[:min(k, len(expected))]
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("vectors=%d text=%d rrf_k=%v k=%d: fusion differs from full sort", vectors, text, rrfK, k)
+					}
 				}
 			}
 		}
 	}
+}
+
+func fullSortRAGFusion(rows int, vec []vecScoredRow, fts []ftsScored, rrfK float64) []ragNativeCandidate {
+	records := make([]ragNativeCandidate, 0, len(vec)+len(fts))
+	byRow := make(map[int]int)
+	for rank, hit := range vec {
+		if hit.rowIdx >= 0 && hit.rowIdx < rows {
+			byRow[hit.rowIdx] = len(records)
+			records = append(records, ragNativeCandidate{rowIdx: hit.rowIdx, vecRank: rank + 1, distance: hit.distance})
+		}
+	}
+	for rank, hit := range fts {
+		if hit.rowIdx < 0 || hit.rowIdx >= rows {
+			continue
+		}
+		i, exists := byRow[hit.rowIdx]
+		if !exists {
+			i = len(records)
+			byRow[hit.rowIdx] = i
+			records = append(records, ragNativeCandidate{rowIdx: hit.rowIdx})
+		}
+		records[i].ftsRank = rank + 1
+		records[i].ftsScore = hit.score
+	}
+	for i := range records {
+		if records[i].vecRank > 0 {
+			records[i].rrfScore += 1 / (rrfK + float64(records[i].vecRank))
+		}
+		if records[i].ftsRank > 0 {
+			records[i].rrfScore += 1 / (rrfK + float64(records[i].ftsRank))
+		}
+	}
+	sort.SliceStable(records, func(i, j int) bool { return records[i].rrfScore > records[j].rrfScore })
+	return records
 }

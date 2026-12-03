@@ -22,7 +22,6 @@ package engine
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 
@@ -382,68 +381,25 @@ type ragNativeCandidate struct {
 	ftsRank  int
 	distance float64
 	ftsScore float64
-	order    int
 	rrfScore float64
 }
 
-// Keep the sort order as pointers, but allocate all candidates in one compact
-// backing array per retrieval. This retains cheap pointer swaps in sort.Sort
-// while avoiding one heap allocation per vector/FTS candidate.
-type ragNativeCandidates []*ragNativeCandidate
-
-func (s ragNativeCandidates) Len() int { return len(s) }
-func (s ragNativeCandidates) Less(i, j int) bool {
-	if s[i].rrfScore != s[j].rrfScore {
-		return s[i].rrfScore > s[j].rrfScore
-	}
-	return s[i].order < s[j].order
-}
-func (s ragNativeCandidates) Swap(i, j int) { s[i], s[j] = s[j], s[i] }
-
-// ragTopCandidates selects the best k in place using a worst-first heap.
-// Only the winners are sorted: O(n log k + k log k), instead of O(n log n)
-// for wide candidate pools. The original order remains the score tie-breaker.
-func ragTopCandidates(candidates ragNativeCandidates, k int) ragNativeCandidates {
-	if k <= 0 {
-		return candidates[:0]
-	}
-	if k < len(candidates) {
-		winners := candidates[:k]
-		siftDown := func(root int) {
-			for {
-				child := root*2 + 1
-				if child >= k {
-					return
-				}
-				if child+1 < k && winners.Less(child, child+1) {
-					child++
-				}
-				if !winners.Less(root, child) {
-					return
-				}
-				winners.Swap(root, child)
-				root = child
-			}
-		}
-		for i := k/2 - 1; i >= 0; i-- {
-			siftDown(i)
-		}
-		for i := k; i < len(candidates); i++ {
-			if candidates.Less(i, 0) {
-				winners[0] = candidates[i]
-				siftDown(0)
-			}
-		}
-		candidates = winners
-	}
-	sort.Sort(candidates)
-	return candidates
+// The original ranks identify both inputs, including their row IDs and
+// diagnostics. Zero means that the branch did not retrieve this candidate.
+type ragFusionRanks struct {
+	vecRank int
+	ftsRank int
 }
 
-// ragFuseCandidates reciprocal-rank-fuses the vector and text candidate sets
-// into one ResultSet. Both branches address the same immutable table snapshot,
-// so candidates are matched on physical row index rather than a formatted
-// composite key.
+func (r ragFusionRanks) rowIdx(vecRows []vecScoredRow, ftsRows []ftsScored) int {
+	if r.vecRank > 0 {
+		return vecRows[r.vecRank-1].rowIdx
+	}
+	return ftsRows[r.ftsRank-1].rowIdx
+}
+
+// ragFuseNativeCandidates joins the two retrieval branches on physical row ID
+// and retains the top k hits by reciprocal rank.
 //
 // Absent-column convention: a row present in only one of the two candidate
 // sets carries only that pass's rank/score columns in its output Row — an
@@ -452,85 +408,101 @@ func ragTopCandidates(candidates ragNativeCandidates, k int) ragNativeCandidates
 // presence (as ragValue/ragHitRank already do) rather than compare against a
 // placeholder to tell whether a row was retrieved by a given pass.
 // _rrf_score/_rrf_rank are always present on every output row.
-func ragFuseNativeCandidates(table *storage.Table, vecRows []vecScoredRow, ftsRows []ftsScored, rrfK float64, k int) ragNativeCandidates {
-	if len(ftsRows) == 0 && rrfK >= 0 && k > 0 {
+func ragFuseNativeCandidates(table *storage.Table, vecRows []vecScoredRow, ftsRows []ftsScored, rrfK float64, k int) []ragNativeCandidate {
+	if k <= 0 {
+		return []ragNativeCandidate{}
+	}
+	if len(ftsRows) == 0 && rrfK >= 0 {
 		return ragVectorOnlyCandidates(len(table.Rows), vecRows, rrfK, k)
 	}
 
 	// The two retrieval branches operate on the same immutable table snapshot,
-	// so a physical row index is a complete identity. Candidate count can never
-	// exceed the total input length, including any duplicate or invalid input
-	// row IDs, so this capacity also guarantees that pointers into candidates
-	// remain stable through all appends below.
+	// so a physical row index is a complete identity.
 	candidateCap := len(vecRows) + len(ftsRows)
-	var byRow map[int]*ragNativeCandidate
+	var byRow map[int]int
 	// Only the text branch probes the map. Even a wide vector window takes
 	// at most one linear scan when a rare text term matches a single row.
 	if len(ftsRows) > 1 && candidateCap > ragFusionLinearCandidateLimit {
-		byRow = make(map[int]*ragNativeCandidate, candidateCap)
+		byRow = make(map[int]int, min(candidateCap, len(table.Rows)))
 	}
-	candidates := make([]ragNativeCandidate, 0, candidateCap)
-	ordered := make(ragNativeCandidates, 0, candidateCap)
+	var small [ragFusionLinearCandidateLimit]ragFusionRanks
+	candidates := small[:0]
+	if candidateCap > len(small) {
+		candidates = make([]ragFusionRanks, 0, candidateCap)
+	}
 	for rank, candidate := range vecRows {
 		if candidate.rowIdx < 0 || candidate.rowIdx >= len(table.Rows) {
 			continue
 		}
-		candidates = append(candidates, ragNativeCandidate{
-			rowIdx: candidate.rowIdx, vecRank: rank + 1,
-			distance: candidate.distance, order: len(ordered),
-		})
-		entry := &candidates[len(candidates)-1]
+		candidates = append(candidates, ragFusionRanks{vecRank: rank + 1})
 		if byRow != nil {
-			byRow[candidate.rowIdx] = entry
+			byRow[candidate.rowIdx] = len(candidates)
 		}
-		ordered = append(ordered, entry)
 	}
 	for rank, candidate := range ftsRows {
 		if candidate.rowIdx < 0 || candidate.rowIdx >= len(table.Rows) {
 			continue
 		}
-		var entry *ragNativeCandidate
+		position := -1
 		if byRow != nil {
-			entry = byRow[candidate.rowIdx]
+			position = byRow[candidate.rowIdx] - 1
 		} else {
 			// Preserve the map path's duplicate behavior: its last vector entry
 			// wins, so probe in reverse order.
 			for i := len(candidates) - 1; i >= 0; i-- {
-				if candidates[i].rowIdx == candidate.rowIdx {
-					entry = &candidates[i]
+				if candidates[i].rowIdx(vecRows, ftsRows) == candidate.rowIdx {
+					position = i
 					break
 				}
 			}
 		}
-		if entry == nil {
-			candidates = append(candidates, ragNativeCandidate{rowIdx: candidate.rowIdx, order: len(ordered)})
-			entry = &candidates[len(candidates)-1]
+		if position < 0 {
+			candidates = append(candidates, ragFusionRanks{ftsRank: rank + 1})
 			if byRow != nil {
-				byRow[candidate.rowIdx] = entry
+				byRow[candidate.rowIdx] = len(candidates)
 			}
-			ordered = append(ordered, entry)
+		} else {
+			candidates[position].ftsRank = rank + 1
 		}
-		entry.ftsRank = rank + 1
-		entry.ftsScore = candidate.score
 	}
-	for _, candidate := range ordered {
+
+	// Negative scores let the bounded distance heap rank RRF scores highest
+	// first. Candidate positions break ties in original encounter order.
+	winners := newScoredHeap(k, len(candidates))
+	for position, candidate := range candidates {
+		score := 0.0
 		if candidate.vecRank > 0 {
-			candidate.rrfScore += 1.0 / (rrfK + float64(candidate.vecRank))
+			score += 1.0 / (rrfK + float64(candidate.vecRank))
 		}
 		if candidate.ftsRank > 0 {
-			candidate.rrfScore += 1.0 / (rrfK + float64(candidate.ftsRank))
+			score += 1.0 / (rrfK + float64(candidate.ftsRank))
 		}
+		pushAscendingVecTopK(winners, position, -score, k)
 	}
-	ordered = ragTopCandidates(ordered, k)
+	ranked := topKFromHeap(winners, k)
+	ordered := make([]ragNativeCandidate, len(ranked))
+	for i, hit := range ranked {
+		ranks := candidates[hit.rowIdx]
+		entry := ragNativeCandidate{
+			rowIdx: ranks.rowIdx(vecRows, ftsRows), vecRank: ranks.vecRank, ftsRank: ranks.ftsRank,
+			rrfScore: -hit.distance,
+		}
+		if ranks.vecRank > 0 {
+			entry.distance = vecRows[ranks.vecRank-1].distance
+		}
+		if ranks.ftsRank > 0 {
+			entry.ftsScore = ftsRows[ranks.ftsRank-1].score
+		}
+		ordered[i] = entry
+	}
 	return ordered
 }
 
 // With only vector hits and a nonnegative RRF constant, scores decrease
 // with rank. Equal scores retain retrieval order, so only the first k
 // valid hits need candidate storage.
-func ragVectorOnlyCandidates(rowCount int, vecRows []vecScoredRow, rrfK float64, k int) ragNativeCandidates {
+func ragVectorOnlyCandidates(rowCount int, vecRows []vecScoredRow, rrfK float64, k int) []ragNativeCandidate {
 	candidates := make([]ragNativeCandidate, 0, min(k, len(vecRows)))
-	ordered := make(ragNativeCandidates, 0, cap(candidates))
 	for i, hit := range vecRows {
 		if hit.rowIdx < 0 || hit.rowIdx >= rowCount {
 			continue
@@ -538,20 +510,19 @@ func ragVectorOnlyCandidates(rowCount int, vecRows []vecScoredRow, rrfK float64,
 		rank := i + 1
 		candidates = append(candidates, ragNativeCandidate{
 			rowIdx: hit.rowIdx, vecRank: rank, distance: hit.distance,
-			order: len(ordered), rrfScore: 1.0 / (rrfK + float64(rank)),
+			rrfScore: 1.0 / (rrfK + float64(rank)),
 		})
-		ordered = append(ordered, &candidates[len(candidates)-1])
-		if len(ordered) == k {
+		if len(candidates) == k {
 			break
 		}
 	}
-	return ordered
+	return candidates
 }
 
 // materializeRAGFusedCandidates formats selected native candidates into the
 // public hybrid-search row shape. It is deliberately separate from fusion so
 // a context-expanding RAG_SEARCH can use the compact candidates directly.
-func materializeRAGFusedCandidates(table *storage.Table, ordered ragNativeCandidates, metric string) *ResultSet {
+func materializeRAGFusedCandidates(table *storage.Table, ordered []ragNativeCandidate, metric string) *ResultSet {
 
 	cols := make([]string, 0, len(table.Cols)+7)
 	// Lower-cased once per column up front: table.Cols is loop-invariant
@@ -607,7 +578,7 @@ func ragRowIndexesFromVec(candidates []vecScoredRow) []int {
 	return rows
 }
 
-func ragRowIndexesFromFused(candidates ragNativeCandidates) []int {
+func ragRowIndexesFromFused(candidates []ragNativeCandidate) []int {
 	rows := make([]int, 0, len(candidates))
 	for _, candidate := range candidates {
 		rows = append(rows, candidate.rowIdx)

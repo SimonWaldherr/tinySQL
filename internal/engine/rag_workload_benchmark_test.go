@@ -206,13 +206,21 @@ func runRAGBench(b *testing.B, db *storage.DB, sql string, wantRows int) {
 // with RRF. This is the number a RAG serving deployment actually pays per
 // question, and nothing in the repository measured it before.
 func BenchmarkRAGHybridSearch(b *testing.B) {
+	benchmarkRAGHybridCandidateWindow(b, 24)
+}
+
+func BenchmarkRAGHybridSearchWide(b *testing.B) {
+	benchmarkRAGHybridCandidateWindow(b, 1024)
+}
+
+func benchmarkRAGHybridCandidateWindow(b *testing.B, candidateK int) {
 	db := ragBenchCorpus(b)
 	qv := ragBenchQueryVector(b)
 	runRAGBench(b, db, `
 		SELECT chunk_id, doc_id, chunk_text, _rrf_rank
 		FROM HYBRID_SEARCH('rag_chunks', 'embedding', 'search_text',
 			'term7 term23 term180 needle42', '`+qv+`', 6,
-			'{"candidate_k":24,"rrf_k":60,"metric":"cosine","index":"flat"}')
+			'{"candidate_k":`+strconv.Itoa(candidateK)+`,"rrf_k":60,"metric":"cosine","index":"flat"}')
 		ORDER BY _rrf_rank`, 6)
 }
 
