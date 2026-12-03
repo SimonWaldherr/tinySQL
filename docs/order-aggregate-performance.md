@@ -449,6 +449,27 @@ counts per operation were the same in both variants.
 SQLite used 1,184 B/op and 63 Go allocations on the ranked JOIN page in
 the separate parity run.
 
+### MIN and MAX in aggregate blocks
+
+Each group reserves value slots from its first MIN or MAX projection through
+its last. The block stores the span's starting projection index so leading
+and trailing group keys and other aggregates use no MIN/MAX slots.
+
+`BenchmarkParityAggregateExtremaPage` groups 10,000 rows into 2,500 text keys
+and checks a 20-group page with COUNT, SUM, MIN, and MAX through `database/sql`.
+Five interleaved 250 ms samples per variant against `6bd6a4e` reduced Go
+allocation volume from 750,911 to 617,900 B/op at 402 allocations per query.
+Median time went from 952 to 929 µs. SQLite used 2,730 B/op at 175 Go
+allocations and took 5.970 ms in a separate three-sample run. Single-table
+aggregate and shuffled-page control medians varied by at most 1.1%. Ranked
+JOIN medians varied in both directions across the two rounds.
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
+  -bench '^BenchmarkParity(AggregateExtremaPage|JoinAggregatePage|Aggregate|ShuffledAggregatePage)$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```
+
 ### Direct column arguments in JOIN aggregates
 
 When a JOIN aggregate takes a direct column argument, the plan resolves the

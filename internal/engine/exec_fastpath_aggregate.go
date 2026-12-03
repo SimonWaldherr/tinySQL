@@ -449,8 +449,9 @@ func (state *simpleAggregateState) countAt(projection int) *int {
 }
 
 func (state *simpleAggregateState) minMaxAt(projection int) *any {
-	values := state.groupValues()
-	return &values[:cap(values)][len(values)+projection]
+	values := state.values
+	start := state.position * values.groupWidth
+	return &values.groups[start : start+values.groupWidth][values.groupCount+projection-values.minMaxStart]
 }
 
 func (state *simpleAggregateState) reset() {

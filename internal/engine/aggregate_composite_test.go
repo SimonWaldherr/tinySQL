@@ -16,6 +16,7 @@ func TestAggregateStateBlockKeepsGroupsSeparate(t *testing.T) {
 		{kind: aggMin},
 		{kind: aggAvg},
 		{kind: aggMax},
+		{kind: aggGroupCol},
 	}
 	groups := newAggregateGroups(projs, 1)
 	var states []*simpleAggregateState
@@ -26,14 +27,20 @@ func TestAggregateStateBlockKeepsGroupsSeparate(t *testing.T) {
 		state.addSum(2, 2*i+1, len(projs))
 		state.addSum(4, 3*i+1, len(projs))
 		state.addMinMax(3, aggMin, i+10)
+		state.addMinMax(5, aggMax, i+20)
 		states = append(states, state)
 	}
 	if count := len(states[0].countValues()); count != 4 {
 		t.Fatalf("count span width = %d, want four slots from COUNT through AVG", count)
 	}
+	keys := states[0].groupValues()
+	if extrema := cap(keys) - len(keys); extrema != 3 {
+		t.Fatalf("MIN/MAX span width = %d, want three slots from MIN through MAX", extrema)
+	}
 	states[1].reset()
 	states[1].groupValues()[0] = 100
-	if *states[1].countAt(1) != 0 || *states[1].countAt(2) != 0 || *states[1].countAt(4) != 0 || *states[1].minMaxAt(3) != nil ||
+	if *states[1].countAt(1) != 0 || *states[1].countAt(2) != 0 || *states[1].countAt(4) != 0 ||
+		*states[1].minMaxAt(3) != nil || *states[1].minMaxAt(5) != nil ||
 		states[1].sumAt(2).sum() != 0 || states[1].sumAt(4).sum() != 0 {
 		t.Fatal("reset left part of the old group state")
 	}
@@ -42,7 +49,8 @@ func TestAggregateStateBlockKeepsGroupsSeparate(t *testing.T) {
 			continue
 		}
 		if state.groupValues()[0] != i || *state.countAt(1) != i+1 || *state.countAt(2) != 1 || *state.countAt(4) != i+3 ||
-			state.sumAt(2).sum() != 2*i+1 || state.sumAt(4).sum() != 3*i+1 || *state.minMaxAt(3) != i+10 {
+			state.sumAt(2).sum() != 2*i+1 || state.sumAt(4).sum() != 3*i+1 ||
+			*state.minMaxAt(3) != i+10 || *state.minMaxAt(5) != i+20 {
 			t.Errorf("group %d was overwritten", i)
 		}
 	}

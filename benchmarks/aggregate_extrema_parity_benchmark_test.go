@@ -1,0 +1,71 @@
+package benchmarks
+
+import (
+	"fmt"
+	"testing"
+)
+
+func BenchmarkParityAggregateExtremaPage(b *testing.B) {
+	const groupSize, limit, offset = 4, 20, 100
+	const groupCount = parityRows / groupSize
+	const query = `SELECT name, COUNT(*) AS n, SUM(score) AS total,
+		MIN(score) AS low, MAX(score) AS peak FROM bench
+		GROUP BY name ORDER BY peak DESC, name LIMIT 20 OFFSET 100`
+	labels := make([]string, groupCount)
+	for i := range labels {
+		labels[i] = fmt.Sprintf("device-%04d", i)
+	}
+	for _, e := range parityEngines() {
+		b.Run(e.name, func(b *testing.B) {
+			db := e.open(b)
+			mustExec(b, db, e.createRows)
+			tx, err := db.Begin()
+			if err != nil {
+				b.Fatal(err)
+			}
+			for i := range parityRows {
+				group := (i * 1723) % groupCount
+				score := float64(group) + float64(i/groupCount)*0.25
+				if _, err := tx.Exec(`INSERT INTO bench (id, name, score, bucket) VALUES (?, ?, ?, ?)`,
+					i, labels[group], score, group); err != nil {
+					_ = tx.Rollback()
+					b.Fatal(err)
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				b.Fatal(err)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				rows, err := db.Query(query)
+				if err != nil {
+					b.Fatal(err)
+				}
+				read := 0
+				for rows.Next() {
+					var label string
+					var count int
+					var total, low, peak float64
+					if err := rows.Scan(&label, &count, &total, &low, &peak); err != nil {
+						_ = rows.Close()
+						b.Fatal(err)
+					}
+					wantGroup := groupCount - 1 - offset - read
+					wantLow := float64(wantGroup)
+					if read >= limit || label != labels[wantGroup] || count != groupSize ||
+						total != wantLow*groupSize+1.5 || low != wantLow || peak != wantLow+0.75 {
+						_ = rows.Close()
+						b.Fatalf("unexpected page row %d: %s %d %g %g %g", read, label, count, total, low, peak)
+					}
+					read++
+				}
+				if err := rows.Err(); err != nil {
+					b.Fatal(err)
+				}
+				if read != limit {
+					b.Fatalf("aggregate page returned %d rows, want %d", read, limit)
+				}
+			}
+		})
+	}
+}
