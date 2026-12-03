@@ -571,9 +571,10 @@ func (locator *PagedIndexLocator) LookupUniqueBytesColumn(key []byte, column int
 }
 
 // NewBorrowedBytesLookup prepares sequential BLOB lookups that reuse overflow
-// buffers. Each callback can read the bytes only until it returns. Use the
-// returned lookup with one goroutine and avoid calling it from its callback.
-func (locator *PagedIndexLocator) NewBorrowedBytesLookup(column int) func([]byte, func([]byte) error) (bool, error) {
+// buffers. Release the retained read-only leaves before closing the backend.
+// Use both functions from one goroutine outside the visitor, which borrows the
+// bytes only until it returns.
+func (locator *PagedIndexLocator) NewBorrowedBytesLookup(column int) (lookup func([]byte, func([]byte) error) (bool, error), release func()) {
 	return locator.page.NewBorrowedUniqueIndexBytesLookup(locator.tableRoot, locator.indexRoot, locator.indexName, column)
 }
 

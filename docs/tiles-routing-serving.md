@@ -416,6 +416,27 @@ GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
   -benchmem -benchtime=140ms -count=3
 ```
 
+When a normalized audit follows tile IDs to their images, it can reuse the
+pinned index and image-table leaves for nearby keys. The reader releases both
+pins when the audit returns. Catalog lookup decodes JSON on the borrowed page,
+and the pager uses stack space for the default-size superblock and starts
+read-only page maps at up to 32 entries. The configured cache ceiling still
+applies as the maps grow.
+
+Five alternating 140 ms samples against `bcdcf97` gave these medians on
+the same fixtures with one Go worker. Set `-count=5` in the command above
+to reproduce the sample count.
+
+| Audit or first read | Time | Go B/op | Allocations |
+| --- | ---: | ---: | ---: |
+| Full normalized audit | 35.90 → 32.79 ms | 24,337,458 → 24,372,259 | 14,580 → 14,589 |
+| Full flat audit | 11.63 → 11.79 ms | 9,407,214 → 9,443,308 | 5,775 → 5,786 |
+| Open and read, uncached audit | 7.96 → 6.10 ms | 2,124,131 → 2,085,522 | 1,664 → 1,665 |
+| Open and read, cached audit | 197 → 192 µs | 139,606 → 130,230 | 302 → 299 |
+| SQLite immutable open and read | 95 µs | 24,731 | 88 |
+
+The longer scans grow their page maps as they read additional leaves.
+
 Ordered imports can leave a nearly full rightmost B-tree leaf intact when
 starting a new one.
 Importing the repository's `cmd/query_files_wasm/demo.mbtiles` (341 PNG tiles,

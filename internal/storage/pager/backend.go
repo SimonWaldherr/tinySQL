@@ -660,13 +660,48 @@ func (pb *PageBackend) LookupUniqueIndexRowBytesColumnByRoot(tableRoot, indexRoo
 }
 
 // NewBorrowedUniqueIndexBytesLookup reuses overflow buffers for sequential
-// lookups. Each visitor receives read-only bytes valid for the call only.
-// The returned lookup must be used by one goroutine and cannot be reentered.
-func (pb *PageBackend) NewBorrowedUniqueIndexBytesLookup(tableRoot, indexRoot PageID, indexName string, column int) func([]byte, func([]byte) error) (bool, error) {
+// lookups. On read-only databases it can keep the index and table leaves
+// pinned between lookups. Call release after the last lookup, before closing
+// the backend. Visitor bytes are read-only and valid only during the call.
+// Use the lookup and release from one goroutine outside the visitor.
+func (pb *PageBackend) NewBorrowedUniqueIndexBytesLookup(tableRoot, indexRoot PageID, indexName string, column int) (lookup func([]byte, func([]byte) error) (bool, error), release func()) {
 	var scratch overflowReadScratch
-	return func(key []byte, visit func([]byte) error) (bool, error) {
-		return pb.lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot, indexName, key, column, &scratch, visit)
+	if !pb.pager.readOnly {
+		return func(key []byte, visit func([]byte) error) (bool, error) {
+			return pb.lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot, indexName, key, column, &scratch, visit)
+		}, func() {}
 	}
+	index := btreeLeafLookup{tree: *NewBTree(pb.pager, indexRoot)}
+	table := btreeLeafLookup{tree: *NewBTree(pb.pager, tableRoot)}
+	return func(key []byte, visit func([]byte) error) (bool, error) {
+			pb.mu.RLock()
+			defer pb.mu.RUnlock()
+			if tableRoot == InvalidPageID || indexRoot == InvalidPageID {
+				return false, nil
+			}
+			var rowID int64
+			found, err := index.visitValue(key, nil, func(value []byte, _ bool) error {
+				var err error
+				rowID, err = uniqueIndexRowID(value, indexName)
+				return err
+			})
+			if err != nil || !found {
+				return found, err
+			}
+			var rowKey [8]byte
+			binary.BigEndian.PutUint64(rowKey[:], uint64(rowID))
+			found, err = table.visitValue(rowKey[:], &scratch, func(encoded []byte, _ bool) error {
+				value, err := unmarshalRowBytesColumn(encoded, column, false)
+				if err != nil {
+					return err
+				}
+				return visit(value)
+			})
+			return checkedUniqueIndexRow(found, err, indexName, rowID)
+		}, func() {
+			index.close()
+			table.close()
+		}
 }
 
 func (pb *PageBackend) lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot PageID, indexName string, key []byte, column int, scratch *overflowReadScratch, visit func([]byte) error) (bool, error) {
@@ -687,11 +722,9 @@ func (pb *PageBackend) visitUniqueIndexRow(tableRoot, indexRoot PageID, indexNam
 	}
 	var rowID int64
 	found, err := NewBTree(pb.pager, indexRoot).GetValue(key, func(value []byte) error {
-		if len(value) != 12 || binary.BigEndian.Uint32(value[:4]) != 1 {
-			return fmt.Errorf("unique index %s has invalid row locator", indexName)
-		}
-		rowID = int64(binary.BigEndian.Uint64(value[4:12]))
-		return nil
+		var err error
+		rowID, err = uniqueIndexRowID(value, indexName)
+		return err
 	})
 	if err != nil || !found {
 		return found, err
@@ -699,6 +732,17 @@ func (pb *PageBackend) visitUniqueIndexRow(tableRoot, indexRoot PageID, indexNam
 	var rowKey [8]byte
 	binary.BigEndian.PutUint64(rowKey[:], uint64(rowID))
 	found, err = NewBTree(pb.pager, tableRoot).getValueWithScratch(rowKey[:], scratch, visit)
+	return checkedUniqueIndexRow(found, err, indexName, rowID)
+}
+
+func uniqueIndexRowID(value []byte, indexName string) (int64, error) {
+	if len(value) != 12 || binary.BigEndian.Uint32(value[:4]) != 1 {
+		return 0, fmt.Errorf("unique index %s has invalid row locator", indexName)
+	}
+	return int64(binary.BigEndian.Uint64(value[4:12])), nil
+}
+
+func checkedUniqueIndexRow(found bool, err error, indexName string, rowID int64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
@@ -720,11 +764,9 @@ func (pb *PageBackend) LookupUniqueIndexRowExistsByRoot(tableRoot, indexRoot Pag
 	}
 	var rowID int64
 	found, err := NewBTree(pb.pager, indexRoot).GetValue(key, func(value []byte) error {
-		if len(value) != 12 || binary.BigEndian.Uint32(value[:4]) != 1 {
-			return fmt.Errorf("unique index %s has invalid row locator", indexName)
-		}
-		rowID = int64(binary.BigEndian.Uint64(value[4:12]))
-		return nil
+		var err error
+		rowID, err = uniqueIndexRowID(value, indexName)
+		return err
 	})
 	if err != nil || !found {
 		return found, err
@@ -732,13 +774,7 @@ func (pb *PageBackend) LookupUniqueIndexRowExistsByRoot(tableRoot, indexRoot Pag
 	var rowKey [8]byte
 	binary.BigEndian.PutUint64(rowKey[:], uint64(rowID))
 	found, err = NewBTree(pb.pager, tableRoot).Contains(rowKey[:])
-	if err != nil {
-		return false, err
-	}
-	if !found {
-		return false, fmt.Errorf("index %s refers to missing row %d", indexName, rowID)
-	}
-	return true, nil
+	return checkedUniqueIndexRow(found, err, indexName, rowID)
 }
 
 // VerifyUniqueIndexByRoot scans the table once and compares each unique

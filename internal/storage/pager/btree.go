@@ -195,6 +195,17 @@ func (lookup *btreeLeafLookup) seek(key []byte) (int, bool, error) {
 	return slot, found, nil
 }
 
+func (lookup *btreeLeafLookup) visitValue(key []byte, scratch *overflowReadScratch, visit func([]byte, bool) error) (bool, error) {
+	slot, found, err := lookup.seek(key)
+	if err != nil || !found {
+		return false, err
+	}
+	if err := lookup.tree.visitLeafValue(&lookup.leaf, slot, scratch, visit); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // findLeaf traverses from root to the leaf page containing key.
 func (bt *BTree) findLeaf(key []byte) (PageID, error) {
 	pageID, _, err := bt.findLeafPinned(key)

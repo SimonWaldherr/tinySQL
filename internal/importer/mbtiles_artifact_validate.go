@@ -378,7 +378,9 @@ func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesAr
 		if err != nil || !found {
 			return "", fmt.Errorf("validate tiles: locate image index: found=%v err=%v", found, err)
 		}
-		lookupImage = imageIndex.NewBorrowedBytesLookup(1)
+		var release func()
+		lookupImage, release = imageIndex.NewBorrowedBytesLookup(1)
+		defer release()
 	}
 	tileIndex, found, err := db.LocatePagedIndex("default", table, index)
 	if err != nil || !found {

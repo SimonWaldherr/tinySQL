@@ -11,7 +11,7 @@ func BenchmarkPageBufferPoolStartup(b *testing.B) {
 		b.Run(fmt.Sprintf("pages=%d", limit), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				pool := newPageBufferPool(limit)
+				pool := newPageBufferPool(limit, false)
 				runtime.KeepAlive(pool)
 			}
 		})

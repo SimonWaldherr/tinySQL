@@ -71,15 +71,19 @@ type pageLoad struct {
 	transient bool
 }
 
-func newPageBufferPool(maxPages int) *PageBufferPool {
+func newPageBufferPool(maxPages int, readOnly bool) *PageBufferPool {
 	if maxPages <= 0 {
 		maxPages = 1024
 	}
+	initialPages := min(maxPages, 1024)
+	if readOnly {
+		// Short-lived readers may only touch a few leaves. Grow their map as
+		// needed while keeping the configured admission ceiling.
+		initialPages = min(initialPages, 32)
+	}
 	pool := &PageBufferPool{
-		maxPages: maxPages,
-		// The limit is a ceiling, not a startup allocation. Larger caches
-		// grow with the pages actually read, preserving the default hint.
-		pages:     make(map[PageID]*PageFrame, min(maxPages, 1024)),
+		maxPages:  maxPages,
+		pages:     make(map[PageID]*PageFrame, initialPages),
 		dirty:     make(map[PageID]*PageFrame),
 		loads:     make(map[PageID]*pageLoad),
 		transient: make(map[PageID]int),
@@ -332,7 +336,7 @@ func OpenPager(cfg PagerConfig) (*Pager, error) {
 		pages := max(int64(1), cfg.MaxCacheBytes/int64(p.pageSize))
 		maxCachePages = int(min(pages, int64(^uint(0)>>1)))
 	}
-	p.pool = newPageBufferPool(maxCachePages)
+	p.pool = newPageBufferPool(maxCachePages, cfg.ReadOnly)
 
 	// A published immutable artifact has no active WAL. Refuse a non-empty
 	// sidecar instead of opening recovery in writable mode or silently serving
@@ -372,7 +376,11 @@ func OpenPager(cfg PagerConfig) (*Pager, error) {
 }
 
 func (p *Pager) readSuperblock() (*Superblock, error) {
-	buf := make([]byte, p.pageSize)
+	var local [DefaultPageSize]byte
+	buf := local[:min(p.pageSize, len(local))]
+	if p.pageSize > len(local) {
+		buf = make([]byte, p.pageSize)
+	}
 	n, err := p.file.ReadAt(buf, 0)
 	if err != nil && (n < MinPageSize || err != io.EOF) {
 		return nil, fmt.Errorf("read superblock: %w", err)

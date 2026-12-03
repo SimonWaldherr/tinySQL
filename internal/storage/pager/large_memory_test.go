@@ -12,7 +12,7 @@ import (
 func TestPageBufferPoolLargeLimitRemainsDemandDriven(t *testing.T) {
 	for _, limit := range []int{0, 4, 2048, 131072} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
-			pool := newPageBufferPool(limit)
+			pool := newPageBufferPool(limit, false)
 			if limit == 0 {
 				limit = 1024
 			}

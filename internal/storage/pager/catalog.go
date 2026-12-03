@@ -113,12 +113,11 @@ func (c *Catalog) GetEntry(tenant, table string) (*CatalogEntry, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	val, found, err := c.tree.Get(catalogKey(tenant, table))
-	if err != nil || !found {
-		return nil, err
-	}
 	var entry CatalogEntry
-	if err := json.Unmarshal(val, &entry); err != nil {
+	found, err := c.tree.GetValue(catalogKey(tenant, table), func(value []byte) error {
+		return json.Unmarshal(value, &entry)
+	})
+	if err != nil || !found {
 		return nil, err
 	}
 	return &entry, nil

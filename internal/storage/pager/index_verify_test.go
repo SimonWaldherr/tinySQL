@@ -2,6 +2,7 @@ package pager
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -60,7 +61,7 @@ func TestVerifyUniqueIndexChecksExactRow(t *testing.T) {
 	}
 }
 
-func TestIndexRangeReleasesReusedTableLeaves(t *testing.T) {
+func TestIndexLookupsReleaseReusedLeaves(t *testing.T) {
 	const count = 140
 	path := filepath.Join(t.TempDir(), "range.pages")
 	writer, err := NewPageBackend(PageBackendConfig{Path: path, ArtifactBuild: true})
@@ -122,4 +123,34 @@ func TestIndexRangeReleasesReusedTableLeaves(t *testing.T) {
 			t.Fatalf("scan limit %d left page pins: %+v", limit, stats)
 		}
 	}
+	t.Run("borrowed points", func(t *testing.T) {
+		lookup, release := reader.NewBorrowedUniqueIndexBytesLookup(meta.RootPageID, meta.Indexes[0].RootPageID, "by_key", 1)
+		defer release()
+		for i := count - 1; i >= 0; i-- {
+			key := []byte(fmt.Sprintf("%04d", i))
+			found, err := lookup(key, func(got []byte) error {
+				if !bytes.Equal(got, want[i]) {
+					return fmt.Errorf("wrong borrowed payload at key %d", i)
+				}
+				return nil
+			})
+			if !found || err != nil {
+				t.Fatalf("lookup key %d: found=%v err=%v", i, found, err)
+			}
+		}
+		stop := errors.New("stop")
+		found, err := lookup([]byte("0000"), func([]byte) error { return stop })
+		if found || !errors.Is(err, stop) {
+			t.Fatalf("visitor error: found=%v err=%v", found, err)
+		}
+		found, err = lookup([]byte("missing"), func([]byte) error { return stop })
+		if found || err != nil {
+			t.Fatalf("missing lookup: found=%v err=%v", found, err)
+		}
+		release()
+		stats := reader.Pager().CacheStats()
+		if stats.PinnedPages != 0 || stats.TransientFrames != 0 {
+			t.Fatalf("released lookup left page pins: %+v", stats)
+		}
+	})
 }
