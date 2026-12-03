@@ -594,6 +594,20 @@ GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -bench '^BenchmarkParityKeyValueInsert$' -benchmem -benchtime=50000x -count=7
 ```
 
+Triggerless single-row INSERTs without conflict clauses or `RETURNING` can
+borrow their execution plan from the pool already used by compact UPSERTs.
+The append-only rollback point stays on the stack. The plan is cleared after
+statement cleanup.
+
+Seven alternating 50,000-operation pairs against `40270a1` on the same
+prepared BLOB fixture used 1,044 → 868 B/op and 16 → 15 allocations. The
+numeric/text in-memory INSERT control used 692 → 516 B/op and 8 → 7
+allocations. The prepared UPSERT control stayed at 580 B/op and 10 allocations.
+The BLOB INSERT paired median latency increased by 50 ns in that series.
+Eleven alternating 100,000-operation BLOB INSERT pairs kept the 176 B/op
+saving and gave medians of 2,108 → 2,097 ns, with a paired reduction of 46 ns.
+SQLite used 2,985 ns, 247 B/op and nine allocations in the longer series.
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

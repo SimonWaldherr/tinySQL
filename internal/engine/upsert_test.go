@@ -146,6 +146,11 @@ func TestCompactUpsertRollbackAcrossDatabases(t *testing.T) {
 			mustExec(t, db, ctx, `CREATE VIRTUAL TABLE kv USING keyvalue`)
 			mustExec(t, db, ctx, `INSERT INTO kv VALUES ('key', X'00')`)
 			mustExec(t, db, ctx, `CREATE TABLE audit (key TEXT)`)
+			mustExec(t, db, ctx, `CREATE TABLE plain_keys (key TEXT PRIMARY KEY)`)
+			plainInsert := mustParse(`INSERT INTO plain_keys VALUES ('plain')`)
+			if _, err := Execute(ctx, db, "default", plainInsert); err != nil {
+				t.Fatal(err)
+			}
 			const upsert = `INSERT INTO kv VALUES ('key', X'%02x')
 				ON CONFLICT (key) DO UPDATE SET value = excluded.value`
 			fail := mustParse(fmt.Sprintf(upsert, 0xff) + ` RETURNING missing`)
@@ -161,6 +166,9 @@ func TestCompactUpsertRollbackAcrossDatabases(t *testing.T) {
 				mustExec(t, db, ctx, fmt.Sprintf(upsert, want))
 				if _, err := Execute(ctx, db, "default", fail); err == nil || !strings.Contains(err.Error(), "missing") {
 					t.Fatalf("expected RETURNING error, got %v", err)
+				}
+				if _, err := Execute(ctx, db, "default", plainInsert); err == nil || !strings.Contains(err.Error(), "duplicate") {
+					t.Fatalf("expected duplicate from plain INSERT after UPSERT rollback, got %v", err)
 				}
 				rs := mustExec(t, db, ctx, `SELECT value FROM kv WHERE key = 'key'`)
 				if len(rs.Rows) != 1 || !bytes.Equal(rs.Rows[0]["value"].([]byte), []byte{want}) {

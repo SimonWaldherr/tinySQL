@@ -10,13 +10,13 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-type singleUpsertExecution struct {
+type singleInsertExecution struct {
 	plan     dmlPlan
 	snapshot storage.StatementSnapshot
 }
 
-var singleUpsertExecutionPool = sync.Pool{
-	New: func() any { return new(singleUpsertExecution) },
+var singleInsertExecutionPool = sync.Pool{
+	New: func() any { return new(singleInsertExecution) },
 }
 
 // executeStatement owns the statement-level infrastructure: authorization,
@@ -152,15 +152,15 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 	}
 
 	var plan *dmlPlan
-	var compactUpsert *singleUpsertExecution
+	var singleInsert *singleInsertExecution
 	if !readOnly {
-		if insert, ok := stmt.(*Insert); ok && canSnapshotSingleUpsertShape(insert) {
+		if insert, ok := stmt.(*Insert); ok && canPoolSingleInsertShape(insert) {
 			// Check live trigger and foreign-key metadata before borrowing.
 			var candidate dmlPlan
 			newDMLPlan(&candidate, db, tenant, insert)
 			if candidate.table != nil && !candidate.tenantFK && !candidate.hasTriggers() {
-				compactUpsert = singleUpsertExecutionPool.Get().(*singleUpsertExecution)
-				plan = &compactUpsert.plan
+				singleInsert = singleInsertExecutionPool.Get().(*singleInsertExecution)
+				plan = &singleInsert.plan
 			} else {
 				plan = new(dmlPlan)
 			}
@@ -197,8 +197,10 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 		} else if canSnapshotAppendOnly(plan) {
 			db.CaptureInsertTableStatement(&appendOnlySnapshot, tenant, plan.table)
 			snapshot = &appendOnlySnapshot
-		} else if compactUpsert != nil {
-			upsertSnapshot := &compactUpsert.snapshot
+		} else if singleInsert != nil {
+			// A plain INSERT used the append-only branch above. The
+			// UPSERT may replace an existing row and needs to save it.
+			upsertSnapshot := &singleInsert.snapshot
 			db.CaptureInsertTableStatement(upsertSnapshot, tenant, plan.table)
 			plan.singleUpsertSnapshot = upsertSnapshot
 			snapshot = upsertSnapshot
@@ -240,10 +242,10 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 	statementWAL := newStatementWAL(db)
 	defer func() {
 		db.ReleaseStatementSnapshot(snapshot)
-		if compactUpsert != nil {
+		if singleInsert != nil {
 			// Clear the plan and all captured references before reuse.
-			*compactUpsert = singleUpsertExecution{}
-			singleUpsertExecutionPool.Put(compactUpsert)
+			*singleInsert = singleInsertExecution{}
+			singleInsertExecutionPool.Put(singleInsert)
 		}
 	}()
 	defer func() { recordAudit(ctx, db, tenant, auditStmt, err) }()
@@ -610,11 +612,16 @@ func canSnapshotAppendOnly(plan *dmlPlan) bool {
 	return ok && (s.OnConflict == nil || s.OnConflict.DoNothing)
 }
 
-func canSnapshotSingleUpsertShape(s *Insert) bool {
+func canPoolSingleInsertShape(s *Insert) bool {
+	if s.Cached || s.Select != nil || s.stagedRows != nil || len(s.Rows) != 1 {
+		return false
+	}
+	if s.OnConflict == nil {
+		return !s.OnConflictDoNothing && len(s.Returning) == 0
+	}
 	// RETURNING runs after the write. Expressions that may evaluate a
 	// subquery or rebuild a derived search index retain the general snapshot.
-	return s.OnConflict != nil && !s.OnConflict.DoNothing &&
-		s.Select == nil && s.stagedRows == nil && len(s.Rows) == 1 && directInsertProjections(s.Returning)
+	return !s.OnConflict.DoNothing && directInsertProjections(s.Returning)
 }
 
 // rowUpdateSnapshotTarget identifies an UPDATE whose index candidate set
