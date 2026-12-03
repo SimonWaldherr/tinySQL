@@ -76,10 +76,11 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 	if err != nil {
 		return nil, err
 	}
-	estimate, err := estimateArtifactResources(ctx, src, sourceSchema, info.Size(), filepath.Dir(artifactPath), opts)
+	plan, err := planMBTilesImport(ctx, src, sourceSchema, info.Size(), filepath.Dir(artifactPath), opts)
 	if err != nil {
 		return nil, err
 	}
+	estimate := plan.estimate
 	if opts.Progress != nil {
 		opts.Progress(MBTilesProgress{Phase: "preflight", TotalRows: estimate.TileCount, BatchSize: estimate.BatchSize, Estimate: &estimate})
 	}
@@ -100,7 +101,7 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 		}
 	}()
 
-	db, err := storage.OpenPagedArtifactBuilder(filepath.Join(tmp, "database"), opts.MaxMemoryBytes)
+	db, err := storage.OpenPagedArtifactBuilder(filepath.Join(tmp, "database"), opts.MaxMemoryBytes, plan.pageSize)
 	if err != nil {
 		return nil, fmt.Errorf("create paged-index database: %w", err)
 	}
@@ -240,24 +241,30 @@ func artifactTableExists(ctx context.Context, db *sql.DB, table string) (bool, e
 	return true, nil
 }
 
-func estimateArtifactResources(ctx context.Context, db *sql.DB, schema artifactSourceSchema, sourceBytes int64, diskPath string, opts *MBTilesArtifactOptions) (MBTilesResourceEstimate, error) {
-	var rows, maxTile, totalTileBytes int64
+type mbtilesImportPlan struct {
+	estimate MBTilesResourceEstimate
+	pageSize int
+}
+
+func planMBTilesImport(ctx context.Context, db *sql.DB, schema artifactSourceSchema, sourceBytes int64, diskPath string, opts *MBTilesArtifactOptions) (mbtilesImportPlan, error) {
+	var rows, maxTile, totalTileBytes, minTile int64
 	var query string
 	flatten := schema == artifactSourceNormalized && opts.Schema == MBTilesSchemaFlat
 	if schema == artifactSourceFlat {
-		query = "SELECT COUNT(*), COALESCE(MAX(length(tile_data)),0), COALESCE(SUM(length(tile_data)),0) FROM tiles"
+		query = `SELECT COUNT(*), COALESCE(MAX(length(tile_data)),0), COALESCE(SUM(length(tile_data)),0),
+			COALESCE(MIN(CASE WHEN typeof(tile_data)='blob' THEN length(tile_data) ELSE 0 END),0) FROM tiles`
 	} else if flatten {
-		query = "SELECT COUNT(*), 0, 0 FROM images"
+		query = "SELECT COUNT(*), 0, 0, 0 FROM images"
 	} else {
-		query = "SELECT COUNT(*), COALESCE(MAX(length(tile_data)),0), COALESCE(SUM(length(tile_data)),0) FROM images"
+		query = "SELECT COUNT(*), COALESCE(MAX(length(tile_data)),0), COALESCE(SUM(length(tile_data)),0), 0 FROM images"
 	}
-	if err := db.QueryRowContext(ctx, query).Scan(&rows, &maxTile, &totalTileBytes); err != nil {
-		return MBTilesResourceEstimate{}, fmt.Errorf("estimate MBTiles resources: %w", err)
+	if err := db.QueryRowContext(ctx, query).Scan(&rows, &maxTile, &totalTileBytes, &minTile); err != nil {
+		return mbtilesImportPlan{}, fmt.Errorf("estimate MBTiles resources: %w", err)
 	}
 	mapRows, imageRows := rows, rows
 	if schema == artifactSourceNormalized {
 		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM map").Scan(&mapRows); err != nil {
-			return MBTilesResourceEstimate{}, fmt.Errorf("count normalized MBTiles map: %w", err)
+			return mbtilesImportPlan{}, fmt.Errorf("count normalized MBTiles map: %w", err)
 		}
 	}
 	// Flattening writes a payload for each map row, even when coordinates
@@ -269,19 +276,19 @@ func estimateArtifactResources(ctx context.Context, db *sql.DB, schema artifactS
 			SELECT COUNT(*), COALESCE(MAX(length(i.tile_data)),0), COALESCE(SUM(length(i.tile_data)),0)
 			FROM map AS m JOIN images AS i ON i.tile_id=m.tile_id
 		`).Scan(&matched, &maxTile, &totalTileBytes); err != nil {
-			return MBTilesResourceEstimate{}, fmt.Errorf("estimate flattened MBTiles resources: %w", err)
+			return mbtilesImportPlan{}, fmt.Errorf("estimate flattened MBTiles resources: %w", err)
 		}
 		if matched != mapRows {
-			return MBTilesResourceEstimate{}, fmt.Errorf("normalized MBTiles map has %d rows but joins to %d images", mapRows, matched)
+			return mbtilesImportPlan{}, fmt.Errorf("normalized MBTiles map has %d rows but joins to %d images", mapRows, matched)
 		}
 		outputRows = mapRows
 	}
 	var metadataRows int64
 	if exists, err := artifactTableExists(ctx, db, "metadata"); err != nil {
-		return MBTilesResourceEstimate{}, err
+		return mbtilesImportPlan{}, err
 	} else if exists {
 		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM metadata").Scan(&metadataRows); err != nil {
-			return MBTilesResourceEstimate{}, fmt.Errorf("count MBTiles metadata: %w", err)
+			return mbtilesImportPlan{}, fmt.Errorf("count MBTiles metadata: %w", err)
 		}
 	}
 	estimateSchema := MBTilesSchemaFlat
@@ -292,16 +299,19 @@ func estimateArtifactResources(ctx context.Context, db *sql.DB, schema artifactS
 		TileCount: outputRows, MaxTileBytes: maxTile, TileBytes: totalTileBytes,
 	}, opts.BatchSize, estimateSchema)
 	if err != nil {
-		return MBTilesResourceEstimate{}, fmt.Errorf("estimate MBTiles resources: %w", err)
+		return mbtilesImportPlan{}, fmt.Errorf("estimate MBTiles resources: %w", err)
 	}
 	if sourceBytes > math.MaxInt64-disk {
-		return MBTilesResourceEstimate{}, errors.New("MBTiles disk estimate overflows")
+		return mbtilesImportPlan{}, errors.New("MBTiles disk estimate overflows")
 	}
 	disk += sourceBytes
-	return MBTilesResourceEstimate{
-		SourceBytes: sourceBytes, TileCount: mapRows, MapRows: mapRows, ImageRows: imageRows, MetadataRows: metadataRows,
-		EstimatedMemory: memory, EstimatedDisk: disk,
-		AvailableDisk: availableDiskBytes(diskPath), BatchSize: opts.BatchSize,
+	return mbtilesImportPlan{
+		estimate: MBTilesResourceEstimate{
+			SourceBytes: sourceBytes, TileCount: mapRows, MapRows: mapRows, ImageRows: imageRows, MetadataRows: metadataRows,
+			EstimatedMemory: memory, EstimatedDisk: disk,
+			AvailableDisk: availableDiskBytes(diskPath), BatchSize: opts.BatchSize,
+		},
+		pageSize: tileArtifactPageSize(minTile, maxTile),
 	}, nil
 }
 

@@ -55,6 +55,12 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 	if info.MaxTileBytes > info.TileBytes {
 		return nil, errors.New("tile source max tile size exceeds total tile bytes")
 	}
+	pageSize := 0
+	// With only a total and a maximum, equality proves that every tile
+	// has this size. Divide first to allow counts whose product may overflow.
+	if info.TileBytes/info.TileCount == info.MaxTileBytes && info.TileBytes%info.TileCount == 0 {
+		pageSize = tileArtifactPageSize(info.MaxTileBytes, info.MaxTileBytes)
+	}
 	estimatedMemory, estimatedDisk, err := estimateDirectTileResources(info, opts.BatchSize, opts.Schema)
 	if err != nil {
 		return nil, err
@@ -92,7 +98,7 @@ func ImportTileArtifact(ctx context.Context, source TileArtifactSource, artifact
 			err = errors.Join(err, fmt.Errorf("remove temporary artifact: %w", cleanupErr))
 		}
 	}()
-	db, err := storage.OpenPagedArtifactBuilder(filepath.Join(tmp, "database"), opts.MaxMemoryBytes)
+	db, err := storage.OpenPagedArtifactBuilder(filepath.Join(tmp, "database"), opts.MaxMemoryBytes, pageSize)
 	if err != nil {
 		return nil, fmt.Errorf("create paged-index database: %w", err)
 	}

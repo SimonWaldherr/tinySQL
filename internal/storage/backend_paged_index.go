@@ -60,10 +60,10 @@ type pagedIndexTableMetadata struct {
 const pagedIndexFilename = "tinysql.pages"
 
 func NewPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly bool) (*PagedIndexBackend, error) {
-	return newPagedIndexBackend(dir, maxMemoryBytes, readOnly, false)
+	return newPagedIndexBackend(dir, maxMemoryBytes, readOnly, 0)
 }
 
-func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly, artifactBuild bool) (*PagedIndexBackend, error) {
+func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly bool, artifactPageSize int) (*PagedIndexBackend, error) {
 	if readOnly {
 		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 			if err == nil {
@@ -80,6 +80,7 @@ func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly, artifactBu
 	// the caller's budget here makes MaxMemoryBytes a backend-wide limit rather
 	// than allowing each cache to consume the full amount independently.
 	pageBudget, poolBudget := splitPagedIndexMemoryBudget(maxMemoryBytes)
+	artifactBuild := artifactPageSize != 0
 	if artifactBuild {
 		// Private imports append rows in batches and flush each batch. Keep
 		// the active B-tree paths without holding a serving-sized cache of
@@ -88,6 +89,7 @@ func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly, artifactBu
 	}
 	pb, err := pager.NewPageBackend(pager.PageBackendConfig{
 		Path:              path,
+		PageSize:          artifactPageSize,
 		MaxCacheBytes:     pageBudget,
 		ReadOnly:          readOnly,
 		CompactAppendRows: artifactBuild,

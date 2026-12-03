@@ -78,6 +78,16 @@ func checkArtifactResourceBudget(estimate MBTilesResourceEstimate, opts *MBTiles
 	return nil
 }
 
+// Tile rows in this band fit in a 4 KiB overflow page and a short leaf tail.
+// The default layout allocates a dedicated 8 KiB overflow page for each row.
+func tileArtifactPageSize(minTile, maxTile int64) int {
+	const compactPage = 4 << 10
+	if minTile >= compactPage && maxTile <= 5<<10 {
+		return compactPage
+	}
+	return 0
+}
+
 // ensureArtifactTargetAvailable rejects an existing artifact path unless
 // replace is set.
 func ensureArtifactTargetAvailable(artifactPath string, replace bool) error {

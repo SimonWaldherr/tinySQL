@@ -14,6 +14,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/SimonWaldherr/tinySQL/internal/storage/pager"
 )
 
 // NewDB creates a new empty database catalog with MVCC support.
@@ -59,16 +61,19 @@ func applyEncryptionKey(backend *DiskBackend, key []byte) error {
 // files in the configured directory. For ModeWAL, the existing WAL mechanism is
 // configured automatically.
 func OpenDB(cfg StorageConfig) (*DB, error) {
-	return openDB(cfg, false)
+	return openDB(cfg, 0)
 }
 
 // OpenPagedArtifactBuilder opens the private database that a streaming tile
 // importer will validate and publish as an immutable artifact.
-func OpenPagedArtifactBuilder(path string, maxMemoryBytes int64) (*DB, error) {
-	return openDB(StorageConfig{Mode: ModePagedIndex, Path: path, MaxMemoryBytes: maxMemoryBytes}, true)
+func OpenPagedArtifactBuilder(path string, maxMemoryBytes int64, pageSize int) (*DB, error) {
+	if pageSize == 0 {
+		pageSize = pager.DefaultPageSize
+	}
+	return openDB(StorageConfig{Mode: ModePagedIndex, Path: path, MaxMemoryBytes: maxMemoryBytes}, pageSize)
 }
 
-func openDB(cfg StorageConfig, artifactBuild bool) (*DB, error) {
+func openDB(cfg StorageConfig, artifactPageSize int) (*DB, error) {
 	if len(cfg.EncryptionKey) != 0 {
 		switch cfg.Mode {
 		case ModeDisk, ModeJSON, ModeIndex, ModeHybrid:
@@ -298,7 +303,7 @@ func openDB(cfg StorageConfig, artifactBuild bool) (*DB, error) {
 		if mem <= 0 {
 			mem = 64 * 1024 * 1024
 		}
-		backend, err := newPagedIndexBackend(cfg.Path, mem, cfg.ReadOnly, artifactBuild)
+		backend, err := newPagedIndexBackend(cfg.Path, mem, cfg.ReadOnly, artifactPageSize)
 		if err != nil {
 			return nil, fmt.Errorf("open paged index db: %w", err)
 		}

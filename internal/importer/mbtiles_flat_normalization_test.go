@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/SimonWaldherr/tinySQL/internal/storage/pager"
 )
 
 func TestMBTilesFlatImportDeduplicatesImages(t *testing.T) {
@@ -73,6 +75,32 @@ func TestMBTilesFlatImportNormalizesEmptySource(t *testing.T) {
 		if table.Rows != 0 {
 			t.Fatalf("unexpected rows in empty table %+v", table)
 		}
+	}
+}
+
+func TestMBTilesFlatImportPageSize(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		schema  MBTilesArtifactSchema
+		minimum int
+		want    uint32
+	}{
+		{"flat-medium", MBTilesSchemaFlat, 4096, pager.MinPageSize},
+		{"normalized-medium", MBTilesSchemaNormalized, 4096, pager.MinPageSize},
+		{"normalized-mixed", MBTilesSchemaNormalized, 2048, pager.DefaultPageSize},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fixture := tileRangeFixture{
+				{Z: 1, X: 0, Y: 0, Data: bytes.Repeat([]byte{27}, tt.minimum)},
+				{Z: 1, X: 1, Y: 0, Data: bytes.Repeat([]byte{98}, 5120)},
+			}
+			source := seedFlatMBTiles(t, fixture)
+			target := filepath.Join(t.TempDir(), "archive.ttiles")
+			if _, err := ImportMBTilesArtifact(t.Context(), source, target, &MBTilesArtifactOptions{Schema: tt.schema}); err != nil {
+				t.Fatal(err)
+			}
+			checkTileArtifactPageSize(t, target, tt.want, fixture)
+		})
 	}
 }
 

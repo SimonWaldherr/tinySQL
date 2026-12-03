@@ -169,6 +169,35 @@ GOMAXPROCS=1 go test -p 1 -tags sqliteimport ./internal/importer -run '^$' \
   -bench '^BenchmarkFlatMBTilesToNormalizedArtifact$' -benchmem -benchtime=3x -count=5
 ```
 
+For a flat MBTiles source whose BLOBs all fall between 4 and 5 KiB, preflight
+selects 4 KiB pages. Each row in that band fits in one overflow page with
+its final bytes in the leaf. The native importer makes the same choice
+when its declared total and maximum establish one uniform size in the
+band. The pager reads the page size from the existing superblock field.
+
+Five alternating three-import samples against `1bd7802` used the same
+fixture and command as above. The published archives passed the usual
+checksums and logical audit.
+
+| Payloads | Import time with 8 → 4 KiB pages | Go B/op | Pager bytes |
+| --- | ---: | ---: | ---: |
+| Shared | 44.4 → 44.4 ms | 13,032,168 → 12,761,216 | 696,320 → 544,768 |
+| Distinct | 91.4 → 78.0 ms | 23,243,080 → 24,034,632 | 17,530,880 → 9,367,552 |
+
+The compact SQLite files were 204,800 and 9,498,624 bytes, respectively.
+The tinySQL numbers report only the pager file. The distinct import used
+31,161 allocations with 4 KiB pages, up from 26,191 with 8 KiB pages.
+
+On the 2,048-distinct-payload archive, fully warmed point reads took
+2.13 → 2.19 µs and used 4,864 Go B/op and one allocation in both layouts.
+The benchmark used two builds with automatic page selection enabled or
+forced to the default, with five alternating 140 ms samples.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/importer -run '^$' \
+  -bench '^BenchmarkMediumTileArtifactPoint$' -benchmem -benchtime=140ms -count=5
+```
+
 The publisher syncs the archive files and, on Unix, the directories inside
 the archive and its parent. When replacing an archive, it holds the previous
 version at `<target>.rollback` until the new version is installed and synced.

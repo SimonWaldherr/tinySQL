@@ -178,17 +178,17 @@ func TestFlattenedMBTilesResourceEstimateCountsSharedPayloads(t *testing.T) {
 	}
 	opts := &MBTilesArtifactOptions{Schema: MBTilesSchemaFlat, BatchSize: 1}
 	dir := t.TempDir()
-	estimate, err := estimateArtifactResources(t.Context(), db, artifactSourceNormalized, 0, dir, opts)
+	plan, err := planMBTilesImport(t.Context(), db, artifactSourceNormalized, 0, dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := int64(3*4096 + 3*320 + 8<<20); estimate.EstimatedDisk != want {
-		t.Fatalf("disk estimate = %d, want %d", estimate.EstimatedDisk, want)
+	if want := int64(3*4096 + 3*320 + 8<<20); plan.estimate.EstimatedDisk != want {
+		t.Fatalf("disk estimate = %d, want %d", plan.estimate.EstimatedDisk, want)
 	}
 	if _, err := db.Exec("INSERT INTO map VALUES ('missing')"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := estimateArtifactResources(t.Context(), db, artifactSourceNormalized, 0, dir, opts); err == nil {
+	if _, err := planMBTilesImport(t.Context(), db, artifactSourceNormalized, 0, dir, opts); err == nil {
 		t.Fatal("resource preflight accepted a missing image reference")
 	}
 }

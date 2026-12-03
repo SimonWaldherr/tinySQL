@@ -52,22 +52,31 @@ func TestPagedIndexBackendUsesStoredPageSizeForCacheBudget(t *testing.T) {
 func TestPagedArtifactBuilderLimitsRetainedPageCache(t *testing.T) {
 	for _, tt := range []struct {
 		budget, expectedCache int64
-		artifactBuild         bool
+		artifactPageSize      int
 	}{
-		{64 << 20, 8 << 20, true},
-		{4 << 20, 3 << 20, true},
-		{64 << 20, 48 << 20, false},
+		{64 << 20, 8 << 20, pager.DefaultPageSize},
+		{64 << 20, 8 << 20, pager.MinPageSize},
+		{4 << 20, 3 << 20, pager.DefaultPageSize},
+		{64 << 20, 48 << 20, 0},
 	} {
-		backend, err := newPagedIndexBackend(t.TempDir(), tt.budget, false, tt.artifactBuild)
+		backend, err := newPagedIndexBackend(t.TempDir(), tt.budget, false, tt.artifactPageSize)
 		if err != nil {
 			t.Fatal(err)
 		}
 		stats := backend.Stats()
+		pageSize := backend.page.Pager().PageSize()
 		if err := backend.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if cacheBytes := int64(stats.MaxCachePages) * pager.DefaultPageSize; cacheBytes != tt.expectedCache {
-			t.Errorf("artifact build %t at %d bytes: page cache %d, want %d", tt.artifactBuild, tt.budget, cacheBytes, tt.expectedCache)
+		wantPageSize := tt.artifactPageSize
+		if wantPageSize == 0 {
+			wantPageSize = pager.DefaultPageSize
+		}
+		if pageSize != wantPageSize {
+			t.Errorf("page size = %d, want %d", pageSize, wantPageSize)
+		}
+		if cacheBytes := int64(stats.MaxCachePages) * int64(pageSize); cacheBytes != tt.expectedCache {
+			t.Errorf("page size %d at %d bytes budget: page cache %d, want %d", pageSize, tt.budget, cacheBytes, tt.expectedCache)
 		}
 	}
 }
