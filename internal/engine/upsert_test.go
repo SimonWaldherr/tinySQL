@@ -182,6 +182,63 @@ func TestCompactUpsertRollbackAcrossDatabases(t *testing.T) {
 	}
 }
 
+func TestCompactUpsertVerifiesPersistedProfileKey(t *testing.T) {
+	db := storage.NewDB()
+	defer db.Close()
+	mustExec(t, db, t.Context(), `CREATE VIRTUAL TABLE kv USING keyvalue (name, payload)`)
+	mustExec(t, db, t.Context(), `INSERT INTO kv VALUES ('first', X'01'), ('other', X'02')`)
+	snapshot, err := storage.SaveToBytes(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		key         string
+		rowID       int
+		swapRows    bool
+		wantDerived bool
+	}{
+		{name: "verified hit", key: "first", rowID: 0},
+		{name: "stale hit", key: "first", rowID: 1, swapRows: true, wantDerived: true},
+		{name: "miss", key: "new", rowID: 2, wantDerived: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loaded, err := storage.LoadFromBytes(snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer loaded.Close()
+			table, err := loaded.Get("default", "kv")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.swapRows {
+				// Simulate a stale posting from an embedded caller.
+				table.Rows[0], table.Rows[1] = table.Rows[1], table.Rows[0]
+			}
+			stmt := fmt.Sprintf(`INSERT INTO kv VALUES ('%s', X'03')
+				ON CONFLICT (name) DO UPDATE SET payload = excluded.payload`, tc.key)
+			mustExec(t, loaded, t.Context(), stmt)
+			if table.HasDerivedState() != tc.wantDerived {
+				t.Fatalf("derived state present = %t, want %t", table.HasDerivedState(), tc.wantDerived)
+			}
+			if row := table.Rows[tc.rowID]; row[0] != tc.key || !bytes.Equal(row[1].([]byte), []byte{3}) {
+				t.Fatalf("updated row = %v, want %q and 03", row, tc.key)
+			}
+			if !tc.wantDerived {
+				failing := mustParse(strings.Replace(stmt, "X'03'", "X'04'", 1) + " RETURNING missing")
+				if _, err := Execute(t.Context(), loaded, "default", failing); err == nil || !strings.Contains(err.Error(), "missing") {
+					t.Fatalf("expected RETURNING error, got %v", err)
+				}
+				if !bytes.Equal(table.Rows[tc.rowID][1].([]byte), []byte{3}) {
+					t.Fatalf("cached hit changed after a failed UPSERT: %v", table.Rows[tc.rowID])
+				}
+			}
+		})
+	}
+}
+
 func TestUpsertBatchReturningOwnsEachVersion(t *testing.T) {
 	db := storage.NewDB()
 	defer db.Close()

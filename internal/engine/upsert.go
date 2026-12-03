@@ -165,7 +165,7 @@ func resolveConflictTarget(t *storage.Table, targetCols []string) (conflictTarge
 	return conflictTarget{}, fmt.Errorf("ON CONFLICT target (%s) does not match any PRIMARY KEY or UNIQUE constraint", strings.Join(targetCols, ", "))
 }
 
-func (p *preparedOnConflict) findConflictRow(t *storage.Table, row []any) (int, bool, error) {
+func (p *preparedOnConflict) findConflictRow(t *storage.Table, row []any, compactUpsert bool) (int, bool, error) {
 	if p == nil {
 		return -1, false, nil
 	}
@@ -191,6 +191,11 @@ func (p *preparedOnConflict) findConflictRow(t *storage.Table, row []any) (int, 
 		if colIdx >= len(row) || isNull(row[colIdx]) {
 			return -1, false, nil
 		}
+		if compactUpsert && !t.HasDerivedState() {
+			if rowID, ok := coldProfileConflictRow(t, colIdx, row[colIdx]); ok {
+				return rowID, true, nil
+			}
+		}
 		rows := lookupConstraintIndexRowsInto(getConstraintIndex(t, colIdx), row[colIdx], p.pointRow[:0])
 		if len(rows) > 0 {
 			return rows[0], true, nil
@@ -198,6 +203,35 @@ func (p *preparedOnConflict) findConflictRow(t *storage.Table, row []any) (int, 
 		return -1, false, nil
 	}
 	return -1, false, nil
+}
+
+// coldProfileConflictRow can prove an existing primary-key hit from the same
+// persisted index used by key-value point reads. A miss or stale posting
+// leaves the ordinary constraint lookup responsible for finding a conflict.
+func coldProfileConflictRow(t *storage.Table, colIdx int, value any) (int, bool) {
+	idx := t.Indexes[specializedPrimaryIndex]
+	if idx == nil || !idx.Unique || len(idx.Columns) != 1 || t.Cols[colIdx].Constraint != storage.PrimaryKey {
+		return -1, false
+	}
+	col := t.Cols[colIdx]
+	key, ok := value.(string)
+	if !ok || col.Type != storage.TextType || col.Affinity != storage.AffinityDefault {
+		return -1, false
+	}
+	if pos, err := t.ColIndex(idx.Columns[0]); err != nil || pos != colIdx {
+		return -1, false
+	}
+	rows := t.LookupColdSecondaryIndexPoint(idx, []any{value})
+	if len(rows) != 1 || rows[0] < 0 || rows[0] >= len(t.Rows) {
+		return -1, false
+	}
+	rowID := rows[0]
+	row := t.Rows[rowID]
+	if colIdx >= len(row) {
+		return -1, false
+	}
+	stored, ok := row[colIdx].(string)
+	return rowID, ok && stored == key
 }
 
 func upsertTouchesSecondaryIndex(t *storage.Table, changedCols []int) bool {

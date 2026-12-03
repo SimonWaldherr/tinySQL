@@ -608,6 +608,25 @@ Eleven alternating 100,000-operation BLOB INSERT pairs kept the 176 B/op
 saving and gave medians of 2,108 → 2,097 ns, with a paired reduction of 46 ns.
 SQLite used 2,985 ns, 247 B/op and nine allocations in the longer series.
 
+## Cold key-value UPSERTs
+
+A compact UPSERT can find an existing text primary key in the specialized
+table's sorted checkpoint index before a derived constraint hash exists. It
+checks the row position and the actual text key before replacing the value.
+Missing or stale postings use the normal constraint lookup.
+
+Seven alternating 30-operation samples against `a2b8149` decoded a
+20,000-key snapshot and ran the first UPSERT in each iteration. The benchmark
+uses checkpoint bytes in memory and includes decoding. The median fell from
+16.568 to 15.262 ms and from 10,627,871 to 9,753,733 B/op. Warm prepared UPSERTs
+used 580 B/op and 10 allocations in both builds. Warm prepared BLOB INSERTs
+used 911–912 B/op and 15 allocations.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/engine -run '^$' \
+  -bench '^BenchmarkKeyValueFirstUpsertFromSnapshot$' -benchmem -benchtime=30x -count=7
+```
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

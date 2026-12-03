@@ -600,17 +600,38 @@ func (t *Table) LookupSecondaryIndexPoint(idx *SecondaryIndex, values []any) ([]
 	return idx.lookup(canonicalIndexKeyInto(scratch[:0], values)), nil
 }
 
+// LookupColdSecondaryIndexPoint seeks a complete key only while the sorted
+// persisted entries are authoritative. A live index or missing key returns nil.
+// The returned row IDs are read-only and remain valid until table mutation.
+func (t *Table) LookupColdSecondaryIndexPoint(idx *SecondaryIndex, values []any) []int {
+	if idx == nil || len(values) != len(idx.Columns) {
+		return nil
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if idx.fast != nil {
+		return nil
+	}
+	var scratch [128]byte
+	return idx.lookupPersisted(canonicalIndexKeyInto(scratch[:0], values))
+}
+
+// lookupPersisted expects the caller to hold idx.mu and have checked idx.fast.
+func (idx *SecondaryIndex) lookupPersisted(key []byte) []int {
+	i := sort.Search(len(idx.Entries), func(i int) bool { return bytes.Compare(idx.Entries[i].Key, key) >= 0 })
+	if i < len(idx.Entries) && bytes.Equal(idx.Entries[i].Key, key) {
+		return idx.Entries[i].RowIDs
+	}
+	return nil
+}
+
 func (idx *SecondaryIndex) lookup(key []byte) []int {
 	idx.mu.RLock()
 	fast := idx.fast
 	if fast == nil {
 		// The persisted representation is already sorted. A cold point read
 		// needs only binary search, not an O(n) skip-list reconstruction.
-		i := sort.Search(len(idx.Entries), func(i int) bool { return bytes.Compare(idx.Entries[i].Key, key) >= 0 })
-		var rows []int
-		if i < len(idx.Entries) && bytes.Equal(idx.Entries[i].Key, key) {
-			rows = idx.Entries[i].RowIDs
-		}
+		rows := idx.lookupPersisted(key)
 		idx.mu.RUnlock()
 		return rows
 	}

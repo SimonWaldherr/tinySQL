@@ -7,6 +7,8 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
+const specializedPrimaryIndex = "__profile_key"
+
 // Specialized modules are physical SQL tables with workload-specific schemas
 // and indexes. Preparing the complete table before Put keeps index creation
 // errors from publishing a partially configured table.
@@ -50,7 +52,7 @@ func executeCreateSpecializedTable(env ExecEnv, s *CreateTable) (*ResultSet, err
 	if s.Using == "keyvalue" || s.Using == "document" {
 		// Persist a sorted point-access structure so restart does not require
 		// rebuilding the derived primary-key hash before the first SELECT.
-		if err := table.CreateSecondaryIndex("__profile_key", []string{cols[0].Name}, true); err != nil {
+		if err := table.CreateSecondaryIndex(specializedPrimaryIndex, []string{cols[0].Name}, true); err != nil {
 			return nil, err
 		}
 	}

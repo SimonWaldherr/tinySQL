@@ -310,7 +310,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 			if err := validateInsertNonUniqueConstraints(env, t, row, constrainedCols, fks); err != nil {
 				return nil, err
 			}
-			conflictRowID, hasConflict, err := onConflictPrep.findConflictRow(t, row)
+			conflictRowID, hasConflict, err := onConflictPrep.findConflictRow(t, row, compactUpsert)
 			if err != nil {
 				return nil, err
 			}
@@ -480,7 +480,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 			if err := validateInsertNonUniqueConstraints(env, t, row, constrainedCols, fks); err != nil {
 				return nil, err
 			}
-			conflictRowID, hasConflict, err := onConflictPrep.findConflictRow(t, row)
+			conflictRowID, hasConflict, err := onConflictPrep.findConflictRow(t, row, compactUpsert)
 			if err != nil {
 				return nil, err
 			}
