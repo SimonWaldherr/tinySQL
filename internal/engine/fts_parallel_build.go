@@ -47,8 +47,9 @@ type ftsBuildChunk struct {
 	// them to the index's global IDs.
 	names []string
 	remap []int32
-	// Only one token buffer is populated. A worker promotes its staging when
-	// its local vocabulary outgrows uint16. The index always keeps int32 IDs.
+	// An all-distinct prefix is the sequence of local IDs in names. A repeat
+	// materializes that prefix into a token buffer, widening the staging
+	// when its local vocabulary outgrows uint16.
 	tokens     []uint16
 	wideTokens []int32
 	// rowTokens/rowTerms are each row's token and distinct-term counts.
@@ -63,44 +64,42 @@ type ftsBuildChunk struct {
 
 func (c *ftsBuildChunk) tokenize(rows [][]any, cols []int) {
 	dict := make(map[string]int32)
-	var lastRow []uint16
-	var stamp uint16
+	staged := false
 	c.rowTokens = make([]int32, c.hi-c.lo)
-	c.rowTerms = make([]int32, len(c.rowTokens))
 	for ri := c.lo; ri < c.hi; ri++ {
-		var distinct int32
-		before := len(c.tokens) + len(c.wideTokens)
-		stamp++
-		if stamp == 0 {
-			// Zero denotes a term absent from the current stamp cycle.
-			clear(lastRow)
-			stamp = 1
-		}
+		coveredRows := ri - c.lo + 1
 		ftsVisitRowTokens(rows[ri], cols, func(term string) {
 			id, ok := dict[term]
 			if !ok {
 				id = int32(len(c.names))
 				dict[term] = id
 				c.names = append(c.names, term)
-				lastRow = append(lastRow, 0)
 			}
-			if lastRow[id] != stamp {
-				distinct++
+			if !staged {
+				if !ok {
+					return
+				}
+				c.stageDistinctPrefix(coveredRows)
+				staged = true
 			}
-			lastRow[id] = stamp
-			if c.wideTokens == nil && id <= math.MaxUint16 {
+			if c.wideTokens != nil {
+				c.wideTokens = append(c.wideTokens, id)
+			} else if id <= math.MaxUint16 {
 				c.tokens = append(c.tokens, uint16(id))
 			} else {
-				c.appendWideToken(id)
+				c.widenTokens(max(cap(c.tokens), len(c.tokens)+1))
+				c.wideTokens = append(c.wideTokens, id)
 			}
 		})
-		tokens := len(c.tokens) + len(c.wideTokens) - before
-		c.rowTokens[ri-c.lo] = int32(tokens)
-		c.rowTerms[ri-c.lo] = distinct
-		c.totalLen += tokens
+		tokens := len(c.names)
+		if staged {
+			tokens = len(c.tokens) + len(c.wideTokens)
+		}
+		c.rowTokens[ri-c.lo] = int32(tokens - c.totalLen)
+		c.totalLen = tokens
 		// Extrapolate the chunk's arena from its first rows, as the
 		// sequential build does, instead of growing it by repeated doubling.
-		if ri-c.lo+1 == ftsArenaEstimateAfter {
+		if staged && coveredRows == ftsArenaEstimateAfter {
 			perRow := c.totalLen/ftsArenaEstimateAfter + 1
 			want := perRow * (c.hi - c.lo) * 5 / 4
 			if c.wideTokens != nil {
@@ -112,15 +111,70 @@ func (c *ftsBuildChunk) tokenize(rows [][]any, cols []int) {
 	}
 }
 
-func (c *ftsBuildChunk) appendWideToken(id int32) {
-	if c.wideTokens == nil {
-		c.wideTokens = make([]int32, len(c.tokens), max(cap(c.tokens), len(c.tokens)+1))
-		for i, token := range c.tokens {
-			c.wideTokens[i] = int32(token)
-		}
-		c.tokens = nil
+func (c *ftsBuildChunk) stageDistinctPrefix(coveredRows int) {
+	prefix := len(c.names)
+	capacity := prefix + 1
+	if coveredRows > ftsArenaEstimateAfter {
+		perRow := prefix/coveredRows + 1
+		capacity = max(capacity, perRow*(c.hi-c.lo)*5/4)
 	}
-	c.wideTokens = append(c.wideTokens, id)
+	if prefix <= math.MaxUint16+1 {
+		c.tokens = make([]uint16, prefix, capacity)
+		for i := range c.tokens {
+			c.tokens[i] = uint16(i)
+		}
+	} else {
+		c.wideTokens = make([]int32, prefix, capacity)
+		for i := range c.wideTokens {
+			c.wideTokens[i] = int32(i)
+		}
+	}
+}
+
+func (c *ftsBuildChunk) widenTokens(capacity int) {
+	c.wideTokens = make([]int32, len(c.tokens), capacity)
+	for i, token := range c.tokens {
+		c.wideTokens[i] = int32(token)
+	}
+	c.tokens = nil
+}
+
+// Copy the original token order into the index and count each row's distinct
+// terms in the same scan. The dense stamps are allocated to the actual local
+// vocabulary, outside the string-tokenization loop.
+func ftsPrepareChunk[Token uint16 | int32](c *ftsBuildChunk, tokens []Token, indexTokens []int32) {
+	out := indexTokens[c.tokenStart : c.tokenStart+c.totalLen]
+	if len(tokens) == 0 {
+		// An all-distinct chunk's local IDs are their token positions. The
+		// global remap is already in token order.
+		c.rowTerms = c.rowTokens
+		copy(out, c.remap)
+	} else {
+		c.rowTerms = make([]int32, len(c.rowTokens))
+		lastRow := make([]uint16, len(c.remap))
+		pos := 0
+		var stamp uint16
+		for r, n := range c.rowTokens {
+			stamp++
+			if stamp == 0 {
+				clear(lastRow)
+				stamp = 1
+			}
+			row := tokens[pos : pos+int(n)]
+			global := out[pos : pos+int(n)]
+			var distinct int32
+			for i, local := range row {
+				global[i] = c.remap[local]
+				if lastRow[local] != stamp {
+					distinct++
+				}
+				lastRow[local] = stamp
+			}
+			c.rowTerms[r] = distinct
+			pos += int(n)
+		}
+	}
+	c.tokens, c.wideTokens, c.remap = nil, nil, nil
 }
 
 func ftsPackableTermRun(tokens int32) bool {
@@ -129,41 +183,36 @@ func ftsPackableTermRun(tokens int32) bool {
 
 // Pack distinct ID/count pairs into one row of sorting scratch. The low byte
 // holds the frequency, preserving the global ID order of the packed words.
-func ftsPackChunkTermRun[Token uint16 | int32](row []Token, remap, out, unique []int32, frequencies []uint8) []int32 {
-	for i, local := range row {
-		out[i] = remap[local]
-		if frequencies[local] == 0 {
-			unique = append(unique, int32(local))
+func ftsPackChunkTermRun(row, unique []int32, frequencies []uint8) []int32 {
+	for _, id := range row {
+		if frequencies[id] == 0 {
+			unique = append(unique, id)
 		}
-		frequencies[local]++
+		frequencies[id]++
 	}
-	for i, local := range unique {
-		unique[i] = (remap[local] << ftsPackedTermCountBits) | int32(frequencies[local])
-		frequencies[local] = 0
+	for i, id := range unique {
+		unique[i] = (id << ftsPackedTermCountBits) | int32(frequencies[id])
+		frequencies[id] = 0
 	}
 	slices.Sort(unique)
 	return unique
 }
 
-// ftsIndexChunk writes original global IDs to the token arena, then writes
-// sorted terms and frequencies using one row of scratch. Each worker owns
-// separate regions in all three arenas, sized from tokenization.
-func ftsIndexChunk[Token uint16 | int32](c *ftsBuildChunk, tokens []Token, index *storage.FTSIndex, packableIDs bool) {
+// index writes sorted terms and frequencies from the final token order. Each
+// worker owns separate regions in the term arenas and reuses a row of scratch.
+func (c *ftsBuildChunk) index(index *storage.FTSIndex, terms int) {
 	var rowScratch [256]int32
 	scratch := rowScratch[:0]
 	var frequencies []uint8
-	if packableIDs && len(tokens) >= len(c.rowTokens)*ftsPackedTermMinTokens && len(c.remap) <= len(tokens)/4 {
-		frequencies = make([]uint8, len(c.remap))
+	if terms <= ftsPackedTermMaxIDs && c.totalLen >= len(c.rowTokens)*ftsPackedTermMinTokens && terms <= c.totalLen/4 {
+		frequencies = make([]uint8, terms)
 	}
 	tokenPos, termPos := c.tokenStart, c.termStart
-	pos := 0
 	for r, n := range c.rowTokens {
 		if n == 0 {
 			continue
 		}
-		row := tokens[pos : pos+int(n)]
-		pos += int(n)
-		out := index.DocTokenIDs[tokenPos : tokenPos+int(n)]
+		row := index.DocTokenIDs[tokenPos : tokenPos+int(n)]
 		index.Docs[c.lo+r] = storage.FTSDocument{
 			TermStart: int32(termPos), TermCount: c.rowTerms[r],
 			TokenStart: int32(tokenPos), TokenCount: n,
@@ -171,7 +220,7 @@ func ftsIndexChunk[Token uint16 | int32](c *ftsBuildChunk, tokens []Token, index
 		}
 		c.numDocs++
 		if frequencies != nil && ftsPackableTermRun(n) {
-			for _, packed := range ftsPackChunkTermRun(row, c.remap, out, scratch[:0], frequencies) {
+			for _, packed := range ftsPackChunkTermRun(row, scratch[:0], frequencies) {
 				index.DocTermIDs[termPos] = packed >> ftsPackedTermCountBits
 				index.DocTermCounts[termPos] = packed & ftsPackedTermMaxCount
 				termPos++
@@ -179,10 +228,7 @@ func ftsIndexChunk[Token uint16 | int32](c *ftsBuildChunk, tokens []Token, index
 		} else {
 			scratch = slices.Grow(scratch[:0], len(row))
 			sorted := scratch[:len(row)]
-			for i, local := range row {
-				id := c.remap[local]
-				out[i], sorted[i] = id, id
-			}
+			copy(sorted, row)
 			slices.Sort(sorted)
 			for i := 0; i < len(sorted); {
 				j := i + 1
@@ -197,7 +243,6 @@ func ftsIndexChunk[Token uint16 | int32](c *ftsBuildChunk, tokens []Token, index
 		}
 		tokenPos += int(n)
 	}
-	c.tokens, c.wideTokens = nil, nil
 }
 
 // ftsRunChunks uses the caller for one chunk and starts workers for the rest.
@@ -280,6 +325,13 @@ func ftsBuildFreshParallel(table *storage.Table, cols []int, index *storage.FTSI
 	if totalTokens > 0 {
 		index.DocTokenIDs = make([]int32, totalTokens, totalTokens+totalTokens/4)
 	}
+	ftsRunChunks(chunks, func(c *ftsBuildChunk) {
+		if c.wideTokens != nil {
+			ftsPrepareChunk(c, c.wideTokens, index.DocTokenIDs)
+		} else {
+			ftsPrepareChunk(c, c.tokens, index.DocTokenIDs)
+		}
+	})
 	totalTerms := 0
 	for w := range chunks {
 		chunks[w].termStart = totalTerms
@@ -291,13 +343,8 @@ func ftsBuildFreshParallel(table *storage.Table, cols []int, index *storage.FTSI
 		index.DocTermIDs = make([]int32, totalTerms, totalTerms+totalTerms/4)
 		index.DocTermCounts = make([]int32, totalTerms, totalTerms+totalTerms/4)
 	}
-	packableIDs := len(termNames) <= ftsPackedTermMaxIDs
 	ftsRunChunks(chunks, func(c *ftsBuildChunk) {
-		if c.wideTokens != nil {
-			ftsIndexChunk(c, c.wideTokens, index, packableIDs)
-		} else {
-			ftsIndexChunk(c, c.tokens, index, packableIDs)
-		}
+		c.index(index, len(termNames))
 	})
 
 	// Token counts are integers, so summing per chunk is exact and matches

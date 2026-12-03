@@ -109,26 +109,34 @@ func TestFTSParallelPackedTermRunsMatchSequential(t *testing.T) {
 	}
 }
 
-func TestFTSParallelPromotesWideTokenIDs(t *testing.T) {
+func TestFTSParallelHandlesWideTokenIDs(t *testing.T) {
 	var text strings.Builder
 	for i := 0; i <= math.MaxUint16; i++ {
 		fmt.Fprintf(&text, " term%d", i)
 	}
-	table := storage.NewTable("fts_wide_token_ids", nil, false)
-	table.Rows = [][]any{
-		{"prefix prefix"}, {text.String()}, {"prefix term65535 term65534"},
-		{"term65535 another"}, {"another term65534"},
-	}
-	cols := []int{0}
-	want := ftsSequentialBuild(table, cols)
-	want.SetVerified(false)
-	want.SetTermNames(nil)
-	got := ftsFreshIndexFor(table)
-	ftsBuildFreshParallel(table, cols, got, 2)
-	got.Format = want.Format
-	got.Version, got.StructVersion, got.BuiltRows = want.Version, want.StructVersion, want.BuiltRows
-	if !reflect.DeepEqual(got, want) {
-		t.Fatal("promoted token IDs differ from sequential build")
+	for _, tc := range []struct{ name, first, last string }{
+		{"promote staged tokens", "prefix prefix", "prefix term65535 term65534"},
+		{"stage a wide prefix", "prefix", "prefix term65535 term65534"},
+		{"all distinct", "prefix", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			table := storage.NewTable("fts_wide_token_ids", nil, false)
+			table.Rows = [][]any{
+				{tc.first}, {text.String()}, {tc.last},
+				{"term65535 another"}, {"another term65534"},
+			}
+			cols := []int{0}
+			want := ftsSequentialBuild(table, cols)
+			want.SetVerified(false)
+			want.SetTermNames(nil)
+			got := ftsFreshIndexFor(table)
+			ftsBuildFreshParallel(table, cols, got, 2)
+			got.Format = want.Format
+			got.Version, got.StructVersion, got.BuiltRows = want.Version, want.StructVersion, want.BuiltRows
+			if !reflect.DeepEqual(got, want) {
+				t.Fatal("wide token IDs differ from sequential build")
+			}
+		})
 	}
 }
 
@@ -139,10 +147,14 @@ func TestFTSParallelTokenizeWrapsRowStamps(t *testing.T) {
 	rows[start+math.MaxUint16-1] = []any{"beta beta"}
 	rows[start+math.MaxUint16] = []any{"alpha alpha gamma"}
 	rows[start+math.MaxUint16+1] = []any{"alpha gamma beta"}
-	chunk := ftsBuildChunk{lo: start, hi: len(rows)}
-	chunk.tokenize(rows, []int{0})
-	if got := chunk.rowTerms[math.MaxUint16-1:]; !reflect.DeepEqual(got, []int32{1, 2, 3}) {
-		t.Fatalf("distinct terms around stamp wrap = %v, want [1 2 3]", got)
+	table := &storage.Table{Rows: rows}
+	index := ftsFreshIndexFor(table)
+	ftsBuildFreshParallel(table, []int{0}, index, 1)
+	for i, want := range []int32{1, 2, 3} {
+		row := start + math.MaxUint16 - 1 + i
+		if got := index.Docs[row].TermCount; got != want {
+			t.Fatalf("row %d: distinct terms = %d, want %d", row, got, want)
+		}
 	}
 }
 
@@ -182,18 +194,23 @@ func BenchmarkFTSRunChunks(b *testing.B) {
 	}
 }
 
-func BenchmarkFTSParallelHighDistinctTokens(b *testing.B) {
+func ftsHighDistinctRows(terms int) [][]any {
 	const tokensPerRow = 64
+	rows := make([][]any, 0, (terms+tokensPerRow-1)/tokensPerRow)
+	for start := 0; start < terms; start += tokensPerRow {
+		var text strings.Builder
+		for term := start; term < min(start+tokensPerRow, terms); term++ {
+			fmt.Fprintf(&text, " term%d", term)
+		}
+		rows = append(rows, []any{text.String()})
+	}
+	return rows
+}
+
+func BenchmarkFTSParallelHighDistinctTokens(b *testing.B) {
 	for _, terms := range []int{math.MaxUint16 + 1, math.MaxUint16 + 2} {
 		b.Run(fmt.Sprint(terms), func(b *testing.B) {
-			rows := make([][]any, 0, (terms+tokensPerRow-1)/tokensPerRow)
-			for start := 0; start < terms; start += tokensPerRow {
-				var text strings.Builder
-				for term := start; term < min(start+tokensPerRow, terms); term++ {
-					fmt.Fprintf(&text, " term%d", term)
-				}
-				rows = append(rows, []any{text.String()})
-			}
+			rows := ftsHighDistinctRows(terms)
 			cols := []int{0}
 			b.ReportAllocs()
 			for b.Loop() {
@@ -201,6 +218,26 @@ func BenchmarkFTSParallelHighDistinctTokens(b *testing.B) {
 				chunk.tokenize(rows, cols)
 				if len(chunk.names) != terms {
 					b.Fatalf("got %d distinct terms, want %d", len(chunk.names), terms)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkFTSParallelHighDistinctBuild(b *testing.B) {
+	for _, terms := range []int{math.MaxUint16 + 1, math.MaxUint16 + 2} {
+		b.Run(fmt.Sprint(terms), func(b *testing.B) {
+			rows := ftsHighDistinctRows(terms)
+			// Two chunks with the same dictionary still assign local IDs and
+			// fill their respective document segments independently.
+			table := &storage.Table{Rows: append(rows, rows...)}
+			cols := []int{0}
+			b.ReportAllocs()
+			for b.Loop() {
+				index := ftsFreshIndexFor(table)
+				ftsBuildFreshParallel(table, cols, index, 2)
+				if len(index.TermIDs) != terms {
+					b.Fatalf("got %d distinct terms, want %d", len(index.TermIDs), terms)
 				}
 			}
 		})

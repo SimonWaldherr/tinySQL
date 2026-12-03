@@ -916,38 +916,48 @@ GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
 
 ### Compact token staging
 
-Parallel workers stage local token IDs in 16 bits and widen a chunk if it
-encounters more than 65,536 distinct terms. The tokenizer also counts each
-document's distinct terms with a 16-bit last-seen row stamp per term. The
-worker clears the stamps when its counter wraps. The counts size the final
-arenas before workers sort terms with a reusable row buffer. The persisted
+While a chunk's terms are all distinct, their dictionary insertion order
+is also their token order. The first repeat materializes that prefix into
+16-bit local IDs, or 32-bit IDs if the vocabulary exceeds 65,536 terms.
+Workers remap local IDs into the final token arena and count each row's
+distinct terms in the same pass, outside string tokenization. An all-distinct
+chunk can copy its dictionary's remap directly and reuse its token counts.
+
+Each worker releases its temporary token buffer before the final term
+arenas allocate. Sorting then reads the final token order. The persisted
 index keeps its 32-bit IDs, original token order, and append capacity.
 
-| Workload | Go B/op before → after | Allocs/op before → after | Median time before → after |
-| --- | ---: | ---: | ---: |
-| Cold hybrid, rebuild vector and FTS indexes | 75,854,496 → 69,724,016 | 4,768 → 4,785 | 73.48 → 78.12 ms |
-| Cold FTS, rebuild index | 59,792,978 → 53,662,322 | 4,604 → 4,620 | 69.82 → 73.12 ms |
-| FTS rehydrate from the persistent index | 5,352 → 5,352 | 34 → 34 | 5.97 → 5.96 µs |
-| Warm selective FTS | 2,984 → 2,984 | 27 → 27 | 1.87 → 1.88 µs |
-| Small sparse sequential FTS build | 192,856 → 192,856 | 218 → 218 | 185.95 → 185.73 µs |
-| Tokenize one chunk with 65,536 distinct tokens | 12,919,720 → 13,327,768 | 574 → 595 | 7.29 → 7.37 ms |
-| Tokenize one chunk with 65,537 distinct tokens | 12,920,488 → 13,673,368 | 574 → 596 | 7.19 → 7.42 ms |
+The comparison follows the original 32-bit staging (`a2b8149`), the first
+compact implementation (`e2f310f`), and the revised build. The revised path
+saves about 6.2 MB per cold query against 32-bit staging. Its cold median
+latencies are about 1.2% higher than 32-bit staging and 3.4% to 4.0% lower
+than the first compact implementation.
 
-Cold builds allocate about 6.1 MB less per query by narrowing temporary
-token storage. The tokenizer's distinct-term tracking adds work before the
-final arenas are built. On this fixture cold hybrid latency increased by
-6.3%, and cold lexical latency increased by 4.7%. The all-distinct chunk
-controls time tokenization alone. Their stamp arrays grow with the full
-vocabulary, and the 65,537-token case also pays to widen the staged tokens.
+| Workload | Go B/op, original → initial compact → revised | Median time, original → initial compact → revised |
+| --- | ---: | ---: |
+| Cold hybrid, rebuild vector and FTS indexes | 75,854,184 → 69,724,216 → 69,659,554 | 73.42 → 76.90 → 74.29 ms |
+| Cold FTS, rebuild index | 59,793,016 → 53,662,320 → 53,598,338 | 68.43 → 72.16 → 69.24 ms |
+| FTS rehydrate from the persistent index | 5,352 → 5,352 → 5,352 | 5.98 → 6.07 → 6.01 µs |
+| Warm selective FTS | 2,984 → 2,984 → 2,984 | 1.88 → 1.89 → 1.90 µs |
+| Small sparse sequential FTS build | 192,857 → 192,859 → 192,856 | 181.91 → 181.44 → 180.65 µs |
+| Tokenize one chunk with 65,536 distinct tokens | 12,919,724 → 13,327,772 → 12,533,804 | 7.16 → 7.54 → 7.17 ms |
+| Tokenize one chunk with 65,537 distinct tokens | 12,920,488 → 13,673,368 → 12,534,572 | 6.98 → 7.38 → 7.21 ms |
 
-Results are medians of three alternating 180 ms runs on Apple M2 Max with Go
-1.27.4 and `GOMAXPROCS=2`. The baseline supplied `fts_parallel_build.go`
+The complete all-distinct builds use two chunks with the same vocabulary and
+include indexing and posting construction. Against 32-bit staging, allocations
+fell by about 0.78 MB for each build. At 65,536 distinct terms per chunk the
+median time was 38.08 → 37.86 ms. At 65,537 it was 36.83 → 37.69 ms.
+
+Results are medians of three interleaved 180 ms runs on Apple M2 Max with Go
+1.27.4 and `GOMAXPROCS=2`. The original arm supplied `fts_parallel_build.go`
 from `a2b8149` through a Go overlay.
 
 ```sh
-GOMAXPROCS=2 go test -p 1 -tags sqliteimport -ldflags='-s -w' ./internal/engine -run '^$' \
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
   -bench '^Benchmark(RAG(FTS(ColdCache|Rehydrate|SelectiveTerm)|HybridColdCache)|FTSPersistentSparseBuild|FTSParallelHighDistinctTokens)$' \
   -benchmem -benchtime=180ms -count=3
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^BenchmarkFTSParallelHighDistinctBuild$' -benchmem -benchtime=180ms -count=3
 ```
 
 ## Sequential FTS build memory
