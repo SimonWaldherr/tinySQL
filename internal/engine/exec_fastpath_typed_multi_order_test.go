@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -71,9 +70,15 @@ func TestTypedMultiOrderEncodingMatchesGenericOrdering(t *testing.T) {
 			positions = [2]int32{1, 0}
 		}
 
-		encodedA := appendTypedMultiOrderKey(nil, rows[0], &order, positions[0])
-		encodedB := appendTypedMultiOrderKey(nil, rows[1], &order, positions[1])
-		got := bytes.Compare(encodedA, encodedB)
+		var encoded [2][]byte
+		for i, position := range positions {
+			encoded[position] = appendTypedMultiOrderKey(nil, rows[i], &order)
+		}
+		keys := encodedOrderKeys{
+			arena:   append(encoded[0], encoded[1]...),
+			offsets: []int{0, len(encoded[0]), len(encoded[0]) + len(encoded[1])},
+		}
+		got := keys.compare(positions[0], positions[1])
 
 		want := 0
 		for k := range width {
@@ -94,6 +99,34 @@ func TestTypedMultiOrderEncodingMatchesGenericOrdering(t *testing.T) {
 			t.Fatalf("round %d: rows %v vs %v (desc=%v nullsFirst=%v nulls=%v): encoded %d, generic %d",
 				round, rows[0], rows[1], order.desc, order.nullsFirst, nulls, got, want)
 		}
+	}
+}
+
+func TestTypedMultiOrderKeepsSparseScanPositions(t *testing.T) {
+	long := strings.Repeat("a\x00", 600)
+	rows := [][]any{
+		{0, long, 1, true},
+		{1, long, 1, false},
+		{2, long, 1, true},
+		{3, long + "b", 1, true},
+		{4, long + "a", 1, true},
+		{5, "", 1, false},
+	}
+	plan := &simpleSelectPlan{
+		rowIDs:     []int{5, 2, 1, 0, 3, 4},
+		orderBy:    []OrderItem{{}, {}},
+		outputCols: []string{"id"},
+		projs:      []simpleProjection{{name: "id", key: "id", colIdx: 0}},
+		filter:     func(raw []any) (bool, error) { return raw[3].(bool), nil },
+	}
+	var result ColumnarResultSet
+	_, handled, err := executeTypedMultiOrderedSelect(ExecEnv{ctx: t.Context()}, plan, rows, []int{1, 2}, -1, &result)
+	if err != nil || !handled {
+		t.Fatalf("handled=%v, err=%v", handled, err)
+	}
+	want := []any{2, 0, 4, 3}
+	if result.RowCount != len(want) || !reflect.DeepEqual(result.Values[0], want) {
+		t.Fatalf("got %v, want %v", result, want)
 	}
 }
 

@@ -2,8 +2,8 @@
 // keys are encoded once into a byte string whose lexicographic order equals the
 // generic comparator's order. A key contributes a NULL marker (placed by NULLS
 // FIRST or LAST, never by direction), or a marker followed by an order-preserving
-// payload, inverted for DESC. The scan position follows, so ties keep scan
-// order. The full sort then compares bytes rather than boxed values.
+// payload, inverted for DESC. The full sort compares bytes rather than boxed
+// values, and uses the original scan position to break ties.
 //
 // Every column must hold one family of values: integers (int and int64), floats
 // (NaN declines), or strings. Other types, and mixed families, take the generic
@@ -41,11 +41,20 @@ type typedMultiOrder struct {
 	nullsFirst []bool
 }
 
-// encodedOrderItem is one candidate whose key bytes include its scan position.
-// row indexes the source rows for projection.
-type encodedOrderItem struct {
-	key []byte
-	row int32
+// encodedOrderKeys stores one byte arena with a key range for each scan
+// position. A candidate rejected by the filter has an empty range.
+type encodedOrderKeys struct {
+	arena   []byte
+	offsets []int
+}
+
+func (keys *encodedOrderKeys) compare(a, b int32) int {
+	left := keys.arena[keys.offsets[a]:keys.offsets[a+1]]
+	right := keys.arena[keys.offsets[b]:keys.offsets[b+1]]
+	if order := bytes.Compare(left, right); order != 0 {
+		return order
+	}
+	return int(a) - int(b)
 }
 
 // simpleTypedMultiOrderColumns returns the raw column of each ORDER BY term when
@@ -70,7 +79,7 @@ func executeTypedMultiOrderedSelect(env ExecEnv, plan *simpleSelectPlan, sourceR
 	if keepCount >= 0 && keepCount <= candidates-candidates/10 {
 		return nil, false, nil
 	}
-	if len(sourceRows) > math.MaxInt32 {
+	if candidates >= math.MaxInt32 {
 		return nil, false, nil
 	}
 	supported, err := typedMultiOrderSupported(env, plan, sourceRows, columns, candidates)
@@ -97,10 +106,12 @@ func executeTypedMultiOrderedSelect(env ExecEnv, plan *simpleSelectPlan, sourceR
 		defer scanPhase.finish(-1)
 	}
 
-	// Every key lives in one arena. Items keep capped views into it, so growing
-	// the arena never moves bytes that an earlier item still references.
-	arena := make([]byte, 0, candidates*(len(columns)*typedKeyBytesHint+typedPosBytes))
-	items := make([]encodedOrderItem, 0, candidates)
+	// Offsets survive arena growth without keeping earlier backing arrays live.
+	keys := encodedOrderKeys{
+		arena:   make([]byte, 0, candidates*len(columns)*typedKeyBytesHint),
+		offsets: make([]int, candidates+1),
+	}
+	positions := make([]int32, 0, candidates)
 	for i := 0; i < candidates; i++ {
 		rowID := i
 		if plan.rowIDs != nil {
@@ -122,34 +133,31 @@ func executeTypedMultiOrderedSelect(env ExecEnv, plan *simpleSelectPlan, sourceR
 		if err != nil {
 			return nil, true, err
 		}
-		if !match {
-			continue
+		if match {
+			keys.arena = appendTypedMultiOrderKey(keys.arena, raw, &order)
+			positions = append(positions, int32(i))
 		}
-		start := len(arena)
-		arena = appendTypedMultiOrderKey(arena, raw, &order, int32(i))
-		items = append(items, encodedOrderItem{key: arena[start:len(arena):len(arena)], row: int32(rowID)})
+		keys.offsets[i+1] = len(keys.arena)
 	}
-	scanPhase.finish(int64(len(items)))
+	scanPhase.finish(int64(len(positions)))
 
 	var sortPhase *queryPhase
 	if env.profile != nil {
 		_, sortPhase = startQueryPhase(env, "SORT", "order raw candidates")
 	}
-	slices.SortFunc(items, func(a, b encodedOrderItem) int {
-		return bytes.Compare(a.key, b.key)
-	})
-	sortPhase.finish(int64(len(items)))
+	slices.SortFunc(positions, keys.compare)
+	sortPhase.finish(int64(len(positions)))
 
 	start := 0
 	if plan.offset != nil && *plan.offset > 0 {
 		start = *plan.offset
 	}
-	if start > len(items) {
+	if start > len(positions) {
 		return &ResultSet{Cols: plan.outputCols, Rows: []Row{}}, true, nil
 	}
-	items = items[start:]
-	if plan.limit != nil && *plan.limit < len(items) {
-		items = items[:*plan.limit]
+	positions = positions[start:]
+	if plan.limit != nil && *plan.limit < len(positions) {
+		positions = positions[:*plan.limit]
 	}
 
 	var projectPhase *queryPhase
@@ -158,19 +166,27 @@ func executeTypedMultiOrderedSelect(env ExecEnv, plan *simpleSelectPlan, sourceR
 		defer projectPhase.finish(-1)
 	}
 	if out != nil {
-		*out = newColumnarResult(plan.outputCols, len(items))
-		for _, item := range items {
-			if err := appendColumnarRow(plan, sourceRows[item.row], out); err != nil {
+		*out = newColumnarResult(plan.outputCols, len(positions))
+		for _, position := range positions {
+			rowID := int(position)
+			if plan.rowIDs != nil {
+				rowID = plan.rowIDs[rowID]
+			}
+			if err := appendColumnarRow(plan, sourceRows[rowID], out); err != nil {
 				return nil, true, err
 			}
 		}
-		out.RowCount = len(items)
+		out.RowCount = len(positions)
 		projectPhase.finish(int64(out.RowCount))
 		return nil, true, nil
 	}
-	outRows := make([]Row, 0, len(items))
-	for _, item := range items {
-		out, err := projectRawRow(plan, sourceRows[item.row])
+	outRows := make([]Row, 0, len(positions))
+	for _, position := range positions {
+		rowID := int(position)
+		if plan.rowIDs != nil {
+			rowID = plan.rowIDs[rowID]
+		}
+		out, err := projectRawRow(plan, sourceRows[rowID])
 		if err != nil {
 			return nil, true, err
 		}
@@ -229,10 +245,9 @@ func typedMultiOrderSupported(env ExecEnv, plan *simpleSelectPlan, sourceRows []
 	return true, nil
 }
 
-// appendTypedMultiOrderKey appends the encoded keys of one candidate, then its
-// scan position. Callers must have validated the columns with
-// typedMultiOrderSupported.
-func appendTypedMultiOrderKey(dst []byte, raw []any, order *typedMultiOrder, pos int32) []byte {
+// appendTypedMultiOrderKey appends the encoded keys of one candidate. Callers
+// must have validated the columns with typedMultiOrderSupported.
+func appendTypedMultiOrderKey(dst []byte, raw []any, order *typedMultiOrder) []byte {
 	for k, column := range order.columns {
 		value := raw[column]
 		if value == nil {
@@ -256,7 +271,7 @@ func appendTypedMultiOrderKey(dst []byte, raw []any, order *typedMultiOrder, pos
 			dst = appendOrderedText(dst, v, desc)
 		}
 	}
-	return binary.BigEndian.AppendUint32(dst, uint32(pos))
+	return dst
 }
 
 // appendOrderedInteger writes x as eight bytes whose unsigned order matches the
@@ -302,9 +317,6 @@ func appendOrderedText(dst []byte, s string, desc bool) []byte {
 	return dst
 }
 
-// Arena sizing hints: a key term takes a marker and an eight-byte payload, and
-// every key ends with the four-byte scan position.
-const (
-	typedKeyBytesHint = 10
-	typedPosBytes     = 4
-)
+// Allow roughly one marker and one eight-byte payload per key term. Text
+// keys may grow the arena beyond this hint.
+const typedKeyBytesHint = 10

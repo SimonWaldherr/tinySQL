@@ -170,7 +170,7 @@ func BenchmarkGISRAGFilteredPlan(b *testing.B) {
 				for b.Loop() {
 					if cold {
 						ragFilteredFTSQueryCacheMu.Lock()
-						delete(ragFilteredFTSQueryCache, key)
+						deleteRAGFilteredFTSQueryLocked(key, ragFilteredFTSQueryCache[key])
 						ragFilteredFTSQueryCacheMu.Unlock()
 					}
 					hits, err := ragFTSSearchCandidatesFiltered(b.Context(), "default", table, query, 24, []int{5}, filter)

@@ -161,9 +161,13 @@ func BenchmarkRetrievalFilterFollowup(b *testing.B) {
 		b.Run(fmt.Sprintf("combined_uncached/%d", count), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
+				var detached ragDetachedFilters
 				ragRowFilterCacheMu.Lock()
-				delete(ragRowFilterCache, key)
+				if filter := ragRowFilterCache[key]; filter != nil {
+					deleteRAGRowFilterLocked(key, filter, &detached)
+				}
 				ragRowFilterCacheMu.Unlock()
+				detached.purge()
 				filter, err := ragBuildRowFilter(table, opts)
 				if err != nil || len(filter.rows) != count/4 {
 					b.Fatalf("filter=%v err=%v", filter, err)

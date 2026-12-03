@@ -222,7 +222,7 @@ func BenchmarkRAGFilteredFTSColdPlan(b *testing.B) {
 				b.StopTimer()
 				purgeFTSPreparedQueryCachesFor("default", table.Name)
 				ragFilteredFTSQueryCacheMu.Lock()
-				delete(ragFilteredFTSQueryCache, key)
+				deleteRAGFilteredFTSQueryLocked(key, ragFilteredFTSQueryCache[key])
 				ragFilteredFTSQueryCacheMu.Unlock()
 				b.StartTimer()
 				result, err := Execute(b.Context(), db, "default", stmt)

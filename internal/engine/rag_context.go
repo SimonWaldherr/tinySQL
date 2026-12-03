@@ -90,6 +90,16 @@ func purgeRAGContextCachesFor(tenant, table string) {
 	ragContextIndexCacheMu.Unlock()
 }
 
+func purgeRAGContextIndexesForFilters(filters map[*ragRowFilter]struct{}) {
+	ragContextIndexCacheMu.Lock()
+	for key, entry := range ragContextIndexCache {
+		if _, evicted := filters[key.filter]; evicted {
+			deleteRAGContextCacheEntryLocked(key, entry)
+		}
+	}
+	ragContextIndexCacheMu.Unlock()
+}
+
 // getRAGContextIndex returns the neighbor-chunk index for source, building it
 // only when no valid cached copy exists. Sources without a stable identity (CTE
 // results, in-memory fused hit sets) are always built fresh.
@@ -129,6 +139,9 @@ func cacheRAGContextIndex(source ragSource, key ragContextIndexCacheKey, index r
 }
 
 func putRAGContextCacheEntryLocked(key ragContextIndexCacheKey, entry ragContextIndexCacheEntry) {
+	if !key.filter.mayRetainIn(ragContextFilterDependent) {
+		return
+	}
 	if previous, ok := ragContextIndexCache[key]; ok {
 		deleteRAGContextCacheEntryLocked(key, previous)
 	}

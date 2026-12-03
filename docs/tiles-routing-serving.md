@@ -799,6 +799,17 @@ for flat inline, 15.76 → 14.15 ms for flat mixed and 20.55 → 20.90 ms for
 normalized mixed. The normalized audit spends most of its page allocations
 on the image lookups for each coordinate.
 
+During a normalized audit of a page file of at least 4 MiB, image-row
+lookups can also borrow nearby pages from a private 128 KiB read window.
+It is separate from the window for overflow payloads, so both remain valid
+while the current tile is hashed. Each page consumed from the window still
+passes its CRC check. The audit uses normal pager reads for scattered pages.
+
+On the 8,192-image mixed-size fixture, three interleaved samples of six
+audits against `116c463` with one Go worker reduced the median Go allocation
+volume from 9.84 to 7.19 MB per audit and allocations from 4,845 to 3,474.
+Median audit times were 30.63 and 30.43 ms, respectively.
+
 ```sh
 GOMAXPROCS=1 go test -p 1 -tags sqliteimport ./internal/importer -run '^$' \
   -bench '^BenchmarkValidate(TileArtifact|TileArtifactOverflow|NormalizedMBTilesArtifact)$' \

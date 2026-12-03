@@ -8,18 +8,35 @@ import (
 )
 
 func BenchmarkParityOrderedProjection(b *testing.B) {
-	const query = `SELECT id AS item, name AS label, score AS ranked FROM bench ORDER BY ranked DESC, item`
+	benchmarkParityOrderedProjection(b, false)
+}
+
+func BenchmarkParityOrderedTextProjection(b *testing.B) {
+	benchmarkParityOrderedProjection(b, true)
+}
+
+func benchmarkParityOrderedProjection(b *testing.B, orderByText bool) {
+	query := `SELECT id AS item, name AS label, score AS ranked FROM bench ORDER BY ranked DESC, item`
+	if orderByText {
+		query = `SELECT id AS item, name AS label, score AS ranked FROM bench ORDER BY label DESC, item`
+	}
 	ids := make([]int, parityRows)
 	labels := make([]string, parityRows)
 	scores := make([]float64, parityRows)
 	for i := range ids {
 		ids[i] = i
 		labels[i] = fmt.Sprintf("row_%d", i)
-		// Four adjacent IDs share a score. Scramble rank across those groups
-		// so the secondary order and a full sort both matter.
-		scores[i] = 1.5 * float64((i/4*1723)%(parityRows/4))
+		if orderByText {
+			scores[i] = 1.5 * float64(i)
+		} else {
+			// Four adjacent IDs share a score. Scramble rank across those groups.
+			scores[i] = 1.5 * float64((i/4*1723)%(parityRows/4))
+		}
 	}
 	slices.SortFunc(ids, func(a, b int) int {
+		if orderByText {
+			return cmp.Compare(labels[b], labels[a])
+		}
 		if ordered := cmp.Compare(scores[b], scores[a]); ordered != 0 {
 			return ordered
 		}

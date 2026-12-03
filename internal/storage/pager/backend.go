@@ -707,6 +707,11 @@ func (pb *PageBackend) NewSequentialUniqueIndexBytesLookup(tableRoot, indexRoot 
 	}
 	if borrow {
 		lookup.scratch = pb.pager.auditOverflowScratch()
+		if lookup.scratch.readAhead != nil {
+			// An overflow read can refill its scratch window while it still
+			// borrows the table leaf. Give the leaf a separate window.
+			lookup.table.readAhead = new(pageReadWindow)
+		}
 	}
 	return lookup
 }
@@ -753,6 +758,9 @@ func (lookup *SequentialIndexBytesLookup) Lookup(key []byte, visit func([]byte) 
 func (lookup *SequentialIndexBytesLookup) Close() {
 	lookup.index.close()
 	lookup.table.close()
+	if lookup.table.readAhead != nil {
+		*lookup.table.readAhead = pageReadWindow{}
+	}
 }
 
 func (pb *PageBackend) lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot PageID, indexName string, key []byte, column int, scratch *overflowReadScratch, visit func([]byte) error) (bool, error) {

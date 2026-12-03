@@ -151,21 +151,23 @@ func (bt *BTree) visitLeafValue(leaf *BTreePage, slot int, scratch *overflowRead
 	return visit(value, overflow && scratch == nil)
 }
 
-// btreeLeafLookup keeps one leaf pinned across successive seeks. The caller
+// btreeLeafLookup keeps one leaf available across successive seeks. The caller
 // must keep the tree stable until close. Nearby keys can reuse the leaf, and
 // consecutive keys can also reuse the slot after the previous match.
 type btreeLeafLookup struct {
-	tree     BTree
-	id       PageID
-	leaf     BTreePage
-	nextSlot int
+	tree      BTree
+	id        PageID
+	leaf      BTreePage
+	nextSlot  int
+	pinned    bool
+	readAhead *pageReadWindow
 }
 
 func (lookup *btreeLeafLookup) close() {
-	if lookup.id != InvalidPageID {
+	if lookup.pinned {
 		lookup.tree.pager.UnpinPage(lookup.id)
-		lookup.id, lookup.leaf, lookup.nextSlot = InvalidPageID, BTreePage{}, 0
 	}
+	lookup.id, lookup.leaf, lookup.nextSlot, lookup.pinned = InvalidPageID, BTreePage{}, 0, false
 }
 
 func (lookup *btreeLeafLookup) seek(key []byte) (int, bool, error) {
@@ -182,11 +184,11 @@ func (lookup *btreeLeafLookup) seek(key []byte) (int, bool, error) {
 		}
 	}
 	if lookup.id == InvalidPageID {
-		id, buf, err := lookup.tree.findLeafPinned(key)
+		id, buf, pinned, err := lookup.tree.findLeafWithReadAhead(key, lookup.readAhead)
 		if err != nil {
 			return 0, false, err
 		}
-		lookup.id, lookup.leaf = id, *WrapBTreePage(buf)
+		lookup.id, lookup.leaf, lookup.pinned = id, *WrapBTreePage(buf), pinned
 	}
 	slot, found := lookup.leaf.FindLeafEntry(key)
 	if found {
@@ -220,18 +222,33 @@ func (bt *BTree) findLeaf(key []byte) (PageID, error) {
 // pinned for the caller. Point lookups use it to avoid re-reading the leaf
 // merely to inspect the record after the traversal has already reached it.
 func (bt *BTree) findLeafPinned(key []byte) (PageID, []byte, error) {
+	id, buf, _, err := bt.findLeafWithReadAhead(key, nil)
+	return id, buf, err
+}
+
+func (bt *BTree) findLeafWithReadAhead(key []byte, window *pageReadWindow) (PageID, []byte, bool, error) {
 	pageID := bt.root
 	for {
-		buf, err := bt.pager.ReadPage(pageID)
+		var buf []byte
+		var err error
+		if window != nil && pageID != bt.root {
+			buf, err = window.page(bt.pager, pageID)
+		}
+		pinned := buf == nil && err == nil
+		if pinned {
+			buf, err = bt.pager.ReadPage(pageID)
+		}
 		if err != nil {
-			return InvalidPageID, nil, err
+			return InvalidPageID, nil, false, err
 		}
 		bp := WrapBTreePage(buf)
 		if bp.IsLeaf() {
-			return pageID, buf, nil
+			return pageID, buf, pinned, nil
 		}
 		child := bp.SearchInternal(key)
-		bt.pager.UnpinPage(pageID)
+		if pinned {
+			bt.pager.UnpinPage(pageID)
+		}
 		pageID = child
 	}
 }

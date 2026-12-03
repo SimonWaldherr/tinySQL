@@ -99,7 +99,7 @@ func ragColdFTSResults(ctx context.Context, table *storage.Table, colsKey, query
 	ragColdFTSCache.Lock()
 	if prior, exists := ragColdFTSCache.hits[key]; exists {
 		hits = prior
-	} else if table.Version == key.version {
+	} else if table.Version == key.version && filter.mayRetainIn(ragColdFTSFilterDependent) {
 		evictOverCap(ragColdFTSCache.hits, ragColdFTSCacheEntries)
 		key.query = strings.Clone(query)
 		ragColdFTSCache.hits[key] = hits

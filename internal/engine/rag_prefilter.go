@@ -18,12 +18,15 @@ import (
 	"math"
 	"math/big"
 	"math/bits"
+	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -83,9 +86,43 @@ type ragRowFilter struct {
 	rows32      []int32
 	vectorNorms atomic.Pointer[ragFilteredVectorNormMemo]
 	cacheSpec   ragPreFilterCacheSpec
+	cacheBytes  uint64
+	cacheState  atomic.Uint32
 }
 
 func (f *ragRowFilter) empty() bool { return f != nil && len(f.rows) == 0 }
+
+type ragFilterDependentCache uint32
+
+const (
+	ragFilterDetached ragFilterDependentCache = 1 << iota
+	ragFTSPlanFilterDependent
+	ragFTSStatsFilterDependent
+	ragColdFTSFilterDependent
+	ragContextFilterDependent
+	ragANNFilterDependent
+)
+
+func (filter *ragRowFilter) mayRetain() bool {
+	return filter == nil || ragFilterDependentCache(filter.cacheState.Load())&ragFilterDetached == 0
+}
+
+// Hold the destination cache lock while registering and publishing. An
+// eviction that sees the registration will acquire that lock before purging.
+func (filter *ragRowFilter) mayRetainIn(cache ragFilterDependentCache) bool {
+	if filter == nil {
+		return true
+	}
+	for {
+		state := ragFilterDependentCache(filter.cacheState.Load())
+		if state&ragFilterDetached != 0 {
+			return false
+		}
+		if state&cache != 0 || filter.cacheState.CompareAndSwap(uint32(state), uint32(state|cache)) {
+			return true
+		}
+	}
+}
 
 // int32Rows returns rows as []int32, computed once and reused across every
 // caller sharing this filter.
@@ -105,7 +142,10 @@ func (f *ragRowFilter) int32Rows() []int32 {
 // canonical options representation, just as FTS caches a prepared query plan.
 // This keeps an indexed tenant filter from allocating/scanning its matching
 // rows on every natural-language query.
-const ragRowFilterCacheMaxEntries = 256
+const (
+	ragRowFilterCacheMaxEntries   = 256
+	ragRowFilterCacheDefaultBytes = 32 << 20
+)
 
 type ragRowFilterCacheKey struct {
 	table   *storage.Table
@@ -119,9 +159,18 @@ type ragPreFilterCacheSpec struct {
 }
 
 var (
-	ragRowFilterCacheMu sync.RWMutex
-	ragRowFilterCache   = make(map[ragRowFilterCacheKey]*ragRowFilter)
+	ragRowFilterCacheMu       sync.RWMutex
+	ragRowFilterCache         = make(map[ragRowFilterCacheKey]*ragRowFilter)
+	ragRowFilterCacheBytes    uint64
+	ragRowFilterCacheMaxBytes = ragFilterCacheLimit("TINYSQL_RAG_CACHE_FILTER_BYTES", ragRowFilterCacheDefaultBytes)
 )
+
+func ragFilterCacheLimit(variable string, fallback uint64) uint64 {
+	if bytes, err := strconv.ParseUint(os.Getenv(variable), 10, 64); err == nil {
+		return bytes
+	}
+	return fallback
+}
 
 type ragEqualityPredicate struct {
 	column string
@@ -338,20 +387,134 @@ func ragBuildRowFilterContext(ctx context.Context, tenant string, table *storage
 	}
 
 	filter := &ragRowFilter{rows: selected}
-	if cacheable {
-		ragRowFilterCacheMu.Lock()
-		if cached := ragRowFilterCache[key]; cached != nil {
-			ragRowFilterCacheMu.Unlock()
-			return cached, nil
-		}
-		if len(ragRowFilterCache) >= ragRowFilterCacheMaxEntries {
-			evictOverCap(ragRowFilterCache, ragRowFilterCacheMaxEntries)
-		}
-		filter.cacheSpec = key.ragPreFilterCacheSpec
-		ragRowFilterCache[key] = filter
-		ragRowFilterCacheMu.Unlock()
+	if !cacheable {
+		filter.cacheState.Store(uint32(ragFilterDetached))
+		return filter, nil
 	}
+	filter.cacheBytes = ragRowFilterBytes(key, filter.rows)
+	// Intersections can narrow a large private arena in place. Copy the
+	// survivors when doing so releases substantial capacity at admission.
+	if len(selected) == 0 {
+		filter.rows = nil
+		filter.cacheBytes = ragRowFilterBytes(key, nil)
+	} else if slack := cap(selected) - len(selected); slack >= 64 && slack >= len(selected) {
+		compactBytes := filter.cacheBytes - uint64(slack)*uint64(unsafe.Sizeof(int(0)))
+		if compactBytes <= ragRowFilterCacheMaxBytes {
+			filter.rows = make([]int, len(selected))
+			copy(filter.rows, selected)
+			filter.cacheBytes = compactBytes
+		}
+	}
+	if filter.cacheBytes > ragRowFilterCacheMaxBytes {
+		filter.cacheState.Store(uint32(ragFilterDetached))
+		return filter, nil
+	}
+
+	var detached ragDetachedFilters
+	ragRowFilterCacheMu.Lock()
+	if cached := ragRowFilterCache[key]; cached != nil {
+		ragRowFilterCacheMu.Unlock()
+		return cached, nil
+	}
+	trimRAGRowFilterCacheLocked(ragRowFilterCacheMaxEntries-1, ragRowFilterCacheMaxBytes-filter.cacheBytes, &detached)
+	filter.cacheSpec = key.ragPreFilterCacheSpec
+	ragRowFilterCache[key] = filter
+	ragRowFilterCacheBytes += filter.cacheBytes
+	ragRowFilterCacheMu.Unlock()
+	detached.purge()
 	return filter, nil
+}
+
+func ragRowFilterBytes(key ragRowFilterCacheKey, rows []int) uint64 {
+	const mapSlot = uint64(unsafe.Sizeof(key) + unsafe.Sizeof((*ragRowFilter)(nil)) + 32)
+	bytes := mapSlot + uint64(unsafe.Sizeof(ragRowFilter{})) + uint64(len(key.canonical))
+	bytes += uint64(cap(rows))*uint64(unsafe.Sizeof(int(0))) + uint64(len(rows))*4
+	if len(rows) > 64 && len(rows) <= ragDirectFilteredVectorMaxRows {
+		bytes += uint64(unsafe.Sizeof(ragFilteredVectorNormMemo{})) + uint64(len(rows))*8
+	}
+	return bytes
+}
+
+func trimRAGRowFilterCacheLocked(maxEntries int, maxBytes uint64, detached *ragDetachedFilters) {
+	if len(ragRowFilterCache) <= maxEntries && ragRowFilterCacheBytes <= maxBytes {
+		return
+	}
+	for key, filter := range ragRowFilterCache {
+		deleteRAGRowFilterLocked(key, filter, detached)
+		if len(ragRowFilterCache) <= maxEntries && ragRowFilterCacheBytes <= maxBytes {
+			break
+		}
+	}
+}
+
+func deleteRAGRowFilterLocked(key ragRowFilterCacheKey, filter *ragRowFilter, detached *ragDetachedFilters) {
+	delete(ragRowFilterCache, key)
+	ragRowFilterCacheBytes -= filter.cacheBytes
+	detached.add(filter)
+}
+
+type ragDetachedFilters struct {
+	filters map[*ragRowFilter]struct{}
+	caches  ragFilterDependentCache
+}
+
+func (detached *ragDetachedFilters) add(filter *ragRowFilter) {
+	for {
+		state := ragFilterDependentCache(filter.cacheState.Load())
+		if state&ragFilterDetached != 0 {
+			return
+		}
+		if !filter.cacheState.CompareAndSwap(uint32(state), uint32(state|ragFilterDetached)) {
+			continue
+		}
+		filter.vectorNorms.Store(nil)
+		if state != 0 {
+			if detached.filters == nil {
+				detached.filters = make(map[*ragRowFilter]struct{})
+			}
+			detached.filters[filter] = struct{}{}
+			detached.caches |= state
+		}
+		return
+	}
+}
+
+// Each dependent lock covers both the publication check and this sweep.
+// Call after releasing the primary row-filter cache lock.
+func (detached ragDetachedFilters) purge() {
+	if detached.caches&ragFTSPlanFilterDependent != 0 {
+		ragFilteredFTSQueryCacheMu.Lock()
+		for key, entry := range ragFilteredFTSQueryCache {
+			if _, found := detached.filters[key.filter]; found {
+				deleteRAGFilteredFTSQueryLocked(key, entry)
+			}
+		}
+		ragFilteredFTSQueryCacheMu.Unlock()
+	}
+	if detached.caches&ragFTSStatsFilterDependent != 0 {
+		ragFilteredFTSStatsCacheMu.Lock()
+		for key := range ragFilteredFTSStatsCache {
+			if _, found := detached.filters[key.filter]; found {
+				delete(ragFilteredFTSStatsCache, key)
+			}
+		}
+		ragFilteredFTSStatsCacheMu.Unlock()
+	}
+	if detached.caches&ragColdFTSFilterDependent != 0 {
+		ragColdFTSCache.Lock()
+		for key := range ragColdFTSCache.hits {
+			if _, found := detached.filters[key.filter]; found {
+				delete(ragColdFTSCache.hits, key)
+			}
+		}
+		ragColdFTSCache.Unlock()
+	}
+	if detached.caches&ragContextFilterDependent != 0 {
+		purgeRAGContextIndexesForFilters(detached.filters)
+	}
+	if detached.caches&ragANNFilterDependent != 0 {
+		purgeRAGFilteredANNIndexesForFilters(detached.filters)
+	}
 }
 
 func ragRowsForSpatialFilter(ctx context.Context, tenant string, table *storage.Table, opts *ragSpatialFilterOptions, selected []int, restricted bool) ([]int, error) {
@@ -1303,7 +1466,10 @@ func ragFTSSearchCandidatesFiltered(ctx context.Context, tenant string, table *s
 // each term's postings with the same filter and copying the query tree again.
 // Plans are immutable and scoped to the table version, column set, query text,
 // and resolved filter identity. Scores never inherit another filter's corpus.
-const ragFilteredFTSQueryCacheMaxEntries = 256
+const (
+	ragFilteredFTSQueryCacheMaxEntries   = 256
+	ragFilteredFTSQueryCacheDefaultBytes = 32 << 20
+)
 
 type ragFilteredFTSQueryCacheKey struct {
 	table   *storage.Table
@@ -1317,11 +1483,14 @@ type ragFilteredFTSQuery struct {
 	rows  []int32
 	node  *ftsQueryNode
 	stats ragFilteredFTSStats
+	bytes uint64
 }
 
 var (
-	ragFilteredFTSQueryCacheMu sync.RWMutex
-	ragFilteredFTSQueryCache   = make(map[ragFilteredFTSQueryCacheKey]ragFilteredFTSQuery)
+	ragFilteredFTSQueryCacheMu       sync.RWMutex
+	ragFilteredFTSQueryCache         = make(map[ragFilteredFTSQueryCacheKey]ragFilteredFTSQuery)
+	ragFilteredFTSQueryCacheBytes    uint64
+	ragFilteredFTSQueryCacheMaxBytes = ragFilterCacheLimit("TINYSQL_RAG_CACHE_FILTERED_FTS_QUERY_BYTES", ragFilteredFTSQueryCacheDefaultBytes)
 )
 
 // BM25 statistics are independent of the textual query, so cache the
@@ -1379,17 +1548,43 @@ func ragPrepareFilteredFTSQuery(tenant string, table *storage.Table, colsKey str
 		prepared.node = ftsBindIDF(node, idf, filteredCache.termIDs)
 		prepared.stats = ragFilteredFTSStats{numDocs: filteredCache.numDocs, avgDocLen: filteredCache.avgDocLen}
 	}
+	if !filter.mayRetain() {
+		return prepared
+	}
+	const mapSlot = uint64(unsafe.Sizeof(key) + unsafe.Sizeof(prepared) + 32)
+	prepared.bytes = mapSlot + uint64(len(colsKey)) + uint64(len(query)) + ftsPreparedNodeBytes(prepared.node)
+	if !candidates.unrestricted {
+		prepared.bytes += uint64(cap(prepared.rows)) * 4
+	}
+	if prepared.bytes > ragFilteredFTSQueryCacheMaxBytes {
+		return prepared
+	}
 	ragFilteredFTSQueryCacheMu.Lock()
 	if cached, ok := ragFilteredFTSQueryCache[key]; ok {
 		ragFilteredFTSQueryCacheMu.Unlock()
 		return cached
 	}
-	if len(ragFilteredFTSQueryCache) >= ragFilteredFTSQueryCacheMaxEntries {
-		evictOverCap(ragFilteredFTSQueryCache, ragFilteredFTSQueryCacheMaxEntries)
+	if filter.mayRetainIn(ragFTSPlanFilterDependent) {
+		limit := ragFilteredFTSQueryCacheMaxBytes - prepared.bytes
+		if len(ragFilteredFTSQueryCache) >= ragFilteredFTSQueryCacheMaxEntries || ragFilteredFTSQueryCacheBytes > limit {
+			for oldKey, old := range ragFilteredFTSQueryCache {
+				deleteRAGFilteredFTSQueryLocked(oldKey, old)
+				if len(ragFilteredFTSQueryCache) < ragFilteredFTSQueryCacheMaxEntries && ragFilteredFTSQueryCacheBytes <= limit {
+					break
+				}
+			}
+		}
+		key.query = strings.Clone(query)
+		ragFilteredFTSQueryCache[key] = prepared
+		ragFilteredFTSQueryCacheBytes += prepared.bytes
 	}
-	ragFilteredFTSQueryCache[key] = prepared
 	ragFilteredFTSQueryCacheMu.Unlock()
 	return prepared
+}
+
+func deleteRAGFilteredFTSQueryLocked(key ragFilteredFTSQueryCacheKey, entry ragFilteredFTSQuery) {
+	delete(ragFilteredFTSQueryCache, key)
+	ragFilteredFTSQueryCacheBytes -= entry.bytes
 }
 
 func ragFilteredFTSBasePlan(tenant string, table *storage.Table, colsKey string, query string, cache ftsDocCacheEntry, filter *ragRowFilter) (*ftsQueryNode, ftsCandidates) {
@@ -1469,16 +1664,18 @@ func ragFilteredFTSStatistics(table *storage.Table, colsKey string, cache ftsDoc
 		if stats.numDocs > 0 {
 			stats.avgDocLen = totalDocLen / float64(stats.numDocs)
 		}
-		ragFilteredFTSStatsCacheMu.Lock()
-		if cached, exists := ragFilteredFTSStatsCache[key]; exists {
-			stats = cached
-		} else {
-			if len(ragFilteredFTSStatsCache) >= ragFilteredFTSStatsCacheMaxEntries {
-				evictOverCap(ragFilteredFTSStatsCache, ragFilteredFTSStatsCacheMaxEntries)
+		if filter.mayRetain() {
+			ragFilteredFTSStatsCacheMu.Lock()
+			if cached, exists := ragFilteredFTSStatsCache[key]; exists {
+				stats = cached
+			} else if filter.mayRetainIn(ragFTSStatsFilterDependent) {
+				if len(ragFilteredFTSStatsCache) >= ragFilteredFTSStatsCacheMaxEntries {
+					evictOverCap(ragFilteredFTSStatsCache, ragFilteredFTSStatsCacheMaxEntries)
+				}
+				ragFilteredFTSStatsCache[key] = stats
 			}
-			ragFilteredFTSStatsCache[key] = stats
+			ragFilteredFTSStatsCacheMu.Unlock()
 		}
-		ragFilteredFTSStatsCacheMu.Unlock()
 	}
 
 	filteredCache := cache
@@ -1541,19 +1738,23 @@ func ragFilteredFTSDocFrequency(postings []int32, allowed []int) int {
 // on table pointers rather than tenant names, so a same-named table in another
 // tenant may be evicted too; that only causes a harmless lazy rebuild.
 func purgeRAGPreFilterCachesFor(table string) {
+	var detached ragDetachedFilters
 	ragRowFilterCacheMu.Lock()
 	for key, filter := range ragRowFilterCache {
 		if key.table != nil && strings.EqualFold(key.table.Name, table) {
-			filter.vectorNorms.Store(nil)
-			delete(ragRowFilterCache, key)
+			deleteRAGRowFilterLocked(key, filter, &detached)
 		}
 	}
 	ragRowFilterCacheMu.Unlock()
+	// The FTS maps are purged by table name below, including entries
+	// made by standalone filters that never entered the primary cache.
+	detached.caches &= ragContextFilterDependent | ragANNFilterDependent
+	detached.purge()
 
 	ragFilteredFTSQueryCacheMu.Lock()
-	for key := range ragFilteredFTSQueryCache {
+	for key, entry := range ragFilteredFTSQueryCache {
 		if key.table != nil && strings.EqualFold(key.table.Name, table) {
-			delete(ragFilteredFTSQueryCache, key)
+			deleteRAGFilteredFTSQueryLocked(key, entry)
 		}
 	}
 	ragFilteredFTSQueryCacheMu.Unlock()

@@ -26,6 +26,46 @@ configurable byte limit and TTL. Warm each serving database separately with
 A request waiting for a concurrent IVF/HNSW build can now leave when its context
 is canceled. This does not cancel another request's build or its waiters.
 
+### Authorization filters and filtered FTS plans
+
+Two process-wide caches have separate byte and entry limits. Set these
+environment variables to unsigned decimal byte counts before starting
+tinySQL. Zero disables retention for the given cache. Invalid values use the
+default.
+
+| Environment variable | Default | Entry limit |
+| --- | ---: | ---: |
+| `TINYSQL_RAG_CACHE_FILTER_BYTES` | 32 MiB | 256 |
+| `TINYSQL_RAG_CACHE_FILTERED_FTS_QUERY_BYTES` | 32 MiB | 256 |
+
+Filter entries account for the canonical ACL key, row-ID backing storage, and
+the possible lazy FTS row IDs and cosine norms. A filtered FTS plan charges its
+bound query tree and any candidate buffer it owns. The shared corpus index
+remains under the table's usual lifecycle.
+
+An oversized filter can still serve the current request. Its FTS plans,
+statistics, cold hits, context indexes, and ANN graphs are private to the
+request. Evicting a retained filter also releases the cache entries that use
+its identity. The limits cover retained entries. Query working memory and
+results already in use may temporarily use additional memory.
+
+`BenchmarkRAGACLFilterRetention` checks the ranked row IDs returned by
+filtered SQL searches. On a corpus of 24 scopes with 768 rows each and a
+warm shared FTS index, a 64 KiB filter limit retained 4 filters after a sweep
+through all 24 scopes. The entry limit at `116c463` retained all 24. Row-ID
+backing arrays fell from 144 to 24 KiB. This count excludes lazy views and
+other cache payloads.
+
+In three interleaved 200 ms samples on Apple M2 Max with Go 1.27.4 and one Go
+worker, the median sweep took 581 → 613 µs and allocated 354,551 → 359,013
+B/op. A repeated query on a single warm scope allocated 3,824 B/op in both
+versions.
+
+```sh
+TINYSQL_RAG_CACHE_FILTER_BYTES=65536 GOMAXPROCS=1 go test -p 1 ./internal/engine \
+  -run '^$' -bench '^BenchmarkRAGACLFilterRetention$' -benchmem -benchtime=200ms -count=3
+```
+
 ### Context index retention
 
 The context index cache defaults to 64 MiB of estimated retained memory across

@@ -446,11 +446,19 @@ func TestBTreeAuditReadAheadChecksEachLeaf(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	third := WrapBTreePage(buf).NextLeaf()
+	secondLeaf := WrapBTreePage(buf)
+	secondKey := bytes.Clone(secondLeaf.leafKeyAt(0))
+	third := secondLeaf.NextLeaf()
 	reader.UnpinPage(second)
 	if third <= second || third-second >= PageID(auditReadAheadBytes/DefaultPageSize) {
 		t.Fatalf("leaves %d and %d do not share the first read-ahead window", second, third)
 	}
+	buf, err = reader.ReadPage(third)
+	if err != nil {
+		t.Fatal(err)
+	}
+	thirdKey := bytes.Clone(WrapBTreePage(buf).leafKeyAt(0))
+	reader.UnpinPage(third)
 	if err := reader.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -485,6 +493,28 @@ func TestBTreeAuditReadAheadChecksEachLeaf(t *testing.T) {
 	}
 	if stats := broken.CacheStats(); stats.PinnedPages != 0 || stats.TransientFrames != 0 {
 		t.Fatalf("failed audit left page pins: %+v", stats)
+	}
+	lookup := btreeLeafLookup{tree: *tree, readAhead: new(pageReadWindow)}
+	defer lookup.close()
+	for _, key := range [][]byte{RowKey(0), secondKey} {
+		found, err := lookup.visitValue(key, nil, func(value []byte, owned bool) error {
+			if owned || !bytes.Equal(value, payload) {
+				return fmt.Errorf("unexpected borrowed value for %x", key)
+			}
+			return nil
+		})
+		if !found || err != nil {
+			t.Fatalf("lookup %x: found=%v err=%v", key, found, err)
+		}
+	}
+	if lookup.id != second || lookup.pinned || broken.pageCached(second) {
+		t.Fatalf("lookup did not borrow leaf %d from read-ahead", second)
+	}
+	if _, _, err := lookup.seek(thirdKey); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("CRC mismatch on page %d:", third)) {
+		t.Fatalf("lookup of corrupt leaf %d returned %v", third, err)
+	}
+	if stats := broken.CacheStats(); stats.PinnedPages != 0 || stats.TransientFrames != 0 {
+		t.Fatalf("failed lookup left page pins: %+v", stats)
 	}
 }
 

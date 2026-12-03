@@ -102,6 +102,28 @@ GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
   -benchmem -benchtime=250ms -count=3
 ```
 
+### Encoded sort keys
+
+The typed sorter keeps keys in one byte arena with a table of offsets. It
+sorts a slice of 32-bit scan positions and uses those positions to break
+ties. An arena growth no longer keeps older buffers alive through per-row
+key slices.
+
+The same 10,000 rows, read back and checked through `database/sql`, gave the
+following medians in three interleaved 250 ms samples against `116c463` on the
+same host. The SQLite samples ran separately.
+
+| Sort keys | tinySQL time before → after | tinySQL B/op before → after | SQLite time | SQLite B/op |
+| --- | ---: | ---: | ---: | ---: |
+| Numeric, ID | 2.97 → 3.04 ms | 1,222,594 → 976,828 | 6.97 ms | 477,706 |
+| Text, ID | 3.80 → 3.30 ms | 1,221,963 → 976,201 | 5.10 ms | 477,737 |
+
+```sh
+GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityOrdered(Text)?Projection$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```
+
 ## Unpaged joins
 
 An unpaged two-table inner equi-join with direct projections and unique

@@ -46,9 +46,11 @@ func ragVecTopKWithAllowedNorms(ctx context.Context, table *storage.Table, col i
 	if err := checkCtx(ctx); err != nil {
 		return nil, true, err
 	}
-	if table.Version == version {
+	if table.Version == version && filter.mayRetain() {
 		memo := &ragFilteredVectorNormMemo{col: col, dims: dims, values: opts.newNorms}
-		filter.vectorNorms.CompareAndSwap(prior, memo)
+		if filter.vectorNorms.CompareAndSwap(prior, memo) && !filter.mayRetain() {
+			filter.vectorNorms.CompareAndSwap(memo, nil)
+		}
 	}
 	return rows, true, nil
 }

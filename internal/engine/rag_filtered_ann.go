@@ -92,7 +92,7 @@ func getRAGFilteredANNIndex(ctx context.Context, tenant string, table *storage.T
 		call.idx, call.err = buildRAGFilteredANNIndex(ctx, table, metric, dims, cache, filter)
 	}
 	record := ragFilteredANNCacheEntry{idx: call.idx}
-	if call.err == nil && call.idx != nil {
+	if call.err == nil && call.idx != nil && filter.mayRetain() {
 		record.bytes = ragFilteredANNBytes(key, call.idx, cache)
 	}
 
@@ -107,6 +107,9 @@ func getRAGFilteredANNIndex(ctx context.Context, tenant string, table *storage.T
 }
 
 func putRAGFilteredANNEntryLocked(key ragFilteredANNKey, record ragFilteredANNCacheEntry) {
+	if !key.filter.mayRetainIn(ragANNFilterDependent) {
+		return
+	}
 	// Retire obsolete generations even when a new graph cannot be retained.
 	for stale, previous := range ragFilteredANNCache.entries {
 		if stale.tenant == key.tenant && stale.table == key.table && stale.version != key.version {
@@ -135,6 +138,16 @@ func putRAGFilteredANNEntryLocked(key ragFilteredANNKey, record ragFilteredANNCa
 func deleteRAGFilteredANNEntryLocked(key ragFilteredANNKey, record ragFilteredANNCacheEntry) {
 	delete(ragFilteredANNCache.entries, key)
 	ragFilteredANNCache.bytes -= record.bytes
+}
+
+func purgeRAGFilteredANNIndexesForFilters(filters map[*ragRowFilter]struct{}) {
+	ragFilteredANNCache.Lock()
+	for key, entry := range ragFilteredANNCache.entries {
+		if _, evicted := filters[key.filter]; evicted {
+			deleteRAGFilteredANNEntryLocked(key, entry)
+		}
+	}
+	ragFilteredANNCache.Unlock()
 }
 
 // Account the unpublished graph once. Estimate filter storage without reading
