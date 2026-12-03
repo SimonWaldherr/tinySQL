@@ -253,9 +253,21 @@ func applyOnConflictUpdate(
 			return false, nil, nil
 		}
 	}
-	nextRow := make([]any, len(t.Cols))
-	copy(nextRow, before)
 	assignments, changedCols := prep.assignmentColumns()
+	plan := env.planFor(s)
+	var nextRow []any
+	if plan != nil && plan.singleUpsertSnapshot != nil && prep.directExcluded &&
+		len(assignments) == 1 && assignments[0].colIdx == assignments[0].excludedCol && len(before) == len(t.Cols) {
+		// The conflict consumes this private VALUES row. Preserve its sole
+		// assignment source and fill the untouched cells from the old row.
+		col := assignments[0].colIdx
+		nextRow = proposedRow
+		copy(nextRow[:col], before[:col])
+		copy(nextRow[col+1:], before[col+1:])
+	} else {
+		nextRow = make([]any, len(t.Cols))
+		copy(nextRow, before)
+	}
 	for _, a := range assignments {
 		column := t.Cols[a.colIdx]
 		var v any
@@ -286,7 +298,6 @@ func applyOnConflictUpdate(
 	// The compact snapshot guarantees that this is a single-row UPSERT with
 	// no trigger or foreign-key writes. A full-width row also copies every
 	// cell outside SET unchanged, so its existing index keys remain valid.
-	plan := env.planFor(s)
 	updateIndexes := plan == nil || plan.singleUpsertSnapshot == nil ||
 		len(before) != len(nextRow) || upsertTouchesSecondaryIndex(t, changedCols)
 	if updateIndexes {

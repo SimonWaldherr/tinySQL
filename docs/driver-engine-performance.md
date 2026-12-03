@@ -487,6 +487,15 @@ per prepared UPSERT, with median times of 2.01 → 1.97 µs. The baseline uses
 used 772 B/op and nine allocations in each build, with a paired median time
 difference of 2 ns.
 
+A compact UPSERT with one same-column `excluded` assignment and a full-width
+old row reuses the private proposed row for the replacement. It preserves
+the assignment's input cell and copies the other cells from the old row.
+
+Seven alternating 300 ms runs used 948 → 916 B/op and 16 → 15 allocations
+per prepared UPSERT, with a median time of 2.11 µs in each build. The
+baseline uses `upsert.go` from `886a0bb` through a Go overlay. SQLite used
+2.25 µs, 236 B/op and nine allocations in the current runs.
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

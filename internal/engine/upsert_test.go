@@ -46,11 +46,19 @@ func TestOnConflictKeepsOwnedExcludedBlob(t *testing.T) {
 	ctx := t.Context()
 	mustExec(t, db, ctx, `CREATE VIRTUAL TABLE kv USING keyvalue`)
 	mustExec(t, db, ctx, `INSERT INTO kv VALUES ('a', X'00')`)
+	table, err := db.Get("default", "kv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRow := table.Rows[0]
 	upsert := mustParse(`INSERT INTO kv VALUES ('a', X'01ff')
 		ON CONFLICT (key) DO UPDATE SET value = excluded.value`).(*Insert)
 	payload := upsert.Rows[0][1].(*Literal).Val.([]byte)
 	if _, err := Execute(ctx, db, "default", upsert); err != nil {
 		t.Fatal(err)
+	}
+	if got := oldRow[1].([]byte); !bytes.Equal(got, []byte{0}) {
+		t.Fatalf("old row changed after UPSERT: %x", got)
 	}
 	clear(payload)
 	invalid := mustParse(`INSERT INTO kv VALUES ('a', X'00')
