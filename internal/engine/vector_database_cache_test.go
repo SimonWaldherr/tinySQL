@@ -15,7 +15,7 @@ func TestVectorCachesRetainIndependentDatabaseEntries(t *testing.T) {
 	publishVecSearchColumnCacheSnapshotLocked()
 	vecSearchColumnCacheMu.Unlock()
 	vecIVFCacheMu.Lock()
-	evictOverCap(vecIVFCache, vecIndexCacheMaxEntries-2)
+	trimVecIVFCacheLocked(vecIndexCacheMaxEntries-2, vecIVFCacheMaxBytes/2)
 	publishVecIVFCacheSnapshotLocked()
 	vecIVFCacheMu.Unlock()
 	vecHNSWCacheMu.Lock()

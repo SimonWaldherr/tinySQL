@@ -154,3 +154,46 @@ GOMAXPROCS=2 go test ./internal/engine -run '^$' \
   -bench '^BenchmarkIVF(Convergence|SeedOrder|SearchScratch)$' \
   -benchtime=200ms -count=5 -benchmem
 ```
+
+## IVF cache retention
+
+The process-wide IVF cache retains up to 64 indexes and defaults to a
+64 MiB estimated byte limit. Set `TINYSQL_RAG_CACHE_IVF_BYTES` to an
+unsigned decimal byte count at startup. Zero disables retention, and invalid
+values use the default.
+
+The estimate includes centroid coordinates, centroid norms, the packed
+row-ID lists, and cache bookkeeping. Source rows, vector-column storage,
+training scratch, and indexes held by active readers are outside the
+estimate. A successful build that exceeds the limit can still serve the
+request and any compatible waiters already sharing the build. A later
+request can train the index again after eviction or oversized admission.
+Warm hits continue to read the immutable cache snapshot.
+
+The retention fixture runs one eight-hit SQL query in each of ten independent
+databases, with 8,192 16-dimensional vectors per database. It warms the
+vector columns first and measures the increase in Go heap after filling the
+IVF cache and running GC. The warm control repeats the query in one database.
+
+| Workload | Median time before → after | Cached indexes before → after | Retained heap before → after |
+| --- | ---: | ---: | ---: |
+| Ten cold IVF builds, 256 KiB limit | 95.11 → 94.54 ms | 10 → 3 | 748,992 → 226,448 B |
+| Warm SQL, 256 KiB limit | 17.58 → 17.89 µs | | |
+| Ten cold IVF builds, default limit | 94.37 → 95.39 ms | 10 → 10 | 750,080 → 748,672 B |
+
+Warm SQL allocated 6,496 bytes and 50 objects per query in both versions.
+The 256 KiB comparison used five alternating runs on Apple M2 Max with Go
+1.27.4 and `GOMAXPROCS=2`. The default used three runs. The baseline was
+`b62ba23` with the same fixture.
+
+```sh
+TINYSQL_RAG_CACHE_IVF_BYTES=262144 GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' \
+  ./internal/engine -run '^$' -bench '^BenchmarkIVFCacheBudget$/^retention$' \
+  -benchmem -benchtime=1x -count=5
+TINYSQL_RAG_CACHE_IVF_BYTES=262144 GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' \
+  ./internal/engine -run '^$' -bench '^BenchmarkIVFCacheBudget$/^warm$' \
+  -benchmem -benchtime=180ms -count=5
+env -u TINYSQL_RAG_CACHE_IVF_BYTES GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' \
+  ./internal/engine -run '^$' -bench '^BenchmarkIVFCacheBudget$/^retention$' \
+  -benchmem -benchtime=1x -count=3
+```

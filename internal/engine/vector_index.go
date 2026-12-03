@@ -3,7 +3,9 @@ package engine
 import (
 	"context"
 	"math"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,6 +37,7 @@ const (
 	// Lower than the column-cache cap because index entries are larger
 	// (centroids/graph) and each also pins its *storage.Table.
 	vecIndexCacheMaxEntries = 64
+	vecIVFCacheDefaultBytes = 64 << 20
 )
 
 type vecIndexCacheKey struct {
@@ -45,10 +48,15 @@ type vecIndexCacheKey struct {
 	metric string
 }
 
-// vecIndexBuildCall coalesces concurrent cold ANN index builds for one cache
-// key — see vecIVFBuilds/vecHNSWBuilds and vecColumnBuildCall (vector_search.go)
-// for the shared pattern.
+// vecIndexBuildCall coalesces concurrent HNSW builds for one cache key.
 type vecIndexBuildCall struct{ done chan struct{} }
+
+// IVF can share a completed immutable index with existing waiters even when
+// the cache cannot retain it.
+type vecIVFBuildCall struct {
+	done  chan struct{}
+	index *vecIVFIndex
+}
 
 // A waiting request owns neither the build nor its lifetime. It may leave
 // without canceling the builder or other waiters.
@@ -74,6 +82,7 @@ type vecIVFIndex struct {
 	centroids     [][]float64
 	centroidNorms []float64
 	lists         [][]int
+	cacheBytes    uint64
 }
 
 func (idx *vecIVFIndex) matches(table *storage.Table, dims int, cache *vecSearchColumnCacheEntry) bool {
@@ -185,8 +194,10 @@ func vecMinHeapDown(h vecMinScoredHeap, i0 int) {
 }
 
 var (
-	vecIVFCacheMu sync.RWMutex
-	vecIVFCache   = make(map[vecIndexCacheKey]*vecIVFIndex)
+	vecIVFCacheMu       sync.RWMutex
+	vecIVFCache         = make(map[vecIndexCacheKey]*vecIVFIndex)
+	vecIVFCacheBytes    uint64
+	vecIVFCacheMaxBytes = vecIVFCacheLimit()
 	// vecIVFBuilds coalesces concurrent cold IVF builds for the same
 	// (tenant, table, colIdx, metric) key, mirroring vecSearchColumnBuilds in
 	// vector_search.go. Keying the in-flight-build map by the same cache key
@@ -194,7 +205,7 @@ var (
 	// keys proceed in parallel — e.g. VEC_WARM warming several tables at
 	// startup takes max(build_i) instead of sum(build_i) — while concurrent
 	// requests for the SAME key still coalesce onto a single build.
-	vecIVFBuilds = make(map[vecIndexCacheKey]*vecIndexBuildCall)
+	vecIVFBuilds = make(map[vecIndexCacheKey]*vecIVFBuildCall)
 	// vecIVFCacheSnapshot mirrors vecIVFCache for lock-free reads, the same
 	// way vecSearchColumnCacheSnapshot mirrors the column cache
 	// (vector_search.go) — every *vecIVFIndex is fully built before it is
@@ -211,6 +222,13 @@ var (
 func init() {
 	empty := make(map[vecIndexCacheKey]*vecIVFIndex)
 	vecIVFCacheSnapshot.Store(&empty)
+}
+
+func vecIVFCacheLimit() uint64 {
+	if bytes, err := strconv.ParseUint(os.Getenv("TINYSQL_RAG_CACHE_IVF_BYTES"), 10, 64); err == nil {
+		return bytes
+	}
+	return vecIVFCacheDefaultBytes
 }
 
 // publishVecIVFCacheSnapshotLocked refreshes the lock-free snapshot from the
@@ -516,27 +534,91 @@ func getVecIVFIndex(ctx context.Context, tenant string, table *storage.Table, co
 			if err := waitVecIndexBuild(ctx, call.done); err != nil {
 				return nil, err
 			}
+			if call.index.matches(table, dims, &cache) {
+				return call.index, nil
+			}
 			continue
 		}
-		call := &vecIndexBuildCall{done: make(chan struct{})}
+		call := &vecIVFBuildCall{done: make(chan struct{})}
 		vecIVFBuilds[key] = call
 		vecIVFCacheMu.Unlock()
 
 		idx, err := buildVecIVFIndex(ctx, table, metric, dims, cache)
+		if err == nil {
+			idx.cacheBytes = vecIVFIndexBytes(key, idx)
+		}
 
 		vecIVFCacheMu.Lock()
-		delete(vecIVFBuilds, key)
-		if err == nil {
-			if _, exists := vecIVFCache[key]; !exists {
-				evictOverCap(vecIVFCache, vecIndexCacheMaxEntries)
-			}
-			vecIVFCache[key] = idx
-			publishVecIVFCacheSnapshotLocked()
-		}
-		close(call.done)
+		finishVecIVFBuildLocked(key, call, idx, &cache)
 		vecIVFCacheMu.Unlock()
 		return idx, err
 	}
+}
+
+func finishVecIVFBuildLocked(key vecIndexCacheKey, call *vecIVFBuildCall, idx *vecIVFIndex, cache *vecSearchColumnCacheEntry) {
+	if idx != nil && idx.matches(key.source, idx.dims, cache) {
+		putVecIVFIndexLocked(key, idx, cache)
+		call.index = idx
+	}
+	delete(vecIVFBuilds, key)
+	close(call.done)
+}
+
+func putVecIVFIndexLocked(key vecIndexCacheKey, idx *vecIVFIndex, cache *vecSearchColumnCacheEntry) {
+	prior := vecIVFCache[key]
+	if idx.cacheBytes > vecIVFCacheMaxBytes {
+		// Different dimensions can share the same key. Keep a prior index
+		// that still serves its own dimension on the current column shape.
+		if prior != nil && !prior.matches(key.source, prior.dims, cache) {
+			deleteVecIVFIndexLocked(key, prior)
+			publishVecIVFCacheSnapshotLocked()
+		}
+		return
+	}
+	if prior != nil {
+		deleteVecIVFIndexLocked(key, prior)
+	}
+	trimVecIVFCacheLocked(vecIndexCacheMaxEntries-1, vecIVFCacheMaxBytes-idx.cacheBytes)
+	vecIVFCache[key] = idx
+	vecIVFCacheBytes += idx.cacheBytes
+	publishVecIVFCacheSnapshotLocked()
+}
+
+func trimVecIVFCacheLocked(maxEntries int, maxBytes uint64) {
+	if len(vecIVFCache) <= maxEntries && vecIVFCacheBytes <= maxBytes {
+		return
+	}
+	for key, idx := range vecIVFCache {
+		deleteVecIVFIndexLocked(key, idx)
+		if len(vecIVFCache) <= maxEntries && vecIVFCacheBytes <= maxBytes {
+			break
+		}
+	}
+}
+
+func deleteVecIVFIndexLocked(key vecIndexCacheKey, idx *vecIVFIndex) {
+	delete(vecIVFCache, key)
+	vecIVFCacheBytes -= idx.cacheBytes
+}
+
+// Charge the IVF-owned buffers and two map slots. The packed centroid and
+// list slices partition their backing arenas without overlapping capacities.
+// The table and vector column own their data independently of this index.
+func vecIVFIndexBytes(key vecIndexCacheKey, idx *vecIVFIndex) uint64 {
+	const mapSlots = 2 * uint64(unsafe.Sizeof(key)+unsafe.Sizeof(idx)+16)
+	bytes := mapSlots + uint64(unsafe.Sizeof(*idx)) + uint64(len(key.tenant)) + uint64(len(key.table)) + uint64(len(key.metric))
+	if idx.columnShape != nil {
+		bytes += uint64(unsafe.Sizeof(vecColumnShapeCache{}))
+	}
+	bytes += uint64(cap(idx.centroids))*uint64(unsafe.Sizeof([]float64(nil))) + uint64(cap(idx.centroidNorms))*8
+	bytes += uint64(cap(idx.lists)) * uint64(unsafe.Sizeof([]int(nil)))
+	for _, centroid := range idx.centroids {
+		bytes += uint64(cap(centroid)) * 8
+	}
+	for _, list := range idx.lists {
+		bytes += uint64(cap(list)) * uint64(unsafe.Sizeof(int(0)))
+	}
+	return bytes
 }
 
 func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, dims int, cache vecSearchColumnCacheEntry) (*vecIVFIndex, error) {

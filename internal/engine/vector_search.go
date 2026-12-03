@@ -490,9 +490,9 @@ func purgeVectorCachesFor(tenant, table string) {
 	vecSearchColumnCacheMu.Unlock()
 
 	vecIVFCacheMu.Lock()
-	for k := range vecIVFCache {
+	for k, idx := range vecIVFCache {
 		if k.tenant == tenant && k.table == table {
-			delete(vecIVFCache, k)
+			deleteVecIVFIndexLocked(k, idx)
 		}
 	}
 	publishVecIVFCacheSnapshotLocked()

@@ -17,14 +17,14 @@ func TestVectorIndexBuildWaitHonorsCancellation(t *testing.T) {
 				table.Rows = [][]any{{[]float64{1, 0}}}
 				cache := buildVecColumnCache(table, 0, true)
 				key := vecIndexCacheKey{source: table, tenant: "cancel", table: table.Name, metric: "cosine"}
-				call := &vecIndexBuildCall{done: make(chan struct{})}
+				done := make(chan struct{})
 				if mode == "ivf" {
 					vecIVFCacheMu.Lock()
-					vecIVFBuilds[key] = call
+					vecIVFBuilds[key] = &vecIVFBuildCall{done: done}
 					vecIVFCacheMu.Unlock()
 				} else {
 					vecHNSWCacheMu.Lock()
-					vecHNSWBuilds[key] = call
+					vecHNSWBuilds[key] = &vecIndexBuildCall{done: done}
 					vecHNSWCacheMu.Unlock()
 				}
 				defer func() {
@@ -37,7 +37,7 @@ func TestVectorIndexBuildWaitHonorsCancellation(t *testing.T) {
 						delete(vecHNSWBuilds, key)
 						vecHNSWCacheMu.Unlock()
 					}
-					close(call.done)
+					close(done)
 					synctest.Wait()
 				}()
 				ctx, cancel := context.WithCancel(context.Background())
@@ -64,7 +64,7 @@ func TestVectorIndexBuildWaitHonorsCancellation(t *testing.T) {
 					t.Error("canceled request is still waiting for the index build")
 				}
 				select {
-				case <-call.done:
+				case <-done:
 					t.Fatal("canceling a waiter must not complete another request's build")
 				default:
 				}
