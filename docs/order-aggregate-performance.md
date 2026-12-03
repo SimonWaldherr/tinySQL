@@ -156,6 +156,38 @@ go test ./internal/engine -run '^$' -bench '^(BenchmarkMaterializedAggregate|Ben
 ```
 
 
+### Dense integer COUNT(DISTINCT)
+
+A whole-table COUNT(DISTINCT) on a direct integer column with at least
+2,048 rows can mark one bit per integer in the observed range and count the
+set bits. The executor checks runtime values and signed bounds before
+allocating the bitmap.
+Occupied hash buckets supply a lower bound on cardinality and cap bitmap
+storage at eight bytes per observed bucket. NULLs contribute no bits.
+The existing distinct-value set handles ranges outside the bitmap budget
+and mixed types.
+
+A heap profile of 10,000 shuffled distinct integers attributed 99.4% of
+sampled allocation bytes to the distinct-value set. Three interleaved
+250 ms samples per variant against `f5bf4b1` measured these medians through
+`database/sql` on an Apple M2 Max with Go 1.27.4 and two Go workers.
+
+| Input | tinySQL B/op before → after | tinySQL time before → after | SQLite B/op | SQLite time |
+| --- | ---: | ---: | ---: | ---: |
+| 10,000 dense integers | 593,877 → 2,664 | 580 → 45 µs | 521 | 4.821 ms |
+| 64 repeated integers | 6,586 → 1,352 | 190 → 45 µs | 504 | 1.053 ms |
+| 10,000 wide-spaced integers | 593,773 → 593,769 | 560 → 561 µs | 520 | 1.954 ms |
+| Two repeated endpoints | 2,129 → 2,129 | 155 → 157 µs | 504 | 593 µs |
+
+The dense case went from 108 to 22 allocations per query. Allocation counts
+in the wide and sparse controls held at 108 and 25, respectively.
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityDistinctIntegerCount$/^(Dense|Wide|Sparse|Repeated)$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```
+
 ## Text-pair grouping in batches (2026-10-21)
 
 The batch aggregation loop now uses the existing text-pair group lookup for

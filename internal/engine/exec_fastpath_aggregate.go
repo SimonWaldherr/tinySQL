@@ -152,6 +152,9 @@ func executeUnfilteredCount(env ExecEnv, plan *simpleAggregatePlan) (*ResultSet,
 	if plan.where != nil || len(plan.groupCols) != 0 {
 		return nil, false, nil
 	}
+	if len(plan.projs) == 1 && plan.projs[0].kind == aggCountDistinct {
+		return executeDenseIntegerDistinctCount(env, plan)
+	}
 	for _, proj := range plan.projs {
 		if proj.kind != aggCount || proj.filter != nil {
 			return nil, false, nil
