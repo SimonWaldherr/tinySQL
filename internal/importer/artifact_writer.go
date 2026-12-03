@@ -294,8 +294,9 @@ func writeJSONFile(path string, value any) error {
 
 func checksumFiles(ctx context.Context, root string, names []string) (map[string]string, error) {
 	out := make(map[string]string, len(names))
+	buffer := make([]byte, artifactChecksumBufferSize)
 	for _, name := range names {
-		sum, err := checksumFileContext(ctx, filepath.Join(root, name))
+		sum, err := checksumFileContext(ctx, filepath.Join(root, name), buffer)
 		if err != nil {
 			return nil, fmt.Errorf("checksum %s: %w", name, err)
 		}
@@ -305,7 +306,7 @@ func checksumFiles(ctx context.Context, root string, names []string) (map[string
 }
 
 func writeChecksumsFile(ctx context.Context, root string, dataChecksums map[string]string) (err error) {
-	manifestSum, err := checksumFileContext(ctx, filepath.Join(root, "manifest.json"))
+	manifestSum, err := checksumFileContext(ctx, filepath.Join(root, "manifest.json"), nil)
 	if err != nil {
 		return err
 	}

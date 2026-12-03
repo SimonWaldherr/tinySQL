@@ -101,14 +101,16 @@ func walkArtifactDataTree(root string, visit func(string, os.FileInfo)) error {
 	return nil
 }
 
-func checksumFileContext(ctx context.Context, path string) (sum string, err error) {
+const artifactChecksumBufferSize = 32 << 10
+
+func checksumFileContext(ctx context.Context, path string, buffer []byte) (sum string, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer errutil.Close(f, &err, "close checksum source")
 	h := sha256.New()
-	if _, err := io.Copy(h, artifactChecksumReader{ctx, f}); err != nil {
+	if _, err := io.CopyBuffer(h, artifactChecksumReader{ctx, f}, buffer); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

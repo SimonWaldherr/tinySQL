@@ -541,6 +541,13 @@ With one Go worker, the two large audits measured 31.36 → 30.99 ms and
 25.03 → 25.20 ms. Corruption tests cover mismatched tile digests with valid
 file hashes, bad file hashes, cancellation and successful revalidation.
 
+Each pass that hashes several files now reuses a single 32 KiB read buffer.
+In five further alternating runs against `e507b1c` at `GOMAXPROCS=2`, the
+uncached first read allocated 1,720,740 → 1,656,698 B/op at 6.10 → 6.15 ms.
+The normalized full audit allocated 10,511,973 → 10,446,437 B/op at
+23.00 → 22.61 ms. Import uses the same buffer size when writing the archive's
+file hashes.
+
 ```sh
 GOMAXPROCS=2 go test -tags sqliteimport ./internal/importer -run '^$' \
   -bench '^(BenchmarkValidate(TileArtifact|TileArtifactOverflow|NormalizedMBTilesArtifact)|BenchmarkFirstNormalizedTileRead)$' \

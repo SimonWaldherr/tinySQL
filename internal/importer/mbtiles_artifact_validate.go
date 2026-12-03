@@ -482,8 +482,9 @@ func verifyArtifactChecksums(ctx context.Context, root string, manifest MBTilesA
 	if got := checksumBytes(manifestBytes); listed["manifest.json"] != got {
 		return fmt.Errorf("manifest checksum mismatch")
 	}
+	buffer := make([]byte, artifactChecksumBufferSize)
 	for name, expected := range listed {
-		got, err := checksumFileContext(ctx, filepath.Join(root, name))
+		got, err := checksumFileContext(ctx, filepath.Join(root, name), buffer)
 		if err != nil {
 			return fmt.Errorf("checksum file %s: %w", name, err)
 		}
