@@ -410,3 +410,16 @@ GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
   -bench '^BenchmarkParity(OrderedJoinPage|Join|JoinAggregatePage|Aggregate)$/^(tinySQL|SQLite)/mem$' \
   -benchmem -benchtime=250ms -count=3
 ```
+
+### Compact positions in ordered JOIN pages
+
+The ranking heap stores each match as two 32-bit physical row positions.
+The left row position followed by the right row position preserves encounter
+order for ties, including duplicate matches across a page boundary. An input
+that exceeds the position range uses the generic executor.
+
+On the same fixture, three matched samples against `0d8ff52` reduced median
+Go allocation volume from 5,867 to 3,820 B/op. Both variants made 94
+allocations per query and took about 1.7 ms. SQLite used 2,168 B/op and
+156 allocations at 4.66 ms. The unordered join and ranked aggregate join
+controls retained their allocation counts.

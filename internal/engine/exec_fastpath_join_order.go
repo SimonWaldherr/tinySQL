@@ -95,10 +95,10 @@ func buildRankedJoinOrder(order []OrderItem, projections []simpleProjection) []r
 	return keys
 }
 
-type rankedJoinMatch struct {
-	left, right int
-	position    int
-}
+const maxRankedJoinRows = math.MaxUint32 + 1
+
+// Each pair stores its left and right physical row positions in that order.
+type rankedJoinMatch [2]uint32
 
 type rankedJoinHeap struct {
 	sources [2][][]any
@@ -107,14 +107,18 @@ type rankedJoinHeap struct {
 }
 
 func (h *rankedJoinHeap) compare(a, b rankedJoinMatch) int {
-	positionsA, positionsB := [2]int{a.left, a.right}, [2]int{b.left, b.right}
 	for _, key := range h.order {
 		rows := h.sources[key.side]
-		if order := compareOrderedValueNulls(rows[positionsA[key.side]][key.column], rows[positionsB[key.side]][key.column], key.desc, key.nulls); order != 0 {
+		if order := compareOrderedValueNulls(rows[a[key.side]][key.column], rows[b[key.side]][key.column], key.desc, key.nulls); order != 0 {
 			return order
 		}
 	}
-	return cmp.Compare(a.position, b.position)
+	// The probe visits left rows in physical order and each right bucket
+	// preserves right physical order. The pair is the encounter tie break.
+	if order := cmp.Compare(a[0], b[0]); order != 0 {
+		return order
+	}
+	return cmp.Compare(a[1], b[1])
 }
 
 func (h *rankedJoinHeap) Len() int           { return len(h.items) }
@@ -131,7 +135,6 @@ func (h *rankedJoinHeap) Pop() any {
 func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightByKey *simpleJoinRightIndex, columns *ColumnarResultSet) (*ResultSet, error) {
 	leftRows := plan.left.Rows
 	keep := boundedLimitRows(s.Limit, s.Offset, math.MaxInt)
-	// Each candidate holds just two source positions and its encounter order.
 	// Read sort keys from the stored rows and project only the final page.
 	page := rankedJoinHeap{
 		sources: [2][][]any{leftRows, rightByKey.rows},
@@ -142,7 +145,7 @@ func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightBy
 	if env.profile != nil {
 		_, probePhase = startQueryPhase(env, "JOIN PROBE/TOP-N", "rank joined row positions")
 	}
-	position := 0
+	var matched int64
 	for i, left := range leftRows {
 		if i&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
@@ -155,14 +158,14 @@ func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightBy
 			continue
 		}
 		for rowID := rightByKey.first(key); rowID != 0; rowID = rightByKey.after(rowID) {
-			if position&255 == 0 {
+			if matched&255 == 0 {
 				if err := checkCtx(env.ctx); err != nil {
 					probePhase.finish(0)
 					return nil, err
 				}
 			}
-			item := rankedJoinMatch{left: i, right: rowID - 1, position: position}
-			position++
+			item := rankedJoinMatch{uint32(i), uint32(rowID - 1)}
+			matched++
 			if len(page.items) < keep {
 				page.items = append(page.items, item)
 				if len(page.items) == keep {
@@ -174,7 +177,7 @@ func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightBy
 			}
 		}
 	}
-	probePhase.finish(int64(position))
+	probePhase.finish(matched)
 
 	start := 0
 	if s.Offset != nil {
@@ -207,7 +210,7 @@ func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightBy
 				return nil, err
 			}
 		}
-		left, right := leftRows[item.left], rightByKey.rows[item.right]
+		left, right := leftRows[item[0]], rightByKey.rows[item[1]]
 		if columns != nil {
 			// Ranked plans have direct projections with unique output names.
 			raw := [2][]any{left, right}

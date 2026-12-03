@@ -17,6 +17,9 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 		return nil, ok, err
 	}
 	if len(plan.rankedOrder) != 0 {
+		if uint64(max(len(plan.left.Rows), len(plan.right.Rows))) > maxRankedJoinRows {
+			return nil, false, nil
+		}
 		ok, err := canRankSimpleJoin(env, plan)
 		if !ok || err != nil {
 			return nil, ok, err
