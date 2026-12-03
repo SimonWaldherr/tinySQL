@@ -692,6 +692,9 @@ type simpleJoinPlan struct {
 	projs       []simpleProjection
 	outputCols  []string
 	rankedOrder []rankedJoinOrder
+	// A ranked GROUP BY over a right-side text column can assign each
+	// right row an immutable group slot as part of the lookup build.
+	rightTextGroupColumn int // one-based, or zero when absent
 	// rowMapCap sizes the output Row map, counting the qualified alternate
 	// keys that SELECT * projections carry in addition to their primary key.
 	rowMapCap int

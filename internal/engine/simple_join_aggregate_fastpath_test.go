@@ -7,6 +7,7 @@ import (
 	"context"
 	"math/big"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -181,6 +182,81 @@ func TestRankedJoinAggregatePageMatchesGeneric(t *testing.T) {
 	}
 	if _, err := Execute(t.Context(), db, "default", s); err == nil || !strings.Contains(err.Error(), "o.amount") {
 		t.Fatalf("renamed column error = %v, want unknown o.amount", err)
+	}
+}
+
+func TestRankedJoinAggregateRightTextGroups(t *testing.T) {
+	db := setupJoinAggTables(t)
+	t.Cleanup(func() { _ = db.Close() })
+	execSQL(t, db, `INSERT INTO custs VALUES (3, NULL), (3, NULL), (4, ''), (5, 'alice'), (99, 'unmatched')`)
+	orders, err := db.Get("default", "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orders.Rows = nil
+	for i := range 600 {
+		key := [5]int{4, 2, 3, 5, 1}[i%5]
+		amount := [3]float64{1e16, -1e16, 1}[i%3]
+		orders.Rows = append(orders.Rows, []any{i, key, amount})
+	}
+	const query = `SELECT c.name AS label, COUNT(*) AS n, SUM(o.amount) AS total, AVG(o.amount) AS mean
+		FROM orders AS o JOIN custs AS c ON c.id = o.cust_id
+		GROUP BY c.name ORDER BY n DESC LIMIT 3 OFFSET 1`
+	stmt := mustParse(query).(*Select)
+	env := ExecEnv{ctx: t.Context(), tenant: "default", db: db}
+	check := func() *simpleJoinRightIndex {
+		t.Helper()
+		got, err := Execute(t.Context(), db, "default", stmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		generic := execSQL(t, db, strings.Replace(query, "GROUP BY", "WHERE 1=1 GROUP BY", 1))
+		if !reflect.DeepEqual(got, generic) {
+			t.Fatalf("indexed right groups = %#v, want %#v", got, generic)
+		}
+		plan, eligible, err := buildSimpleJoinAggregatePlan(env, stmt)
+		if err != nil || !eligible {
+			t.Fatalf("join plan eligible=%t, err=%v", eligible, err)
+		}
+		index, err := plan.join.rightRowsByKey()
+		if err != nil || index.groupSlots == nil {
+			t.Fatalf("right group lookup = %#v, err=%v", index, err)
+		}
+		return index
+	}
+	first := check()
+	if warm := check(); warm != first {
+		t.Fatal("warm execution rebuilt its group lookup")
+	}
+	execSQL(t, db, `UPDATE custs SET name = 'bob' WHERE id = 5`)
+	updated := check()
+	if updated == first {
+		t.Fatal("right UPDATE reused its old group lookup")
+	}
+	execSQL(t, db, `INSERT INTO custs VALUES (4, 'new')`)
+	if appended := check(); appended == updated {
+		t.Fatal("right INSERT reused its old group lookup")
+	}
+}
+
+func TestRightJoinTextGroupSlots(t *testing.T) {
+	slots := rightJoinTextGroupSlots([][]any{{"x"}, {nil}, {"x"}, {""}, {nil}}, 0)
+	if !reflect.DeepEqual(slots, []uint8{0, 1, 0, 2, 1}) {
+		t.Fatalf("text, NULL and empty text slots = %v", slots)
+	}
+	if slots := rightJoinTextGroupSlots([][]any{{"x"}, {1}}, 0); slots != nil {
+		t.Fatalf("mixed group representation got slots = %v", slots)
+	}
+	rows := make([][]any, 256)
+	for i := range rows {
+		rows[i] = []any{strconv.Itoa(i)}
+	}
+	slots = rightJoinTextGroupSlots(rows, 0)
+	if len(slots) != len(rows) || slots[len(rows)-1] != 255 {
+		t.Fatalf("last byte slot missing from %v", slots)
+	}
+	if slots := rightJoinTextGroupSlots(append(rows, []any{"overflow"}), 0); slots != nil {
+		t.Fatalf("oversized dimension got slots = %v", slots)
 	}
 }
 

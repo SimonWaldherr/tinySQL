@@ -362,6 +362,21 @@ GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -benchmem -benchtime=250ms -count=3
 ```
 
+### Text groups on the right join input
+
+For a ranked `GROUP BY` on a text column of a right input with up to 256
+rows, the versioned join index stores a one-byte group identifier per right
+row. Each query creates aggregate state only when a row matches. Equal text
+values share a state, NULL and empty text remain separate, and the first
+match determines the order of tied groups. Larger right inputs and other
+group value types use the ordinary group lookup.
+
+On the same ranked join fixture, three matched 250 ms samples against
+`886a0bb` reduced tinySQL from 23,771 to 16,822 B/op and from 164 to 153
+allocs/op. Median time fell from 697 to 510 µs. SQLite used 1,184 B/op and
+63 Go allocations at 3.24 ms. Allocation counts were stable in the
+unordered join, ordered join page and single-table aggregate controls.
+
 ## Ordered JOIN pages
 
 For an unfiltered two-table inner equi-join with a positive `LIMIT`, the

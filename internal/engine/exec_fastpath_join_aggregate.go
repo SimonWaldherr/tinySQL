@@ -3,7 +3,11 @@
 // key equality agree with the materialized hash join.
 package engine
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/SimonWaldherr/tinySQL/internal/storage"
+)
 
 // simpleJoinAggregatePlan combines a two-table equi-join plan with a single
 // group-by column (resolved to a side+index, exactly like a direct-column
@@ -52,6 +56,9 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select) (*ResultSet, boo
 	}
 	groups := newAggregateGroups(plan.projs, 1)
 	groupCols := [1]int{plan.groupCol}
+	// Slots refer to one-based encounter positions in groups.order. A
+	// dimension group without a match keeps the zero value and needs no state.
+	var groupPositions [maxRightJoinTextRows]uint16
 	for i, left := range plan.join.left.Rows {
 		// Check context cancellation every 64 rows to reduce channel-select overhead.
 		if i&63 == 0 {
@@ -82,11 +89,21 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select) (*ResultSet, boo
 				continue
 			}
 
-			groupRow := left
-			if plan.groupSide == 1 {
-				groupRow = right
+			var state *simpleAggregateState
+			switch {
+			case rightByKey.groupSlots != nil:
+				slot := rightByKey.groupSlots[rowID-1]
+				if position := groupPositions[slot]; position != 0 {
+					state = groups.order[position-1]
+				} else {
+					state = groups.newState(right, groupCols[:])
+					groupPositions[slot] = uint16(len(groups.order))
+				}
+			case plan.groupSide == 1:
+				state = groups.state(right, groupCols[:])
+			default:
+				state = groups.state(left, groupCols[:])
 			}
-			state := groups.state(groupRow, groupCols[:])
 			if err := accumulateSimpleJoinAggregateState(plan.join, left, right, state, plan.projs); err != nil {
 				return nil, true, err
 			}
@@ -111,6 +128,37 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select) (*ResultSet, boo
 	result := simpleAggregateResultSet(plan.projs, plan.outputCols, groups.order)
 	projectPhase.finish(int64(len(result.Rows)))
 	return result, true, nil
+}
+
+const maxRightJoinTextRows = 1 << 8 // every group slot must fit in a byte
+
+// rightJoinTextGroupSlots maps physical right rows to their group within a
+// small dimension. Each execution accumulates only its own matching groups.
+// Go map equality for string and nil agrees with aggregateGroups.state.
+func rightJoinTextGroupSlots(rows [][]any, column int) []uint8 {
+	if len(rows) == 0 || len(rows) > maxRightJoinTextRows {
+		return nil
+	}
+	slots := make([]uint8, len(rows))
+	byValue := make(map[any]uint8, len(rows))
+	for row, raw := range rows {
+		if column >= len(raw) {
+			return nil
+		}
+		value := raw[column]
+		switch value.(type) {
+		case string, nil:
+		default:
+			return nil
+		}
+		slot, exists := byValue[value]
+		if !exists {
+			slot = uint8(len(byValue))
+			byValue[value] = slot
+		}
+		slots[row] = slot
+	}
+	return slots
 }
 
 // simpleJoinAggregateCountStarOnly identifies the particularly common
@@ -364,6 +412,9 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 		leftKey:    leftKey,
 		rightKey:   rightKey,
 		where:      s.Where,
+	}
+	if ranked && groupSide == 1 && right.Cols[groupCol].Type == storage.TextType {
+		joinPlan.rightTextGroupColumn = groupCol + 1
 	}
 	joinPlan.leftFilter, joinPlan.rightFilter, joinPlan.where = buildSimpleJoinFilters(s.Where, leftIndex, rightIndex)
 

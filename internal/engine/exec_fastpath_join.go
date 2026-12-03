@@ -93,9 +93,10 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 // chain. Unique keys need only a map entry; the shared link array is allocated
 // lazily on the first duplicate.
 type simpleJoinRightIndex struct {
-	rows  [][]any
-	byKey map[any]int
-	next  []int
+	rows       [][]any
+	byKey      map[any]int
+	next       []int
+	groupSlots []uint8
 }
 
 func (index *simpleJoinRightIndex) first(key any) int { return index.byKey[key] }
@@ -182,6 +183,9 @@ func (p *simpleJoinPlan) rightRowsByKey() (*simpleJoinRightIndex, error) {
 		}
 		index.next[tail-1] = rowID
 		tails[head-1] = rowID
+	}
+	if p.rightTextGroupColumn != 0 {
+		index.groupSlots = rightJoinTextGroupSlots(rows, p.rightTextGroupColumn-1)
 	}
 	cache.table = p.right
 	cache.version = p.right.Version
