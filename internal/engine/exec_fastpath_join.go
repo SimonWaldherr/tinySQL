@@ -47,7 +47,23 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 		defer probePhase.finish(-1)
 	}
 
-	capacity := min(len(plan.left.Rows), len(plan.right.Rows))
+	leftRows := plan.left.Rows
+	leftFilter := plan.leftFilter
+	var bounds joinIntegerBounds
+	var useIntBounds bool
+	if leftFilter != nil {
+		bounds, useIntBounds = bindJoinIntegerBounds(s.Where, plan.leftIndex)
+		if useIntBounds {
+			rows, ordered, err := bounds.orderedPrimaryKeyRows(env.ctx, plan.left)
+			if err != nil {
+				return nil, true, err
+			}
+			if ordered {
+				leftRows, leftFilter = rows, nil
+			}
+		}
+	}
+	capacity := min(len(leftRows), len(plan.right.Rows))
 	var outRows []Row
 	if columns != nil && directJoinColumnarProjections(plan.projs) {
 		*columns = newColumnarResult(plan.outputCols, min(capacity, 64))
@@ -55,19 +71,14 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 		columns = nil
 		outRows = make([]Row, 0, capacity)
 	}
-	var bounds joinIntegerBounds
-	var useIntBounds bool
-	if plan.leftFilter != nil {
-		bounds, useIntBounds = bindJoinIntegerBounds(s.Where, plan.leftIndex)
-	}
-	for i, left := range plan.left.Rows {
+	for i, left := range leftRows {
 		// Check context cancellation every 64 rows to reduce channel-select overhead.
 		if i&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
 				return nil, true, err
 			}
 		}
-		if plan.leftFilter != nil {
+		if leftFilter != nil {
 			match, known := false, false
 			if useIntBounds {
 				if value, ok := integerOperand(left[bounds.column]); ok {
@@ -76,7 +87,7 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 			}
 			if !known {
 				var err error
-				match, err = plan.leftFilter(left)
+				match, err = leftFilter(left)
 				if err != nil {
 					return nil, true, err
 				}
@@ -105,7 +116,7 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 					additional := max(columns.RowCount, 64)
 					if rightByKey.next == nil {
 						// With unique right keys, each remaining left row yields at most one match.
-						additional = min(additional, len(plan.left.Rows)-i)
+						additional = min(additional, len(leftRows)-i)
 					}
 					for col := range columns.Values {
 						columns.Values[col] = slices.Grow(columns.Values[col], additional)

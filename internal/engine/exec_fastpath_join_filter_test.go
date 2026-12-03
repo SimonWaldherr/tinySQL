@@ -67,3 +67,82 @@ func TestJoinIntegerBoundsMatchCompiledFilter(t *testing.T) {
 		})
 	}
 }
+
+func TestJoinOrderedPrimaryKeyRangeFollowsMutations(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	left := storage.NewTable("ordered_facts", []storage.Column{
+		{Name: "id", Type: storage.IntType, Constraint: storage.PrimaryKey},
+		{Name: "join_key", Type: storage.IntType},
+	}, false)
+	for i := range 1100 {
+		left.Rows = append(left.Rows, []any{2 * i, i % 2})
+	}
+	right := storage.NewTable("ordered_dimension", []storage.Column{
+		{Name: "join_key", Type: storage.IntType},
+		{Name: "label", Type: storage.TextType},
+	}, false)
+	right.Rows = [][]any{{0, "first"}, {1, "second"}, {0, "repeat"}}
+	for _, table := range []*storage.Table{left, right} {
+		if err := db.Put("default", table); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const query = `SELECT l.id AS id, r.label AS label
+		FROM ordered_facts AS l JOIN ordered_dimension AS r ON l.join_key = r.join_key WHERE `
+	parse := func(sql string) Statement {
+		t.Helper()
+		stmt, err := NewParser(sql).ParseStatement()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stmt
+	}
+	check := func(predicate string, bound joinIntegerBounds, wantOrdered bool, wantCandidates int) {
+		t.Helper()
+		db.LockContentForRead()
+		candidates, ordered, err := bound.orderedPrimaryKeyRows(t.Context(), left)
+		db.UnlockContentForRead()
+		if err != nil || ordered != wantOrdered || len(candidates) != wantCandidates {
+			t.Fatalf("%s: %d candidates, ordered=%t, err=%v", predicate, len(candidates), ordered, err)
+		}
+		got, gotErr := Execute(t.Context(), db, "default", parse(query+predicate))
+		want, wantErr := Execute(t.Context(), db, "default", parse(query+predicate+" AND TRUE"))
+		if gotErr != nil || wantErr != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: got %v, %v, want %v, %v", predicate, got, gotErr, want, wantErr)
+		}
+	}
+	upper := joinIntegerBounds{minimum: math.MinInt64, maximum: 4}
+	check("l.id < 5", upper, true, 3)
+
+	func() {
+		db.LockContentForWrite()
+		defer db.UnlockContentForWrite()
+		var snapshot storage.StatementSnapshot
+		db.CaptureInsertTableStatement(&snapshot, "default", left)
+		defer db.ReleaseStatementSnapshot(&snapshot)
+		left.Rows = append(left.Rows, []any{2200, 0})
+		left.Version++
+		if _, ordered, err := upper.orderedPrimaryKeyRows(t.Context(), left); err != nil || !ordered {
+			t.Fatalf("ordered append: ordered=%t, err=%v", ordered, err)
+		}
+		db.RestoreStatementSnapshot(&snapshot)
+		// Reuse the pre-rollback version and length with a different last row.
+		left.Rows = append(left.Rows, []any{-3, 0})
+		left.Version++
+	}()
+	check("l.id < 5", upper, false, 0)
+	if _, err := Execute(t.Context(), db, "default", parse(`UPDATE ordered_facts SET id=2200 WHERE id=-3`)); err != nil {
+		t.Fatal(err)
+	}
+	check("l.id >= 2194", joinIntegerBounds{minimum: 2194, maximum: math.MaxInt64}, true, 4)
+	check("l.id < 5", upper, true, 3)
+
+	db.LockContentForWrite()
+	left.Rows[3] = []any{3.5, 1}
+	left.MarkRowUpdated(3)
+	left.Version++
+	db.UnlockContentForWrite()
+	check("l.id < 5", upper, false, 0)
+}

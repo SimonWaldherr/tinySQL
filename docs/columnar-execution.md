@@ -126,6 +126,25 @@ with 1,600 B/op and 113 allocations. The full projection and ordered JOIN
 page controls varied by less than 1% in time and retained their allocation
 counts.
 
+### Probing an ordered integer primary key
+
+A selective range on the left input's integer primary key can restrict the
+join probe to a contiguous slice of physical rows. The executor verifies that
+the whole key column contains nondecreasing native integers before it uses a
+binary search. It caches the order check with the table's derived state and
+checks newly appended keys against the last verified key. A structural change
+rechecks the order, and statement rollback discards the proof. Mixed types,
+NULLs, and unordered keys use the regular probe.
+
+In `BenchmarkParityJoinProjection/Selective`, the probe visits 32 matching
+left rows out of 10,000 once their order has been verified. Three interleaved
+250 ms samples against `b62ba23` reduced median tinySQL time from 33.26 to
+6.78 µs and Go allocations from 4,064 to 2,144 B/op at 13 allocations per
+query. SQLite took 19.62 µs with 1,600 B/op and 113 allocations. The full
+projection and ordered JOIN page controls varied by less than 1% in time.
+Six separate first-query runs with `-benchtime=1x` ranged from 46 to 96 µs
+before and from 44 to 107 µs with order validation.
+
 ## Verify and measure locally
 
 The focused tests compare columnar and row results, exercise error/permission
