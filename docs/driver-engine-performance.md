@@ -712,6 +712,31 @@ GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -bench '^BenchmarkParityKeyValue(Insert|Upsert)$/^(tinySQL|SQLite)$' -benchmem -benchtime=20000x -count=7
 ```
 
+### Small transaction row copies
+
+Transaction snapshots share scalar-only rows and copy rows with mutable
+values. When a private cell chunk is needed, its size takes the remaining
+rows into account. A one-row key-value table needs space for two cells.
+
+Seven alternating pairs against `9352616` on Apple M2 Max with Go 1.27.4 and
+one Go worker gave these medians for a batch of 64 prepared UPSERTs replacing
+a 256-byte BLOB at a single key. Both engines use ordinary file sync on each
+commit, with WAL checkpoints outside the timed workload.
+
+| Engine | Time per batch | B/batch | Allocations per batch |
+| --- | ---: | ---: | ---: |
+| tinySQL before | 281.7 µs | 68,662 | 898 |
+| tinySQL after | 270.9 µs | 50,292 | 898 |
+| SQLite WAL | 102.4 µs | 14,864 | 525 |
+
+The paired median reduction was 12.7 µs and 18,383 B per batch. The prepared
+in-memory INSERT and UPSERT controls kept their allocation counts.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^Benchmark(AdvancedWAL|SQLiteWAL)PreparedKeyValueUpsert$' -benchmem -benchtime=100x -count=7
+```
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

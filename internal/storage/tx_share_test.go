@@ -87,6 +87,34 @@ func TestSharedShadowWriteTakesPrivateCopy(t *testing.T) {
 	}
 }
 
+func TestSharedCloneKeepsMutableRowsIndependent(t *testing.T) {
+	rows := [][]any{
+		{[]byte{1}},
+		{"scalar"},
+		{[]byte{2}, "wide", nil, 4},
+		{[]byte{3}},
+	}
+	cloned := cloneRowsShared(rows, 0)
+	for _, i := range []int{0, 2, 3} {
+		if got, want := cap(cloned[i]), len(rows[i]); got != want {
+			t.Fatalf("row %d capacity = %d, want %d", i, got, want)
+		}
+		blob := cloned[i][0].([]byte)
+		original := rows[i][0].([]byte)
+		want := original[0]
+		if blob[0] != want {
+			t.Fatalf("row %d BLOB = %v, want %v", i, blob, original)
+		}
+		blob[0] = 9
+		if original[0] != want {
+			t.Fatalf("row %d BLOB aliases the original", i)
+		}
+	}
+	if &cloned[1][0] != &rows[1][0] {
+		t.Fatal("scalar-only row lost sharing")
+	}
+}
+
 // A live writer that touches a pinned table gets its own copy, so a transaction
 // reading the shared instance keeps its BEGIN-time rows.
 func TestSharedSnapshotSurvivesLiveWriter(t *testing.T) {

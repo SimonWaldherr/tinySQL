@@ -369,7 +369,14 @@ func cloneRowsShared(rows [][]any, headroom int) [][]any {
 			continue
 		}
 		if len(chunk) < len(row) {
-			chunk = make([]any, max(len(row), 1024))
+			chunkCells := max(len(row), 1024)
+			// Small tables and final chunks rarely need a full allocation.
+			// Estimate subsequent widths from this row, using more chunks
+			// if later rows are wider.
+			if remainingRows := len(rows) - i; remainingRows <= chunkCells/len(row) {
+				chunkCells = remainingRows * len(row)
+			}
+			chunk = make([]any, chunkCells)
 		}
 		private := chunk[:len(row):len(row)]
 		chunk = chunk[len(row):]

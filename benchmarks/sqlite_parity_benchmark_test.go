@@ -464,11 +464,23 @@ func BenchmarkParityKeyValueUpsert(b *testing.B) {
 // BenchmarkAdvancedWALPreparedKeyValueUpsert measures prepared replacements
 // of a 256-byte BLOB in committed batches of 64 using the AdvancedWAL.
 func BenchmarkAdvancedWALPreparedKeyValueUpsert(b *testing.B) {
-	const batchSize = 64
 	dsn := "file:" + filepath.Join(b.TempDir(), "kv") +
 		"?tenant=default&mode=advancedwal&wal_sync=normal&checkpoint_every=1000000&checkpoint_interval=1h&checkpoint_max_bytes=-1"
 	db := openParity(b, "tinysql", dsn)
-	mustExec(b, db, "CREATE VIRTUAL TABLE kv USING keyvalue")
+	benchmarkPreparedKeyValueUpsertBatch(b, db, "CREATE VIRTUAL TABLE kv USING keyvalue")
+}
+
+func BenchmarkSQLiteWALPreparedKeyValueUpsert(b *testing.B) {
+	dsn := "file:" + filepath.Join(b.TempDir(), "kv.sqlite") +
+		"?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=fullfsync(OFF)&_pragma=wal_autocheckpoint(0)"
+	db := openParity(b, "sqlite", dsn)
+	benchmarkPreparedKeyValueUpsertBatch(b, db, "CREATE TABLE kv (key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID")
+}
+
+func benchmarkPreparedKeyValueUpsertBatch(b *testing.B, db *sql.DB, create string) {
+	b.Helper()
+	const batchSize = 64
+	mustExec(b, db, create)
 	mustExec(b, db, "INSERT INTO kv VALUES ('key', X'00')")
 	upsert, err := db.Prepare(`INSERT INTO kv VALUES (?, ?)
 		ON CONFLICT (key) DO UPDATE SET value = excluded.value`)
