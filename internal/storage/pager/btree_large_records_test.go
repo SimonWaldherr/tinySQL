@@ -375,7 +375,7 @@ func TestBTreeColdContiguousOverflowRejectsCorruptTail(t *testing.T) {
 		t.Fatalf("corrupted overflow lookup returned %d bytes, err=%v", len(got), err)
 	}
 
-	window := overflowReadWindow{highest: head}
+	window := pageReadWindow{highest: head}
 	if page, err := window.page(p, head+1); err != nil || len(page) != DefaultPageSize {
 		t.Fatalf("read ahead of an intact page before a corrupt one: %d bytes, err=%v", len(page), err)
 	}
@@ -389,6 +389,102 @@ func TestBTreeColdContiguousOverflowRejectsCorruptTail(t *testing.T) {
 	}
 	if pins := p.CacheStats().PinnedPages; pins != 0 {
 		t.Fatalf("failed audit left %d pages pinned", pins)
+	}
+}
+
+func TestBTreeAuditReadAheadChecksEachLeaf(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.pages")
+	writer, err := OpenPager(PagerConfig{DBPath: path, ArtifactBuild: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+	builder := newOrderedTreeBuilder(writer, 0)
+	const rows = 160
+	payload := bytes.Repeat([]byte{123}, 900)
+	for id := range rows {
+		if err := builder.append(RowKey(int64(id)), payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := builder.finish(); err != nil {
+		t.Fatal(err)
+	}
+	root := builder.tree.Root()
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reader, err := OpenPager(PagerConfig{DBPath: path, ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	tree := NewBTree(reader, root)
+	scratch := overflowReadScratch{readAhead: new(pageReadWindow)}
+	next := int64(0)
+	if err := tree.scanRangeWithScratch(nil, nil, nil, &scratch, func(key, value []byte, owned bool) bool {
+		if owned || !bytes.Equal(key, RowKey(next)) || !bytes.Equal(value, payload) {
+			t.Errorf("unexpected borrowed row %d", next)
+			return false
+		}
+		next++
+		return true
+	}); err != nil || next != rows {
+		t.Fatalf("audit scan visited %d rows: %v", next, err)
+	}
+	first, buf, err := tree.findLeafPinned(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := WrapBTreePage(buf).NextLeaf()
+	reader.UnpinPage(first)
+	if second <= first || reader.pageCached(second) {
+		t.Fatalf("next leaf %d after %d was not served by read-ahead", second, first)
+	}
+	buf, err = reader.ReadPage(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	third := WrapBTreePage(buf).NextLeaf()
+	reader.UnpinPage(second)
+	if third <= second || third-second >= PageID(auditReadAheadBytes/DefaultPageSize) {
+		t.Fatalf("leaves %d and %d do not share the first read-ahead window", second, third)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offset := int64(third+1)*DefaultPageSize - 1
+	changed := []byte{0}
+	if _, err := f.ReadAt(changed, offset); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	changed[0] ^= 0xff
+	if _, err := f.WriteAt(changed, offset); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	broken, err := OpenPager(PagerConfig{DBPath: path, ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broken.Close()
+	tree = NewBTree(broken, root)
+	err = tree.scanRangeWithScratch(nil, nil, nil, &scratch, func([]byte, []byte, bool) bool { return true })
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("CRC mismatch on page %d:", third)) {
+		t.Fatalf("audit of corrupt leaf %d returned %v", third, err)
+	}
+	if stats := broken.CacheStats(); stats.PinnedPages != 0 || stats.TransientFrames != 0 {
+		t.Fatalf("failed audit left page pins: %+v", stats)
 	}
 }
 

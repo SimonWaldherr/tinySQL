@@ -740,6 +740,33 @@ GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
   -benchmem -benchtime=160ms -count=5
 ```
 
+The sequential table scan also has its own 128 KiB window for nearby
+B-tree leaves. Separating the windows keeps a leaf's borrowed row and key
+valid while reading overflow pages. The scan follows the stored leaf links
+and checks each leaf's CRC before decoding any rows. Unrelated or distant
+leaves still use the pager cache.
+
+On the same fixtures, five alternating samples of six audits against
+`32f0e51` on Apple M2 Max with Go 1.27.4 and one Go worker measured these
+medians. Each audit checks both the file hashes and the logical contents.
+
+| Archive | Time before → after | Go B/op before → after | Allocations/op before → after |
+| --- | ---: | ---: | ---: |
+| Flat, inline tiles | 11.39 → 9.87 ms | 9,108,476 → 519,945 | 4,660 → 535 |
+| Flat, mixed inline and overflow | 25.24 → 23.78 ms | 9,257,596 → 669,065 | 4,666 → 541 |
+| Normalized, mixed inline and overflow | 30.99 → 30.59 ms | 10,171,230 → 9,846,037 | 5,066 → 4,850 |
+
+With two Go workers, three alternating samples measured 11.66 → 9.95 ms
+for flat inline, 15.76 → 14.15 ms for flat mixed and 20.55 → 20.90 ms for
+normalized mixed. The normalized audit spends most of its page allocations
+on the image lookups for each coordinate.
+
+```sh
+GOMAXPROCS=1 go test -p 1 -tags sqliteimport ./internal/importer -run '^$' \
+  -bench '^BenchmarkValidate(TileArtifact|TileArtifactOverflow|NormalizedMBTilesArtifact)$' \
+  -benchmem -benchtime=6x -count=5
+```
+
 ### Concurrent file and content checks
 
 With at least two Go workers and a page file of at least 16 MiB, the audit

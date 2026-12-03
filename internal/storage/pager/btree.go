@@ -859,9 +859,22 @@ func (bt *BTree) scanRangeSeeking(startKey, endKey []byte, selectKey func([]byte
 // When scratch is provided, the callback borrows all values, even overflow
 // values. It must consume them before returning.
 func (bt *BTree) scanRangeWithScratch(startKey, endKey []byte, selectKey func([]byte) (seek []byte, stop bool), scratch *overflowReadScratch, fn func(key, value []byte, owned bool) bool) error {
+	p := bt.pager
 	leafID, buf, err := bt.findLeafPinned(startKey)
 	if err != nil {
 		return err
+	}
+	pinned := true
+	defer func() {
+		if pinned {
+			p.UnpinPage(leafID)
+		}
+	}()
+	var leafWindow *pageReadWindow
+	if scratch != nil && scratch.readAhead != nil && selectKey == nil {
+		// The callback can read overflow pages while borrowing the current
+		// leaf. Keep the two windows independent for that lifetime.
+		leafWindow = &pageReadWindow{highest: leafID}
 	}
 
 	slot := WrapBTreePage(buf).searchLeaf(startKey)
@@ -883,29 +896,28 @@ leaves:
 			// loop, matching the "owned" contract already documented above.
 			key := bp.leafKeyAt(slot)
 			if endKey != nil && bytes.Compare(key, endKey) > 0 {
-				bt.pager.UnpinPage(leafID)
 				return nil
 			}
 			if selectKey != nil {
 				seek, stop := selectKey(key)
 				if stop || (seek != nil && endKey != nil && bytes.Compare(seek, endKey) > 0) {
-					bt.pager.UnpinPage(leafID)
 					return nil
 				}
 				if seek != nil {
 					if bytes.Compare(seek, key) <= 0 {
-						bt.pager.UnpinPage(leafID)
 						return errors.New("range scan seek must advance")
 					}
 					if bytes.Compare(seek, bp.leafKeyAt(sc-1)) <= 0 {
 						slot = bp.searchLeaf(seek)
 						continue
 					}
-					bt.pager.UnpinPage(leafID)
+					p.UnpinPage(leafID)
+					pinned = false
 					leafID, buf, err = bt.findLeafPinned(seek)
 					if err != nil {
 						return err
 					}
+					pinned = true
 					slot = WrapBTreePage(buf).searchLeaf(seek)
 					continue leaves
 				}
@@ -914,24 +926,35 @@ leaves:
 			if overflow {
 				val, err = bt.readOverflow(overflowPageID, totalSize, val, scratch)
 				if err != nil {
-					bt.pager.UnpinPage(leafID)
 					return err
 				}
 			}
 			if !fn(key, val, overflow && scratch == nil) {
-				bt.pager.UnpinPage(leafID)
 				return nil
 			}
 			slot++
 		}
 
 		nextLeaf := bp.NextLeaf()
-		bt.pager.UnpinPage(leafID)
+		if pinned {
+			p.UnpinPage(leafID)
+			pinned = false
+		}
 		leafID = nextLeaf
 		if leafID != InvalidPageID {
-			buf, err = bt.pager.ReadPage(leafID)
-			if err != nil {
-				return err
+			buf = nil
+			if leafWindow != nil {
+				buf, err = leafWindow.page(p, leafID)
+				if err != nil {
+					return err
+				}
+			}
+			if buf == nil {
+				buf, err = p.ReadPage(leafID)
+				if err != nil {
+					return err
+				}
+				pinned = true
 			}
 			slot = 0
 		}
@@ -1000,37 +1023,37 @@ func (bt *BTree) writeOverflow(txID TxID, data []byte) (PageID, error) {
 }
 
 const (
-	overflowReadBatchPages   = 32
-	overflowScratchMaxValue  = 256 << 10
-	overflowReadAheadBytes   = 128 << 10
-	overflowReadAheadMinSize = 4 << 20
+	overflowReadBatchPages  = 32
+	overflowScratchMaxValue = 256 << 10
+	auditReadAheadBytes     = 128 << 10
+	auditReadAheadMinSize   = 4 << 20
 )
 
 type overflowReadScratch struct {
 	value     []byte
 	pages     []byte
-	readAhead *overflowReadWindow
+	readAhead *pageReadWindow
 }
 
 func (p *Pager) auditOverflowScratch() overflowReadScratch {
 	// Avoid reserving a read window for a small archive whose overflow pages
 	// are already inexpensive to retain for the rest of the audit.
-	if p.readOnly && p.Superblock().PageCount >= uint64(overflowReadAheadMinSize/p.pageSize) {
-		return overflowReadScratch{readAhead: new(overflowReadWindow)}
+	if p.readOnly && p.Superblock().PageCount >= uint64(auditReadAheadMinSize/p.pageSize) {
+		return overflowReadScratch{readAhead: new(pageReadWindow)}
 	}
 	return overflowReadScratch{}
 }
 
-// overflowReadWindow is private to a read-only audit. Nearby forward reads
+// pageReadWindow is private to a read-only audit. Nearby forward reads
 // can share one physical read while unrelated pages stay on the normal pager
-// path. Only pages reached through an overflow chain need their CRC checked.
-type overflowReadWindow struct {
+// path. Verify the CRC of each page the caller consumes.
+type pageReadWindow struct {
 	pages   []byte
 	first   PageID
 	highest PageID
 }
 
-func (w *overflowReadWindow) page(p *Pager, id PageID) ([]byte, error) {
+func (w *pageReadWindow) page(p *Pager, id PageID) ([]byte, error) {
 	previous := w.highest
 	w.highest = max(previous, id)
 	if id >= w.first && uint64(id-w.first) < uint64(len(w.pages)/p.pageSize) {
@@ -1038,7 +1061,7 @@ func (w *overflowReadWindow) page(p *Pager, id PageID) ([]byte, error) {
 		page := w.pages[offset : offset+p.pageSize]
 		return page, VerifyPageCRC(page)
 	}
-	windowPages := overflowReadAheadBytes / p.pageSize
+	windowPages := auditReadAheadBytes / p.pageSize
 	// Revisits beyond the window use the cache. In normalized archives,
 	// successive coordinates can repeatedly revisit shared image payloads.
 	if previous == InvalidPageID || id <= previous || id-previous > PageID(windowPages) || p.pageCached(id) {
@@ -1077,7 +1100,7 @@ func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scra
 	targetSize := int(totalSize) - len(tail)
 	var result []byte
 	var pages []byte
-	var readAhead *overflowReadWindow
+	var readAhead *pageReadWindow
 	if scratch != nil {
 		pages = scratch.pages
 		readAhead = scratch.readAhead
