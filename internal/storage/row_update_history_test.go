@@ -94,6 +94,36 @@ func TestRowUpdateHistoryCommittedBranchReusesOpenBlock(t *testing.T) {
 	}
 }
 
+func TestRowUpdateHistoryBranchesShareSealedDirectoryUntilTheyDiverge(t *testing.T) {
+	history, original := makeHistoryTestData(6 * rowUpdateChunk)
+	first, second := history.clone(), history.clone()
+	firstModel, secondModel := slices.Clone(original), slices.Clone(original)
+	for i := range rowUpdateChunk + 1 {
+		delta := rowUpdateDelta{structVersion: 10000 + i, row: 1}
+		first.add(delta)
+		firstModel = append(firstModel, delta)
+	}
+	if &first.sealed[0] != &history.sealed[0] {
+		t.Fatal("first branch copied the sealed directory")
+	}
+
+	for i := range rowUpdateChunk + 1 {
+		delta := rowUpdateDelta{structVersion: 20000 + i, row: 2}
+		second.add(delta)
+		secondModel = append(secondModel, delta)
+		if i == 0 && &second.sealed[0] != &history.sealed[0] {
+			t.Fatal("second branch copied the directory before it diverged")
+		}
+	}
+	if &second.sealed[0] == &history.sealed[0] {
+		t.Fatal("second branch reused a slot that held a different block")
+	}
+
+	checkHistoryTestData(t, &history, original)
+	checkHistoryTestData(t, &first, firstModel)
+	checkHistoryTestData(t, &second, secondModel)
+}
+
 func TestUpdatedRowsSinceHistoryBoundaries(t *testing.T) {
 	for _, count := range []int{0, 1, 63, 64, 65, 4095, 4096, 4097} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {

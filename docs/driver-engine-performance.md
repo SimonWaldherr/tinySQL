@@ -751,6 +751,30 @@ paired median reduction of 3.2 µs. The current SQLite control took 102.0 µs
 and used 14,887 B and 525 allocations per batch. Prepared in-memory INSERT
 and UPSERT controls kept their allocation counts.
 
+### Shared row update history
+
+Transaction snapshots share the directory of completed update blocks. A
+snapshot keeps its original visible length. Branches with a common next
+block reuse its directory slot, and a branch with a different block copies
+the visible directory. Each allocation adds at most 16 slots to bound how
+many later blocks an old snapshot can keep reachable.
+
+Seven alternating pairs against `b62ba23` on Apple M2 Max with Go 1.27.4 and
+one Go worker used 1,024 committed BLOB UPSERT batches per measurement. At
+64 writes per batch, the fixture fills the retained row history. Median
+heap use fell from 51,347 to 44,792 B/batch and allocations from 769 to 768.
+Median batch times were 558.2 and 552.2 µs, with a paired median reduction
+of 11.0 µs and variation across pairs. The current SQLite control took
+114.8 µs and used 14,897 B and 525 allocations per batch. The prepared
+in-memory INSERT control kept 869 B and 13 allocations per write. The
+in-memory UPSERT control used 580 → 581 B and ten allocations per write,
+with a paired median time increase of 35 ns.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^Benchmark(AdvancedWAL|SQLiteWAL)PreparedKeyValueUpsert$' -benchmem -benchtime=1024x -count=7
+```
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

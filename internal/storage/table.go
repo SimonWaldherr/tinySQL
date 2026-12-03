@@ -190,6 +190,10 @@ type rowUpdateFold struct {
 // rowUpdateChunk is the number of deltas per sealed block of a rowUpdateHistory.
 const rowUpdateChunk = 64
 
+// Limit spare directory slots so an old snapshot can only pin a bounded
+// number of blocks published after its visible history.
+const rowUpdateDirectoryGrowth = 16
+
 // rowUpdateBlock can be shared by snapshots that see different prefixes.
 // claimed includes slots reserved by an appender. Only the history that
 // reserved a slot may write it and increase its visible length.
@@ -199,10 +203,10 @@ type rowUpdateBlock struct {
 }
 
 // rowUpdateHistory is an append-only list stored in blocks. Existing deltas
-// and sealed block headers are never overwritten. A history can append to a
-// shared open block if no other branch has claimed its next position.
+// and published directory slots are never overwritten. A history can append
+// to a shared open block or directory while another branch's prefix agrees.
 type rowUpdateHistory struct {
-	sealed  []*rowUpdateBlock // full blocks of rowUpdateChunk deltas
+	sealed  []atomic.Pointer[rowUpdateBlock] // full blocks of rowUpdateChunk deltas
 	open    *rowUpdateBlock
 	openLen uint32
 	// removedTotal is the number of positions held by the removal events of the
@@ -215,7 +219,7 @@ func (h *rowUpdateHistory) len() int { return len(h.sealed)*rowUpdateChunk + int
 
 func (h *rowUpdateHistory) at(i int) rowUpdateDelta {
 	if block := i / rowUpdateChunk; block < len(h.sealed) {
-		return h.sealed[block].deltas[i%rowUpdateChunk]
+		return h.sealed[block].Load().deltas[i%rowUpdateChunk]
 	}
 	return h.open.deltas[:h.openLen][i-len(h.sealed)*rowUpdateChunk]
 }
@@ -225,7 +229,7 @@ func (h *rowUpdateHistory) add(delta rowUpdateDelta) {
 		h.removedTotal += len(delta.removed.positions)
 	}
 	if h.openLen == rowUpdateChunk {
-		h.sealed = append(h.sealed, h.open)
+		h.sealOpenBlock()
 		h.open, h.openLen = nil, 0
 	}
 
@@ -248,20 +252,41 @@ func (h *rowUpdateHistory) add(delta rowUpdateDelta) {
 	h.openLen++
 }
 
+func (h *rowUpdateHistory) sealOpenBlock() {
+	pos := len(h.sealed)
+	if pos < cap(h.sealed) {
+		next := h.sealed[:pos+1]
+		// Branches can seal the same full block. A branch with a
+		// different block needs its own directory from this point.
+		if next[pos].CompareAndSwap(nil, h.open) || next[pos].Load() == h.open {
+			h.sealed = next
+			return
+		}
+	}
+
+	spare := min(rowUpdateDirectoryGrowth, max(1, pos))
+	next := make([]atomic.Pointer[rowUpdateBlock], pos+1, pos+spare)
+	for i := range h.sealed {
+		next[i].Store(h.sealed[i].Load())
+	}
+	next[pos].Store(h.open)
+	h.sealed = next
+}
+
 func (h *rowUpdateHistory) reset() { *h = rowUpdateHistory{} }
 
 // dropBlocks forgets the oldest n sealed blocks. The remaining blocks are
 // untouched, so clones that still share the dropped ones keep them.
+// The next seal allocates a fresh directory, releasing the trimmed prefix
+// once its other snapshots are gone.
 func (h *rowUpdateHistory) dropBlocks(n int) {
 	h.sealed = h.sealed[n:len(h.sealed):len(h.sealed)]
 }
 
-// clone shares the open block and clips the sealed directory. Block slots
-// are reserved individually; growing the shared directory takes a copy.
+// clone shares the directory and open block. The slice and block lengths
+// retain the snapshot's visible prefix while other branches append.
 func (h *rowUpdateHistory) clone() rowUpdateHistory {
-	cloned := *h
-	cloned.sealed = cloned.sealed[:len(cloned.sealed):len(cloned.sealed)]
-	return cloned
+	return *h
 }
 
 // search returns the position of the first delta whose structVersion is at
@@ -1086,7 +1111,7 @@ func (t *Table) shedRemovedPositions(need int) bool {
 		t.rowUpdateFolds = t.rowUpdateFolds[1:len(t.rowUpdateFolds):len(t.rowUpdateFolds)]
 	}
 	for log.removedTotal+need > maxRowRemovedPositions && len(log.sealed) > 0 {
-		block := log.sealed[0].deltas
+		block := log.sealed[0].Load().deltas
 		for _, delta := range block {
 			if delta.removed != nil {
 				log.removedTotal -= len(delta.removed.positions)
