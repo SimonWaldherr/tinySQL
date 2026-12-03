@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -112,12 +113,20 @@ func TestPackedArchiveOverflowTailRoundTrip(t *testing.T) {
 
 func TestCompactAppendRowsReopenWithDefaultReader(t *testing.T) {
 	rows := make([][]any, 49)
+	keys := make([][]byte, len(rows))
 	for i := range rows {
 		size := 3000
 		if i == len(rows)-1 {
 			size = 5000
 		}
 		rows[i] = []any{int64(i), bytes.Repeat([]byte{byte(i)}, size)}
+		// Cross an index leaf boundary and exercise an unordered batch
+		// between ordered ones.
+		position := i
+		if 7 <= i && i < 14 {
+			position = 20 - i
+		}
+		keys[i] = append(RowKey(int64(position)), make([]byte, 256)...)
 	}
 	write := func(compact, artifactBuild bool) (string, int64) {
 		t.Helper()
@@ -129,14 +138,22 @@ func TestCompactAppendRowsReopenWithDefaultReader(t *testing.T) {
 		t.Cleanup(func() { _ = pb.Close() })
 		if err := pb.SaveTable("default", &TableData{
 			Name: "tiles", Columns: []ColumnInfo{{Name: "id"}, {Name: "payload"}},
+			Indexes: []IndexInfo{{Name: "tile_id", Columns: []string{"id"}, Unique: true}},
 		}); err != nil {
 			t.Fatal(err)
 		}
 		for start := 0; start < len(rows); start += 7 {
-			first, err := pb.AppendRows("default", "tiles", rows[start:min(start+7, len(rows))], nil)
+			end := min(start+7, len(rows))
+			first, err := pb.AppendRows("default", "tiles", rows[start:end], map[string][][]byte{"tile_id": keys[start:end]})
 			if err != nil || first != int64(start) {
 				t.Fatalf("append rows at %d: first=%d err=%v", start, first, err)
 			}
+			if pins := pb.Pager().CacheStats().PinnedPages; pins != 0 {
+				t.Fatalf("append rows at %d left %d pages pinned", start, pins)
+			}
+		}
+		if _, err := pb.AppendRows("default", "tiles", rows[:1], map[string][][]byte{"tile_id": keys[len(keys)-1:]}); err == nil || !strings.Contains(err.Error(), "duplicate key") {
+			t.Fatalf("duplicate at the current maximum: %v", err)
 		}
 		if err := pb.Close(); err != nil {
 			t.Fatal(err)
@@ -187,5 +204,14 @@ func TestCompactAppendRowsReopenWithDefaultReader(t *testing.T) {
 	})
 	if err != nil || got != len(rows) {
 		t.Fatalf("row scan: got %d of %d rows, err=%v", got, len(rows), err)
+	}
+	for i, key := range keys {
+		got, found, err := reader.LookupIndexRows("default", "tiles", "tile_id", key)
+		if err != nil || !found || len(got) != 1 || len(got[0]) != 2 || got[0][0] != float64(i) {
+			t.Fatalf("indexed row %d: found=%t rows=%d err=%v", i, found, len(got), err)
+		}
+		if payload, ok := got[0][1].([]byte); !ok || !bytes.Equal(payload, rows[i][1].([]byte)) {
+			t.Fatalf("unexpected payload for indexed row %d", i)
+		}
 	}
 }

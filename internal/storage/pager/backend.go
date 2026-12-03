@@ -443,25 +443,13 @@ func (pb *PageBackend) rebuildIndex(txID TxID, index IndexInfo) (PageID, error) 
 	return tree.Root(), nil
 }
 
-// AppendRows inserts newRows into an existing table's B+Tree in place,
-// without reading or rewriting any row already on disk, and inserts
-// newIndexKeys into the existing unique secondary-index B+Trees the same way.
+// AppendRows adds a batch to the existing table and secondary-index trees
+// in place. Importers use it to build archives without loading the complete
+// table into memory.
 //
-// This is what SaveTable cannot do: SaveTable always frees the whole existing
-// tree and rebuilds it from a complete row set, so its cost -- and the memory
-// needed to hold that complete row set -- grows with the table's total size.
-// Building a tileset far larger than memory means every batch after the
-// first must cost only its own size, not the size of everything imported so
-// far; AppendRows is the primitive that makes that possible. See
-// ImportMBTiles in internal/importer, which uses it when the destination is
-// paged-index storage.
-//
-// newIndexKeys maps index name to one canonical key per row in newRows, in
-// the same order; a nil/empty key skips that row for that index. Only unique
-// indexes are meaningful here: a duplicate key is rejected by neither this
-// method nor the underlying B+Tree (which stores the last write), so the
-// caller is responsible for uniqueness -- true for a well-formed MBTiles
-// source, whose own UNIQUE index already guarantees it.
+// newIndexKeys maps each index name to canonical keys in row order. An empty
+// key skips that row for the index. Duplicate keys for unique indexes are
+// rejected before any rows or index entries are inserted.
 //
 // Returns the row ID assigned to newRows[0]; subsequent rows are numbered
 // sequentially from there.
@@ -541,20 +529,12 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 			}
 		}
 	}
-	var encBuf []byte
-	var rowKey [8]byte
-	for i, row := range newRows {
-		binary.BigEndian.PutUint64(rowKey[:], uint64(firstRowID+int64(i)))
-		encBuf = MarshalRow(row, encBuf)
-		if err := bt.Insert(txID, rowKey[:], encBuf); err != nil {
-			_ = pb.pager.AbortTx(txID)
-			return 0, fmt.Errorf("append row %d: %w", i, err)
-		}
+	if err := pb.appendTableRows(bt, txID, firstRowID, newRows); err != nil {
+		_ = pb.pager.AbortTx(txID)
+		return 0, err
 	}
 	entry.RootPageID = bt.Root()
 
-	var locator [12]byte
-	binary.BigEndian.PutUint32(locator[:4], 1)
 	for idxPos := range entry.Indexes {
 		idx := &entry.Indexes[idxPos]
 		keys, ok := newIndexKeys[idx.Name]
@@ -564,16 +544,9 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 		idxTree := NewBTree(pb.pager, idx.RootPageID)
 		idxTree.appendLeaf = appendLeaves[idxPos]
 		idxTree.packRightEdge = idxTree.appendLeaf != InvalidPageID
-		for i, key := range keys {
-			if len(key) == 0 || i >= len(newRows) {
-				continue
-			}
-			rowID := firstRowID + int64(i)
-			binary.BigEndian.PutUint64(locator[4:], uint64(rowID))
-			if err := idxTree.Insert(txID, key, locator[:]); err != nil {
-				_ = pb.pager.AbortTx(txID)
-				return 0, fmt.Errorf("append index %s entry %d: %w", idx.Name, i, err)
-			}
+		if err := pb.appendIndexRows(idxTree, txID, firstRowID, keys[:min(len(keys), len(newRows))]); err != nil {
+			_ = pb.pager.AbortTx(txID)
+			return 0, fmt.Errorf("append index %s: %w", idx.Name, err)
 		}
 		idx.RootPageID = idxTree.Root()
 	}
@@ -602,6 +575,75 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 	}
 
 	return firstRowID, nil
+}
+
+func (pb *PageBackend) appendTableRows(tree *BTree, txID TxID, firstRowID int64, rows [][]any) error {
+	var key [8]byte
+	var builder *orderedTreeBuilder
+	if pb.config.ArtifactBuild && tree.packRightEdge && len(rows) > 0 {
+		binary.BigEndian.PutUint64(key[:], uint64(firstRowID))
+		var err error
+		builder, err = resumeOrderedTreeBuilder(tree, txID, InvalidPageID, key[:])
+		if err != nil {
+			return fmt.Errorf("open table append leaf: %w", err)
+		}
+		if builder != nil {
+			defer builder.releaseLeaf()
+		}
+	}
+	var encoded []byte
+	for i, row := range rows {
+		binary.BigEndian.PutUint64(key[:], uint64(firstRowID+int64(i)))
+		encoded = MarshalRow(row, encoded)
+		var err error
+		if builder != nil {
+			err = builder.append(key[:], encoded)
+		} else {
+			err = tree.Insert(txID, key[:], encoded)
+		}
+		if err != nil {
+			return fmt.Errorf("append row %d: %w", i, err)
+		}
+	}
+	if builder != nil {
+		return builder.finish()
+	}
+	return nil
+}
+
+func (pb *PageBackend) appendIndexRows(tree *BTree, txID TxID, firstRowID int64, keys [][]byte) error {
+	var builder *orderedTreeBuilder
+	if pb.config.ArtifactBuild && tree.appendLeaf != InvalidPageID && len(keys) > 0 {
+		var err error
+		builder, err = resumeOrderedTreeBuilder(tree, txID, tree.appendLeaf, keys[0])
+		if err != nil {
+			return err
+		}
+		if builder != nil {
+			defer builder.releaseLeaf()
+		}
+	}
+	var locator [12]byte
+	binary.BigEndian.PutUint32(locator[:4], 1)
+	for i, key := range keys {
+		if len(key) == 0 {
+			continue
+		}
+		binary.BigEndian.PutUint64(locator[4:], uint64(firstRowID+int64(i)))
+		var err error
+		if builder != nil {
+			err = builder.append(key, locator[:])
+		} else {
+			err = tree.Insert(txID, key, locator[:])
+		}
+		if err != nil {
+			return fmt.Errorf("entry %d: %w", i, err)
+		}
+	}
+	if builder != nil {
+		return builder.finish()
+	}
+	return nil
 }
 
 // LookupIndexRows follows an immutable secondary-index B+Tree and loads only

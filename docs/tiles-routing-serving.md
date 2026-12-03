@@ -934,6 +934,38 @@ GOMAXPROCS=1 go test -p 1 -tags sqliteimport ./internal/importer -run '^$' \
   -benchmem -benchtime=3x -count=5
 ```
 
+### Leaf reuse during ordered imports
+
+During a private archive build, each compact row batch keeps the rightmost
+table leaf pinned until it fills or the batch ends. A unique secondary index
+uses the same path when its batch keys are strictly increasing and start above
+the existing maximum. Other index batches use ordinary inserts. Unique keys are
+checked before writing any rows or index entries. Each batch still checkpoints
+the pager, and publication still checks the archive digest and indexes.
+
+Five paired runs against `b99503c` on an Apple M2 Max with Go 1.27.4 and
+`GOMAXPROCS=1` gave these medians. Each small sample imported the fixture five
+times, and each large sample imported it once. The SQLite copy with index
+creation was measured separately and skips tinySQL's full publication audit.
+
+| Tiles | tinySQL time before → after | Go B/op before → after | Allocations/op before → after | SQLite copy |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 73 → 78 ms | 27,415,652 → 26,716,796 | 28,429 → 22,769 | 28 ms |
+| 32,768 | 459 → 427 ms | 150,948,408 → 145,336,280 | 209,170 → 165,021 | 278 ms |
+
+The small run was faster in three of five pairs and the large run was faster
+in all five. Both builds produced 12.41 MB and 97.89 MB archives, respectively.
+Three paired runs of an 8,192-tile normalized source also allocated about
+1.26 MB less per import for both output layouts, with or without a source map
+index.
+
+```sh
+GOMAXPROCS=1 go test -p 1 -tags sqliteimport ./benchmarks -run '^$' \
+  -bench '^BenchmarkMBTilesArtifactAgainstSQLite$/tinySQL' -benchmem -benchtime=5x -count=5
+GOMAXPROCS=1 go test -p 1 -tags sqliteimport ./benchmarks -run '^$' \
+  -bench '^BenchmarkMBTilesArtifactAgainstSQLite32K$/tinySQL' -benchmem -benchtime=1x -count=5
+```
+
 For a read-only `paged_index` database, a prepared point lookup on a complete
 unique key seeks directly to its row in the B-tree. This covers both steps
 in a normalized MBTiles read, from `(zoom_level, tile_column, tile_row)` in

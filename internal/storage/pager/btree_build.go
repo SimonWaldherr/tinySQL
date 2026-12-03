@@ -1,8 +1,10 @@
 package pager
 
-// orderedTreeBuilder constructs a private tree from strictly increasing keys.
+import "bytes"
+
+// orderedTreeBuilder builds or extends a tree with strictly increasing keys.
 // It holds the rightmost leaf pinned until its records and sibling links are
-// complete. The caller publishes the root only after finish succeeds.
+// complete. The caller must have exclusive access to the tree until finish.
 type orderedTreeBuilder struct {
 	tree   *BTree
 	txID   TxID
@@ -13,6 +15,27 @@ type orderedTreeBuilder struct {
 func newOrderedTreeBuilder(p *Pager, txID TxID) *orderedTreeBuilder {
 	id, buf := p.AllocPage()
 	return &orderedTreeBuilder{tree: NewBTree(p, id), txID: txID, leafID: id, leaf: InitBTreePage(buf, id, true)}
+}
+
+// resumeOrderedTreeBuilder reuses an existing leaf in a private artifact.
+// A caller that has already checked ordered keys can pass their leaf ID.
+func resumeOrderedTreeBuilder(tree *BTree, txID TxID, leafID PageID, firstKey []byte) (*orderedTreeBuilder, error) {
+	var buf []byte
+	var err error
+	if leafID == InvalidPageID {
+		leafID, buf, err = tree.findLeafPinned(firstKey)
+	} else {
+		buf, err = tree.pager.ReadPage(leafID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	leaf := WrapBTreePage(buf)
+	if slots := leaf.slotCount(); leaf.NextLeaf() != InvalidPageID || (slots != 0 && bytes.Compare(leaf.leafKeyAt(slots-1), firstKey) >= 0) {
+		tree.pager.UnpinPage(leafID)
+		return nil, nil
+	}
+	return &orderedTreeBuilder{tree: tree, txID: txID, leafID: leafID, leaf: leaf}, nil
 }
 
 func (b *orderedTreeBuilder) append(key, value []byte) error {
