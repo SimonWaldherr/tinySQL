@@ -199,6 +199,30 @@ func (r *MBTilesReader) LookupTile(ctx context.Context, z, x, y int) ([]byte, bo
 	return data, found, err
 }
 
+// HasTile checks the exact TMS tile locator without reading its BLOB.
+func (r *MBTilesReader) HasTile(ctx context.Context, z, x, y int) (bool, error) {
+	if r == nil || r.db == nil || r.manifest == nil {
+		return false, errors.New("MBTiles reader is closed")
+	}
+	if err := checkContext(ctx); err != nil {
+		return false, err
+	}
+	if err := validateTileCoordinate(z, x, y); err != nil {
+		return false, err
+	}
+	var keyBuffer [64]byte
+	key := appendTileIndexKey(keyBuffer[:0], z, x, y)
+	if r.manifest.Schema == MBTilesSchemaFlat {
+		return r.tileIndex.ContainsUnique(key)
+	}
+	var imageKeyBuffer [128]byte
+	imageKey, found, err := r.tileIndex.LookupUniqueTextKey(imageKeyBuffer[:0], key, 3)
+	if err != nil || !found {
+		return found, err
+	}
+	return r.imageIndex.ContainsUnique(imageKey)
+}
+
 // LookupTileFunc is the allocation-conscious exact lookup API. fn receives a
 // caller-owned decoded payload and may retain it. Unlike LookupTile, it does
 // not need an additional result slice or a second BLOB copy.

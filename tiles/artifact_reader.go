@@ -112,6 +112,7 @@ type artifactReader struct {
 
 var _ Reader = (*artifactReader)(nil)
 var _ MetadataScanner = (*artifactReader)(nil)
+var _ TileExistenceReader = (*artifactReader)(nil)
 
 func (r *artifactReader) Info() ArtifactInfo {
 	if r == nil {
@@ -149,6 +150,16 @@ func (r *artifactReader) Lookup(ctx context.Context, key Key) (Tile, bool, error
 		return Tile{}, found, err
 	}
 	return Tile{Key: key, Data: data}, true, nil
+}
+
+func (r *artifactReader) HasTile(ctx context.Context, key Key) (bool, error) {
+	if r == nil || r.reader == nil {
+		return false, errors.New("tiles: reader is closed")
+	}
+	if err := key.Validate(); err != nil {
+		return false, err
+	}
+	return r.reader.HasTile(ctx, key.Z, key.X, key.Y)
 }
 
 func (r *artifactReader) LookupFunc(ctx context.Context, key Key, fn func(Tile) error) (bool, error) {

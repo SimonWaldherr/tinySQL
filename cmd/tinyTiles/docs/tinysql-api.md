@@ -38,6 +38,7 @@ tile, found, err := reader.Lookup(ctx, tiles.Key{Z: 12, X: 2184, Y: 1381})
 | Promotion audit | `ValidateArtifact` | Checks marker, checksums, schema, keys, indexes, and logical digests. |
 | Serving handle | `OpenArtifact` | Validates before returning one concurrent reader. |
 | Tile read | `Lookup` / `LookupFunc` | Exact TMS key and caller-owned byte slice. |
+| Tile presence | `TileExistenceReader.HasTile` | Exact TMS key and a presence check that skips loading the payload. |
 | Spatial read | `Scan` | Ordered, bounded TMS range; callback errors propagate. |
 | Metadata | `Metadata` / `MetadataScanner.ScanMetadata` | Exact lookup or ordered callback walk without tile-table materialization. |
 | Artifact description | `Info` | Deep-copied semantic information, without pager internals. |
@@ -84,10 +85,11 @@ remain compatibility APIs during migration. New tinyTiles code uses
 | Binary | `tinytiles-server` | Dedicated artifact process with external edge policy. |
 
 `tinytiles.Open(ctx, path, OpenOptions)` returns a concurrent `Dataset`.
-`LookupTMS`/`ScanTMS` are TMS; `LookupXYZ` and `GetTileXYZ` convert the Y value
-for XYZ requests. Missing tiles return `tinytiles.ErrTileNotFound`, compatible
-with `database/sql.ErrNoRows`. `server.XYZHandler()` is available when a generic
-handler is preferable to the application adapter.
+`LookupTMS`, `HasTileTMS`, and `ScanTMS` use TMS. `LookupXYZ` and `GetTileXYZ`
+convert the Y value for XYZ requests. `GetTileXYZ` reports missing tiles as
+`tinytiles.ErrTileNotFound`, compatible with `database/sql.ErrNoRows`.
+`server.XYZHandler()` is available when a generic handler is preferable to
+the application adapter.
 
 ## Routing remains separate
 

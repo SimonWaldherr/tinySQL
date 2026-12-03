@@ -193,6 +193,23 @@ func (d *Dataset) LookupTMS(ctx context.Context, key tiles.Key) (tiles.Tile, boo
 	return reader.Lookup(ctx, key)
 }
 
+// HasTileTMS checks whether an exact TMS tile exists.
+func (d *Dataset) HasTileTMS(ctx context.Context, key tiles.Key) (bool, error) {
+	if err := key.Validate(); err != nil {
+		return false, err
+	}
+	reader, err := d.acquire(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer d.release(reader)
+	if checker, ok := reader.(tiles.TileExistenceReader); ok {
+		return checker.HasTile(ctx, key)
+	}
+	_, found, err := reader.Lookup(ctx, key)
+	return found, err
+}
+
 // LookupXYZ performs one slippy-map XYZ tile lookup. The stored artifact
 // always uses TMS; only this explicit boundary flips the row.
 func (d *Dataset) LookupXYZ(ctx context.Context, z, x, yXYZ int) (tiles.Tile, bool, error) {

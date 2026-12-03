@@ -713,3 +713,29 @@ cd cmd/tinyTiles
 go test ./server -run '^$' -bench '^BenchmarkTileServerCache$' \
   -benchmem -benchtime=700ms -count=3
 ```
+
+Conditional tile requests use the artifact revision and coordinate for the
+validator. On a match, the server checks that the tile exists before sending
+`304`. The lookup skips assembling overflow BLOBs and hashing payloads.
+With the HTTP cache enabled, the lookup can reuse a cached presence result.
+
+Five alternating 130 ms samples against `40270a1` on an Apple M2 Max with
+Go 1.27.4 and one Go worker used a warm flat artifact with a 36,000-byte
+tile. The HTTP writer discards the body and excludes network latency.
+
+| Request | Median time | Go B/op | Allocations/op |
+| --- | ---: | ---: | ---: |
+| XYZ 304, HTTP cache disabled | 21.29 → 1.05 µs | 41,913 → 744 | 15 → 11 |
+| TMS 304, HTTP cache disabled | 20.66 → 1.63 µs | 42,055 → 880 | 17 → 12 |
+| XYZ 304, HTTP cache enabled | 0.79 → 0.76 µs | 824 → 744 | 12 → 11 |
+| TMS 304, HTTP cache enabled | 1.47 → 1.33 µs | 965 → 880 | 14 → 12 |
+
+The unconditional XYZ GET with the HTTP cache disabled stayed at 21.3 µs.
+The missing-XYZ control stayed within 12 ns and used 648 B/op in both versions.
+
+```sh
+cd cmd/tinyTiles
+GOMAXPROCS=1 go test ./server -run '^$' \
+  -bench '^(BenchmarkTileServer(Conditional|Cache|MissingTile)|BenchmarkTileCacheEviction)$' \
+  -benchmem -benchtime=130ms -count=5
+```

@@ -93,6 +93,13 @@ can send the tag with a `W/` prefix. A match for an existing representation
 returns an empty `304 Not Modified` response. Missing tiles keep their normal
 responses (`204` for XYZ and `404` for TMS sync). [HTTP cache validators](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.2)
 
+A matching tile validator checks the TMS index and row locator before the
+server sends `304`. Normalized artifacts also resolve the image locator.
+The server skips loading tile bytes and computing a checksum on this path.
+When the HTTP cache is enabled, a presence check can reuse a cached payload
+or keep just the presence result within the same entry limit. A subsequent
+request for the payload can fill that entry.
+
 For the long-term boundary, SQL-driver policy and the separate routing decision,
 see [tinySQL integration API](tinysql-api.md).
 

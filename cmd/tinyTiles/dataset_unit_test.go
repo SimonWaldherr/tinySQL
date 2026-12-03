@@ -57,6 +57,9 @@ func TestDatasetXYZAdapterAndMetadataCopies(t *testing.T) {
 	if err != nil || !found || tile.Key != (tiles.Key{Z: 2, X: 1, Y: 2}) {
 		t.Fatalf("LookupXYZ = %#v, %v, %v", tile, found, err)
 	}
+	if found, err := dataset.HasTileTMS(t.Context(), tile.Key); err != nil || !found {
+		t.Fatalf("HasTileTMS = %t, %v", found, err)
+	}
 	data, err := dataset.GetTileXYZ(2, 1, 1)
 	if err != nil || string(data) != string([]byte{1, 2, 3}) {
 		t.Fatalf("GetTileXYZ = %v, %v", data, err)
@@ -84,6 +87,9 @@ func TestDatasetXYZAdapterAndMetadataCopies(t *testing.T) {
 	}
 	if _, _, err := dataset.LookupTMS(t.Context(), tiles.Key{Z: 2, X: 1, Y: 2}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("lookup after Close = %v, want ErrClosed", err)
+	}
+	if _, err := dataset.HasTileTMS(t.Context(), tile.Key); !errors.Is(err, ErrClosed) {
+		t.Fatalf("presence check after Close = %v, want ErrClosed", err)
 	}
 }
 

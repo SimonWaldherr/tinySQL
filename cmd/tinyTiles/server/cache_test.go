@@ -99,6 +99,20 @@ func TestTileCacheAdmissionEvictsMultipleEntries(t *testing.T) {
 	}
 }
 
+func TestTileCachePresenceUpgradeRespectsBudget(t *testing.T) {
+	cache := newTileCache(4)
+	a, b, c := tiles.Key{Z: 2, X: 0}, tiles.Key{Z: 2, X: 1}, tiles.Key{Z: 2, X: 2}
+	cache.put(a, tilePayload{data: []byte("aaa")})
+	cache.put(b, tilePayload{presenceOnly: true})
+	cache.put(c, tilePayload{data: []byte("c")})
+	cache.put(b, tilePayload{data: []byte("bbbb")})
+	cache.put(b, tilePayload{presenceOnly: true})
+	payload, found := cache.get(b)
+	if !found || payload.presenceOnly || string(payload.data) != "bbbb" || cache.used != 4 || len(cache.entries) != 1 {
+		t.Fatalf("upgrade left an inconsistent cache: hit=%t used=%d entries=%d payload=%#v", found, cache.used, len(cache.entries), payload)
+	}
+}
+
 func BenchmarkTileCacheEviction(b *testing.B) {
 	for _, tc := range []struct {
 		name    string
@@ -179,6 +193,9 @@ func TestCachedTilesHTTPAndConcurrentRequests(t *testing.T) {
 	if _, _, err := s.lookupTile(ctx, tiles.Key{Z: 2, X: 1, Y: 2}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled hit: %v", err)
 	}
+	if _, err := s.hasTile(ctx, tiles.Key{Z: 2, X: 1, Y: 2}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled presence check: %v", err)
+	}
 	if _, found, err := s.lookupTile(t.Context(), tiles.Key{Z: 2, X: 0, Y: 0}); err != nil || found {
 		t.Fatal("missing tile became a hit")
 	}
@@ -191,6 +208,38 @@ func TestCachedTilesHTTPAndConcurrentRequests(t *testing.T) {
 	}
 	if _, err := New(Config{Dataset: ds, DatasetID: "cache", TileCacheBytes: -1}); err == nil {
 		t.Fatal("negative budget accepted")
+	}
+}
+
+func TestConditionalTileCacheUpgradesFromPresence(t *testing.T) {
+	ds, data := cacheDataset(t)
+	s, err := New(Config{Dataset: ds, DatasetID: "cache", TileCacheBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := s.Handler()
+	key := tiles.Key{Z: 2, X: 1, Y: 2}
+	conditional := httptest.NewRequest(http.MethodHead, "/tiles/2/1/1.mvt", nil)
+	conditional.Header.Set("If-None-Match", "*")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, conditional)
+	if w.Code != http.StatusNotModified || w.Body.Len() != 0 || w.Header().Get(offline.HeaderTileChecksum) != "" {
+		t.Fatalf("conditional HEAD: status=%d bytes=%d headers=%v", w.Code, w.Body.Len(), w.Header())
+	}
+	if payload, ok := s.tileCache.get(key); !ok || !payload.presenceOnly || payload.missing || s.tileCache.used != 0 {
+		t.Fatal("conditional request cached more than tile presence")
+	}
+
+	request := httptest.NewRequest(http.MethodGet, "/sync/tiles/"+s.revision+"/2/1/2", nil)
+	request.Header.Set("If-None-Match", `"stale"`)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, request)
+	checksum := offline.Checksum(data)
+	if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), data) || w.Header().Get(offline.HeaderTileChecksum) != checksum {
+		t.Fatalf("GET after presence hit: status=%d bytes=%d headers=%v", w.Code, w.Body.Len(), w.Header())
+	}
+	if payload, ok := s.tileCache.get(key); !ok || payload.presenceOnly || !bytes.Equal(payload.data, data) || payload.checksum != checksum || len(s.tileCache.entries) != 1 {
+		t.Fatal("payload lookup did not upgrade the shared cache entry")
 	}
 }
 
@@ -282,6 +331,38 @@ func BenchmarkTileServerCache(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkTileServerConditional(b *testing.B) {
+	ds, _ := cacheDataset(b)
+	for _, budget := range []int64{0, 1 << 20} {
+		s, err := New(Config{Dataset: ds, DatasetID: "cache", TileCacheBytes: budget})
+		if err != nil {
+			b.Fatal(err)
+		}
+		h := s.Handler()
+		for _, tc := range []struct{ name, path, tag string }{
+			{"XYZ", "/tiles/2/1/1.mvt", ":xyz:2/1/1"},
+			{"TMS", "/sync/tiles/" + s.revision + "/2/1/2", ":tms:2/1/2"},
+		} {
+			b.Run(fmt.Sprintf("%s/bytes=%d", tc.name, budget), func(b *testing.B) {
+				req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+				etag := quoteETag(s.revision + tc.tag)
+				req.Header.Set("If-None-Match", etag)
+				w := &benchmarkTileWriter{header: make(http.Header)}
+				h.ServeHTTP(w, req)
+				b.ReportAllocs()
+				for b.Loop() {
+					clear(w.header)
+					w.status = 0
+					h.ServeHTTP(w, req)
+					if w.status != http.StatusNotModified || w.bytes != 0 || w.header.Get("ETag") != etag {
+						b.Fatal("bad conditional response")
+					}
+				}
+			})
+		}
 	}
 }
 

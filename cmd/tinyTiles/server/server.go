@@ -170,26 +170,7 @@ func (s *Server) serveXYZ(w http.ResponseWriter, request *http.Request) {
 		}
 		cacheControl = "public, max-age=31536000, immutable"
 	}
-	yTMS, _ := tinytiles.XYZToTMSY(z, y) // parseXYZPath already validated coordinates
-	tile, found, err := s.lookupTile(request.Context(), tiles.Key{Z: z, X: x, Y: yTMS})
-	if err != nil {
-		http.Error(w, "tile lookup failed", http.StatusInternalServerError)
-		return
-	}
-	if !found {
-		w.Header().Set("Cache-Control", "public, max-age=60")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	etag := quoteETag(s.revision + ":xyz:" + strconv.Itoa(z) + "/" + strconv.Itoa(x) + "/" + strconv.Itoa(y))
-	if writeConditionalHeaders(w, request, etag, cacheControl) {
-		return
-	}
-	s.writeTileHeaders(w, tile, true)
-	if request.Method == http.MethodHead {
-		return
-	}
-	_, _ = w.Write(tile.data)
+	s.serveTile(w, request, tiles.Key{Z: z, X: x, Y: y}, cacheControl, true)
 }
 
 func (s *Server) serveManifest(w http.ResponseWriter, request *http.Request) {
@@ -235,27 +216,75 @@ func (s *Server) serveTMSSync(w http.ResponseWriter, request *http.Request) {
 		http.Error(w, "invalid TMS tile coordinate", http.StatusBadRequest)
 		return
 	}
-	tile, found, err := s.lookupTile(request.Context(), key)
+	s.serveTile(w, request, key, "public, max-age=31536000, immutable", false)
+}
+
+func (s *Server) serveTile(w http.ResponseWriter, request *http.Request, urlKey tiles.Key, cacheControl string, xyz bool) {
+	key := urlKey
+	if xyz {
+		key.Y, _ = tinytiles.XYZToTMSY(key.Z, key.Y) // the route validated urlKey
+	}
+	var etag string
+	var notModified bool
+	if validators := request.Header.Values("If-None-Match"); len(validators) != 0 {
+		etag = s.tileETag(urlKey, xyz)
+		notModified = matchesIfNoneMatch(validators, etag)
+	}
+	var tile tilePayload
+	var found bool
+	var err error
+	if notModified {
+		// The revision already identifies the representation. Prove it exists
+		// before returning 304 without reading or hashing the payload.
+		found, err = s.hasTile(request.Context(), key)
+	} else {
+		tile, found, err = s.lookupTile(request.Context(), key)
+	}
 	if err != nil {
 		http.Error(w, "tile lookup failed", http.StatusInternalServerError)
 		return
 	}
 	if !found {
-		http.NotFound(w, request)
+		if xyz {
+			w.Header().Set("Cache-Control", "public, max-age=60")
+			w.WriteHeader(http.StatusNoContent)
+		} else {
+			http.NotFound(w, request)
+		}
 		return
 	}
-	etag := quoteETag(s.revision + ":tms:" + key.String())
-	if writeConditionalHeaders(w, request, etag, "public, max-age=31536000, immutable") {
+	if etag == "" {
+		etag = s.tileETag(urlKey, xyz)
+	}
+	header := w.Header()
+	header.Set("ETag", etag)
+	header.Set("Cache-Control", cacheControl)
+	if notModified {
+		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	// Do not set HTTP Content-Encoding here. Browser Fetch may transparently
-	// decode it, whereas the offline protocol stores and checksums exact raw
-	// bytes. The protocol-specific header retains the representation instead.
-	s.writeTileHeaders(w, tile, false)
+	// Sync clients store and checksum raw bytes. Only XYZ gets HTTP
+	// Content-Encoding, which browsers may transparently decode.
+	s.writeTileHeaders(w, tile, xyz)
 	if request.Method == http.MethodHead {
 		return
 	}
 	_, _ = w.Write(tile.data)
+}
+
+func (s *Server) tileETag(key tiles.Key, xyz bool) string {
+	var buffer [96]byte
+	tag := append(buffer[:0], '"')
+	tag = append(tag, s.revision...)
+	if xyz {
+		tag = append(tag, ":xyz:"...)
+	} else {
+		tag = append(tag, ":tms:"...)
+	}
+	tag = strconv.AppendInt(tag, int64(key.Z), 10)
+	tag = strconv.AppendInt(append(tag, '/'), int64(key.X), 10)
+	tag = strconv.AppendInt(append(tag, '/'), int64(key.Y), 10)
+	return string(append(tag, '"'))
 }
 
 func (s *Server) serveTileJSON(w http.ResponseWriter, request *http.Request) {

@@ -16,9 +16,10 @@ import (
 const tileCacheMaxEntries = 4096
 
 type tilePayload struct {
-	data     []byte
-	checksum string
-	missing  bool
+	data         []byte
+	checksum     string
+	missing      bool
+	presenceOnly bool // known to exist, payload has not been loaded
 }
 type tileCacheEntry struct {
 	key     tiles.Key
@@ -59,25 +60,28 @@ func (c *tileCache) put(key tiles.Key, payload tilePayload) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if elem := c.entries[key]; elem != nil {
+	elem := c.entries[key]
+	if elem != nil {
 		c.order.MoveToFront(elem)
-		return
-	}
-	// Reuse the last evicted element and entry for this insertion.
-	var elem *list.Element
-	for c.used > c.budget-size || len(c.entries) >= tileCacheMaxEntries {
-		if elem != nil {
-			c.order.Remove(elem)
+		if !elem.Value.(*tileCacheEntry).payload.presenceOnly || payload.presenceOnly {
+			return
 		}
-		elem = c.order.Back()
-		entry := elem.Value.(*tileCacheEntry)
+	}
+	for c.used > c.budget-size || (elem == nil && len(c.entries) >= tileCacheMaxEntries) {
+		victim := c.order.Back()
+		entry := victim.Value.(*tileCacheEntry)
 		c.used -= int64(len(entry.payload.data) + len(entry.payload.checksum))
 		delete(c.entries, entry.key)
+		if elem == nil {
+			// Reuse the evicted element and keep it out of the remaining evictions.
+			elem = victim
+			c.order.MoveToFront(elem)
+		} else {
+			c.order.Remove(victim)
+		}
 	}
 	if elem == nil {
 		elem = c.order.PushFront(new(tileCacheEntry))
-	} else {
-		c.order.MoveToFront(elem)
 	}
 	*elem.Value.(*tileCacheEntry) = tileCacheEntry{key: key, payload: payload}
 	c.entries[key] = elem
@@ -88,7 +92,7 @@ func (s *Server) lookupTile(ctx context.Context, key tiles.Key) (tilePayload, bo
 	if err := ctx.Err(); err != nil {
 		return tilePayload{}, false, err
 	}
-	if payload, ok := s.tileCache.get(key); ok {
+	if payload, ok := s.tileCache.get(key); ok && !payload.presenceOnly {
 		return payload, !payload.missing, nil
 	}
 	tile, found, err := s.dataset.LookupTMS(ctx, key)
@@ -105,4 +109,18 @@ func (s *Server) lookupTile(ctx context.Context, key tiles.Key) (tilePayload, bo
 	payload := tilePayload{data: tile.Data, checksum: offline.Checksum(tile.Data)}
 	s.tileCache.put(key, payload)
 	return payload, true, nil
+}
+
+func (s *Server) hasTile(ctx context.Context, key tiles.Key) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if payload, ok := s.tileCache.get(key); ok {
+		return !payload.missing, nil
+	}
+	found, err := s.dataset.HasTileTMS(ctx, key)
+	if err == nil {
+		s.tileCache.put(key, tilePayload{missing: !found, presenceOnly: found})
+	}
+	return found, err
 }

@@ -145,6 +145,14 @@ type Reader interface {
 	Scan(ctx context.Context, tileRange Range, fn func(Tile) error) error
 }
 
+// TileExistenceReader is an optional Reader capability implemented by the
+// reader returned by OpenArtifact. HasTile checks a TMS key without reading
+// the tile payload.
+type TileExistenceReader interface {
+	Reader
+	HasTile(ctx context.Context, key Key) (found bool, err error)
+}
+
 // MetadataScanner is implemented by readers that can stream the complete
 // (normally small) MBTiles metadata table. It is deliberately separate from
 // Reader so existing Reader implementations remain source-compatible. The

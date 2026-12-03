@@ -48,6 +48,15 @@ func TestSparseNormalizedTileRange(t *testing.T) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
+	for _, pos := range []struct {
+		x, y  int
+		found bool
+	}{{0, 5, true}, {1 << 29, 5, true}, {0, 7, false}} {
+		if found, err := r.HasTile(ctx, 30, pos.x, pos.y); err != nil || found != pos.found {
+			t.Fatalf("HasTile(30, %d, %d) = %t, %v, want %t", pos.x, pos.y, found, err, pos.found)
+		}
+	}
+
 	var xs []int
 	var payloads [][]byte
 	if err := r.ScanTileRange(ctx, 30, 0, 1<<30-1, 5, 5, func(z, x, y int, data []byte) bool {

@@ -32,6 +32,16 @@ func TestImportTilesWithoutSQLiteBuildTag(t *testing.T) {
 	if err != nil || !found || string(got.Data) != "tile" {
 		t.Fatalf("lookup: data=%q found=%t err=%v", got.Data, found, err)
 	}
+	checker, ok := reader.(tiles.TileExistenceReader)
+	if !ok {
+		t.Fatal("artifact reader has no tile existence check")
+	}
+	if found, err := checker.HasTile(ctx, source.tiles[0].Key); err != nil || !found {
+		t.Fatalf("present tile: found=%t err=%v", found, err)
+	}
+	if found, err := checker.HasTile(ctx, tiles.Key{Z: 1}); err != nil || found {
+		t.Fatalf("absent tile: found=%t err=%v", found, err)
+	}
 }
 
 type directTestSource struct{ tiles []tiles.Tile }
