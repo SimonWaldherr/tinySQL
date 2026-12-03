@@ -13,6 +13,7 @@ import (
 type singleInsertExecution struct {
 	plan     dmlPlan
 	snapshot storage.StatementSnapshot
+	wal      statementWAL
 }
 
 var singleInsertExecutionPool = sync.Pool{
@@ -239,11 +240,11 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 	// it, a statement's armed catalog rollback point would still be installed
 	// when the next statement mutated the catalog, and would capture that
 	// statement's pre-image instead. See storage.ReleaseStatementSnapshot.
-	statementWAL := newStatementWAL(db)
+	statementWAL := newStatementWAL(db, singleInsert)
 	defer func() {
 		db.ReleaseStatementSnapshot(snapshot)
 		if singleInsert != nil {
-			// Clear the plan and all captured references before reuse.
+			// Clear the plan, rollback snapshot and WAL state before reuse.
 			*singleInsert = singleInsertExecution{}
 			singleInsertExecutionPool.Put(singleInsert)
 		}

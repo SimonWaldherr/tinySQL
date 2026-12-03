@@ -46,7 +46,7 @@ func executeDelete(env ExecEnv, s *Delete) (*ResultSet, error) {
 			rows, _, _, ok := selectDeleteConstraintRows(t, colIndex, s.Where)
 			return rows, ok
 		}); found {
-			return executeConstraintPointDelete(env, s, t, wal, colIndex, rowIDs)
+			return executeConstraintPointDelete(env, s, t, &wal, colIndex, rowIDs)
 		}
 	}
 
@@ -356,7 +356,7 @@ func executeConstraintPointDelete(env ExecEnv, s *Delete, table *storage.Table, 
 		// Replay normally removes a row by shifting the suffix. Describe the
 		// move explicitly so it keeps the same row order as swap-and-pop.
 		// Delete the tail first so a unique key never temporarily occurs twice.
-		if wal != nil && rowID != last {
+		if wal.active() && rowID != last {
 			if err := wal.logDelete(env, last, table.Rows[last], table.Cols); err != nil {
 				return nil, err
 			}

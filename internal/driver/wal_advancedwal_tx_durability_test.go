@@ -106,9 +106,10 @@ func TestAdvancedWALRollbackOnlyCommit(t *testing.T) {
 
 func TestAdvancedWALStatementFailureBeforeLoggingAllowsCommit(t *testing.T) {
 	runSavepointDurabilityScenario(t, "advancedwal",
-		[]string{"CREATE TABLE t (id INT, val TEXT)"},
+		[]string{"CREATE TABLE t (id INT PRIMARY KEY, val TEXT)"},
 		[]savepointStep{
 			{sql: "INSERT INTO t VALUES (1, 'first')"},
+			{sql: "INSERT INTO t VALUES (1, 'duplicate')", wantErr: "duplicate"},
 			{sql: "INSERT INTO missing_table VALUES (2)", wantErr: "missing_table"},
 			{sql: "INSERT INTO t VALUES (3, 'last')"},
 		},

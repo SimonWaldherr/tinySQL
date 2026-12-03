@@ -244,7 +244,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 	// success. A trigger or ON CONFLICT can change how many rows are appended.
 	copyStaged := needsInsertRow || len(t.CheckConstraints) != 0
 	if !hasBefore && !hasAfter && !s.OnConflictDoNothing && onConflictPrep == nil {
-		if rows.staged != nil && !copyStaged && len(constrainedCols) == 0 && len(indexNames) == 0 && wal == nil {
+		if rows.staged != nil && !copyStaged && len(constrainedCols) == 0 && len(indexNames) == 0 && !wal.active() {
 			// Staging already owns the typed cells. With no per-row work,
 			// an empty table can adopt the batch, and a populated table
 			// only needs one append of its row headers.
@@ -259,7 +259,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 					return nil, err
 				}
 			}
-			return finishInsert(env, s, t, wal, rowCount, 0, nil)
+			return finishInsert(env, s, t, &wal, rowCount, 0, nil)
 		}
 		if rows.staged != nil && !copyStaged && len(t.Rows) == 0 {
 			// Append reuses the staged row headers as it publishes each
@@ -318,7 +318,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 				if onConflictPrep.clause.DoNothing {
 					continue
 				}
-				didUpdate, retRow, err := applyOnConflictUpdate(env, s, t, conflictRowID, row, onConflictPrep, keys, indexNames, wal, fks, beforeUpdateRunner, afterUpdateRunner)
+				didUpdate, retRow, err := applyOnConflictUpdate(env, s, t, conflictRowID, row, onConflictPrep, keys, indexNames, &wal, fks, beforeUpdateRunner, afterUpdateRunner)
 				if err != nil {
 					return nil, err
 				}
@@ -354,7 +354,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 			indexNames = rawIndexNames(t)
 			sort.Strings(indexNames)
 		}
-		if err := appendInsertRow(&env, t, row, indexNames, wal); err != nil {
+		if err := appendInsertRow(&env, t, row, indexNames, &wal); err != nil {
 			return nil, err
 		}
 		if hasAfter {
@@ -367,7 +367,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 		}
 		inserted++
 	}
-	return finishInsert(env, s, t, wal, inserted, updated, returningRows)
+	return finishInsert(env, s, t, &wal, inserted, updated, returningRows)
 }
 
 func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows *insertRowSource) (*ResultSet, error) {
@@ -488,7 +488,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 				if onConflictPrep.clause.DoNothing {
 					continue
 				}
-				didUpdate, retRow, err := applyOnConflictUpdate(env, s, t, conflictRowID, row, onConflictPrep, keys, indexNames, wal, fks, beforeUpdateRunner, afterUpdateRunner)
+				didUpdate, retRow, err := applyOnConflictUpdate(env, s, t, conflictRowID, row, onConflictPrep, keys, indexNames, &wal, fks, beforeUpdateRunner, afterUpdateRunner)
 				if err != nil {
 					return nil, err
 				}
@@ -524,7 +524,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 			indexNames = rawIndexNames(t)
 			sort.Strings(indexNames)
 		}
-		if err := appendInsertRow(&env, t, row, indexNames, wal); err != nil {
+		if err := appendInsertRow(&env, t, row, indexNames, &wal); err != nil {
 			return nil, err
 		}
 		if hasAfter {
@@ -537,7 +537,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 		}
 		inserted++
 	}
-	return finishInsert(env, s, t, wal, inserted, updated, returningRows)
+	return finishInsert(env, s, t, &wal, inserted, updated, returningRows)
 }
 
 func validateInsertRow(env *ExecEnv, t *storage.Table, row []any, constrainedCols []int, fks *fkTargetCache) error {
@@ -560,7 +560,7 @@ func appendInsertRow(env *ExecEnv, t *storage.Table, row []any, indexNames []str
 			return err
 		}
 	}
-	if wal != nil {
+	if wal.active() {
 		return wal.logInsert(*env, rowID, row, t.Cols)
 	}
 	return nil

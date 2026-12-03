@@ -737,6 +737,20 @@ GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -bench '^Benchmark(AdvancedWAL|SQLiteWAL)PreparedKeyValueUpsert$' -benchmem -benchtime=100x -count=7
 ```
 
+### WAL statement state
+
+The AdvancedWAL table handle is a local value. Eligible single-row INSERTs
+and UPSERTs also reuse their statement's WAL state in the existing execution
+pool. The executor clears it after commit or rollback handling, before
+returning the execution to the pool.
+
+On the durable 64-write BLOB UPSERT batch above, seven alternating pairs
+against `73ab5a0` reduced median heap use from 50,282 to 45,659 B and from
+898 to 770 allocations per batch. Medians were 265.5 and 264.1 µs, with a
+paired median reduction of 3.2 µs. The current SQLite control took 102.0 µs
+and used 14,887 B and 525 allocations per batch. Prepared in-memory INSERT
+and UPSERT controls kept their allocation counts.
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads

@@ -66,15 +66,22 @@ var noWALStatement = &statementWAL{}
 // recovery replays it only in the committed case. Otherwise the statement is
 // its own implicitly-committed transaction, which is the correct autocommit
 // behavior.
-func newStatementWAL(db *storage.DB) *statementWAL {
+// Eligible single-row INSERTs keep the state with their pooled execution.
+func newStatementWAL(db *storage.DB, insert *singleInsertExecution) *statementWAL {
 	wal := db.StatementAdvancedWAL()
 	if wal == nil {
 		return noWALStatement
 	}
-	if txID, ok := db.AmbientWALTx(); ok {
-		return &statementWAL{wal: wal, txID: txID, started: true, ambient: true}
+
+	var state *statementWAL
+	if insert != nil {
+		state = &insert.wal
+	} else {
+		state = new(statementWAL)
 	}
-	return &statementWAL{wal: wal}
+	txID, ambient := db.AmbientWALTx()
+	*state = statementWAL{wal: wal, txID: txID, started: ambient, ambient: ambient}
+	return state
 }
 
 func (s *statementWAL) begin() error {
@@ -118,47 +125,43 @@ func (s *statementWAL) abort(db *storage.DB) error {
 	return err
 }
 
-// beginWALAuto starts an implicit WAL transaction for a statement against
-// table, if an AdvancedWAL is attached to env's DB. Callers must call
-// commit() exactly once, after all rows for the statement have been logged
-// (typically via defer, checking the returned error only where a mid-loop
-// failure should abort the statement — see executeInsertAllColumns for the
-// pattern).
-//
-// With no AdvancedWAL attached — the default — it returns a nil *walAuto
-// rather than an inert allocated one. Every method on the type is written to
-// accept a nil receiver, so callers need no extra check and every mutating
-// statement saves an allocation it would otherwise make and never use.
-func beginWALAuto(env ExecEnv, table string) (*walAuto, error) {
-	if env.statementWAL != nil {
-		if err := env.statementWAL.begin(); err != nil {
-			return nil, err
+// beginWALAuto returns a table-local handle to the statement's transaction.
+// A standalone handler starts its own implicit transaction and calls commit
+// after logging all rows. The zero handle is inert without an AdvancedWAL.
+func beginWALAuto(env ExecEnv, table string) (walAuto, error) {
+	if state := env.statementWAL; state != nil {
+		if state.wal == nil {
+			return walAuto{}, nil
 		}
-		if env.statementWAL.wal == nil {
-			return nil, nil
+		if err := state.begin(); err != nil {
+			return walAuto{}, err
 		}
-		return &walAuto{
-			wal:            env.statementWAL.wal,
-			txID:           env.statementWAL.txID,
+		return walAuto{
+			wal:            state.wal,
+			txID:           state.txID,
 			table:          table,
 			deferredCommit: true,
 		}, nil
 	}
 	wal := env.db.AdvancedWAL()
 	if wal == nil {
-		return nil, nil
+		return walAuto{}, nil
 	}
 	txID := wal.NewAutoTxID()
 	if _, err := wal.LogBegin(txID); err != nil {
-		return nil, err
+		return walAuto{}, err
 	}
-	return &walAuto{wal: wal, txID: txID, table: table}, nil
+	return walAuto{wal: wal, txID: txID, table: table}, nil
+}
+
+func (a *walAuto) active() bool {
+	return a != nil && a.wal != nil
 }
 
 // startRow marks the attempt before writing. A WAL I/O error may leave bytes
 // on disk even when logging did not return a successful LSN.
 func (a *walAuto) startRow(env ExecEnv) bool {
-	if a == nil || a.wal == nil {
+	if !a.active() {
 		return false
 	}
 	if s := env.statementWAL; s != nil && s.ambient {
@@ -191,11 +194,10 @@ func (a *walAuto) logDelete(env ExecEnv, rowIdx int, before []any, cols []storag
 	return err
 }
 
-// commit finalizes the implicit transaction. Call unconditionally (e.g. via
-// defer) once all rows have been logged; it is a no-op when no AdvancedWAL
-// is attached or beginWALAuto never started a transaction.
+// commit finalizes a standalone handler's transaction. The outer statement
+// finalizes its own transaction after all handlers have completed.
 func (a *walAuto) commit() error {
-	if a == nil || a.wal == nil {
+	if !a.active() {
 		return nil
 	}
 	if a.deferredCommit {
