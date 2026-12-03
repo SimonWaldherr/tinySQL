@@ -6,6 +6,7 @@ package engine
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -46,7 +47,14 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 		defer probePhase.finish(-1)
 	}
 
-	outRows := make([]Row, 0, min(len(plan.left.Rows), len(plan.right.Rows)))
+	capacity := min(len(plan.left.Rows), len(plan.right.Rows))
+	var outRows []Row
+	if columns != nil && directJoinColumnarProjections(plan.projs) {
+		*columns = newColumnarResult(plan.outputCols, min(capacity, 64))
+	} else {
+		columns = nil
+		outRows = make([]Row, 0, capacity)
+	}
 	for i, left := range plan.left.Rows {
 		// Check context cancellation every 64 rows to reduce channel-select overhead.
 		if i&63 == 0 {
@@ -78,6 +86,21 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 					continue
 				}
 			}
+			if columns != nil {
+				if columns.RowCount == cap(columns.Values[0]) {
+					additional := max(columns.RowCount, 64)
+					if rightByKey.next == nil {
+						// With unique right keys, each remaining left row yields at most one match.
+						additional = min(additional, len(plan.left.Rows)-i)
+					}
+					for col := range columns.Values {
+						columns.Values[col] = slices.Grow(columns.Values[col], additional)
+					}
+				}
+				appendDirectJoinColumns(plan.projs, [2][]any{left, right}, columns)
+				columns.RowCount++
+				continue
+			}
 			out, err := projectJoinRawRow(plan, left, right)
 			if err != nil {
 				return nil, true, err
@@ -85,8 +108,30 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 			outRows = append(outRows, out)
 		}
 	}
+	if columns != nil {
+		probePhase.finish(int64(columns.RowCount))
+		return nil, true, nil
+	}
 	probePhase.finish(int64(len(outRows)))
 	return &ResultSet{Cols: plan.outputCols, Rows: outRows}, true, nil
+}
+
+func directJoinColumnarProjections(projs []simpleProjection) bool {
+	if len(projs) == 0 {
+		return false
+	}
+	for _, projection := range projs {
+		if projection.colIdx < 0 || projection.side < 0 || projection.altKey != "" {
+			return false
+		}
+	}
+	return distinctProjectionsSafe(projs)
+}
+
+func appendDirectJoinColumns(projs []simpleProjection, raw [2][]any, columns *ColumnarResultSet) {
+	for col, projection := range projs {
+		columns.Values[col] = append(columns.Values[col], raw[projection.side][projection.colIdx])
+	}
 }
 
 // Row IDs are one-based so zero is both a missing bucket and the end of a

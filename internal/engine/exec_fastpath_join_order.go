@@ -213,10 +213,7 @@ func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightBy
 		left, right := leftRows[item[0]], rightByKey.rows[item[1]]
 		if columns != nil {
 			// Ranked plans have direct projections with unique output names.
-			raw := [2][]any{left, right}
-			for col, projection := range plan.projs {
-				columns.Values[col] = append(columns.Values[col], raw[projection.side][projection.colIdx])
-			}
+			appendDirectJoinColumns(plan.projs, [2][]any{left, right}, columns)
 			continue
 		}
 		row, err := projectJoinRawRow(plan, left, right)

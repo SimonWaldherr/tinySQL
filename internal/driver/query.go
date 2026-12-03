@@ -164,7 +164,22 @@ func prefersColumnarResult(s *engine.Select) bool {
 	if len(s.Joins) == 0 {
 		return len(s.GroupBy) != 0 && len(s.OrderBy) == 0
 	}
-	return len(s.Joins) == 1 && len(s.OrderBy) != 0 && s.Limit != nil && *s.Limit > 0 && s.Where == nil
+	if len(s.Joins) != 1 {
+		return false
+	}
+	if len(s.OrderBy) != 0 {
+		return s.Limit != nil && *s.Limit > 0 && s.Where == nil
+	}
+	if s.Joins[0].Type != engine.JoinInner || s.Distinct || len(s.DistinctOn) != 0 ||
+		len(s.GroupBy) != 0 || s.Having != nil || s.Union != nil || s.Limit != nil || s.Offset != nil {
+		return false
+	}
+	for _, projection := range s.Projs {
+		if _, ok := projection.Expr.(*engine.VarRef); !ok || projection.Star {
+			return false
+		}
+	}
+	return true
 }
 
 // CheckNamedValue preserves tinySQL's vector/JSON extensions while honoring

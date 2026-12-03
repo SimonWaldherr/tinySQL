@@ -55,11 +55,12 @@ for row := 0; row < result.RowCount; row++ {
 
 `ExecuteColumnar` accepts a parsed SELECT. `ColumnarResultSet` contains `Cols`,
 `Values[column][row]`, and `RowCount`; each cell is `any` and SQL NULL is `nil`.
-Simple unordered physical-table scans write directly to column slices. Complex
-queries such as joins, sorts, DISTINCT, CTEs, and alias collisions transpose
-the ordinary executor's final result. Eligible single-table `GROUP BY` queries
-with direct projections and no `ORDER BY` write their final groups into the
-column slices after applying `HAVING`, `LIMIT`, and `OFFSET`.
+Simple unordered physical-table scans and eligible inner equi-joins write
+directly to column slices. The columnar API transposes results that use the
+ordinary row executor, including projections with alias collisions.
+Eligible single-table `GROUP BY` queries with direct projections and no
+`ORDER BY` write their final groups into the column slices after applying
+`HAVING`, `LIMIT`, and `OFFSET`.
 In the 20,000-group `BenchmarkColumnarGroupBy`, this reduced allocated bytes
 from 13.69 MB to 6.81 MB per query.
 
@@ -73,6 +74,42 @@ behavior as ordinary execution. It rejects non-SELECT statements. Returned
 slices belong to the caller and are not reused. Nested cell values follow the
 existing row API's ownership rules. Results remain fully materialized; use
 `ExecuteStream` when the entire output should not stay resident.
+
+## Unpaged joins
+
+An unpaged two-table inner equi-join with direct projections and unique
+output names appends its matches to positional columns. It uses the same
+hash probe, filters, and encounter order as ordinary row execution.
+Column buffers start with at most 64 rows of capacity and grow as matches
+arrive. When every right key has at most one match, the remaining left rows
+bound the requested growth. Computed projections, stars, and colliding aliases
+use the row executor.
+
+`BenchmarkParityJoinProjection` checks the projected values and match counts
+through `database/sql`. It joins 10,000 fact rows with 64 dimension rows
+and runs both a full projection and a filter that returns 32 matches.
+In the full-result baseline, individual projection maps accounted for 88%
+of allocated Go bytes and growth of the map slice accounted for another 7%.
+
+These are medians of three 250 ms samples on an Apple M2 Max with Go 1.27.4
+and one Go worker. The two tinySQL builds were interleaved against `9352616`
+with the same fixture. Ordered JOIN and ranked JOIN aggregate controls had
+the same allocation counts in both builds.
+
+| Result | Engine | Time per query | B/op | Allocations/op |
+| --- | --- | ---: | ---: | ---: |
+| 10,000 rows | tinySQL before | 3.635 ms | 3,826,965 | 39,665 |
+| 10,000 rows | tinySQL after | 2.294 ms | 1,287,992 | 19,675 |
+| 10,000 rows | SQLite | 4.076 ms | 476,489 | 49,661 |
+| 32 rows | tinySQL before | 55.53 µs | 11,745 | 73 |
+| 32 rows | tinySQL after | 51.34 µs | 4,065 | 13 |
+| 32 rows | SQLite | 19.83 µs | 1,600 | 113 |
+
+```sh
+GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityJoinProjection$/^(Full|Selective)$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```
 
 ## Verify and measure locally
 
