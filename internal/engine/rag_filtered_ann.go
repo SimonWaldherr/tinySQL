@@ -2,7 +2,10 @@ package engine
 
 import (
 	"context"
+	"os"
+	"strconv"
 	"sync"
+	"unsafe"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -14,6 +17,7 @@ import (
 const (
 	maxRAGFilteredANNCaches      = 64
 	ragFilteredANNCompactDivisor = 4
+	ragFilteredANNDefaultBytes   = 256 << 20
 )
 
 type ragFilteredANNKey struct {
@@ -31,26 +35,41 @@ type ragFilteredANNBuildCall struct {
 	err  error
 }
 
+type ragFilteredANNCacheEntry struct {
+	idx   *vecHNSWIndex
+	bytes uint64
+}
+
 var ragFilteredANNCache = struct {
 	sync.RWMutex
-	entries map[ragFilteredANNKey]*vecHNSWIndex
-	builds  map[ragFilteredANNKey]*ragFilteredANNBuildCall
+	entries  map[ragFilteredANNKey]ragFilteredANNCacheEntry
+	builds   map[ragFilteredANNKey]*ragFilteredANNBuildCall
+	bytes    uint64
+	maxBytes uint64
 }{
-	entries: make(map[ragFilteredANNKey]*vecHNSWIndex),
-	builds:  make(map[ragFilteredANNKey]*ragFilteredANNBuildCall),
+	entries:  make(map[ragFilteredANNKey]ragFilteredANNCacheEntry),
+	builds:   make(map[ragFilteredANNKey]*ragFilteredANNBuildCall),
+	maxBytes: ragFilteredANNCacheLimit(),
+}
+
+func ragFilteredANNCacheLimit() uint64 {
+	if bytes, err := strconv.ParseUint(os.Getenv("TINYSQL_RAG_CACHE_FILTERED_ANN_BYTES"), 10, 64); err == nil {
+		return bytes
+	}
+	return ragFilteredANNDefaultBytes
 }
 
 func getRAGFilteredANNIndex(ctx context.Context, tenant string, table *storage.Table, colIdx int, metric string, dims int, filter *ragRowFilter, cache vecSearchColumnCacheEntry) (*vecHNSWIndex, error) {
 	key := ragFilteredANNKey{tenant: tenant, table: table, version: table.Version, colIdx: colIdx, metric: metric, filter: filter}
 	ragFilteredANNCache.RLock()
-	idx := ragFilteredANNCache.entries[key]
+	idx := ragFilteredANNCache.entries[key].idx
 	ragFilteredANNCache.RUnlock()
 	if idx != nil {
 		return idx, nil
 	}
 
 	ragFilteredANNCache.Lock()
-	if idx = ragFilteredANNCache.entries[key]; idx != nil {
+	if idx = ragFilteredANNCache.entries[key].idx; idx != nil {
 		ragFilteredANNCache.Unlock()
 		return idx, nil
 	}
@@ -72,28 +91,119 @@ func getRAGFilteredANNIndex(ctx context.Context, tenant string, table *storage.T
 	} else {
 		call.idx, call.err = buildRAGFilteredANNIndex(ctx, table, metric, dims, cache, filter)
 	}
+	record := ragFilteredANNCacheEntry{idx: call.idx}
+	if call.err == nil && call.idx != nil {
+		record.bytes = ragFilteredANNBytes(key, call.idx, cache)
+	}
 
 	ragFilteredANNCache.Lock()
 	delete(ragFilteredANNCache.builds, key)
 	if call.err == nil && call.idx != nil && table.Version == key.version {
-		// Compact graphs retain immutable packed vectors. Retire older
-		// generations so the ACL cache cannot pin obsolete payloads.
-		for stale := range ragFilteredANNCache.entries {
-			if stale.tenant == key.tenant && stale.table == key.table && stale.version != key.version {
-				delete(ragFilteredANNCache.entries, stale)
-			}
-		}
-		if len(ragFilteredANNCache.entries) >= maxRAGFilteredANNCaches {
-			for stale := range ragFilteredANNCache.entries {
-				delete(ragFilteredANNCache.entries, stale)
-				break
-			}
-		}
-		ragFilteredANNCache.entries[key] = call.idx
+		putRAGFilteredANNEntryLocked(key, record)
 	}
 	close(call.done)
 	ragFilteredANNCache.Unlock()
 	return call.idx, call.err
+}
+
+func putRAGFilteredANNEntryLocked(key ragFilteredANNKey, record ragFilteredANNCacheEntry) {
+	// Retire obsolete generations even when a new graph cannot be retained.
+	for stale, previous := range ragFilteredANNCache.entries {
+		if stale.tenant == key.tenant && stale.table == key.table && stale.version != key.version {
+			deleteRAGFilteredANNEntryLocked(stale, previous)
+		}
+	}
+	if record.bytes > ragFilteredANNCache.maxBytes {
+		return
+	}
+	if previous, ok := ragFilteredANNCache.entries[key]; ok {
+		deleteRAGFilteredANNEntryLocked(key, previous)
+	}
+	limit := ragFilteredANNCache.maxBytes - record.bytes
+	if len(ragFilteredANNCache.entries) >= maxRAGFilteredANNCaches || ragFilteredANNCache.bytes > limit {
+		for oldKey, old := range ragFilteredANNCache.entries {
+			deleteRAGFilteredANNEntryLocked(oldKey, old)
+			if len(ragFilteredANNCache.entries) < maxRAGFilteredANNCaches && ragFilteredANNCache.bytes <= limit {
+				break
+			}
+		}
+	}
+	ragFilteredANNCache.entries[key] = record
+	ragFilteredANNCache.bytes += record.bytes
+}
+
+func deleteRAGFilteredANNEntryLocked(key ragFilteredANNKey, record ragFilteredANNCacheEntry) {
+	delete(ragFilteredANNCache.entries, key)
+	ragFilteredANNCache.bytes -= record.bytes
+}
+
+// Account the unpublished graph once. Estimate filter storage without reading
+// the mutable lazy int32 view, which other searches may be populating.
+func ragFilteredANNBytes(key ragFilteredANNKey, idx *vecHNSWIndex, source vecSearchColumnCacheEntry) uint64 {
+	const mapSlot = uint64(unsafe.Sizeof(key) + unsafe.Sizeof(ragFilteredANNCacheEntry{}) + 32)
+	const intBytes = uint64(unsafe.Sizeof(int(0)))
+	const layerBytes = uint64(unsafe.Sizeof([]int(nil)))
+	bytes := mapSlot + uint64(unsafe.Sizeof(*idx)) + uint64(len(key.tenant)) + uint64(len(key.metric))
+	if key.filter != nil {
+		bytes += uint64(unsafe.Sizeof(*key.filter)) + uint64(cap(key.filter.rows))*intBytes + uint64(len(key.filter.rows))*4
+	}
+	bytes += uint64(cap(idx.levels)+cap(idx.filteredRows))*intBytes + uint64(cap(idx.neighbors))*uint64(unsafe.Sizeof([][]int(nil)))
+	remainingLayers := 0
+	for _, layers := range idx.neighbors {
+		if idx.filteredCache == nil {
+			bytes += uint64(cap(layers)) * layerBytes
+		} else {
+			// Compact builds allocate header batches in node order, clamping
+			// each node's slice. Replay that packing to count their spare slots.
+			if len(layers) > remainingLayers {
+				bytes += vecHNSWLayerBatchSlots * layerBytes
+				remainingLayers = vecHNSWLayerBatchSlots
+			}
+			remainingLayers -= len(layers)
+		}
+		for _, links := range layers {
+			bytes += uint64(cap(links)) * intBytes
+		}
+	}
+	if local := idx.filteredCache; local != nil {
+		bytes += uint64(unsafe.Sizeof(*local)) + uint64(cap(local.segments))*uint64(unsafe.Sizeof(vecColumnSegment{}))
+		for _, segment := range local.segments {
+			bytes += uint64(cap(segment.data))*8 + uint64(cap(segment.vectors))*uint64(unsafe.Sizeof([]float64(nil))) +
+				uint64(cap(segment.norms))*8 + uint64(cap(segment.valid))
+		}
+		if source.table != nil {
+			bytes += ragFilteredANNBorrowedBytes(source, idx.filteredRows)
+		}
+	}
+	return bytes
+}
+
+func ragFilteredANNBorrowedBytes(source vecSearchColumnCacheEntry, rows []int) uint64 {
+	var bytes uint64
+	var lastPacked *vecColumnSegment
+	for _, row := range rows {
+		if override, ok := source.overrides[row]; ok {
+			bytes += uint64(cap(override.vector)) * 8
+			continue
+		}
+		segment := source.segmentFor(row)
+		if segment == nil {
+			continue
+		}
+		vector := segment.vectors[row-segment.start]
+		if vector == nil {
+			continue
+		}
+		if cap(segment.data) == 0 {
+			bytes += uint64(cap(vector)) * 8
+		} else if segment != lastPacked {
+			// The allowed IDs are sorted. Charge each touched packed segment
+			// once, including any removed rows its backing array still holds.
+			bytes += uint64(cap(segment.data)) * 8
+			lastPacked = segment
+		}
+	}
+	return bytes
 }
 
 func buildRAGFilteredANNIndex(ctx context.Context, table *storage.Table, metric string, dims int, cache vecSearchColumnCacheEntry, filter *ragRowFilter) (*vecHNSWIndex, error) {
@@ -272,9 +382,9 @@ func (idx *vecHNSWIndex) searchFiltered(ctx context.Context, query []float64, qu
 
 func purgeRAGFilteredANNCachesFor(tenant, table string) {
 	ragFilteredANNCache.Lock()
-	for key := range ragFilteredANNCache.entries {
+	for key, record := range ragFilteredANNCache.entries {
 		if key.table.Name == table && (tenant == "" || key.tenant == tenant) {
-			delete(ragFilteredANNCache.entries, key)
+			deleteRAGFilteredANNEntryLocked(key, record)
 		}
 	}
 	ragFilteredANNCache.Unlock()

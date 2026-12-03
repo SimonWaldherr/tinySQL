@@ -579,6 +579,41 @@ GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
   -bench '^BenchmarkFilteredANN(GraphBuild|SelectiveSQL)$' -benchmem -benchtime=200ms -count=5
 ```
 
+### Filtered ANN retention
+
+The filtered HNSW cache has a 256 MiB estimated byte budget and a 64-graph
+limit across databases. Set `TINYSQL_RAG_CACHE_FILTERED_ANN_BYTES` to an
+unsigned decimal byte count at startup. Zero disables retention.
+
+The estimate includes graph headers and link capacities, the authorization
+filter, and the graph's vector storage. A cold compact graph owns its packed
+vectors. A warm compact graph is charged for each source segment it touches
+and each borrowed update payload, including any spare backing capacity.
+Graphs sharing a segment can each be charged for it.
+
+An oversized graph serves its caller and compatible requests already waiting
+for that build. Publishing or bypassing a new version retires obsolete
+generations for that table and tenant. The budget covers retained graph entries
+after a build.
+
+The pressure benchmark runs eight distinct filtered SQL queries against
+32,768 vectors of 64 dimensions. Each filter permits 4,096 rows. With an
+8 MiB budget, retained graphs fell from eight to two, and their packed vector
+arrays fell from 16 MiB to 4 MiB. The cold batch starts with the row filters
+warm and the graphs cold. The warm control repeats one query against a
+retained graph. Median cold batch time went from 160.86 to 163.66 ms. The
+warm query took 8.75 to 8.70 µs and used about 5,465 B/op and 40 allocations.
+
+These are medians of five 250 ms runs on Apple M2 Max with Go 1.27.4 and
+`GOMAXPROCS=2`. The same SQL fixture runs against the `6cc3ebe` cache
+implementation through a Go overlay for the baseline.
+
+```sh
+TINYSQL_RAG_CACHE_FILTERED_ANN_BYTES=8388608 GOMAXPROCS=2 \
+  go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^BenchmarkFilteredANNRetentionPressure$' -benchmem -benchtime=250ms -count=5
+```
+
 ## Column summaries, override reuse and IVF storage
 
 Repeated warm-up calls reuse a small, synchronized column-shape summary rather

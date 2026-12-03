@@ -1181,7 +1181,10 @@ func (idx *vecHNSWIndex) insertHNSWNode(rowIdx int, cache vecSearchColumnCacheEn
 	idx.insertHNSWNodeWithArena(rowIdx, cache, visited, scratch, nil)
 }
 
-const vecHNSWSmallForward = vecHNSWM / 4
+const (
+	vecHNSWSmallForward    = vecHNSWM / 4
+	vecHNSWLayerBatchSlots = 256
+)
 
 // hnswBuildArena is local to one unpublished filtered graph. It allocates
 // layer headers in batches and keeps one released link buffer of each forward
@@ -1196,7 +1199,7 @@ func (a *hnswBuildArena) nodeLayers(count int) [][]int {
 		return make([][]int, count)
 	}
 	if len(a.layers) < count {
-		a.layers = make([][]int, 256)
+		a.layers = make([][]int, vecHNSWLayerBatchSlots)
 	}
 	layers := a.layers[:count:count]
 	a.layers = a.layers[count:]

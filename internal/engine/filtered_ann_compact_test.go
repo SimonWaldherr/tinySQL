@@ -309,8 +309,8 @@ func TestFilteredANNCompactRetiresOldCacheGenerations(t *testing.T) {
 	}
 	ragFilteredANNCache.RLock()
 	defer ragFilteredANNCache.RUnlock()
-	for key, idx := range ragFilteredANNCache.entries {
-		if key.tenant == tenant && key.table == table && (key.version != table.Version || idx != current) {
+	for key, entry := range ragFilteredANNCache.entries {
+		if key.tenant == tenant && key.table == table && (key.version != table.Version || entry.idx != current) {
 			t.Fatal("obsolete graph generation still pins its selected payloads")
 		}
 	}
