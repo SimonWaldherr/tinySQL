@@ -125,6 +125,26 @@ func TestRAGFusionDenseMatchesSparseIndex(t *testing.T) {
 	}
 }
 
+func TestRAGFusionRankWidthBoundary(t *testing.T) {
+	const count = math.MaxUint16 + 1
+	table := &storage.Table{Rows: make([][]any, count+1)}
+	vec := make([]vecScoredRow, count)
+	for i := range vec {
+		vec[i] = vecScoredRow{rowIdx: i, distance: float64(i)}
+	}
+	vec[0].rowIdx = -1
+	for _, vectors := range []int{count - 3, count - 2, count} {
+		// Late vector rows must keep their original rank and carry the text
+		// score even when the candidate count crosses the compact range.
+		fts := []ftsScored{{rowIdx: vectors - 1, score: 2}, {rowIdx: count, score: 1}}
+		got := ragFuseNativeCandidates(table, vec[:vectors], fts, 60, 6)
+		want := fullSortRAGFusion(len(table.Rows), vec[:vectors], fts, 60)[:6]
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("vectors=%d: fusion differs from full sort", vectors)
+		}
+	}
+}
+
 func TestRAGFuseVectorOnlyWindowMatchesGeneralPath(t *testing.T) {
 	table := benchmarkRAGFuseTable(100)
 	vec := []vecScoredRow{

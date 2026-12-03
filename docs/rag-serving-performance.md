@@ -784,6 +784,33 @@ and duplicate-row handling.
 These are medians of five 200 ms runs with the command above on Apple M2 Max
 with Go 1.27.4. The pre-change run used the `d8996da` fusion implementation.
 
+### Compact branch ranks
+
+Fusion stores each pair of branch ranks in four bytes when the combined
+window fits in 65,535 entries. On 64-bit systems that reduces the rank
+scratch for 1,024 candidates per branch from 32 KiB to 8 KiB. Larger
+windows use native-width ranks. Both paths use the original one-based ranks
+for RRF scoring and candidate encounter order to break score ties.
+
+| Workload | Go B/op before → after | Allocs/op before → after | Median time before → after |
+| --- | ---: | ---: | ---: |
+| Warm hybrid SQL, 1,024 candidates per branch | 193,448 → 168,872 | 134 → 134 | 566.69 → 578.02 µs |
+| Fusion and output, 4,096 candidates per branch | 166,136 → 67,832 | 200 → 200 | 32.83 → 31.28 µs |
+| Sparse fusion and output, 256 candidates per branch | 45,336 → 39,192 | 201 → 201 | 12.83 → 12.76 µs |
+| Fusion and output, 24 candidates per branch | 4,848 → 4,848 | 53 → 53 | 2.11 → 2.22 µs |
+| Warm hybrid SQL, 24 candidates per branch | 31,856 → 31,856 | 137 → 137 | 280.99 → 259.82 µs |
+| Filtered hybrid SQL, 24 candidates per branch | 31,872 → 31,872 | 136 → 136 | 126.52 → 128.22 µs |
+| Cold hybrid SQL, 24 candidates per branch | 75,845,352 → 75,845,352 | 4,765 → 4,765 | 80.35 → 82.04 ms |
+
+Results are medians of five 200 ms runs on Apple M2 Max with Go 1.27.4 and
+`GOMAXPROCS=2`. The baseline used `4556a8b`.
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^Benchmark(RAGHybridSearch(Wide|PreFilterSelective)?|RAGHybridColdCache|RAGFuseCandidates)$' \
+  -benchmem -benchtime=200ms -count=5
+```
+
 ## Context index memory
 
 The context index stores document identity in its directory. Each chunk

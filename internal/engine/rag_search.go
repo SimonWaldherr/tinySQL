@@ -391,12 +391,12 @@ type ragNativeCandidate struct {
 
 // The original ranks identify both inputs, including their row IDs and
 // diagnostics. Zero means that the branch did not retrieve this candidate.
-type ragFusionRanks struct {
-	vecRank int
-	ftsRank int
+type ragFusionRanks[Rank uint16 | int] struct {
+	vecRank Rank
+	ftsRank Rank
 }
 
-func (r ragFusionRanks) rowIdx(vecRows []vecScoredRow, ftsRows []ftsScored) int {
+func (r ragFusionRanks[Rank]) rowIdx(vecRows []vecScoredRow, ftsRows []ftsScored) int {
 	if r.vecRank > 0 {
 		return vecRows[r.vecRank-1].rowIdx
 	}
@@ -421,10 +421,18 @@ func ragFuseNativeCandidates(table *storage.Table, vecRows []vecScoredRow, ftsRo
 	if len(ftsRows) == 0 && rrfK >= 0 {
 		return ragVectorOnlyCandidates(rowCount, vecRows, rrfK, k)
 	}
+	// The combined window bounds both the one-based ranks and slot numbers.
+	// Use the full integer width for windows that exceed the compact range.
+	candidateCap := len(vecRows) + len(ftsRows)
+	if candidateCap <= math.MaxUint16 {
+		return ragFuseRanks[uint16](rowCount, vecRows, ftsRows, rrfK, k, candidateCap)
+	}
+	return ragFuseRanks[int](rowCount, vecRows, ftsRows, rrfK, k, candidateCap)
+}
 
+func ragFuseRanks[Rank uint16 | int](rowCount int, vecRows []vecScoredRow, ftsRows []ftsScored, rrfK float64, k, candidateCap int) []ragNativeCandidate {
 	// The two retrieval branches operate on the same immutable table snapshot,
 	// so a physical row index is a complete identity.
-	candidateCap := len(vecRows) + len(ftsRows)
 	var denseSlots []uint16
 	var sparseSlots map[int]int
 	// Only the text branch probes the index. Even a wide vector window takes
@@ -437,16 +445,16 @@ func ragFuseNativeCandidates(table *storage.Table, vecRows []vecScoredRow, ftsRo
 			sparseSlots = make(map[int]int, min(candidateCap, rowCount))
 		}
 	}
-	var small [ragFusionLinearCandidateLimit]ragFusionRanks
+	var small [ragFusionLinearCandidateLimit]ragFusionRanks[Rank]
 	candidates := small[:0]
 	if candidateCap > len(small) {
-		candidates = make([]ragFusionRanks, 0, candidateCap)
+		candidates = make([]ragFusionRanks[Rank], 0, candidateCap)
 	}
 	for rank, candidate := range vecRows {
 		if candidate.rowIdx < 0 || candidate.rowIdx >= rowCount {
 			continue
 		}
-		candidates = append(candidates, ragFusionRanks{vecRank: rank + 1})
+		candidates = append(candidates, ragFusionRanks[Rank]{vecRank: Rank(rank + 1)})
 		if denseSlots != nil {
 			denseSlots[candidate.rowIdx] = uint16(len(candidates))
 		} else if sparseSlots != nil {
@@ -474,14 +482,14 @@ func ragFuseNativeCandidates(table *storage.Table, vecRows []vecScoredRow, ftsRo
 			}
 		}
 		if position < 0 {
-			candidates = append(candidates, ragFusionRanks{ftsRank: rank + 1})
+			candidates = append(candidates, ragFusionRanks[Rank]{ftsRank: Rank(rank + 1)})
 			if denseSlots != nil {
 				denseSlots[candidate.rowIdx] = uint16(len(candidates))
 			} else if sparseSlots != nil {
 				sparseSlots[candidate.rowIdx] = len(candidates)
 			}
 		} else {
-			candidates[position].ftsRank = rank + 1
+			candidates[position].ftsRank = Rank(rank + 1)
 		}
 	}
 
@@ -503,7 +511,7 @@ func ragFuseNativeCandidates(table *storage.Table, vecRows []vecScoredRow, ftsRo
 	for i, hit := range ranked {
 		ranks := candidates[hit.rowIdx]
 		entry := ragNativeCandidate{
-			rowIdx: ranks.rowIdx(vecRows, ftsRows), vecRank: ranks.vecRank, ftsRank: ranks.ftsRank,
+			rowIdx: ranks.rowIdx(vecRows, ftsRows), vecRank: int(ranks.vecRank), ftsRank: int(ranks.ftsRank),
 			rrfScore: -hit.distance,
 		}
 		if ranks.vecRank > 0 {
