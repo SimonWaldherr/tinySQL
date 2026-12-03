@@ -148,7 +148,7 @@ func executeCachedInsert(env ExecEnv, s *Insert) (*ResultSet, error) {
 			if len(columns) != 0 {
 				index = columns[j]
 			}
-			value, err := evalInsertValue(&env, expr, nil)
+			value, err := evalInsertValue(&env, expr)
 			if err != nil {
 				return nil, err
 			}

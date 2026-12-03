@@ -35,11 +35,10 @@ func executeInsert(env ExecEnv, s *Insert) (*ResultSet, error) {
 			return nil, err
 		}
 	}
-	tmp := Row{}
 	if len(s.Cols) == 0 {
-		return executeInsertAllColumns(env, s, t, tmp, &rows)
+		return executeInsertAllColumns(env, s, t, &rows)
 	}
-	return executeInsertSpecificColumns(env, s, t, tmp, &rows)
+	return executeInsertSpecificColumns(env, s, t, &rows)
 }
 
 func executeInsertSource(env ExecEnv, sel *Select) (insertRowSource, error) {
@@ -141,12 +140,13 @@ func (s *insertRowSource) at(i int) []Expr {
 }
 
 // VALUES literals, bound parameters and INSERT SELECT's reusable literal slots
-// already hold their value. Only expressions need the evaluation environment.
-func evalInsertValue(env *ExecEnv, expr Expr, row Row) (any, error) {
+// already hold their value. VALUES expressions have no current row and get
+// any outer or trigger bindings through the evaluation environment.
+func evalInsertValue(env *ExecEnv, expr Expr) (any, error) {
 	if literal, ok := expr.(*Literal); ok {
 		return literal.Val, nil
 	}
-	return evalExpr(*env, expr, row)
+	return evalExpr(*env, expr, nil)
 }
 
 func coerceCompactUpsertColumnValue(expr Expr, value any, column storage.Column) (any, error) {
@@ -158,7 +158,7 @@ func coerceCompactUpsertColumnValue(expr Expr, value any, column storage.Column)
 	return coerceColumnValue(value, column)
 }
 
-func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, tmp Row, rows *insertRowSource) (*ResultSet, error) {
+func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *insertRowSource) (*ResultSet, error) {
 	rowCount := rows.len()
 	expected := len(t.Cols)
 	plan := env.planFor(s)
@@ -272,7 +272,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, tmp Row, 
 			}
 			row = arena.row(expected)
 			for i, e := range vals {
-				v, err := evalInsertValue(&env, e, tmp)
+				v, err := evalInsertValue(&env, e)
 				if err != nil {
 					return nil, err
 				}
@@ -359,7 +359,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, tmp Row, 
 	return finishInsert(env, s, t, wal, inserted, updated, returningRows)
 }
 
-func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, tmp Row, rows *insertRowSource) (*ResultSet, error) {
+func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows *insertRowSource) (*ResultSet, error) {
 	rowCount := rows.len()
 	colIdx := make([]int, len(s.Cols))
 	for i, name := range s.Cols {
@@ -451,7 +451,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, tmp 
 			}
 		}
 		for i, idx := range colIdx {
-			v, err := evalInsertValue(&env, vals[i], tmp)
+			v, err := evalInsertValue(&env, vals[i])
 			if err != nil {
 				return nil, err
 			}

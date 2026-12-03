@@ -543,6 +543,17 @@ GOMAXPROCS=1 go test -p 1 ./internal/engine -run '^$' \
   -bench '^BenchmarkUpsertBatch$/^ValueOnlyIndexed$' -benchmem -benchtime=300ms -count=7
 ```
 
+INSERT evaluates `VALUES` expressions without allocating an empty current-row
+map. Nested expressions keep access to their outer and trigger bindings
+through the evaluation environment.
+
+Seven alternating 300 ms samples against `f191d91` on the same prepared
+BLOB fixture gave medians of 1,929 → 1,895 ns, 644 → 596 B/op and
+13 → 12 allocations per UPSERT. SQLite used 2,293 ns, 236 B/op and nine
+allocations in the current runs. Seven alternating 15,000-operation
+in-memory plain INSERT samples used 772 → 724 B/op and 9 → 8 allocations.
+The plain INSERT paired median latency decreased by 19 ns for both engines.
+
 ## Cold paged BLOB reads
 
 For a cold, contiguous overflow chain in a read-only archive, the pager reads
