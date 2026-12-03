@@ -396,6 +396,36 @@ GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
   -benchmem -benchtime=250ms -count=3
 ```
 
+### Shared layout for aggregate states
+
+Group keys, MIN/MAX values and SUM/AVG accumulators share slice headers and
+layout information within each arena block. A group stores its position in
+the block and keeps its own count span. Reusing an ordered group candidate
+clears only that group's values. Decimal and DISTINCT state still allocate
+on demand per group.
+
+On the same Apple M2 Max with Go 1.27.4 and two Go workers, three matched
+250 ms samples against `6cc3ebe` gave these allocation medians. Sharing the
+layout adds one metadata allocation per block and reduces its total bytes.
+
+| tinySQL workload | B/op before → after | Allocs/op before → after |
+| --- | ---: | ---: |
+| Ranked JOIN aggregate page | 13,991 → 11,767 | 137 → 142 |
+| Single-table aggregate | 22,617 → 20,393 | 249 → 254 |
+| Shallow ordered group page | 47,270 → 42,182 | 182 → 188 |
+| Shuffled group page | 74,645 → 69,556 | 184 → 190 |
+| Deep ordered group page | 162,043 → 139,770 | 207 → 219 |
+
+Median ranked JOIN time was 502 µs before and 496 µs after. SQLite used
+1,184 B/op and 63 Go allocations at 3.14 ms for the same page. The other
+tinySQL latency medians varied by at most 3%.
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
+  -bench '^BenchmarkParity(JoinAggregatePage|Aggregate|AggregatePage|ShuffledAggregatePage|DeepAggregatePage)$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```
+
 ## Ordered JOIN pages
 
 For an unfiltered two-table inner equi-join with a positive `LIMIT`, the

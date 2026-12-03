@@ -169,13 +169,13 @@ func (a *subscriptionAggregate) ensureGroup(row *subscriptionAggregateRow) *subs
 	for i, col := range a.plan.groupCols {
 		values[i] = row.values[col]
 	}
-	g := &subscriptionAggregateGroup{state: newSimpleAggregateState(values, len(a.plan.projs)), members: make(map[*subscriptionAggregateRow]struct{})}
+	g := &subscriptionAggregateGroup{state: newSimpleAggregateState(values, a.plan.projs), members: make(map[*subscriptionAggregateRow]struct{})}
 	a.groups[row.group] = g
 	return g
 }
 func (a *subscriptionAggregate) ensureWholeGroup() {
 	if a.groups[""] == nil {
-		a.groups[""] = &subscriptionAggregateGroup{state: newSimpleAggregateState(nil, len(a.plan.projs)), members: make(map[*subscriptionAggregateRow]struct{})}
+		a.groups[""] = &subscriptionAggregateGroup{state: newSimpleAggregateState(nil, a.plan.projs), members: make(map[*subscriptionAggregateRow]struct{})}
 	}
 }
 func (a *subscriptionAggregate) result(ctx context.Context) (*ResultSet, error) {
@@ -519,7 +519,7 @@ func (s *querySubscriptionState) refreshAggregate(ctx context.Context) (*QueryCh
 				values[i] = members[0].values[col]
 			}
 		}
-		group.state = newSimpleAggregateState(values, len(a.plan.projs))
+		group.state = newSimpleAggregateState(values, a.plan.projs)
 		for i, row := range members {
 			if i&63 == 0 {
 				if err := checkCtx(ctx); err != nil {

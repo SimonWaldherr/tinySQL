@@ -28,7 +28,11 @@ type textIntegerGroupKey struct {
 }
 
 func newAggregateGroups(projs []simpleAggregateProjection, groupCount int) aggregateGroups {
-	groups := aggregateGroups{arena: aggregateStateArena{projections: len(projs), groupCount: groupCount}}
+	return aggregateGroups{arena: newAggregateStateArena(projs, groupCount)}
+}
+
+func newAggregateStateArena(projs []simpleAggregateProjection, groupCount int) aggregateStateArena {
+	arena := aggregateStateArena{projections: len(projs), groupCount: groupCount}
 	sumStart, sumEnd := len(projs), 0
 	for i, proj := range projs {
 		switch proj.kind {
@@ -36,16 +40,16 @@ func newAggregateGroups(projs []simpleAggregateProjection, groupCount int) aggre
 			sumStart = min(sumStart, i)
 			sumEnd = i + 1
 		case aggMin, aggMax:
-			groups.arena.needMinMax = true
+			arena.needMinMax = true
 		}
 	}
 	if sumEnd > sumStart {
 		// Keep projection-relative indexing while omitting unused slots before
 		// the first and after the last numeric accumulator.
-		groups.arena.sumStart = sumStart
-		groups.arena.sumCount = sumEnd - sumStart
+		arena.sumStart = sumStart
+		arena.sumCount = sumEnd - sumStart
 	}
-	return groups
+	return arena
 }
 
 func (g *aggregateGroups) state(raw []any, cols []int) *simpleAggregateState {
@@ -224,8 +228,9 @@ func (g *aggregateGroups) newEncodedState(key []byte, raw []any, cols []int) *si
 
 func (g *aggregateGroups) newState(raw []any, cols []int) *simpleAggregateState {
 	state := g.arena.next()
+	values := state.groupValues()
 	for i, col := range cols {
-		state.groupValues[i] = raw[col]
+		values[i] = raw[col]
 	}
 	g.order = append(g.order, state)
 	return state
@@ -241,6 +246,30 @@ type aggregateStateArena struct {
 	needMinMax              bool
 	remaining               []simpleAggregateState
 	nextBlockSize           int
+}
+
+// All states in a block share the backing slices and their layout. A state
+// keeps its position in that block instead of two separate slice headers.
+type aggregateStateValues struct {
+	groups                 []any
+	sums                   []sumAccumulator
+	groupCount, groupWidth int
+	sumStart, sumCount     int
+}
+
+func (a *aggregateStateArena) allocateValues(size int) aggregateStateValues {
+	groupWidth := a.groupCount
+	if a.needMinMax {
+		groupWidth += a.projections
+	}
+	return aggregateStateValues{
+		groups:     make([]any, size*groupWidth),
+		sums:       make([]sumAccumulator, size*a.sumCount),
+		groupCount: a.groupCount,
+		groupWidth: groupWidth,
+		sumStart:   a.sumStart,
+		sumCount:   a.sumCount,
+	}
 }
 
 func (a *aggregateStateArena) next() *simpleAggregateState {
@@ -259,26 +288,13 @@ func (a *aggregateStateArena) next() *simpleAggregateState {
 		}
 		a.remaining = make([]simpleAggregateState, blockSize)
 		counts := make([]int, blockSize*a.projections)
-		valueSlots := a.groupCount
-		if a.needMinMax {
-			valueSlots += a.projections
-		}
-		values := make([]any, blockSize*valueSlots)
-		var sums []sumAccumulator
-		if a.sumCount > 0 {
-			sums = make([]sumAccumulator, blockSize*a.sumCount)
-		}
+		values := a.allocateValues(blockSize)
 		for i := range a.remaining {
 			state := &a.remaining[i]
 			start, end := i*a.projections, (i+1)*a.projections
 			state.counts = counts[start:end:end]
-			if a.sumCount > 0 {
-				first, last := i*a.sumCount, (i+1)*a.sumCount
-				state.sums = sums[first:last:last]
-				state.sumStart = a.sumStart
-			}
-			start, end = i*valueSlots, (i+1)*valueSlots
-			state.groupValues = values[start : start+a.groupCount : end]
+			state.values = &values
+			state.position = i
 		}
 	}
 	state := &a.remaining[0]

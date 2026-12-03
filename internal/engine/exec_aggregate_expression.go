@@ -141,7 +141,7 @@ func buildAggregateExpressionProjections(s *Select, colIndex map[string]int, gro
 		for j, group := range s.GroupBy {
 			if reflect.DeepEqual(item.Expr, group) {
 				index := j
-				evals[i] = func(state *simpleAggregateState) (any, error) { return state.groupValues[index], nil }
+				evals[i] = func(state *simpleAggregateState) (any, error) { return state.groupValues()[index], nil }
 				matched = true
 				break
 			}

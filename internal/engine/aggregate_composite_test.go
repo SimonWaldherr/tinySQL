@@ -8,6 +8,41 @@ import (
 	"testing"
 )
 
+func TestAggregateStateBlockKeepsGroupsSeparate(t *testing.T) {
+	projs := []simpleAggregateProjection{
+		{kind: aggGroupCol},
+		{kind: aggCount},
+		{kind: aggSum},
+		{kind: aggMin},
+		{kind: aggAvg},
+	}
+	groups := newAggregateGroups(projs, 1)
+	var states []*simpleAggregateState
+	for i := range 12 {
+		state := groups.state([]any{i}, []int{0})
+		state.counts[1] = i + 1
+		state.addSum(2, 2*i+1, len(projs))
+		state.addSum(4, 3*i+1, len(projs))
+		state.addMinMax(3, aggMin, i+10)
+		states = append(states, state)
+	}
+	states[1].reset()
+	states[1].groupValues()[0] = 100
+	if states[1].counts[1] != 0 || *states[1].minMaxAt(3) != nil ||
+		states[1].sumAt(2).sum() != 0 || states[1].sumAt(4).sum() != 0 {
+		t.Fatal("reset left part of the old group state")
+	}
+	for i, state := range states {
+		if i == 1 {
+			continue
+		}
+		if state.groupValues()[0] != i || state.counts[1] != i+1 ||
+			state.sumAt(2).sum() != 2*i+1 || state.sumAt(4).sum() != 3*i+1 || *state.minMaxAt(3) != i+10 {
+			t.Errorf("group %d was overwritten", i)
+		}
+	}
+}
+
 func BenchmarkAggregateCompositeLookup(b *testing.B) {
 	for _, cardinality := range []int{350, 20000} {
 		b.Run(fmt.Sprint(cardinality), func(b *testing.B) {
@@ -78,7 +113,7 @@ func TestCompositeGroupLookupMatchesEncodedKeys(t *testing.T) {
 				return string(key)
 			}
 			for i, state := range got.order {
-				if encode(state.groupValues) != encode(want.order[i].groupValues) || !reflect.DeepEqual(state.counts, want.order[i].counts) {
+				if encode(state.groupValues()) != encode(want.order[i].groupValues()) || !reflect.DeepEqual(state.counts, want.order[i].counts) {
 					t.Fatalf("group %d: changed equivalence, encounter order or aggregate values", i)
 				}
 			}

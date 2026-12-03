@@ -85,14 +85,10 @@ func executeIntegerGroupPage(env ExecEnv, plan *simpleAggregatePlan, source *sim
 			candidate.state = groups.arena.next()
 		} else {
 			// Only a candidate returned by the heap is safe to overwrite.
-			state := candidate.state
-			clear(state.counts)
-			clear(state.sums)
-			clear(state.groupValues[:cap(state.groupValues)])
-			state.optional = nil
+			candidate.state.reset()
 		}
 		state := candidate.state
-		state.groupValues[0] = key
+		state.groupValues()[0] = key
 		nextStart := start + 1
 		if dense == nil {
 			nextStart = start

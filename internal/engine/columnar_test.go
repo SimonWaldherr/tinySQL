@@ -296,7 +296,7 @@ func BenchmarkAggregateKernelAblation(b *testing.B) {
 			b.Run("scalar_no_group_map", func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
-					state := newSimpleAggregateState(nil, len(plan.projs))
+					state := newSimpleAggregateState(nil, plan.projs)
 					for i, row := range plan.table.Rows {
 						if i&63 == 0 {
 							if err := checkCtx(env.ctx); err != nil {

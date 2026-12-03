@@ -21,7 +21,7 @@ func compileSimpleHaving(plan *simpleAggregatePlan, e Expr) simpleHavingEval {
 		}
 		for i, groupCol := range plan.groupCols {
 			if groupCol == col {
-				return func(s *simpleAggregateState) (any, error) { return s.groupValues[i], nil }
+				return func(s *simpleAggregateState) (any, error) { return s.groupValues()[i], nil }
 			}
 		}
 	case *FuncCall:

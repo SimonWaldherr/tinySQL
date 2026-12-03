@@ -83,11 +83,10 @@ type simpleAggregateProjection struct {
 // groups that never see a decimal value, avoiding the allocation entirely
 // for the common all-numeric case.
 type simpleAggregateState struct {
-	groupValues []any // capacity beyond the keys holds MIN/MAX slots when needed
-	counts      []int // COUNT result, or non-null sample count for SUM/AVG
-	sums        []sumAccumulator
-	sumStart    int // projection index of the first SUM/AVG in sums
-	optional    *aggregateOptionalState
+	counts   []int // COUNT result, or non-null sample count for SUM/AVG
+	values   *aggregateStateValues
+	position int // position in the shared values block
+	optional *aggregateOptionalState
 }
 
 // Numeric COUNT/SUM/AVG groups need none of this state. Keeping the headers
@@ -167,7 +166,7 @@ func executeUnfilteredCount(env ExecEnv, plan *simpleAggregatePlan) (*ResultSet,
 	if env.profile != nil {
 		_, phase = startQueryPhase(env, "COUNT", "visible table cardinality")
 	}
-	state := newSimpleAggregateState(nil, len(plan.projs))
+	state := newSimpleAggregateState(nil, plan.projs)
 	for i, proj := range plan.projs {
 		if arg, ok := proj.arg.(*Literal); !ok || !isNull(arg.Val) {
 			state.counts[i] = len(plan.table.Rows)
@@ -206,7 +205,7 @@ func executeConstraintMaximum(env ExecEnv, plan *simpleAggregatePlan) (*ResultSe
 		return nil, used, err
 	}
 	cachePhase.finish(1)
-	state := newSimpleAggregateState(nil, 1)
+	state := newSimpleAggregateState(nil, plan.projs)
 	*state.minMaxAt(0) = value
 	rs, err := finalizeSimpleAggregateResultSet(env, plan, []*simpleAggregateState{state})
 	return rs, true, err
@@ -408,23 +407,44 @@ func executeSimpleMultiGroupAggregate(env ExecEnv, plan *simpleAggregatePlan, ra
 	return rs, true, err
 }
 
-func newSimpleAggregateState(groupValues []any, projections int) *simpleAggregateState {
-	values := make([]any, len(groupValues), len(groupValues)+projections)
-	copy(values, groupValues)
-	return &simpleAggregateState{
-		groupValues: values,
-		counts:      make([]int, projections),
-		sums:        make([]sumAccumulator, projections),
-	}
+func newSimpleAggregateState(groupValues []any, projs []simpleAggregateProjection) *simpleAggregateState {
+	arena := newAggregateStateArena(projs, len(groupValues))
+	single := new(struct {
+		state  simpleAggregateState
+		values aggregateStateValues
+	})
+	single.values = arena.allocateValues(1)
+	copy(single.values.groups, groupValues)
+	single.state.values = &single.values
+	single.state.counts = make([]int, len(projs))
+	return &single.state
+}
+
+func (state *simpleAggregateState) groupValues() []any {
+	values := state.values
+	start := state.position * values.groupWidth
+	return values.groups[start : start+values.groupCount : start+values.groupWidth]
 }
 
 func (state *simpleAggregateState) sumAt(projection int) *sumAccumulator {
-	return &state.sums[projection-state.sumStart]
+	values := state.values
+	start := state.position * values.sumCount
+	return &values.sums[start : start+values.sumCount][projection-values.sumStart]
 }
 
 func (state *simpleAggregateState) minMaxAt(projection int) *any {
-	values := state.groupValues[:cap(state.groupValues)]
-	return &values[len(state.groupValues)+projection]
+	values := state.groupValues()
+	return &values[:cap(values)][len(values)+projection]
+}
+
+func (state *simpleAggregateState) reset() {
+	clear(state.counts)
+	values := state.values
+	start := state.position * values.groupWidth
+	clear(values.groups[start : start+values.groupWidth])
+	start = state.position * values.sumCount
+	clear(values.sums[start : start+values.sumCount])
+	state.optional = nil
 }
 
 func (state *simpleAggregateState) addMinMax(projection int, kind aggKind, v any) {
@@ -822,7 +842,7 @@ func simpleAggregateResultSet(projs []simpleAggregateProjection, outputCols []st
 func simpleAggregateProjectionValue(state *simpleAggregateState, proj simpleAggregateProjection, i int) any {
 	switch proj.kind {
 	case aggGroupCol:
-		return state.groupValues[proj.groupIndex]
+		return state.groupValues()[proj.groupIndex]
 	case aggCount, aggCountDistinct:
 		return state.counts[i]
 	case aggSum:

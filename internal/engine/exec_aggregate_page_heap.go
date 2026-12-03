@@ -29,7 +29,7 @@ func aggregatePageKey(state *simpleAggregateState, projections []simpleAggregate
 	proj := projections[position]
 	switch proj.kind {
 	case aggGroupCol:
-		if key, ok := state.groupValues[proj.groupIndex].(int); ok {
+		if key, ok := state.groupValues()[proj.groupIndex].(int); ok {
 			return aggregatePageValue{bits: uint64(key), kind: aggregatePageInteger}
 		}
 	case aggCount, aggCountDistinct:
