@@ -313,6 +313,43 @@ for 94.5% of sampled Go allocation. The table reports five alternating
 160 ms runs using the SQL fixture and command above on Apple M2 Max with
 Go 1.27.4 and `GOMAXPROCS=2`.
 
+#### Literal terms in medium authorization sets
+
+On a cold corpus with no shared index for the selected columns, literal
+Boolean queries can score 33–1,024 authorized rows directly if those rows
+cover at most 1/16 of the corpus. The path accepts up to eight distinct terms,
+1 MiB of authorized text in total, 64 KiB per row, and a requested limit of at
+most 64. All authorized tokens count towards document length. The result
+cache holds up to 64 ranked hits per query, and distinct queries tokenize
+the authorized text again. Warm shared indexes take precedence, and a
+persisted index can rehydrate on a cache miss. Broader filters, larger
+limits, phrases, and wildcards fall back to the shared index for sets in
+this size range.
+
+The medium SQL fixture authorizes 625 of 20,000 chunks using an indexed
+equality filter. In the baseline profile, building the shared index
+accounted for 83.7% of sampled allocated bytes, including fixture setup
+in the denominator. The shared build workers used 74.1% of sampled CPU time.
+
+| Workload | Median time before → after | Go B/op before → after | Allocs/op before → after |
+| --- | ---: | ---: | ---: |
+| Cold medium FTS | 70.35 → 2.32 ms | 53,617,498 → 71,073 | 4,692 → 84 |
+| Eight distinct medium queries from a cold start | 70.23 → 18.56 ms | 53,690,514 → 529,640 | 5,366 → 607 |
+| Warm repeat, medium authorization set | 28.29 → 2.63 µs | 5,048 → 4,872 | 44 → 40 |
+| Warm shared index, medium authorization set | 27.92 → 27.90 µs | 5,048 → 5,048 | 44 → 44 |
+| Cold narrow FTS | 56.82 → 56.28 µs | 11,536 → 11,536 | 74 → 74 |
+| Cold broad FTS | 69.98 → 70.38 ms | 53,668,970 → 53,669,536 | 4,683 → 4,684 |
+
+Medians are from five alternating 160 ms runs on Apple M2 Max with Go
+1.27.4 and `GOMAXPROCS=2`. Both versions used the expanded SQL fixture.
+The baseline restored the cold FTS implementation and tests from `9352616`.
+
+```sh
+GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^BenchmarkRAGAuthorizedFTS$/^(cold_narrow|cold_medium|cold_medium_eight_queries|warm_medium|warm_medium_shared_index|cold_broad)$' \
+  -benchmem -benchtime=160ms -count=5
+```
+
 ## Measurements
 
 Measured locally on Apple M2 Max, darwin/arm64, Go 1.27.3, GOMAXPROCS=12.

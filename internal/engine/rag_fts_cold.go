@@ -9,12 +9,16 @@ import (
 )
 
 const (
-	ragColdFTSMaxRows       = 32
-	ragColdFTSMinCorpusRows = 1024
-	ragColdFTSMaxTextBytes  = 64 << 10
-	ragColdFTSMaxKeyBytes   = 1 << 10
-	ragColdFTSCacheEntries  = 128
-	ragColdFTSMaxTerms      = 8
+	ragColdFTSMaxRows              = 32
+	ragColdFTSMinCorpusRows        = 1024
+	ragColdFTSMaxTextBytes         = 64 << 10
+	ragColdFTSMaxKeyBytes          = 1 << 10
+	ragColdFTSCacheEntries         = 128
+	ragColdFTSMaxTerms             = 8
+	ragColdFTSLiteralMaxRows       = 1024
+	ragColdFTSLiteralMaxCorpusPart = 16
+	ragColdFTSLiteralMaxTextBytes  = 1 << 20
+	ragColdFTSLiteralMaxHits       = 64
 )
 
 // Retain only ranked hits and their versioned authorization identity. The
@@ -24,10 +28,15 @@ var ragColdFTSCache = struct {
 	hits map[ragFilteredFTSQueryCacheKey][]ftsScored
 }{hits: make(map[ragFilteredFTSQueryCacheKey][]ftsScored)}
 
-// ragColdFTSResults serves a narrow ACL without building the shared corpus.
-// The caller has already checked for a warm shared document cache.
+// ragColdFTSResults scores a limited authorization set without building
+// the shared corpus. The caller has already checked for a warm cache.
 func ragColdFTSResults(ctx context.Context, table *storage.Table, colsKey, query string, k int, cols []int, filter *ragRowFilter) ([]ftsScored, bool, error) {
-	if k <= 0 || len(table.Rows) < ragColdFTSMinCorpusRows || len(filter.rows) > ragColdFTSMaxRows || len(query) > ragColdFTSMaxKeyBytes-len(colsKey) {
+	if k <= 0 || len(table.Rows) < ragColdFTSMinCorpusRows || len(query) > ragColdFTSMaxKeyBytes-len(colsKey) {
+		return nil, false, nil
+	}
+	count := len(filter.rows)
+	medium := count > ragColdFTSMaxRows
+	if medium && (count > min(ragColdFTSLiteralMaxRows, len(table.Rows)/ragColdFTSLiteralMaxCorpusPart) || k > ragColdFTSLiteralMaxHits) {
 		return nil, false, nil
 	}
 	if err := checkCtx(ctx); err != nil {
@@ -50,16 +59,33 @@ func ragColdFTSResults(ctx context.Context, table *storage.Table, colsKey, query
 	if shared {
 		return nil, false, nil
 	}
-	var storageRows [ragColdFTSMaxRows][]any
-	rows := storageRows[:len(filter.rows)]
-	if !ragColdFTSRows(rows, table, cols, filter.rows) {
-		return nil, false, nil
-	}
 
 	node := parseCachedFTSQuery(query)
+	var termIDs map[string]int32
+	if node != nil {
+		termIDs = make(map[string]int32, ragColdFTSMaxTerms)
+		if !ragColdFTSLiteralTerms(node, termIDs) {
+			if medium {
+				return nil, false, nil
+			}
+			termIDs = nil
+		}
+	}
+	var storageRows [ragColdFTSMaxRows][]any
+	rows := storageRows[:]
+	limit, textBytes := count, ragColdFTSMaxTextBytes
+	if medium {
+		rows = make([][]any, count)
+		limit = min(count, ragColdFTSLiteralMaxHits)
+		textBytes = ragColdFTSLiteralMaxTextBytes
+	}
+	rows = rows[:count]
+	if !ragColdFTSRows(rows, table, cols, filter.rows, textBytes) {
+		return nil, false, nil
+	}
 	if node != nil {
 		var err error
-		hits, err = ragColdFTSHits(ctx, node, rows, cols)
+		hits, err = ragColdFTSHits(ctx, node, rows, cols, termIDs, limit)
 		if err != nil {
 			return nil, true, err
 		}
@@ -83,11 +109,10 @@ func ragColdFTSResults(ctx context.Context, table *storage.Table, colsKey, query
 	return hits[:n:n], true, nil
 }
 
-func ragColdFTSHits(ctx context.Context, node *ftsQueryNode, rows [][]any, cols []int) ([]ftsScored, error) {
+func ragColdFTSHits(ctx context.Context, node *ftsQueryNode, rows [][]any, cols []int, termIDs map[string]int32, limit int) ([]ftsScored, error) {
 	var cache ftsDocCacheEntry
 	var idf ftsIDFFunc
-	termIDs := make(map[string]int32, ragColdFTSMaxTerms)
-	if ragColdFTSLiteralTerms(node, termIDs) {
+	if termIDs != nil {
 		var err error
 		cache, idf, err = ragColdFTSLiteralCache(ctx, rows, cols, termIDs)
 		if err != nil {
@@ -105,11 +130,11 @@ func ragColdFTSHits(ctx context.Context, node *ftsQueryNode, rows [][]any, cols 
 	node = ftsBindIDF(node, idf, cache.termIDs)
 	// This is the same document scorer as the small allowed-row path on a
 	// shared index. Compact IDs preserve order and map back to source rows.
-	heap, err := ftsScanRange(ctx, cache, node, nil, nil, false, 0, len(rows), len(rows))
+	heap, err := ftsScanRange(ctx, cache, node, nil, nil, false, 0, len(rows), limit)
 	if err != nil {
 		return nil, err
 	}
-	return ftsTopKFromHeap(&heap, len(rows)), nil
+	return ftsTopKFromHeap(&heap, limit), nil
 }
 
 func ragColdFTSLiteralTerms(node *ftsQueryNode, termIDs map[string]int32) bool {
@@ -142,7 +167,14 @@ func ragColdFTSLiteralCache(ctx context.Context, rows [][]any, cols []int, termI
 	var docStorage [ragColdFTSMaxRows]ftsCachedDoc
 	var ids, frequencies [maxEntries]int32
 	var docFrequency [ragColdFTSMaxTerms]int
-	cache := ftsDocCacheEntry{docs: docStorage[:len(rows)], termIDs: termIDs, docTermIDs: ids[:0], docTermCounts: frequencies[:0]}
+	cache := ftsDocCacheEntry{docs: docStorage[:], termIDs: termIDs, docTermIDs: ids[:0], docTermCounts: frequencies[:0]}
+	if len(rows) > ragColdFTSMaxRows {
+		cache.docs = make([]ftsCachedDoc, len(rows))
+		slots := len(rows) * len(termIDs)
+		cache.docTermIDs = make([]int32, 0, slots)
+		cache.docTermCounts = make([]int32, 0, slots)
+	}
+	cache.docs = cache.docs[:len(rows)]
 	totalTokens := 0
 	for i, row := range rows {
 		if err := checkCtx(ctx); err != nil {
@@ -184,22 +216,23 @@ func ragColdFTSLiteralCache(ctx context.Context, rows [][]any, cols []int, termI
 	}, nil
 }
 
-func ragColdFTSRows(rows [][]any, table *storage.Table, cols, allowed []int) bool {
-	remaining := ragColdFTSMaxTextBytes
+func ragColdFTSRows(rows [][]any, table *storage.Table, cols, allowed []int, remaining int) bool {
 	for i, rowID := range allowed {
 		if uint(rowID) >= uint(len(table.Rows)) || i > 0 && rowID <= allowed[i-1] {
 			return false
 		}
 		row := table.Rows[rowID]
+		rowRemaining := ragColdFTSMaxTextBytes
 		for _, col := range cols {
 			if col >= len(row) || row[col] == nil {
 				continue
 			}
 			value, ok := row[col].(string)
-			if !ok || len(value) > remaining {
+			if !ok || len(value) > min(remaining, rowRemaining) {
 				return false
 			}
 			remaining -= len(value)
+			rowRemaining -= len(value)
 		}
 		rows[i] = row
 	}

@@ -25,12 +25,19 @@ func BenchmarkRAGAuthorizedFTS(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { resetColdFTSBenchmark(table) })
-	for _, col := range []string{"doc_id", "document_type"} {
+	if err := table.AddColumn(storage.Column{Name: "acl_region", Type: storage.IntType}); err != nil {
+		b.Fatal(err)
+	}
+	for i, row := range table.Rows {
+		row[len(row)-1] = i % 32
+	}
+	for _, col := range []string{"doc_id", "acl_region", "document_type"} {
 		if err := table.CreateSecondaryIndex("fts_acl_"+col, []string{col}, false); err != nil {
 			b.Fatal(err)
 		}
 	}
 	const narrow = `'{"pre_filter":{"equals":{"doc_id":"doc-10"}}}'`
+	const medium = `'{"pre_filter":{"equals":{"acl_region":1}}}'`
 	const broad = `'{"pre_filter":{"equals":{"document_type":"guide"}}}'`
 	for _, tc := range []struct {
 		name, options string
@@ -39,8 +46,12 @@ func BenchmarkRAGAuthorizedFTS(b *testing.B) {
 	}{
 		{name: "cold_narrow", options: narrow, cold: true, queries: 1},
 		{name: "cold_narrow_eight_queries", options: narrow, cold: true, queries: 8},
+		{name: "cold_medium", options: medium, cold: true, queries: 1},
+		{name: "cold_medium_eight_queries", options: medium, cold: true, queries: 8},
 		{name: "warm_narrow", options: narrow, queries: 1},
+		{name: "warm_medium", options: medium, queries: 1},
 		{name: "warm_shared_index", options: narrow, shared: true, queries: 1},
+		{name: "warm_medium_shared_index", options: medium, shared: true, queries: 1},
 		{name: "cold_broad", options: broad, cold: true, queries: 1},
 	} {
 		b.Run(tc.name, func(b *testing.B) {

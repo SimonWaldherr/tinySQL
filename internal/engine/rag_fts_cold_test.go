@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -79,6 +80,106 @@ func TestColdAuthorizedFTSMatchesSharedScoring(t *testing.T) {
 	if _, warm := currentFTSDocCache(key, table); !warm || table.FTSIndexes["0"] != index {
 		t.Fatal("existing persistent index was not rehydrated")
 	}
+}
+
+func TestColdAuthorizedFTSMediumMatchesSharedScoring(t *testing.T) {
+	const tenant, name = "default", "cold_authorized_fts_medium"
+	table := storage.NewTable(name, []storage.Column{
+		{Name: "body", Type: storage.TextType}, {Name: "summary", Type: storage.TextType},
+	}, false)
+	denied := []any{"hidden alpha alpha alpha", "secret"}
+	for range 8192 {
+		table.Rows = append(table.Rows, denied)
+	}
+	filter := &ragRowFilter{}
+	docs := [][]any{{"alpha alpha beta", "gamma"}, {"alpha", "gamma"}, {"beta gamma", nil}, {nil, nil}}
+	for i := range 384 {
+		rowID := i * 16
+		table.Rows[rowID] = docs[i%len(docs)]
+		filter.rows = append(filter.rows, rowID)
+	}
+	t.Cleanup(func() {
+		purgeFTSCachesFor(tenant, name)
+		purgeRAGPreFilterCachesFor(name)
+	})
+	cols := []int{0, 1}
+	colsKey := ftsColsCacheKey(cols)
+	queries := []string{"alpha OR beta OR hidden", "(alpha OR beta) AND NOT hidden", "hidden"}
+	for _, query := range queries {
+		want := referenceAuthorizedFTS(t, table, filter, query, ragColdFTSLiteralMaxHits, cols)
+		for _, k := range []int{6, ragColdFTSLiteralMaxHits} {
+			got, err := ragFTSSearchCandidatesFiltered(t.Context(), tenant, table, query, k, cols, filter)
+			if err != nil || !reflect.DeepEqual(got, want[:min(k, len(want))]) {
+				t.Fatalf("query=%q k=%d: got=%v want=%v err=%v", query, k, got, want, err)
+			}
+		}
+		cacheKey := ragFilteredFTSQueryCacheKey{table: table, version: table.Version, cols: colsKey, query: query, filter: filter}
+		ragColdFTSCache.RLock()
+		hits, cached := ragColdFTSCache.hits[cacheKey]
+		ragColdFTSCache.RUnlock()
+		if !cached || cap(hits) > ragColdFTSLiteralMaxHits {
+			t.Fatalf("query=%q: cached=%v capacity=%d", query, cached, cap(hits))
+		}
+	}
+	key := ftsDocCacheKey{tenant: tenant, table: name, cols: colsKey}
+	if _, warm := currentFTSDocCache(key, table); warm || table.FTSIndexes[colsKey] != nil {
+		t.Fatal("cold medium query built the shared index")
+	}
+	query := queries[0]
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := ragFTSSearchCandidatesFiltered(ctx, tenant, table, query, 6, cols, filter); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled cached query: err=%v", err)
+	}
+	k := ragColdFTSLiteralMaxHits + 1
+	want := referenceAuthorizedFTS(t, table, filter, query, k, cols)
+	got, err := ragFTSSearchCandidatesFiltered(t.Context(), tenant, table, query, k, cols, filter)
+	if err != nil || len(got) != k || !reflect.DeepEqual(got, want) {
+		t.Fatalf("larger shared result: got=%v want=%v err=%v", got, want, err)
+	}
+	index := table.FTSIndexes[colsKey]
+	if index == nil {
+		t.Fatal("larger request did not build the shared index")
+	}
+	purgeFTSCachesFor(tenant, name)
+	if _, err := ragFTSSearchCandidatesFiltered(t.Context(), tenant, table, "gamma", 6, cols, filter); err != nil {
+		t.Fatal(err)
+	}
+	if _, warm := currentFTSDocCache(key, table); !warm || table.FTSIndexes[colsKey] != index {
+		t.Fatal("existing medium persistent index was not rehydrated")
+	}
+}
+
+func TestColdAuthorizedFTSMediumFallbacks(t *testing.T) {
+	table := storage.NewTable("cold_authorized_fts_medium_fallbacks", []storage.Column{{Name: "body", Type: storage.TextType}}, false)
+	row := []any{"alpha beta"}
+	for range 1024 {
+		table.Rows = append(table.Rows, row)
+	}
+	filter := &ragRowFilter{rows: make([]int, 64)}
+	for i := range filter.rows {
+		filter.rows[i] = i
+	}
+	reject := func(query string, k int) {
+		t.Helper()
+		if _, handled, err := ragColdFTSResults(t.Context(), table, "0", query, k, []int{0}, filter); handled || err != nil {
+			t.Fatalf("query=%q k=%d: handled=%v err=%v", query, k, handled, err)
+		}
+	}
+	reject(`"alpha beta"`, 6)
+	reject("al*", 6)
+	reject("alpha OR beta OR gamma OR delta OR epsilon OR zeta OR eta OR theta OR iota", 6)
+	reject("alpha", ragColdFTSLiteralMaxHits+1)
+	filter.rows = append(filter.rows, 64)
+	reject("alpha", 6)
+	filter.rows = filter.rows[:64]
+	table.Rows[0] = []any{strings.Repeat("x", ragColdFTSMaxTextBytes+1)}
+	reject("alpha", 6)
+	largeRow := []any{strings.Repeat("x", ragColdFTSMaxTextBytes)}
+	for i := range ragColdFTSLiteralMaxTextBytes/ragColdFTSMaxTextBytes + 1 {
+		table.Rows[i] = largeRow
+	}
+	reject("alpha", 6)
 }
 
 func TestColdFTSLiteralTermLimit(t *testing.T) {
