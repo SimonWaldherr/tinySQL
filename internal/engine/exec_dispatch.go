@@ -10,6 +10,10 @@ import (
 // lock. Nested execution must use this function rather than Execute because
 // sync.RWMutex is not reentrant.
 func execStmt(env ExecEnv, stmt Statement) (*ResultSet, error) {
+	return execStmtWithColumns(env, stmt, nil)
+}
+
+func execStmtWithColumns(env ExecEnv, stmt Statement, columns *ColumnarResultSet) (*ResultSet, error) {
 	if isCachedInsertCommand(stmt) {
 		return nil, fmt.Errorf("cached insert commands require a top-level statement")
 	}
@@ -64,7 +68,7 @@ func execStmt(env ExecEnv, stmt Statement) (*ResultSet, error) {
 	case *CallProcedure:
 		return executeCallProcedure(env, s)
 	case *Select:
-		return executeSelect(env, s)
+		return executeSelectWithColumns(env, s, columns)
 	case *CreateJob:
 		return executeCreateJob(env, s)
 	case *AlterJob:

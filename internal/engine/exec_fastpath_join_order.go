@@ -128,7 +128,7 @@ func (h *rankedJoinHeap) Pop() any {
 	return item
 }
 
-func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightByKey *simpleJoinRightIndex) (*ResultSet, error) {
+func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightByKey *simpleJoinRightIndex, columns *ColumnarResultSet) (*ResultSet, error) {
 	leftRows := plan.left.Rows
 	keep := boundedLimitRows(s.Limit, s.Offset, math.MaxInt)
 	// Each candidate holds just two source positions and its encounter order.
@@ -180,8 +180,14 @@ func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightBy
 	if s.Offset != nil {
 		start = min(max(*s.Offset, 0), len(page.items))
 	}
-	result := &ResultSet{Cols: plan.outputCols, Rows: make([]Row, 0, len(page.items)-start)}
-	if start == len(page.items) {
+	count := len(page.items) - start
+	var result *ResultSet
+	if columns == nil {
+		result = &ResultSet{Cols: plan.outputCols, Rows: make([]Row, 0, count)}
+	} else {
+		*columns = newColumnarResult(plan.outputCols, count)
+	}
+	if count == 0 {
 		return result, nil
 	}
 	var sortPhase *queryPhase
@@ -201,13 +207,25 @@ func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightBy
 				return nil, err
 			}
 		}
-		row, err := projectJoinRawRow(plan, leftRows[item.left], rightByKey.rows[item.right])
+		left, right := leftRows[item.left], rightByKey.rows[item.right]
+		if columns != nil {
+			// Ranked plans have direct projections with unique output names.
+			raw := [2][]any{left, right}
+			for col, projection := range plan.projs {
+				columns.Values[col] = append(columns.Values[col], raw[projection.side][projection.colIdx])
+			}
+			continue
+		}
+		row, err := projectJoinRawRow(plan, left, right)
 		if err != nil {
 			projectPhase.finish(0)
 			return nil, err
 		}
 		result.Rows = append(result.Rows, row)
 	}
-	projectPhase.finish(int64(len(result.Rows)))
+	if columns != nil {
+		columns.RowCount = count
+	}
+	projectPhase.finish(int64(count))
 	return result, nil
 }

@@ -40,10 +40,9 @@ func ExecuteWithReadGuard(ctx context.Context, db *storage.DB, tenant string, st
 	return executeStatementGuarded(ctx, db, tenant, stmt, nil, nil, guard, false)
 }
 
-// ExecuteGroupByWithReadGuard allows the SQL driver to consume grouped
-// aggregates directly as columns. Unsupported plans return their ordinary
-// row result without allocating a second, transposed representation.
-func ExecuteGroupByWithReadGuard(ctx context.Context, db *storage.DB, tenant string, stmt *Select, guard *sync.RWMutex) (*ResultSet, *ColumnarResultSet, error) {
+// ExecuteColumnarWithReadGuard gives the SQL driver a positional result for
+// eligible SELECTs. Other plans return the ordinary row result.
+func ExecuteColumnarWithReadGuard(ctx context.Context, db *storage.DB, tenant string, stmt *Select, guard *sync.RWMutex) (*ResultSet, *ColumnarResultSet, error) {
 	guard.RLock()
 	defer guard.RUnlock()
 	var columns ColumnarResultSet
@@ -276,7 +275,7 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 		}
 	}
 	if !columnarHandled && err == nil {
-		rs, err = execStmt(env, stmt)
+		rs, err = execStmtWithColumns(env, stmt, columns)
 	}
 	if err == nil && columns != nil && rs != nil && transposeFallback {
 		*columns = columnarFromRows(rs)

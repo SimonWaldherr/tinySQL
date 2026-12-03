@@ -11,7 +11,7 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-func executeSimpleJoinFastPath(env ExecEnv, s *Select) (*ResultSet, bool, error) {
+func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSet) (*ResultSet, bool, error) {
 	plan, ok, err := buildSimpleJoinPlan(env, s)
 	if !ok || err != nil {
 		return nil, ok, err
@@ -34,7 +34,7 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select) (*ResultSet, bool, error)
 	}
 	lookupPhase.finish(int64(len(rightByKey.byKey)))
 	if len(plan.rankedOrder) != 0 {
-		result, err := executeRankedJoinPage(env, s, plan, rightByKey)
+		result, err := executeRankedJoinPage(env, s, plan, rightByKey, columns)
 		return result, true, err
 	}
 	var probePhase *queryPhase

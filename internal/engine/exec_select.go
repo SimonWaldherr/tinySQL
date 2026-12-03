@@ -12,7 +12,11 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-func executeSelect(env ExecEnv, s *Select) (result *ResultSet, err error) {
+func executeSelect(env ExecEnv, s *Select) (*ResultSet, error) {
+	return executeSelectWithColumns(env, s, nil)
+}
+
+func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet) (result *ResultSet, err error) {
 	if env.applyOuter != nil {
 		env.applyLocal = s
 	}
@@ -34,6 +38,8 @@ func executeSelect(env ExecEnv, s *Select) (result *ResultSet, err error) {
 			var rows int64
 			if result != nil {
 				rows = int64(len(result.Rows))
+			} else if columns != nil && err == nil {
+				rows = int64(columns.RowCount)
 			}
 			phase.finish(rows)
 		}()
@@ -74,7 +80,7 @@ func executeSelect(env ExecEnv, s *Select) (result *ResultSet, err error) {
 		if rs, ok, err := executeSimpleJoinAggregateFastPath(cteEnv, s); ok || err != nil {
 			return rs, err
 		}
-		if rs, ok, err := executeSimpleJoinFastPath(cteEnv, s); ok || err != nil {
+		if rs, ok, err := executeSimpleJoinFastPath(cteEnv, s, columns); ok || err != nil {
 			return rs, err
 		}
 		if rs, ok, err := executeSimpleAggregateFastPath(cteEnv, s); ok || err != nil {

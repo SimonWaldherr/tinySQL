@@ -98,8 +98,8 @@ func (c *conn) queryStatementWithExecution(ctx context.Context, st engine.Statem
 		var rs *engine.ResultSet
 		var columns *engine.ColumnarResultSet
 		var err error
-		if sel, ok := st.(*engine.Select); ok && len(sel.GroupBy) > 0 && len(sel.OrderBy) == 0 && len(sel.Joins) == 0 && len(sel.CTEs) == 0 {
-			rs, columns, err = engine.ExecuteGroupByWithReadGuard(ctx, c.currentDB(), c.tenant, sel, &c.srv.mu)
+		if sel, ok := st.(*engine.Select); ok && prefersColumnarResult(sel) {
+			rs, columns, err = engine.ExecuteColumnarWithReadGuard(ctx, c.currentDB(), c.tenant, sel, &c.srv.mu)
 		} else {
 			rs, err = engine.ExecuteWithReadGuard(ctx, c.currentDB(), c.tenant, st, &c.srv.mu)
 		}
@@ -155,6 +155,16 @@ func (c *conn) queryStatementWithExecution(ctx context.Context, st engine.Statem
 		release()
 	}()
 	return newStreamRows(stream, release), nil
+}
+
+func prefersColumnarResult(s *engine.Select) bool {
+	if len(s.CTEs) != 0 {
+		return false
+	}
+	if len(s.GroupBy) != 0 {
+		return len(s.Joins) == 0 && len(s.OrderBy) == 0
+	}
+	return len(s.Joins) == 1 && len(s.OrderBy) != 0 && s.Limit != nil && *s.Limit > 0 && s.Where == nil
 }
 
 // CheckNamedValue preserves tinySQL's vector/JSON extensions while honoring

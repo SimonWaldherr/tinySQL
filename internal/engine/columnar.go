@@ -22,10 +22,10 @@ type ColumnarResultSet struct {
 }
 
 // ExecuteColumnar executes a SELECT with the usual authorization, statement
-// locking and SQL semantics. Simple unordered scans and eligible grouped
-// aggregates project directly into columns. Other SELECT shapes transpose the
-// ordinary executor's final result. Non-SELECT statements are rejected without
-// executing them.
+// locking and SQL semantics. Simple unordered scans, eligible grouped
+// aggregates, and ranked join pages can project directly into columns.
+// Other SELECT shapes transpose the ordinary executor's final result.
+// Non-SELECT statements are rejected without executing them.
 func ExecuteColumnar(ctx context.Context, db *storage.DB, tenant string, stmt Statement) (*ColumnarResultSet, error) {
 	if _, ok := stmt.(*Select); !ok {
 		return nil, fmt.Errorf("columnar results require a SELECT statement")

@@ -390,3 +390,23 @@ GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
   -bench '^BenchmarkParity(OrderedJoinPage|Join|JoinAggregatePage)$/^(tinySQL|SQLite)/mem$' \
   -benchmem -benchtime=250ms -count=3
 ```
+
+### Columnar output for ordered JOIN pages
+
+The SQL driver and `ExecuteColumnar` can write the requested page directly
+to positional columns. The statement finishes collecting those values before
+releasing its storage lock. The ordinary row API and ineligible queries keep
+the existing row projection. Prepared query tests cover NULLs, BLOBs and
+reading an earlier result after updating the joined table.
+
+On the same ordered join fixture, three matched samples against `47bf522`
+reduced Go allocations from 11,661 to 5,868 B/op and from 130 to 94 allocs/op.
+Median tinySQL time was 1.76 ms before and 1.71 ms after. SQLite used
+2,169 B/op and 156 allocs at 4.54 ms. The unordered join, ranked aggregate
+join and single-table aggregate controls retained their allocation counts.
+
+```sh
+GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
+  -bench '^BenchmarkParity(OrderedJoinPage|Join|JoinAggregatePage|Aggregate)$/^(tinySQL|SQLite)/mem$' \
+  -benchmem -benchtime=250ms -count=3
+```

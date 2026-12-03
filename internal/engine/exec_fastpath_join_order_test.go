@@ -48,7 +48,7 @@ func TestRankedJoinPageMatchesGeneric(t *testing.T) {
 	} {
 		t.Run(tail, func(t *testing.T) {
 			sql := query + tail
-			page, used, err := executeSimpleJoinFastPath(env, mustParse(sql).(*Select))
+			page, used, err := executeSimpleJoinFastPath(env, mustParse(sql).(*Select), nil)
 			if err != nil || !used {
 				t.Fatalf("ranked join page handled=%t, err=%v", used, err)
 			}
@@ -59,12 +59,16 @@ func TestRankedJoinPageMatchesGeneric(t *testing.T) {
 			if actual := execSQL(t, db, sql); !reflect.DeepEqual(actual, page) {
 				t.Fatalf("public execute differs from the ranked result")
 			}
+			columns, err := ExecuteColumnar(t.Context(), db, "default", mustParse(sql))
+			if err != nil || columns == nil || !reflect.DeepEqual(*columns, columnarFromRows(generic)) {
+				t.Fatalf("columnar execute differs from the generic result: %v", err)
+			}
 		})
 	}
 
 	isFallback := func(sql string) {
 		t.Helper()
-		if _, used, err := executeSimpleJoinFastPath(env, mustParse(sql).(*Select)); used || err != nil {
+		if _, used, err := executeSimpleJoinFastPath(env, mustParse(sql).(*Select), nil); used || err != nil {
 			t.Fatalf("ineligible ranked page handled=%t, err=%v for %q", used, err, sql)
 		}
 	}
@@ -80,17 +84,17 @@ func TestRankedJoinPageMatchesGeneric(t *testing.T) {
 	}
 	// Reuse a parsed plan across a shape change and an in-place schema change.
 	stmt := mustParse(query + "score LIMIT 2").(*Select)
-	if _, used, err := executeSimpleJoinFastPath(env, stmt); !used || err != nil {
+	if _, used, err := executeSimpleJoinFastPath(env, stmt, nil); !used || err != nil {
 		t.Fatalf("initial ranked page handled=%t, err=%v", used, err)
 	}
 	savedRows := left.Rows
 	left.Rows = left.Rows[:hashJoinThreshold]
-	if _, used, err := executeSimpleJoinFastPath(env, stmt); used || err != nil {
+	if _, used, err := executeSimpleJoinFastPath(env, stmt, nil); used || err != nil {
 		t.Fatalf("small left relation handled=%t, err=%v", used, err)
 	}
 	left.Rows = savedRows
 	execSQL(t, db, "ALTER TABLE events RENAME COLUMN score TO rating")
-	if _, used, err := executeSimpleJoinFastPath(env, stmt); used || err != nil {
+	if _, used, err := executeSimpleJoinFastPath(env, stmt, nil); used || err != nil {
 		t.Fatalf("renamed column handled=%t, err=%v", used, err)
 	}
 	if _, err := Execute(t.Context(), db, "default", stmt); err == nil || !strings.Contains(err.Error(), "score") {
@@ -119,7 +123,7 @@ func TestRankedJoinPageExtremeOffset(t *testing.T) {
 	offset := math.MaxInt
 	stmt.Offset = &offset
 	env := ExecEnv{ctx: t.Context(), tenant: "default", db: db}
-	page, used, err := executeSimpleJoinFastPath(env, stmt)
+	page, used, err := executeSimpleJoinFastPath(env, stmt, nil)
 	if err != nil || !used || len(page.Rows) != 0 {
 		t.Fatalf("ranked join with extreme offset: page=%#v, handled=%t, err=%v", page, used, err)
 	}
@@ -181,7 +185,7 @@ func TestRankedJoinPageCancelledProbeProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
-	if _, err := executeRankedJoinPage(env, stmt, plan, lookup); !errors.Is(err, context.Canceled) {
+	if _, err := executeRankedJoinPage(env, stmt, plan, lookup, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ranked probe error = %v, want cancellation", err)
 	}
 	if profile.active != root {
