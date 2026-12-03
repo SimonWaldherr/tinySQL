@@ -3,6 +3,7 @@ package server
 import (
 	"container/list"
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/Karte-Bayern/tinyTiles/offline"
@@ -25,18 +26,28 @@ type tileCacheEntry struct {
 	key     tiles.Key
 	payload tilePayload
 }
+
+type tileRead struct {
+	done    chan struct{}
+	payload tilePayload
+	err     error
+}
+
 type tileCache struct {
 	mu           sync.Mutex
 	budget, used int64
 	entries      map[tiles.Key]*list.Element
+	reading      map[tiles.Key]*tileRead // nil means a read has no waiters yet
 	order        list.List
 }
+
+var errTileReadAborted = errors.New("tile read stopped before completion")
 
 func newTileCache(budget int64) *tileCache {
 	if budget == 0 {
 		return nil
 	}
-	return &tileCache{budget: budget, entries: make(map[tiles.Key]*list.Element)}
+	return &tileCache{budget: budget, entries: make(map[tiles.Key]*list.Element), reading: make(map[tiles.Key]*tileRead)}
 }
 func (c *tileCache) get(key tiles.Key) (tilePayload, bool) {
 	if c == nil {
@@ -44,22 +55,31 @@ func (c *tileCache) get(key tiles.Key) (tilePayload, bool) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.getLocked(key)
+}
+
+func (c *tileCache) getLocked(key tiles.Key) (tilePayload, bool) {
 	if elem := c.entries[key]; elem != nil {
 		c.order.MoveToFront(elem)
 		return elem.Value.(*tileCacheEntry).payload, true
 	}
 	return tilePayload{}, false
 }
+
 func (c *tileCache) put(key tiles.Key, payload tilePayload) {
 	if c == nil {
 		return
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.putLocked(key, payload)
+}
+
+func (c *tileCache) putLocked(key tiles.Key, payload tilePayload) {
 	size := int64(len(payload.data) + len(payload.checksum))
 	if size > c.budget {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	elem := c.entries[key]
 	if elem != nil {
 		c.order.MoveToFront(elem)
@@ -88,27 +108,91 @@ func (c *tileCache) put(key tiles.Key, payload tilePayload) {
 	c.used += size
 }
 
+func (c *tileCache) lookup(ctx context.Context, key tiles.Key, read func(context.Context, tiles.Key) (tilePayload, error)) (tilePayload, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return tilePayload{}, err
+		}
+		if c == nil {
+			return read(ctx, key)
+		}
+		c.mu.Lock()
+		if payload, ok := c.getLocked(key); ok && !payload.presenceOnly {
+			c.mu.Unlock()
+			return payload, nil
+		}
+		pending, reading := c.reading[key]
+		if !reading {
+			if len(c.reading) >= tileCacheMaxEntries {
+				c.mu.Unlock()
+				payload, err := read(ctx, key)
+				if err == nil {
+					c.put(key, payload)
+				}
+				return payload, err
+			}
+			c.reading[key] = nil
+			c.mu.Unlock()
+			return c.readAndPublish(ctx, key, read)
+		}
+		if pending == nil {
+			pending = &tileRead{done: make(chan struct{})}
+			c.reading[key] = pending
+		}
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return tilePayload{}, ctx.Err()
+		case <-pending.done:
+			if err := ctx.Err(); err != nil {
+				return tilePayload{}, err
+			}
+			// The reader used its own request context. A live waiter can
+			// start a fresh read when that context ended before the lookup.
+			if errors.Is(pending.err, context.Canceled) || errors.Is(pending.err, context.DeadlineExceeded) {
+				continue
+			}
+			return pending.payload, pending.err
+		}
+	}
+}
+
+func (c *tileCache) readAndPublish(ctx context.Context, key tiles.Key, read func(context.Context, tiles.Key) (tilePayload, error)) (payload tilePayload, err error) {
+	// Unblock other requests even if the read exits without returning.
+	err = errTileReadAborted
+	defer func() {
+		c.mu.Lock()
+		if err == nil {
+			c.putLocked(key, payload)
+		}
+		pending := c.reading[key]
+		delete(c.reading, key)
+		c.mu.Unlock()
+		if pending != nil {
+			pending.payload, pending.err = payload, err
+			close(pending.done)
+		}
+	}()
+	return read(ctx, key)
+}
+
 func (s *Server) lookupTile(ctx context.Context, key tiles.Key) (tilePayload, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return tilePayload{}, false, err
-	}
-	if payload, ok := s.tileCache.get(key); ok && !payload.presenceOnly {
-		return payload, !payload.missing, nil
-	}
+	payload, err := s.tileCache.lookup(ctx, key, s.readTile)
+	return payload, err == nil && !payload.missing, err
+}
+
+func (s *Server) readTile(ctx context.Context, key tiles.Key) (tilePayload, error) {
 	tile, found, err := s.dataset.LookupTMS(ctx, key)
 	if err != nil {
-		return tilePayload{}, false, err
+		return tilePayload{}, err
 	}
 	if !found {
 		// Absence is stable for the lifetime of this immutable revision.
-		s.tileCache.put(key, tilePayload{missing: true})
-		return tilePayload{}, false, nil
+		return tilePayload{missing: true}, nil
 	}
 	// Reader.Lookup transfers ownership of the payload. The HTTP path only
 	// reads these bytes, including while another request evicts the entry.
-	payload := tilePayload{data: tile.Data, checksum: offline.Checksum(tile.Data)}
-	s.tileCache.put(key, payload)
-	return payload, true, nil
+	return tilePayload{data: tile.Data, checksum: offline.Checksum(tile.Data)}, nil
 }
 
 func (s *Server) hasTile(ctx context.Context, key tiles.Key) (bool, error) {

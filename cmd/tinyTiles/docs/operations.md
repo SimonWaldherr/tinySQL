@@ -103,6 +103,10 @@ When the HTTP cache is enabled, a presence check can reuse a cached payload
 or keep just the presence result within the same entry limit. A subsequent
 request for the payload can fill that entry.
 
+With the HTTP cache enabled, requests for the same tile can share an ongoing
+payload read and checksum. Each request can cancel its own wait. If the
+request that started the read is canceled, a remaining request can retry.
+
 For the long-term boundary, SQL-driver policy and the separate routing decision,
 see [tinySQL integration API](tinysql-api.md).
 

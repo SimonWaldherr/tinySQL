@@ -310,7 +310,7 @@ func (w *benchmarkTileWriter) Write(data []byte) (int, error) {
 }
 func BenchmarkTileServerCache(b *testing.B) {
 	ds, data := cacheDataset(b)
-	for _, budget := range []int64{0, 1 << 20} {
+	for _, budget := range []int64{0, 1, 1 << 20} {
 		b.Run(fmt.Sprintf("bytes=%d", budget), func(b *testing.B) {
 			s, err := New(Config{Dataset: ds, DatasetID: "cache", TileCacheBytes: budget})
 			if err != nil {

@@ -740,6 +740,32 @@ GOMAXPROCS=1 go test ./server -run '^$' \
   -benchmem -benchtime=130ms -count=5
 ```
 
+With the HTTP cache enabled, concurrent XYZ and TMS requests that resolve to
+the same TMS tile can use one payload read and checksum. The cache tracks up to
+4,096 pending keys for sharing. Reads for additional keys proceed independently.
+An overlapping request can use the completed bytes even when the payload
+exceeds the cache budget and cannot remain resident.
+
+Five alternating 140 ms samples against `e2f310f` used batches of 16 requests
+for 256 KiB tiles on Apple M2 Max with Go 1.27.4 and `GOMAXPROCS=8`. The
+HTTP cache budget was one byte to force misses between batches. The response
+writer discarded the bodies and the benchmark excluded network time.
+
+| Requests per batch | Median time | Go B/op per batch | Allocations/op |
+| --- | ---: | ---: | ---: |
+| 16 for the same coordinate | 0.673 → 0.171 ms | 4,352,573 → 288,571 | 335 → 286 |
+| 16 for distinct coordinates | 0.457 → 0.464 ms | 4,442,417 → 4,445,285 | 375 → 377 |
+
+The single-request cache hit, oversized tile, and missing-tile controls used
+the same Go allocation counts and volumes in both versions.
+
+```sh
+cd cmd/tinyTiles
+GOMAXPROCS=8 go test ./server -run '^$' \
+  -bench '^BenchmarkTileServer(Burst|Cache|MissingTile)$' \
+  -benchmem -benchtime=140ms -cpu=8 -count=5
+```
+
 The tinyTiles pool borrows the most recently returned reader first. Serial
 requests reuse one hot page cache. A request waits for a notification only
 when every reader is busy.

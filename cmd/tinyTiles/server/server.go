@@ -27,6 +27,7 @@ import (
 type Config struct {
 	// TileCacheBytes bounds cached tile payloads and checksums. Zero disables
 	// this shared HTTP cache; reader page-cache budgets are separate.
+	// An enabled cache can also share an ongoing read of the same tile.
 	TileCacheBytes int64
 	Dataset        *tinytiles.Dataset
 
