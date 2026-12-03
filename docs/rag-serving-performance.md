@@ -712,6 +712,39 @@ GOMAXPROCS=1 go test ./benchmarks -run '^TestFTSSQLiteParityFixture$' \
   -bench '^BenchmarkParityFTSIngest$' -benchmem -benchtime=250ms -count=5
 ```
 
+## Prepared FTS plan-cache retention
+
+The prepared FTS plan cache has a 32 MiB estimated byte budget and a
+256-entry limit. Set `TINYSQL_RAG_CACHE_FTS_PREPARED_BYTES` to an unsigned
+decimal byte count before startup. A value of zero disables plan retention.
+The charge includes the cache and snapshot entries, key strings, bound query
+trees and candidate slice capacities. A plan that borrows a posting list is
+charged for that list's capacity.
+
+Warm hits read the immutable snapshot without locking. If a plan exceeds the
+budget, the current query uses it privately. It retires any obsolete plan at
+the same key for the same table object. Admission evicts entries until both
+limits can accommodate the new plan. Invalidation for table drops and
+rollbacks releases the corresponding charges.
+
+On an 80,000-document corpus, 240 query variants each prepared an owned
+40,000-row candidate union from warm postings. Retained plans fell from
+240 to 207, and their candidate backing arrays fell from 38,400,000 to
+33,120,000 bytes. Median batch time was 16.41 versus 15.51 ms, with 45.76
+versus 46.39 MB allocated per batch. Warm search used 2,592 B/op and 18
+allocations in both runs. The cold search control rose from 6,176 to
+6,304 B/op at 48 allocations.
+
+These are medians of five 200 ms runs on Apple M2 Max with Go 1.27.4 and
+`GOMAXPROCS=2`. For the baseline, a Go overlay supplies
+`fts_query_plan_cache.go` from `bcdcf97` while keeping the benchmark fixture fixed.
+
+```sh
+TINYSQL_RAG_CACHE_FTS_PREPARED_BYTES=33554432 GOMAXPROCS=2 \
+  go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
+  -bench '^BenchmarkFTSPreparedQueryPlan(Warm|Cold|Retention)$' -benchmem -benchtime=200ms -count=5
+```
+
 ## Prepared INSERT rollback memory
 
 On the dense FTS ingest fixture, a separate phase measurement attributed

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -106,4 +107,44 @@ func BenchmarkFTSPreparedQueryPlanCold(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func BenchmarkFTSPreparedQueryPlanRetention(b *testing.B) {
+	const tenant, rows, queries = "fts-plan-retention", 80000, 240
+	table := storage.NewTable("plan_retention_docs", []storage.Column{{Name: "body", Type: storage.TextType}}, false)
+	table.Rows = make([][]any, rows)
+	documents := [4][]any{{"alpha document"}, {"beta document"}, {"other document"}, {"other document"}}
+	for row := range table.Rows {
+		table.Rows[row] = documents[row%len(documents)]
+	}
+	cache := getFTSDocCache(tenant, table, []int{0})
+	b.Cleanup(func() { purgeFTSCachesFor(tenant, table.Name) })
+	var workload [queries]string
+	for i := range workload {
+		// Each query owns a fresh union of the alpha and beta postings.
+		workload[i] = "alpha OR beta OR absent" + strconv.Itoa(i)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		purgeFTSPreparedQueryCachesFor(tenant, table.Name)
+		b.StartTimer()
+		for _, query := range workload {
+			node, candidates := prepareFTSQueryKeyed(tenant, table, "0", query, cache)
+			if node == nil || candidates.unrestricted || len(candidates.rows) != rows/2 {
+				b.Fatalf("expected a %d-row owned union, got %d candidates", rows/2, len(candidates.rows))
+			}
+		}
+	}
+	var retained, count int
+	ftsPreparedQueryCacheMu.RLock()
+	for _, entry := range ftsPreparedQueryCache {
+		if entry.table == table {
+			count++
+			retained += cap(entry.candidates.rows) * 4
+		}
+	}
+	ftsPreparedQueryCacheMu.RUnlock()
+	b.ReportMetric(float64(retained), "retained_candidate_B")
+	b.ReportMetric(float64(count), "retained_plans")
 }

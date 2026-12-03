@@ -1,8 +1,11 @@
 package engine
 
 import (
+	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -18,7 +21,10 @@ import (
 // as the document cache and validated against both table pointer and Version,
 // so no prepared plan can survive a source-row mutation or a DROP+CREATE that
 // happens to reuse a name/version pair.
-const ftsPreparedQueryCacheMaxEntries = 256
+const (
+	ftsPreparedQueryCacheMaxEntries   = 256
+	ftsPreparedQueryCacheDefaultBytes = 32 << 20
+)
 
 type ftsPreparedQueryCacheKey struct {
 	doc   ftsDocCacheKey
@@ -30,11 +36,14 @@ type ftsPreparedQueryCacheEntry struct {
 	version    int
 	node       *ftsQueryNode
 	candidates ftsCandidates
+	bytes      uint64
 }
 
 var (
-	ftsPreparedQueryCacheMu sync.RWMutex
-	ftsPreparedQueryCache   = make(map[ftsPreparedQueryCacheKey]ftsPreparedQueryCacheEntry)
+	ftsPreparedQueryCacheMu       sync.RWMutex
+	ftsPreparedQueryCache         = make(map[ftsPreparedQueryCacheKey]ftsPreparedQueryCacheEntry)
+	ftsPreparedQueryCacheBytes    uint64
+	ftsPreparedQueryCacheMaxBytes = ftsPreparedQueryCacheLimit()
 	// ftsPreparedQueryCacheSnapshot mirrors the map above for lock-free reads,
 	// the same way vecSearchColumnCacheSnapshot does for the vector column cache
 	// (vector_search.go).
@@ -52,6 +61,13 @@ var (
 	// immutable once published (see the type's doc comment).
 	ftsPreparedQueryCacheSnapshot atomic.Pointer[map[ftsPreparedQueryCacheKey]ftsPreparedQueryCacheEntry]
 )
+
+func ftsPreparedQueryCacheLimit() uint64 {
+	if bytes, err := strconv.ParseUint(os.Getenv("TINYSQL_RAG_CACHE_FTS_PREPARED_BYTES"), 10, 64); err == nil {
+		return bytes
+	}
+	return ftsPreparedQueryCacheDefaultBytes
+}
 
 func init() {
 	empty := make(map[ftsPreparedQueryCacheKey]ftsPreparedQueryCacheEntry)
@@ -87,10 +103,11 @@ func prepareFTSQueryKeyed(tenant string, table *storage.Table, colsKey string, q
 		doc:   ftsDocCacheKey{tenant: tenant, table: table.Name, cols: colsKey},
 		query: query,
 	}
+	version := table.Version
 
 	// Lock-free fast path — see publishFTSPreparedQueryCacheSnapshotLocked.
 	if snap := ftsPreparedQueryCacheSnapshot.Load(); snap != nil {
-		if entry, ok := (*snap)[key]; ok && entry.table == table && entry.version == table.Version {
+		if entry, ok := (*snap)[key]; ok && entry.table == table && entry.version == version {
 			return entry.node, entry.candidates
 		}
 	}
@@ -105,25 +122,78 @@ func prepareFTSQueryKeyed(tenant string, table *storage.Table, colsKey string, q
 
 	computed := ftsPreparedQueryCacheEntry{
 		table:      table,
-		version:    table.Version,
+		version:    version,
 		node:       node,
 		candidates: candidates,
 	}
+	computed.bytes = ftsPreparedQueryBytes(key, computed)
+
 	ftsPreparedQueryCacheMu.Lock()
 	// A concurrent reader may have completed the same immutable plan while we
 	// were computing ours. Prefer the published copy so all callers share its
 	// backing candidate slice, but never use it if the table changed meanwhile.
-	if entry, ok := ftsPreparedQueryCache[key]; ok && entry.table == table && entry.version == table.Version {
+	currentVersion := table.Version
+	prior, exists := ftsPreparedQueryCache[key]
+	if exists && prior.table == table && prior.version == currentVersion {
 		ftsPreparedQueryCacheMu.Unlock()
-		return entry.node, entry.candidates
+		return prior.node, prior.candidates
 	}
-	if _, exists := ftsPreparedQueryCache[key]; !exists {
-		evictOverCap(ftsPreparedQueryCache, ftsPreparedQueryCacheMaxEntries)
+	fits := computed.bytes <= ftsPreparedQueryCacheMaxBytes
+	// A rejected plan can retire an obsolete plan for this table object.
+	// A table in another database can share the same name and cache key.
+	replacesObsolete := exists && prior.table == table
+	if version == currentVersion && (fits || replacesObsolete) {
+		if exists {
+			deleteFTSPreparedQueryCacheEntryLocked(key, prior)
+		}
+		if fits {
+			limit := ftsPreparedQueryCacheMaxBytes - computed.bytes
+			if len(ftsPreparedQueryCache) >= ftsPreparedQueryCacheMaxEntries || ftsPreparedQueryCacheBytes > limit {
+				for oldKey, old := range ftsPreparedQueryCache {
+					deleteFTSPreparedQueryCacheEntryLocked(oldKey, old)
+					if len(ftsPreparedQueryCache) < ftsPreparedQueryCacheMaxEntries && ftsPreparedQueryCacheBytes <= limit {
+						break
+					}
+				}
+			}
+			ftsPreparedQueryCache[key] = computed
+			ftsPreparedQueryCacheBytes += computed.bytes
+		}
+		publishFTSPreparedQueryCacheSnapshotLocked()
 	}
-	ftsPreparedQueryCache[key] = computed
-	publishFTSPreparedQueryCacheSnapshotLocked()
 	ftsPreparedQueryCacheMu.Unlock()
 	return node, candidates
+}
+
+// Estimate the two map copies, the bound query tree and candidate backing
+// capacity. Shared strings and borrowed postings are charged conservatively.
+func ftsPreparedQueryBytes(key ftsPreparedQueryCacheKey, entry ftsPreparedQueryCacheEntry) uint64 {
+	const mapSlots = 2 * uint64(unsafe.Sizeof(key)+unsafe.Sizeof(entry)+16)
+	return mapSlots + uint64(len(key.doc.tenant)) + uint64(len(key.doc.table)) +
+		uint64(len(key.doc.cols)) + uint64(len(key.query)) +
+		uint64(cap(entry.candidates.rows))*uint64(unsafe.Sizeof(int32(0))) + ftsPreparedNodeBytes(entry.node)
+}
+
+func ftsPreparedNodeBytes(node *ftsQueryNode) uint64 {
+	if node == nil {
+		return 0
+	}
+	bytes := uint64(unsafe.Sizeof(*node)) + uint64(len(node.op)) + uint64(len(node.term)) + uint64(len(node.prefix))
+	bytes += uint64(cap(node.pattern)) * uint64(unsafe.Sizeof(ftsWildcardAtom{}))
+	bytes += uint64(cap(node.termIDFs)) * uint64(unsafe.Sizeof(float64(0)))
+	bytes += uint64(cap(node.termIDNs)) * uint64(unsafe.Sizeof(int32(0)))
+	for _, terms := range [...][]string{node.phrase, node.andTerms, node.orTerms, node.orTermsBound} {
+		bytes += uint64(cap(terms)) * uint64(unsafe.Sizeof(""))
+		for _, term := range terms {
+			bytes += uint64(len(term))
+		}
+	}
+	return bytes + ftsPreparedNodeBytes(node.left) + ftsPreparedNodeBytes(node.right) + ftsPreparedNodeBytes(node.operand)
+}
+
+func deleteFTSPreparedQueryCacheEntryLocked(key ftsPreparedQueryCacheKey, entry ftsPreparedQueryCacheEntry) {
+	delete(ftsPreparedQueryCache, key)
+	ftsPreparedQueryCacheBytes -= entry.bytes
 }
 
 // purgeFTSPreparedQueryCachesFor releases corpus-bound query plans alongside
@@ -135,11 +205,14 @@ func purgeFTSPreparedQueryCachesFor(tenant, table string) {
 		tenant = "default"
 	}
 	ftsPreparedQueryCacheMu.Lock()
-	for key := range ftsPreparedQueryCache {
+	before := len(ftsPreparedQueryCache)
+	for key, entry := range ftsPreparedQueryCache {
 		if key.doc.tenant == tenant && key.doc.table == table {
-			delete(ftsPreparedQueryCache, key)
+			deleteFTSPreparedQueryCacheEntryLocked(key, entry)
 		}
 	}
-	publishFTSPreparedQueryCacheSnapshotLocked()
+	if len(ftsPreparedQueryCache) != before {
+		publishFTSPreparedQueryCacheSnapshotLocked()
+	}
 	ftsPreparedQueryCacheMu.Unlock()
 }
