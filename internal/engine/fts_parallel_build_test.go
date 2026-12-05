@@ -41,11 +41,8 @@ func ftsParallelBuildCorpus(rows int) *storage.Table {
 // ftsFreshIndexFor mirrors ftsExtendPersistent's setup for a fresh index.
 func ftsFreshIndexFor(table *storage.Table) *storage.FTSIndex {
 	return &storage.FTSIndex{
-		PostingBlocks: make(map[string][]storage.FTSPostingBlock),
-		PostingCounts: make(map[string][]int32),
-		Postings:      make(map[string][]int32),
-		TermIDs:       make(map[string]int32),
-		Docs:          make([]storage.FTSDocument, len(table.Rows)),
+		TermIDs: make(map[string]int32),
+		Docs:    make([]storage.FTSDocument, len(table.Rows)),
 	}
 }
 

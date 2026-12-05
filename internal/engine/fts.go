@@ -2022,15 +2022,20 @@ func ftsExtendPersistent(table *storage.Table, cols []int, index *storage.FTSInd
 	wasVerified := index.Verified() ||
 		(index.BuiltRows == 0 && len(index.TermIDs) == 0 && len(index.Docs) == 0 && len(index.Postings) == 0)
 	index.SetVerified(false)
-	changedTerms := make(map[string]int)
-	if index.PostingBlocks == nil {
-		index.PostingBlocks = make(map[string][]storage.FTSPostingBlock)
-	}
-	if index.PostingCounts == nil {
-		index.PostingCounts = make(map[string][]int32)
-	}
-	if index.Postings == nil {
-		index.Postings = make(map[string][]int32)
+	bulk := len(table.Rows)-start >= ftsDensePostingMinRows
+	// A fresh large index can allocate postings exactly after counting them.
+	// Existing indexes retain the append path and its incremental ownership.
+	packed := bulk && start == 0 && len(index.TermIDs) == 0
+	if !packed {
+		if index.PostingBlocks == nil {
+			index.PostingBlocks = make(map[string][]storage.FTSPostingBlock)
+		}
+		if index.PostingCounts == nil {
+			index.PostingCounts = make(map[string][]int32)
+		}
+		if index.Postings == nil {
+			index.Postings = make(map[string][]int32)
+		}
 	}
 	if index.TermIDs == nil {
 		index.TermIDs = make(map[string]int32)
@@ -2038,10 +2043,6 @@ func ftsExtendPersistent(table *storage.Table, cols []int, index *storage.FTSInd
 	if len(index.Docs) < len(table.Rows) {
 		index.Docs = append(index.Docs, make([]storage.FTSDocument, len(table.Rows)-len(index.Docs))...)
 	}
-	bulk := len(table.Rows)-start >= ftsDensePostingMinRows
-	// A fresh large index can allocate postings exactly after counting them.
-	// Existing indexes retain the append path and its incremental ownership.
-	packed := bulk && start == 0 && len(index.TermIDs) == 0
 	if packed {
 		if workers := ftsBuildWorkerCount(len(table.Rows)); workers > 1 {
 			ftsBuildFreshParallel(table, cols, index, workers)
@@ -2057,6 +2058,10 @@ func ftsExtendPersistent(table *storage.Table, cols []int, index *storage.FTSInd
 	// terms appear) instead of being rebuilt from the TermIDs map on every call.
 	termNames := index.TermNames()
 	var postingSizes []int
+	var changedTerms map[string]int
+	if !bulk {
+		changedTerms = make(map[string]int)
+	}
 	// One pointer per term id (8 bytes each), grown as terms appear: indexing it is
 	// a slice access per (document, term) and it costs a fraction of the old
 	// vocabulary-sized slice of batch structs.
@@ -2165,36 +2170,42 @@ func ftsExtendPersistent(table *storage.Table, cols []int, index *storage.FTSInd
 }
 
 // ftsBuildPackedPostings transposes fresh document runs into exact-sized
-// posting storage. Two contiguous arenas replace repeated growth of every
-// term's row/count slice. Full slice expressions isolate later term appends.
+// posting storage. It consumes sizes as per-term write cursors. Each term
+// owns a capacity-limited row, count and block slice of the backing arenas.
 func ftsBuildPackedPostings(index *storage.FTSIndex, terms []string, sizes []int) {
 	rows := make([]int32, len(index.DocTermIDs))
 	counts := make([]int32, len(index.DocTermCounts))
-	type postingWriter struct {
-		rows, counts []int32
-		next         int
-	}
-	byTerm := make([]postingWriter, len(terms))
 	offset := 0
+	blockCount := 0
+	const blockSize = storage.FTSPostingBlockSize
 	for id, size := range sizes {
-		end := offset + size
-		byTerm[id].rows = rows[offset:end:end]
-		byTerm[id].counts = counts[offset:end:end]
-		offset = end
+		sizes[id] = offset
+		offset += size
+		blockCount += (size + blockSize - 1) / blockSize
 	}
 	for ri, doc := range index.Docs {
 		for pos := doc.TermStart; pos < doc.TermStart+doc.TermCount; pos++ {
 			id := index.DocTermIDs[pos]
-			term := &byTerm[id]
-			term.rows[term.next] = int32(ri)
-			term.counts[term.next] = index.DocTermCounts[pos]
-			term.next++
+			at := sizes[id]
+			rows[at] = int32(ri)
+			counts[at] = index.DocTermCounts[pos]
+			sizes[id] = at + 1
 		}
 	}
+	blocks := make([]storage.FTSPostingBlock, blockCount)
+	index.Postings = make(map[string][]int32, len(terms))
+	index.PostingCounts = make(map[string][]int32, len(terms))
+	index.PostingBlocks = make(map[string][]storage.FTSPostingBlock, len(terms))
+	start, blockStart := 0, 0
 	for id, term := range terms {
-		index.Postings[term] = byTerm[id].rows
-		index.PostingCounts[term] = byTerm[id].counts
-		ftsRebuildPostingBlocks(index, term, 0)
+		end := sizes[id]
+		termRows := rows[start:end:end]
+		termCounts := counts[start:end:end]
+		blockEnd := blockStart + (end-start+blockSize-1)/blockSize
+		index.Postings[term] = termRows
+		index.PostingCounts[term] = termCounts
+		index.PostingBlocks[term] = ftsPostingBlocksFrom(index.Docs, termRows, termCounts, blocks[blockStart:blockEnd:blockEnd], 0)
+		start, blockStart = end, blockEnd
 	}
 }
 

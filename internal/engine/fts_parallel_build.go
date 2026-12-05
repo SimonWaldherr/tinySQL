@@ -289,7 +289,7 @@ func ftsRunChunks(chunks []ftsBuildChunk, fn func(*ftsBuildChunk)) {
 // assignment is per row and therefore independent of the partitioning, and
 // each chunk writes straight into its own region of the index arenas.
 //
-// index must be empty, with its maps allocated and Docs sized to the table,
+// index must be empty, with TermIDs allocated and Docs sized to the table,
 // as ftsExtendPersistent arranges before choosing the packed path.
 func ftsBuildFreshParallel(table *storage.Table, cols []int, index *storage.FTSIndex, workers int) {
 	rows := table.Rows

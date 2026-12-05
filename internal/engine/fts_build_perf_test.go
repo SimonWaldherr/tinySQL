@@ -271,14 +271,16 @@ func TestFTSPackedPostingTermAppendIsolation(t *testing.T) {
 	ftsExtendPersistent(table, []int{0}, index)
 	betaRows := index.Postings["beta"]
 	betaCounts := index.PostingCounts["beta"]
+	betaBlocks := index.PostingBlocks["beta"]
 	wantRows := slices.Clone(betaRows)
 	wantCounts := slices.Clone(betaCounts)
-	// Only alpha grows. Its extra row/count must not overwrite the following
-	// term in the shared arena, including references held before the append.
+	wantBlocks := slices.Clone(betaBlocks)
+	// Only alpha grows. Its extra row, count and block must leave the
+	// following term's shared backing storage intact.
 	table.Rows = append(table.Rows, []any{"alpha alpha alpha"})
 	table.Version++
 	ftsExtendPersistent(table, []int{0}, index)
-	if !slices.Equal(betaRows, wantRows) || !slices.Equal(betaCounts, wantCounts) {
+	if !slices.Equal(betaRows, wantRows) || !slices.Equal(betaCounts, wantCounts) || !slices.Equal(betaBlocks, wantBlocks) {
 		t.Fatal("growing alpha overwrote beta's backing storage")
 	}
 	if !slices.Equal(index.Postings["beta"], wantRows) || !slices.Equal(index.PostingCounts["beta"], wantCounts) {

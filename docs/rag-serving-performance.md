@@ -1324,6 +1324,44 @@ GOMAXPROCS=1 go test ./internal/engine -run '^$' \
   -bench '^BenchmarkFTSPersistent(Sparse)?Build$' -benchmem -benchtime=250ms -count=5
 ```
 
+## Packed posting blocks for large vocabularies
+
+A fresh full-text index knows how many postings and score-bound blocks
+each term needs. It sizes the posting maps once and allocates their blocks
+in a shared buffer. During the transpose from document terms to posting
+lists, the term-size array becomes the write cursor array. Each term gets
+capacity-limited slices, so growing its postings, counts or blocks leaves
+its neighbors intact. This applies to sequential and parallel cold builds.
+
+Five alternating samples against `bb1a1b4` used an Apple M2 Max with Go
+1.27.4 and the same dependency versions in both builds. The SQL fixture
+loads 1,000 documents with 32 additional distinct terms per document
+through prepared INSERTs. Its timing includes commit and tinySQL's
+`FTS_WARM`. SQLite FTS5 maintains its index during INSERT. Numbers are
+medians. B/op counts Go allocations and excludes allocations outside the
+Go heap.
+
+| Workload | Time before → after | Go B/op before → after | Allocs/op before → after |
+| --- | ---: | ---: | ---: |
+| SQL ingest, large vocabulary | 19.49 → 10.71 ms | 30,407,974 → 19,189,592 | 41,623 → 9,179 |
+| SQLite FTS5, same SQL fixture | 8.63 ms | 172,785 | 6,504 |
+| Parallel cold build, 65,536 terms | 37.03 → 31.53 ms | 84,208,901 → 61,666,584 | 68,833 → 2,474 |
+| Sequential cold build, one column | 1.91 → 1.88 ms | 1,354,720 → 1,021,256 | 1,172 → 117 |
+| Sequential cold build, three columns | 4.76 → 5.10 ms | 2,076,896 → 1,743,432 | 1,176 → 121 |
+
+The small-vocabulary SQL control stayed near 1.54 ms and 615 kB per
+ingest. A second three-column comparison measured 4.83 → 4.87 ms with the
+same allocation savings.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityFTS(HighVocabulary)?Ingest$' -benchmem -benchtime=140ms -count=5
+GOMAXPROCS=1 go test -p 1 ./internal/engine -run '^$' \
+  -bench '^BenchmarkFTSPersistent(Sparse)?Build$' -benchmem -benchtime=130ms -count=5
+GOMAXPROCS=2 go test -p 1 ./internal/engine -run '^$' \
+  -bench '^BenchmarkFTSParallelHighDistinctBuild$' -benchmem -benchtime=3x -count=5
+```
+
 ## FTS hit projection
 
 For eligible column-list SELECTs over `FTS_SEARCH`, the resolver fetches only

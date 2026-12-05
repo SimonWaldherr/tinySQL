@@ -2,6 +2,7 @@ package benchmarks
 
 import (
 	"database/sql"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -159,7 +160,25 @@ func BenchmarkParityFTSWarm(b *testing.B) {
 // transaction + prepared INSERTs + commit + tinySQL's lazy FTS build. SQLite
 // maintains FTS5 during INSERT. Connection/DDL setup and closing are excluded.
 func BenchmarkParityFTSIngest(b *testing.B) {
+	benchmarkParityFTSIngest(b, ftsParityTexts(1000))
+}
+
+func BenchmarkParityFTSHighVocabularyIngest(b *testing.B) {
 	texts := ftsParityTexts(1000)
+	const termsPerDocument = 32
+	for row, text := range texts {
+		var body strings.Builder
+		body.WriteString(text)
+		for i := range termsPerDocument {
+			fmt.Fprintf(&body, " term%d", row*termsPerDocument+i)
+		}
+		texts[row] = body.String()
+	}
+	benchmarkParityFTSIngest(b, texts)
+}
+
+func benchmarkParityFTSIngest(b *testing.B, texts []string) {
+	b.Helper()
 	for _, e := range ftsParityEngines {
 		b.Run(e.name, func(b *testing.B) {
 			b.ReportAllocs()
