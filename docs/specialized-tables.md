@@ -130,6 +130,22 @@ SQLite comparison. The table shows medians.
 The integer `ROWS`, `RANGE` and moving-total controls used row results and
 allocated about 8% fewer bytes. Their median runtimes fell by 1–3%.
 
+Eligible single-table queries without a `WHERE` clause read directly from
+stored cells for a single `SUM` or `AVG` with an explicit `ROWS` frame. This path
+supports direct column projections, integer or finite REAL inputs with
+optional `NULL`s, and either one text partition key or an unpartitioned
+window. It sorts row positions and keeps the encounter order of tied rows.
+Mixed numeric representations and integer totals that could overflow use the
+general evaluator.
+
+Five alternating samples against `b39184c` used the same fixture and SQLite
+version. The median Go allocations per query fell by 80–82%.
+
+| Input measurements | tinySQL before → after | tinySQL Go B/op before → after | SQLite time | SQLite Go B/op |
+| --- | ---: | ---: | ---: | ---: |
+| Binary fractions | 3.90 → 1.33 ms | 3,046,708 → 623,223 | 9.43 ms | 96,636 |
+| Decimal tenths stored as REAL | 6.29 → 3.52 ms | 2,947,210 → 524,543 | 9.40 ms | 96,623 |
+
 ```sh
 GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -bench '^BenchmarkParityTimeSeriesForecast$' -benchmem -benchtime=140ms -count=5

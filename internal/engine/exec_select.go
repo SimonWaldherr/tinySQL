@@ -127,6 +127,12 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 		termCopy.Offset = nil
 		term = &termCopy
 	}
+	windowColumns := columns != nil && env.applyOuter == nil && SelectForWindowColumns(term)
+	if windowColumns && !referencesCTE && env.triggerRow == nil {
+		if handled, err := executeRawWindowColumns(cteEnv, term, columns); handled || err != nil {
+			return nil, err
+		}
+	}
 
 	if s.From.TableFunc != nil {
 		cteEnv.tableFuncColumns = make(map[*TableFuncCall][]string)
@@ -177,7 +183,7 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 	if err != nil {
 		return nil, err
 	}
-	if columns != nil && env.applyOuter == nil && SelectForWindowColumns(term) {
+	if windowColumns {
 		if handled, err := projectWindowColumns(cteEnv, term, filtered, columns); handled || err != nil {
 			return nil, err
 		}

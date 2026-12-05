@@ -41,34 +41,42 @@ func windowFrameBounds(env ExecEnv, rows []Row, current int, over *OverClause, e
 	if frame.StartType == "UNBOUNDED_PRECEDING" && frame.EndType == "UNBOUNDED_FOLLOWING" {
 		return 0, len(rows), nil
 	}
+	if frame.Mode != "RANGE" {
+		start, end := rowsWindowBounds(current, len(rows), frame)
+		return start, end, nil
+	}
 	var start, end int
-	if frame.Mode == "RANGE" {
-		values, err := windowIntegerRange(env.ctx, entry, over.OrderBy)
+	values, err := windowIntegerRange(env.ctx, entry, over.OrderBy)
+	if err != nil {
+		return 0, 0, err
+	}
+	if values != nil {
+		desc := over.OrderBy[0].Desc
+		start = intRangeBound(values, current, desc, frame.StartType, frame.StartValue, true)
+		end = intRangeBound(values, current, desc, frame.EndType, frame.EndValue, false)
+	} else {
+		start, err = rangeWindowBound(env, rows, current, over.OrderBy, frame.StartType, frame.StartValue, true)
 		if err != nil {
 			return 0, 0, err
 		}
-		if values != nil {
-			desc := over.OrderBy[0].Desc
-			start = intRangeBound(values, current, desc, frame.StartType, frame.StartValue, true)
-			end = intRangeBound(values, current, desc, frame.EndType, frame.EndValue, false)
-		} else {
-			start, err = rangeWindowBound(env, rows, current, over.OrderBy, frame.StartType, frame.StartValue, true)
-			if err != nil {
-				return 0, 0, err
-			}
-			end, err = rangeWindowBound(env, rows, current, over.OrderBy, frame.EndType, frame.EndValue, false)
-			if err != nil {
-				return 0, 0, err
-			}
+		end, err = rangeWindowBound(env, rows, current, over.OrderBy, frame.EndType, frame.EndValue, false)
+		if err != nil {
+			return 0, 0, err
 		}
-	} else {
-		start = rowsWindowBound(current, len(rows), frame.StartType, frame.StartValue, true)
-		end = rowsWindowBound(current, len(rows), frame.EndType, frame.EndValue, false)
 	}
 	if start > end || start >= len(rows) || end < 0 {
 		return 0, 0, nil
 	}
 	return start, end + 1, nil
+}
+
+func rowsWindowBounds(current, total int, frame *WindowFrame) (int, int) {
+	start := rowsWindowBound(current, total, frame.StartType, frame.StartValue, true)
+	end := rowsWindowBound(current, total, frame.EndType, frame.EndValue, false)
+	if start > end || start >= total || end < 0 {
+		return 0, 0
+	}
+	return start, end + 1
 }
 
 func isOffsetWindowBound(kind string) bool {

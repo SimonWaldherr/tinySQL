@@ -83,7 +83,9 @@ func TestWindowRealTotalsChooseExactPrefix(t *testing.T) {
 			for i := range rows {
 				rows[i] = Row{"value": tt.values[i%len(tt.values)]}
 			}
-			totals, err := buildWindowRealTotals(t.Context(), rows, "value")
+			totals, err := buildWindowRealTotals(t.Context(), len(rows), func(i int) (any, bool) {
+				return rows[i]["value"], true
+			})
 			if err != nil || totals == nil || (totals.prefix != nil) != tt.exact {
 				t.Fatalf("want exact prefix %t, err=%v", tt.exact, err)
 			}

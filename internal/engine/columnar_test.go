@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"reflect"
 	"runtime"
@@ -111,9 +112,15 @@ func TestOrderedGroupedAggregateReturnsColumns(t *testing.T) {
 
 func TestWindowProjectionReturnsColumns(t *testing.T) {
 	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
 	execSQL(t, db, `CREATE TABLE samples (sensor TEXT, tick INT, value FLOAT)`)
 	execSQL(t, db, `INSERT INTO samples VALUES ('b', 2, 8), ('a', 2, 4), ('b', 1, 6),
 		('a', 1, NULL), ('a', 2, 2), ('a', 3, 10), ('b', 3, 8)`)
+	exact := storage.NewTable("exact_samples", []storage.Column{{Name: "value", Type: storage.DecimalType}}, false)
+	exact.Rows = [][]any{{big.NewRat(1, 10)}, {big.NewRat(1, 5)}, {nil}}
+	if err := db.Put("default", exact); err != nil {
+		t.Fatal(err)
+	}
 	var guard sync.RWMutex
 	const forecast = `AVG(value) OVER (PARTITION BY sensor ORDER BY tick
 		ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING)`
@@ -122,20 +129,38 @@ func TestWindowProjectionReturnsColumns(t *testing.T) {
 		name    string
 		query   string
 		columns bool
+		raw     bool
 	}{
-		{"input order", query, true},
-		{"reorder", query + ` ORDER BY forecast DESC NULLS FIRST, sensor, tick`, true},
-		{"already sorted", query + ` WHERE sensor='a' ORDER BY tick`, true},
-		{"hidden order key", `SELECT value, ` + forecast + ` FROM samples ORDER BY sensor, tick`, false},
-		{"duplicate aliases", `SELECT value AS "Forecast", ` + forecast + ` AS forecast FROM samples`, false},
-		{"empty", query + ` WHERE tick<0`, false},
-		{"paged", query + ` ORDER BY sensor, tick LIMIT 2 OFFSET 3`, false},
+		{"input order", query, true, true},
+		{"reorder", query + ` ORDER BY forecast DESC NULLS FIRST, sensor, tick`, true, true},
+		{"qualified integer total", `SELECT s.tick, SUM(s.tick) OVER (ORDER BY s.value DESC NULLS FIRST, s.tick
+			ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS total FROM samples AS s ORDER BY total`, true, true},
+		{"numeric partition", `SELECT tick, AVG(value) OVER (PARTITION BY tick ORDER BY sensor
+			ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM samples`, true, false},
+		{"decimal total", `SELECT SUM(value) OVER (ORDER BY value ROWS 2 PRECEDING)
+			FROM exact_samples`, true, false},
+		{"already sorted", query + ` WHERE sensor='a' ORDER BY tick`, true, false},
+		{"hidden order key", `SELECT value, ` + forecast + ` FROM samples ORDER BY sensor, tick`, false, false},
+		{"duplicate aliases", `SELECT value AS "Forecast", ` + forecast + ` AS forecast FROM samples`, false, false},
+		{"empty", query + ` WHERE tick<0`, false, false},
+		{"paged", query + ` ORDER BY sensor, tick LIMIT 2 OFFSET 3`, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stmt := mustParse(tc.query).(*Select)
 			want, err := Execute(t.Context(), db, "default", stmt)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if SelectForWindowColumns(stmt) {
+				var raw ColumnarResultSet
+				env := ExecEnv{ctx: t.Context(), db: db, tenant: "default"}
+				handled, err := executeRawWindowColumns(env, stmt, &raw)
+				if err != nil || handled != tc.raw {
+					t.Fatalf("expected scan without row maps %t, got %t (%v)", tc.raw, handled, err)
+				}
+				if handled && !reflect.DeepEqual(raw, columnarFromRows(want)) {
+					t.Fatalf("raw columns = %+v, want %+v", raw, want)
+				}
 			}
 			rows, columns, err := ExecuteColumnarWithReadGuard(t.Context(), db, "default", stmt, &guard)
 			if err != nil || (columns != nil) != tc.columns {

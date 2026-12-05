@@ -33,17 +33,17 @@ func (t *windowRealTotals) result(ctx context.Context, start, end int, function 
 	return sum, nil
 }
 
-func buildWindowRealTotals(ctx context.Context, rows []Row, name string) (*windowRealTotals, error) {
+func buildWindowRealTotals(ctx context.Context, size int, valueAt func(int) (any, bool)) (*windowRealTotals, error) {
 	var values []float64
 	unit := 1024
 	var magnitude float64
-	for i, row := range rows {
+	for i := range size {
 		if i&63 == 0 {
 			if err := checkCtx(ctx); err != nil {
 				return nil, err
 			}
 		}
-		value, found := getValLower(row, name)
+		value, found := valueAt(i)
 		if !found {
 			return nil, nil
 		}
@@ -58,7 +58,7 @@ func buildWindowRealTotals(ctx context.Context, rows []Row, name string) (*windo
 			return nil, nil
 		}
 		if values == nil {
-			values = make([]float64, len(rows))
+			values = make([]float64, size)
 			for j := range i {
 				values[j] = math.NaN()
 			}

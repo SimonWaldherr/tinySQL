@@ -21,29 +21,36 @@ func SelectForWindowColumns(s *Select) bool {
 	return anyWindowInSelect(s.Projs)
 }
 
-func projectWindowColumns(env ExecEnv, s *Select, rows []Row, out *ColumnarResultSet) (bool, error) {
-	if len(rows) == 0 {
-		return false, nil
-	}
-	names := make([]string, len(s.Projs))
+func windowOutputLayout(s *Select) (names []string, orderColumns []int) {
+	names = make([]string, len(s.Projs))
 	byName := make(map[string]int, len(names))
 	for i, projection := range s.Projs {
 		names[i] = projName(projection, i)
 		key := strings.ToLower(names[i])
 		if _, exists := byName[key]; exists {
-			return false, nil // The row projection resolves duplicate aliases.
+			return nil, nil // The row projection resolves duplicate aliases.
 		}
 		byName[key] = i
 	}
-	orderColumns := make([]int, len(s.OrderBy))
+	orderColumns = make([]int, len(s.OrderBy))
 	for i, item := range s.OrderBy {
 		column, exists := byName[strings.ToLower(item.Col)]
 		if !exists {
-			return false, nil // The row projection resolves hidden source keys.
+			return nil, nil // The row projection resolves hidden source keys.
 		}
 		orderColumns[i] = column
 	}
+	return names, orderColumns
+}
 
+func projectWindowColumns(env ExecEnv, s *Select, rows []Row, out *ColumnarResultSet) (bool, error) {
+	if len(rows) == 0 {
+		return false, nil
+	}
+	names, orderColumns := windowOutputLayout(s)
+	if names == nil {
+		return false, nil
+	}
 	projectEnv, phase := startQueryPhase(env, "PROJECT", "expressions and window functions")
 	projectEnv.windowRows = rows
 	projectEnv.windowPartitions = newWindowPartitionCache()
@@ -67,13 +74,18 @@ func projectWindowColumns(env ExecEnv, s *Select, rows []Row, out *ColumnarResul
 	}
 	result.RowCount = len(rows)
 	phase.finish(int64(result.RowCount))
-	if len(orderColumns) != 0 {
-		_, phase := startQueryPhase(env, "SORT", "ORDER BY")
-		sortWindowColumns(result, orderColumns, s.OrderBy)
-		phase.finish(int64(result.RowCount))
-	}
+	orderWindowColumns(env, result, orderColumns, s.OrderBy)
 	*out = result
 	return true, nil
+}
+
+func orderWindowColumns(env ExecEnv, result ColumnarResultSet, orderColumns []int, orderBy []OrderItem) {
+	if len(orderColumns) == 0 {
+		return
+	}
+	_, phase := startQueryPhase(env, "SORT", "ORDER BY")
+	sortWindowColumns(result, orderColumns, orderBy)
+	phase.finish(int64(result.RowCount))
 }
 
 func sortWindowColumns(result ColumnarResultSet, orderColumns []int, orderBy []OrderItem) {
