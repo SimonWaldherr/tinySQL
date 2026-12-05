@@ -403,6 +403,37 @@ Five alternating 250 ms samples used an overlay restoring `stream.go` and
 | All hits | 1,752 → 1,659 | 984 → 968 | 14 | 1,747 | 1,112 | 21 |
 | One miss in eight | 1,662 → 1,613 | 917 → 901 | 13 | 1,730 | 1,045 | 20 |
 
+### Text-key point seeks
+
+A text equality that matches the only unique secondary index can reuse
+the column's existing PRIMARY KEY or UNIQUE constraint hash. A cold table
+still seeks its secondary index, so a first read does not build a hash
+over all rows. Fresh ANALYZE statistics still take the cost-based path.
+The live secondary skip list returns an exact match as soon as it sees
+it and remembers the next larger key across levels.
+
+Five alternating samples against `75558c0` on an Apple M2 Max with Go
+1.27.4 and one Go worker used the same module versions in both builds.
+The prepared queries validate 256-byte BLOBs through `database/sql`.
+The SQLite table uses a text primary key and `WITHOUT ROWID`.
+
+| Workload | tinySQL before → after | tinySQL Go B/op | SQLite time | SQLite Go B/op |
+| --- | ---: | ---: | ---: | ---: |
+| All hits | 1,498 → 1,270 ns | 968 | 1,592 ns | 1,096 |
+| One miss in eight | 1,430 → 1,245 ns | 901 | 1,560 ns | 1,029 |
+
+With the skip-list change alone, the prepared workloads took 1,424 and
+1,383 ns, respectively. Random skip-list hits took 110 → 71 ns at 1,000
+keys, 221 → 153 ns at 10,000 keys and 370 → 270 ns at 100,000 keys. Those
+lookups allocate zero bytes.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityKeyValueLookup$' -benchmem -benchtime=175ms -count=5
+GOMAXPROCS=1 go test -p 1 ./internal/storage -run '^$' \
+  -bench '^BenchmarkSkipListGet' -benchmem -benchtime=110ms -count=5
+```
+
 ## Prepared single-row UPSERT
 
 A triggerless single-row `INSERT ... ON CONFLICT ... DO UPDATE` on a tenant

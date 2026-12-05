@@ -137,7 +137,25 @@ func buildLoadedSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Sel
 // candidate, and sorted row IDs preserve scan-order accumulation semantics.
 func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr) error {
 	table := plan.table
-	if idx, key := simpleTextPointIndex(table, plan.colIndex, where); idx != nil {
+	if idx, pos, key := simpleTextPointIndex(table, plan.colIndex, where); idx != nil {
+		column := table.Cols[pos]
+		if column.Constraint == storage.PrimaryKey || column.Constraint == storage.Unique {
+			// The constraint hash is already maintained by writes. Reuse it
+			// when present and keep the secondary seek for a cold table.
+			if hash := currentConstraintIndex(table, pos); hash != nil {
+				rowID, found := hash.get(key)
+				if !found || rowID >= 0 {
+					plan.rowIDs = plan.rowIDBuf[:0]
+					if found {
+						plan.rowIDs = append(plan.rowIDs, rowID)
+					}
+					plan.scanType = "CONSTRAINT INDEX POINT SEEK"
+					plan.indexName = column.Name
+					plan.estimatedRows = len(plan.rowIDs)
+					return nil
+				}
+			}
+		}
 		return seekSimplePlanSecondaryIndex(plan, idx, []any{key}, false)
 	}
 	idx, values, residual := selectSecondaryIndex(table, plan.colIndex, where)
@@ -210,17 +228,17 @@ func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr) error {
 
 // A single text equality against the only index has no competing range or
 // compound seek. Keep fresh ANALYZE statistics on the cost-based path.
-func simpleTextPointIndex(table *storage.Table, colIndex map[string]int, where Expr) (*storage.SecondaryIndex, any) {
+func simpleTextPointIndex(table *storage.Table, colIndex map[string]int, where Expr) (*storage.SecondaryIndex, int, any) {
 	if len(table.Indexes) != 1 || table.Stats != nil && !table.Stats.Stale {
-		return nil, nil
+		return nil, 0, nil
 	}
 	b, ok := where.(*Binary)
 	if !ok || b.Op != "=" {
-		return nil, nil
+		return nil, 0, nil
 	}
 	pos, value, found := literalEqualityTerm(b, colIndex)
 	if _, text := value.(string); !found || !text {
-		return nil, nil
+		return nil, 0, nil
 	}
 	for _, idx := range table.Indexes {
 		if idx == nil || !idx.Unique || len(idx.Columns) != 1 {
@@ -228,10 +246,10 @@ func simpleTextPointIndex(table *storage.Table, colIndex map[string]int, where E
 		}
 		indexedPos, err := table.ColIndex(idx.Columns[0])
 		if err == nil && indexedPos == pos {
-			return idx, value
+			return idx, pos, value
 		}
 	}
-	return nil, nil
+	return nil, 0, nil
 }
 
 func seekSimplePlanSecondaryIndex(plan *simpleSelectPlan, idx *storage.SecondaryIndex, values []any, residual bool) error {

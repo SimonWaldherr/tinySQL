@@ -367,14 +367,21 @@ func (s *SkipList) Remove(key []byte, rowID int) (removed bool) {
 // SecondaryIndex.lookup/LookupSecondaryIndexPoint in secondary_index.go.
 func (s *SkipList) Get(key []byte) (rowIDs []int, found bool) {
 	x := s.head
+	// A successor that sorts after key can appear again at lower levels.
+	// Compare it only once, and return a match at the first level that sees it.
+	var upper *skipListNode
 	for i := s.level - 1; i >= 0; i-- {
-		for x.forward[i] != nil && bytes.Compare(x.forward[i].key, key) < 0 {
-			x = x.forward[i]
+		for next := x.forward[i]; next != nil && next != upper; next = x.forward[i] {
+			cmp := bytes.Compare(next.key, key)
+			if cmp == 0 {
+				return next.rowIDs, true
+			}
+			if cmp > 0 {
+				upper = next
+				break
+			}
+			x = next
 		}
-	}
-	next := x.forward[0]
-	if next != nil && bytes.Equal(next.key, key) {
-		return next.rowIDs, true
 	}
 	return nil, false
 }

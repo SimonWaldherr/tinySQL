@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -46,6 +47,52 @@ func TestSingleTextIndexPointSeekRespectsStatistics(t *testing.T) {
 	plan, ok, err = buildSimpleSelectPlan(ExecEnv{ctx: t.Context(), tenant: "default", db: db}, mustParse(reversed).(*Select))
 	if err != nil || !ok || plan.scanType != "TABLE SCAN" {
 		t.Fatalf("analyzed point plan = %+v, handled=%v error=%v", plan, ok, err)
+	}
+}
+
+func TestTextPointSeekUsesExistingConstraintHash(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	executeIndexSQL(t, db, `CREATE VIRTUAL TABLE cache USING keyvalue`)
+	executeIndexSQL(t, db, `INSERT INTO cache VALUES ('old', X'2a'), ('tail', X'7f')`)
+
+	table, err := db.Get("default", "cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := ExecEnv{ctx: t.Context(), tenant: "default", db: db}
+	check := func(key, wantPlan string, wantRows ...int) {
+		t.Helper()
+		stmt := mustParse("SELECT value FROM cache WHERE key = '" + key + "'").(*Select)
+		plan, ok, err := buildSimpleSelectPlan(env, stmt)
+		if err != nil || !ok {
+			t.Fatalf("plan for %q: handled=%v error=%v", key, ok, err)
+		}
+		if plan.scanType != wantPlan || plan.rowIDs == nil {
+			t.Fatalf("lookup %q used %s with rows %v", key, plan.scanType, plan.rowIDs)
+		}
+		if !slices.Equal(plan.rowIDs, wantRows) {
+			t.Fatalf("lookup %q found rows %v, want %v", key, plan.rowIDs, wantRows)
+		}
+	}
+
+	const warm = "CONSTRAINT INDEX POINT SEEK"
+	check("tail", warm, 1)
+	check("absent", warm)
+	executeIndexSQL(t, db, `UPDATE cache SET key = 'new' WHERE key = 'old'`)
+	check("old", warm)
+	check("new", warm, 0)
+
+	// A persisted table has a secondary index but no constraint hash until
+	// a statement needs one. A point read can use the persisted entries.
+	invalidateConstraintIndexes(table)
+	const cold = "INDEX POINT SEEK"
+	check("new", cold, 0)
+	check("old", cold)
+	table.DerivedLock()
+	defer table.DerivedUnlock()
+	if table.Derived() != nil {
+		t.Fatal("point lookup built a cold constraint hash")
 	}
 }
 
