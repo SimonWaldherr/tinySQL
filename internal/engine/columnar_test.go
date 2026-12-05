@@ -36,6 +36,12 @@ func TestColumnarMatchesRows(t *testing.T) {
 		`SELECT grp AS "Total",SUM(amount) AS total FROM batch_facts GROUP BY grp`,
 		`SELECT grp+1,SUM(amount)+1 AS total FROM batch_facts GROUP BY grp`,
 		`SELECT grp,SUM(amount) AS total FROM batch_facts GROUP BY grp HAVING SUM(amount)>100 ORDER BY total DESC LIMIT 3`,
+		`SELECT grp,COUNT(*) AS n,MIN(quantity) AS low FROM batch_facts GROUP BY grp ORDER BY n,low DESC NULLS FIRST`,
+		`SELECT id,COUNT(*) AS n,SUM(amount) AS total FROM batch_facts GROUP BY id ORDER BY total DESC NULLS LAST,id LIMIT 7 OFFSET 3`,
+		`SELECT id,SUM(amount) AS total FROM batch_facts GROUP BY id ORDER BY total DESC NULLS FIRST OFFSET 4095`,
+		`SELECT id AS "Total",SUM(amount) AS total FROM batch_facts GROUP BY id ORDER BY total DESC LIMIT 3`,
+		`SELECT id,SUM(amount) AS total FROM batch_facts GROUP BY id ORDER BY total DESC LIMIT 0`,
+		`SELECT id,SUM(amount) AS total FROM batch_facts GROUP BY id ORDER BY total DESC LIMIT 20 OFFSET 4500`,
 		`SELECT id,amount FROM batch_facts ORDER BY amount DESC LIMIT 7 OFFSET 2`,
 		`SELECT DISTINCT grp FROM batch_facts`,
 		`WITH f AS (SELECT id,grp FROM batch_facts WHERE id<5) SELECT * FROM f`,
@@ -82,6 +88,24 @@ func TestColumnarMatchesRows(t *testing.T) {
 	third, err := ExecuteColumnar(t.Context(), db, "default", stmt)
 	if err != nil || third.RowCount != 0 {
 		t.Fatal(third, err)
+	}
+}
+
+func TestOrderedGroupedAggregateReturnsColumns(t *testing.T) {
+	db := columnarFixture(t, 4099, 4)
+	var guard sync.RWMutex
+	const query = `SELECT id, SUM(amount) AS total FROM batch_facts GROUP BY id
+		ORDER BY total DESC NULLS LAST, id DESC`
+	for _, page := range []string{"", " LIMIT 7 OFFSET 3", " LIMIT 0", " LIMIT 7 OFFSET 4500"} {
+		stmt := mustParse(query + page).(*Select)
+		want, err := Execute(t.Context(), db, "default", stmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, columns, err := ExecuteColumnarWithReadGuard(t.Context(), db, "default", stmt, &guard)
+		if err != nil || rows != nil || columns == nil || !reflect.DeepEqual(*columns, columnarFromRows(want)) {
+			t.Fatalf("page %q: expected matching positional result, row fallback=%t, err=%v", page, rows != nil, err)
+		}
 	}
 }
 

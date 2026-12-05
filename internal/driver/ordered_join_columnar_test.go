@@ -174,7 +174,7 @@ func TestRankedJoinAggregateColumnarDriver(t *testing.T) {
 		{"prefix", "LIMIT 2 OFFSET 1", "ed", true},
 		{"suffix", "LIMIT 2 OFFSET 4", "ba", true},
 		{"empty", "LIMIT 2 OFFSET 8", "", true},
-		{"full sorter", "LIMIT 6", "fedcba", false},
+		{"full sorter", "LIMIT 6", "fedcba", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if err := connection.Raw(func(raw any) error {

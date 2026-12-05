@@ -84,17 +84,72 @@ func directOrderedColumnarProjections(projs []simpleProjection) bool {
 // result columns when their projections have unique names. Plans that need
 // expression projection or last-wins aliases retain the row finalizer.
 func executeSimpleColumnarAggregate(env ExecEnv, s *Select, out *ColumnarResultSet) (*ResultSet, bool, error) {
-	if len(s.GroupBy) == 0 || len(s.OrderBy) != 0 {
+	if len(s.GroupBy) == 0 {
 		return nil, false, nil
 	}
 	plan, handled, err := buildSimpleAggregatePlan(env, s)
 	if !handled || err != nil {
 		return nil, handled, err
 	}
-	if plan.resultEvals == nil && uniqueAggregateNames(plan.projs) {
+	if plan.resultEvals == nil && (plan.limit == nil || *plan.limit >= 0) && uniqueAggregateNames(plan.projs) {
 		plan.columns = out
 	}
 	return executeSimpleAggregatePlan(env, plan)
+}
+
+// sortAggregateColumnPositions evaluates each sort key once. Encounter order
+// breaks ties just as in the Row sorter.
+func sortAggregateColumnPositions(plan *simpleAggregatePlan, states []*simpleAggregateState) []int {
+	start := 0
+	if plan.offset != nil {
+		start = min(max(*plan.offset, 0), len(states))
+	}
+	end := boundedLimitRows(plan.limit, plan.offset, len(states))
+	if start == end {
+		return []int{}
+	}
+
+	width := len(plan.orderBy)
+	projections := aggregateOrderProjections(plan)
+	keys := make([]any, len(states)*width)
+	positions := make([]int, len(states))
+	for i, state := range states {
+		positions[i] = i
+		setAggregateOrderKeys(keys[i*width:(i+1)*width], plan.projs, projections, state)
+	}
+	slices.SortFunc(positions, func(a, b int) int {
+		left, right := keys[a*width:], keys[b*width:]
+		for i, item := range plan.orderBy {
+			if cmp := compareOrderedValueNulls(left[i], right[i], item.Desc, item.Nulls); cmp != 0 {
+				return cmp
+			}
+		}
+		return a - b
+	})
+	return positions[start:end]
+}
+
+func projectAggregateColumns(plan *simpleAggregatePlan, states []*simpleAggregateState, positions []int) {
+	count := len(states)
+	if positions != nil {
+		count = len(positions)
+	}
+	result := newColumnarResult(plan.outputCols, count)
+	for i, proj := range plan.projs {
+		values := result.Values[i]
+		if positions == nil {
+			for _, state := range states {
+				values = append(values, simpleAggregateProjectionValue(state, proj, i))
+			}
+		} else {
+			for _, position := range positions {
+				values = append(values, simpleAggregateProjectionValue(states[position], proj, i))
+			}
+		}
+		result.Values[i] = values
+	}
+	result.RowCount = count
+	*plan.columns = result
 }
 
 func uniqueAggregateNames(projections []simpleAggregateProjection) bool {

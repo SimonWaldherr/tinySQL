@@ -159,6 +159,11 @@ func projectBoundedGroupPage(env ExecEnv, plan *simpleAggregatePlan, top *aggreg
 	if env.profile != nil {
 		_, projectPhase = startQueryPhase(env, "PROJECT", "materialize aggregate results")
 	}
+	if plan.columns != nil {
+		projectAggregateColumns(plan, page, nil)
+		projectPhase.finish(int64(len(page)))
+		return nil
+	}
 	result := simpleAggregateResultSet(plan.projs, plan.outputCols, page)
 	projectPhase.finish(int64(len(result.Rows)))
 	return result

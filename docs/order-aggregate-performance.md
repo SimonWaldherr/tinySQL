@@ -716,3 +716,31 @@ GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
   -bench '^BenchmarkParityUnionAllPage$/^(tinySQL|SQLite)/mem$' \
   -benchmem -benchtime=250ms -count=3
 ```
+
+### Ordered grouped results in the SQL driver
+
+Simple grouped queries with distinct output names can now return columns
+directly through `database/sql`. A full sort computes the projected keys
+once and sorts the positions of the groups before building the result.
+Pages already ordered by a bounded heap can write their retained groups
+directly into columns. Both paths preserve NULL placement and encounter
+order for ties. Expression projections and colliding output names still
+use the row finalizer.
+
+Five alternating 140 ms samples against `c77e4ae` on an Apple M2 Max with
+Go 1.27.4 and one Go worker used the same module versions in both builds.
+Both engines use in-memory tables. The driver benchmark checks every
+returned group, including its position and aggregate values.
+
+| Workload | tinySQL time before → after | tinySQL B/op before → after | SQLite time | SQLite Go B/op |
+| --- | ---: | ---: | ---: | ---: |
+| Full ordered result, 10,000 groups | 6.78 → 4.09 ms | 6,592,191 → 3,402,370 | 8.35 ms | 320,520 |
+| Ordered page, offset 100 | 2.16 → 2.13 ms | 39,273 → 33,481 | 6.55 ms | 1,163 |
+| Shuffled groups, offset 100 | 0.456 → 0.452 ms | 66,644 → 60,851 | 5.59 ms | 1,168 |
+| Ordered page, offset 9,500 | 0.714 → 0.728 ms | 128,695 → 122,903 | 10.29 ms | 1,160 |
+
+```sh
+GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
+  -bench '^BenchmarkParity(OrderedAggregate|AggregatePage|ShuffledAggregatePage|DeepAggregatePage)$/^(tinySQL|SQLite)$/^mem$' \
+  -benchmem -benchtime=140ms -count=5
+```

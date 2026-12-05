@@ -686,24 +686,22 @@ func finalizeSimpleAggregateResultSet(env ExecEnv, plan *simpleAggregatePlan, or
 			}
 		}
 	}
+	var positions []int
+	if plan.columns != nil && len(orderBy) > 0 {
+		var sortPhase *queryPhase
+		if env.profile != nil {
+			_, sortPhase = startQueryPhase(env, "SORT", "order aggregate states")
+		}
+		positions = sortAggregateColumnPositions(plan, order)
+		sortPhase.finish(int64(len(positions)))
+	}
 	var projectPhase *queryPhase
 	if env.profile != nil {
 		_, projectPhase = startQueryPhase(env, "PROJECT", "materialize aggregate results")
 	}
-	// A bounded aggregate page already has its final order. Large ordered
-	// pages still use the full row sorter before OFFSET and LIMIT.
-	if plan.columns != nil && len(orderBy) == 0 {
-		result := newColumnarResult(plan.outputCols, len(order))
-		for i, proj := range plan.projs {
-			values := result.Values[i]
-			for _, state := range order {
-				values = append(values, simpleAggregateProjectionValue(state, proj, i))
-			}
-			result.Values[i] = values
-		}
-		result.RowCount = len(order)
-		*plan.columns = result
-		projectPhase.finish(int64(result.RowCount))
+	if plan.columns != nil {
+		projectAggregateColumns(plan, order, positions)
+		projectPhase.finish(int64(plan.columns.RowCount))
 		return nil, nil
 	}
 	result := simpleAggregateResultSet(plan.projs, plan.outputCols, order)
