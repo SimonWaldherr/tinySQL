@@ -959,8 +959,8 @@ func ftsTermPostingTopK(ctx context.Context, cache *ftsDocCacheEntry, term strin
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	frequencies := cache.postingCounts[term]
-	blocks := cache.postingBlocks[term]
+	detail := cache.postingDetail(term)
+	frequencies, blocks := detail.Counts, detail.Blocks
 	postings := cache.postings[term]
 	for pi := 0; pi < len(postings); pi++ {
 		if pi%storage.FTSPostingBlockSize == 0 && len(*local) == k && pi/storage.FTSPostingBlockSize < len(blocks) {
@@ -1027,8 +1027,8 @@ func ftsFilteredTermPostingTopK(ctx context.Context, cache *ftsDocCacheEntry, te
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	frequencies := cache.postingCounts[term]
-	blocks := cache.postingBlocks[term]
+	detail := cache.postingDetail(term)
+	frequencies, blocks := detail.Counts, detail.Blocks
 	postings := cache.postings[term]
 	allowedPos := 0
 	nextContextCheck := 1024

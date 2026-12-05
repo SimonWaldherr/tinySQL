@@ -46,13 +46,23 @@ func TestFTSPersistentIndexExtendsAppendOnlyAndRefreshesUpdatedRows(t *testing.T
 }
 
 func TestFTSLazyBuildIsPersistedByClose(t *testing.T) {
+	for _, mode := range []storage.StorageMode{storage.ModeDisk, storage.ModePagedIndex} {
+		t.Run(mode.String(), func(t *testing.T) { testFTSLazyBuildIsPersistedByClose(t, mode) })
+	}
+}
+
+func testFTSLazyBuildIsPersistedByClose(t *testing.T, mode storage.StorageMode) {
 	path := filepath.Join(t.TempDir(), "db")
-	db, err := storage.OpenDB(storage.StorageConfig{Mode: storage.ModeDisk, Path: path})
+	config := storage.StorageConfig{Mode: mode, Path: path}
+	db, err := storage.OpenDB(config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	table := storage.NewTable("fts_close_persistence", []storage.Column{{Name: "body", Type: storage.TextType}}, false)
-	table.Rows = [][]any{{"alpha beta"}}
+	const rows = 150
+	for range rows {
+		table.Rows = append(table.Rows, []any{"alpha beta"})
+	}
 	table.Version = 1
 	if err := db.Put("default", table); err != nil {
 		t.Fatal(err)
@@ -62,7 +72,7 @@ func TestFTSLazyBuildIsPersistedByClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reopened, err := storage.OpenDB(storage.StorageConfig{Mode: storage.ModeDisk, Path: path})
+	reopened, err := storage.OpenDB(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,8 +82,12 @@ func TestFTSLazyBuildIsPersistedByClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	index := loaded.FTSIndexes["0"]
-	if index == nil || index.BuiltRows != 1 || index.Postings["alpha"][0] != 0 {
+	if index == nil || index.Format != ftsDensePostingMetadataFormat || index.BuiltRows != rows ||
+		len(index.PostingMetadata) != 2 || len(index.Postings["alpha"]) != rows {
 		t.Fatalf("lazy FTS build was not persisted by Close: %#v", index)
+	}
+	if !ftsPersistentUsable(index, loaded) {
+		t.Fatal("the reopened dense index failed validation")
 	}
 	checkPostingMetadata(t, ftsCacheFromPersistent(loaded, index))
 }

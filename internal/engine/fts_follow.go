@@ -192,7 +192,8 @@ func ftsApplyRemovalsCounting(index *storage.FTSIndex, dead []int) (ok bool, emp
 			j++
 		}
 		term := termNames[id]
-		rows, counts := index.Postings[term], index.PostingCounts[term]
+		posting := index.PostingMetadataFor(term)
+		rows, counts := index.Postings[term], posting.Counts
 		if len(counts) != len(rows) {
 			return false, 0
 		}
@@ -210,7 +211,8 @@ func ftsApplyRemovalsCounting(index *storage.FTSIndex, dead []int) (ok bool, emp
 		if next != j {
 			return false, 0 // a dead document was not in its list
 		}
-		index.Postings[term], index.PostingCounts[term] = rows[:w], counts[:w]
+		index.Postings[term], posting.Counts = rows[:w], counts[:w]
+		index.SetPostingMetadata(term, posting)
 		firstRemoved[term] = first
 		i = j
 	}
@@ -291,13 +293,13 @@ func ftsRebuildBlocksOf(index *storage.FTSIndex, first map[string]int) {
 		return
 	}
 	type job struct {
-		term   string
-		from   int
-		blocks []storage.FTSPostingBlock
+		term    string
+		from    int
+		posting storage.FTSPostingMetadata
 	}
 	jobs := make([]job, 0, len(first))
 	for term, from := range first {
-		jobs = append(jobs, job{term: term, from: from})
+		jobs = append(jobs, job{term: term, from: from, posting: index.PostingMetadataFor(term)})
 	}
 	var next atomic.Int64
 	ftsRunWorkers(workers, func() {
@@ -307,11 +309,11 @@ func ftsRebuildBlocksOf(index *storage.FTSIndex, first map[string]int) {
 				return
 			}
 			j := &jobs[i]
-			j.blocks = ftsPostingBlocksFrom(index.Docs, index.Postings[j.term], index.PostingCounts[j.term], index.PostingBlocks[j.term], j.from)
+			j.posting.Blocks = ftsPostingBlocksFrom(index.Docs, index.Postings[j.term], j.posting.Counts, j.posting.Blocks, j.from)
 		}
 	})
 	for _, j := range jobs {
-		index.PostingBlocks[j.term] = j.blocks
+		index.SetPostingMetadata(j.term, j.posting)
 	}
 }
 

@@ -110,11 +110,12 @@ func ftsCheckInvariants(t *testing.T, index *storage.FTSIndex, rows int, label s
 			len(index.DocTokenIDs)-liveTokens, len(index.DocTermIDs)-liveTerms)
 	}
 	for term, list := range index.Postings {
-		counts := index.PostingCounts[term]
+		posting := index.PostingMetadataFor(term)
+		counts := posting.Counts
 		if len(counts) != len(list) {
 			fail("%q: %d rows, %d counts", term, len(list), len(counts))
 		}
-		blocks := index.PostingBlocks[term]
+		blocks := posting.Blocks
 		if want := (len(list) + storage.FTSPostingBlockSize - 1) / storage.FTSPostingBlockSize; len(blocks) != want {
 			fail("%q: %d blocks for %d entries, want %d", term, len(blocks), len(list), want)
 		}
@@ -169,11 +170,12 @@ func ftsCompareCanonical(t *testing.T, got, want *storage.FTSIndex, label string
 		if len(wl) == 0 {
 			continue
 		}
-		if !slices.Equal(got.Postings[term], wl) || !slices.Equal(got.PostingCounts[term], want.PostingCounts[term]) {
-			t.Fatalf("%s: postings of %q differ: %v/%v vs %v/%v", label, term, got.Postings[term], got.PostingCounts[term], wl, want.PostingCounts[term])
+		gm, wm := got.PostingMetadataFor(term), want.PostingMetadataFor(term)
+		if !slices.Equal(got.Postings[term], wl) || !slices.Equal(gm.Counts, wm.Counts) {
+			t.Fatalf("%s: postings of %q differ: %v/%v vs %v/%v", label, term, got.Postings[term], gm.Counts, wl, wm.Counts)
 		}
-		if !reflect.DeepEqual(got.PostingBlocks[term], want.PostingBlocks[term]) {
-			t.Fatalf("%s: posting blocks of %q differ: %v vs %v", label, term, got.PostingBlocks[term], want.PostingBlocks[term])
+		if !reflect.DeepEqual(gm.Blocks, wm.Blocks) {
+			t.Fatalf("%s: posting blocks of %q differ: %v vs %v", label, term, gm.Blocks, wm.Blocks)
 		}
 	}
 	for term, gl := range got.Postings {

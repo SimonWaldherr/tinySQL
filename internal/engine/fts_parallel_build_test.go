@@ -128,11 +128,8 @@ func TestFTSParallelHandlesWideTokenIDs(t *testing.T) {
 			want.SetTermNames(nil)
 			got := ftsFreshIndexFor(table)
 			ftsBuildFreshParallel(table, cols, got, 2)
-			got.Format = want.Format
-			got.Version, got.StructVersion, got.BuiltRows = want.Version, want.StructVersion, want.BuiltRows
-			if !reflect.DeepEqual(got, want) {
-				t.Fatal("wide token IDs differ from sequential build")
-			}
+			got.BuiltRows = want.BuiltRows
+			ftsIndexesEqual(t, got, want, "wide token IDs")
 		})
 	}
 }
@@ -171,7 +168,7 @@ func TestFTSParallelBuildExtendsLikeSequential(t *testing.T) {
 	ftsExtendPersistent(table, cols, extended)
 	want := ftsSequentialBuild(table, cols)
 	if !reflect.DeepEqual(extended.Docs, want.Docs) || !reflect.DeepEqual(extended.Postings, want.Postings) ||
-		!reflect.DeepEqual(extended.PostingCounts, want.PostingCounts) || !reflect.DeepEqual(extended.TermIDs, want.TermIDs) ||
+		!reflect.DeepEqual(extended.PostingMetadata, want.PostingMetadata) || !reflect.DeepEqual(extended.TermIDs, want.TermIDs) ||
 		!reflect.DeepEqual(extended.DocTokenIDs, want.DocTokenIDs) || !reflect.DeepEqual(extended.DocTermIDs, want.DocTermIDs) ||
 		extended.NumDocs != want.NumDocs || extended.TotalDocLen != want.TotalDocLen {
 		t.Fatal("append-only extension of a parallel build differs from a sequential fresh build")

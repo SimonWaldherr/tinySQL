@@ -136,8 +136,12 @@ func TestFTSRefreshSkipsRowsWithUnchangedTokens(t *testing.T) {
 	cold := &storage.FTSIndex{}
 	ftsExtendPersistent(table, []int{0}, cold)
 	got, want := ftsCacheFromPersistent(table, index), ftsCacheFromPersistent(table, cold)
-	if !reflect.DeepEqual(got.postings, want.postings) || !reflect.DeepEqual(got.postingCounts, want.postingCounts) ||
-		got.numDocs != want.numDocs || got.avgDocLen != want.avgDocLen {
-		t.Fatalf("refreshed index differs from a cold build:\n got  %v %v\n want %v %v", got.postings, got.postingCounts, want.postings, want.postingCounts)
+	if !reflect.DeepEqual(got.postings, want.postings) || got.numDocs != want.numDocs || got.avgDocLen != want.avgDocLen {
+		t.Fatalf("refreshed index differs from a cold build:\n got  %v\n want %v", got.postings, want.postings)
+	}
+	for term := range want.postings {
+		if !reflect.DeepEqual(got.postingDetail(term), want.postingDetail(term)) {
+			t.Fatalf("refreshed metadata differs for term %q", term)
+		}
 	}
 }

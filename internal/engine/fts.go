@@ -1511,10 +1511,9 @@ type ftsDocCacheEntry struct {
 	// from it so documents that cannot match are never scored, and wildcards are
 	// resolved against its key set once per query instead of against every token
 	// of every document. See fts_index.go.
-	postings      map[string][]int32
-	postingCounts map[string][]int32
-	postingBlocks map[string][]storage.FTSPostingBlock
-	numDocs       int
+	postings map[string][]int32
+	metadata *ftsCachedPostingMetadata
+	numDocs  int
 
 	// termIDs assigns each corpus term a dense integer id. Query terms are
 	// resolved through it once per query (ftsBindIDF), after which every
@@ -1529,8 +1528,29 @@ type ftsDocCacheEntry struct {
 	docTokenIDs []int32
 }
 
+// Cache the headers for this index version without keeping a pointer to the
+// live index, which can publish new headers when a table changes.
+type ftsCachedPostingMetadata struct {
+	counts map[string][]int32
+	blocks map[string][]storage.FTSPostingBlock
+	dense  []storage.FTSPostingMetadata
+}
+
 // docFreq returns the number of documents containing term.
 func (e ftsDocCacheEntry) docFreq(term string) int { return len(e.postings[term]) }
+
+func (e *ftsDocCacheEntry) postingDetail(term string) storage.FTSPostingMetadata {
+	if e.metadata == nil {
+		return storage.FTSPostingMetadata{}
+	}
+	if e.metadata.dense == nil {
+		return storage.FTSPostingMetadata{Counts: e.metadata.counts[term], Blocks: e.metadata.blocks[term]}
+	}
+	if id, ok := e.termIDs[term]; ok && id >= 0 && int(id) < len(e.metadata.dense) {
+		return e.metadata.dense[id]
+	}
+	return storage.FTSPostingMetadata{}
+}
 
 // termFrequency returns how often the term with id appears in doc, or 0.
 //
@@ -1738,7 +1758,10 @@ func ftsVisitRowTokens(row []any, cols []int, visit func(string)) {
 	}
 }
 
-const ftsPersistentFormat = 2
+const (
+	ftsPersistentFormat           = 2
+	ftsDensePostingMetadataFormat = 3
+)
 
 // ftsPersistentUsable reports whether index can be maintained in place. The
 // shape checks are O(1) and run on every call. The full validation walks every
@@ -1757,9 +1780,10 @@ func ftsPersistentUsable(index *storage.FTSIndex, table *storage.Table) bool {
 // the index covers no more rows than the table has: after a DELETE it does, and
 // the change log says which of them are gone.
 func ftsPersistentShapeUsable(index *storage.FTSIndex) bool {
-	if index == nil || index.Format != ftsPersistentFormat ||
+	if index == nil || (index.Format != ftsPersistentFormat && index.Format != ftsDensePostingMetadataFormat) ||
 		index.BuiltRows < 0 || len(index.Docs) != index.BuiltRows ||
 		len(index.DocTermIDs) != len(index.DocTermCounts) ||
+		(index.Format == ftsDensePostingMetadataFormat && len(index.PostingMetadata) != len(index.TermIDs)) ||
 		(index.NumDocs > 0 && (index.Postings == nil || index.TermIDs == nil)) {
 		return false
 	}
@@ -1776,7 +1800,8 @@ func ftsPersistentShapeUsable(index *storage.FTSIndex) bool {
 // ftsValidateStructure is the O(V+N) part of ftsPersistentUsable.
 func ftsValidateStructure(index *storage.FTSIndex) bool {
 	for term, rows := range index.Postings {
-		if len(index.PostingCounts[term]) != len(rows) || len(index.PostingBlocks[term]) != (len(rows)+storage.FTSPostingBlockSize-1)/storage.FTSPostingBlockSize {
+		metadata := index.PostingMetadataFor(term)
+		if len(metadata.Counts) != len(rows) || len(metadata.Blocks) != (len(rows)+storage.FTSPostingBlockSize-1)/storage.FTSPostingBlockSize {
 			return false
 		}
 	}
@@ -1855,7 +1880,9 @@ func ftsRefreshUpdatedRows(table *storage.Table, cols []int, index *storage.FTSI
 				if id >= 0 && int(id) < len(termNames) {
 					term := termNames[id]
 					changedTerms[term] = true
-					index.Postings[term], index.PostingCounts[term] = ftsRemoveCountedPosting(index.Postings[term], index.PostingCounts[term], int32(ri))
+					posting := index.PostingMetadataFor(term)
+					index.Postings[term], posting.Counts = ftsRemoveCountedPosting(index.Postings[term], posting.Counts, int32(ri))
+					index.SetPostingMetadata(term, posting)
 				}
 			}
 			index.TotalDocLen -= old.DocLen
@@ -1891,7 +1918,9 @@ func ftsRefreshUpdatedRows(table *storage.Table, cols []int, index *storage.FTSI
 			index.DocTermCounts = append(index.DocTermCounts, counts[id])
 			term := termNames[id]
 			changedTerms[term] = true
-			index.Postings[term], index.PostingCounts[term] = ftsInsertCountedPosting(index.Postings[term], index.PostingCounts[term], int32(ri), counts[id])
+			posting := index.PostingMetadataFor(term)
+			index.Postings[term], posting.Counts = ftsInsertCountedPosting(index.Postings[term], posting.Counts, int32(ri), counts[id])
+			index.SetPostingMetadata(term, posting)
 		}
 		tokenCount := len(index.DocTokenIDs) - int(tokenStart)
 		index.Docs[ri] = storage.FTSDocument{TermStart: termStart, TermCount: int32(len(ids)), TokenStart: tokenStart, TokenCount: int32(tokenCount), DocLen: float64(tokenCount), Valid: true}
@@ -1936,8 +1965,9 @@ func ftsPersistentNeedsCompaction(index *storage.FTSIndex) bool {
 func ftsCacheFromPersistent(table *storage.Table, index *storage.FTSIndex) ftsDocCacheEntry {
 	return ftsDocCacheEntry{
 		table: table, version: table.Version, docs: index.Docs,
-		avgDocLen: index.AvgDocLen, postings: index.Postings, postingCounts: index.PostingCounts, postingBlocks: index.PostingBlocks, numDocs: index.NumDocs,
-		termIDs: index.TermIDs, docTermIDs: index.DocTermIDs,
+		avgDocLen: index.AvgDocLen, postings: index.Postings, numDocs: index.NumDocs,
+		metadata: &ftsCachedPostingMetadata{counts: index.PostingCounts, blocks: index.PostingBlocks, dense: index.PostingMetadata},
+		termIDs:  index.TermIDs, docTermIDs: index.DocTermIDs,
 		docTermCounts: index.DocTermCounts, docTokenIDs: index.DocTokenIDs,
 	}
 }
@@ -2011,7 +2041,7 @@ const ftsDensePostingMinRows = 64
 // append-only INSERTs, turning an O(table) rebuild into O(new rows).
 func ftsExtendPersistent(table *storage.Table, cols []int, index *storage.FTSIndex) {
 	start := index.BuiltRows
-	if start == len(table.Rows) && index.Format == ftsPersistentFormat {
+	if start == len(table.Rows) && (index.Format == ftsPersistentFormat || index.Format == ftsDensePostingMetadataFormat) {
 		index.Version = table.Version
 		index.StructVersion = table.StructVersion()
 		return
@@ -2027,10 +2057,10 @@ func ftsExtendPersistent(table *storage.Table, cols []int, index *storage.FTSInd
 	// Existing indexes retain the append path and its incremental ownership.
 	packed := bulk && start == 0 && len(index.TermIDs) == 0
 	if !packed {
-		if index.PostingBlocks == nil {
+		if index.PostingMetadata == nil && index.PostingBlocks == nil {
 			index.PostingBlocks = make(map[string][]storage.FTSPostingBlock)
 		}
-		if index.PostingCounts == nil {
+		if index.PostingMetadata == nil && index.PostingCounts == nil {
 			index.PostingCounts = make(map[string][]int32)
 		}
 		if index.Postings == nil {
@@ -2046,7 +2076,7 @@ func ftsExtendPersistent(table *storage.Table, cols []int, index *storage.FTSInd
 	if packed {
 		if workers := ftsBuildWorkerCount(len(table.Rows)); workers > 1 {
 			ftsBuildFreshParallel(table, cols, index, workers)
-			index.Format = ftsPersistentFormat
+			index.Format = ftsDensePostingMetadataFormat
 			index.Version = table.Version
 			index.StructVersion = table.StructVersion()
 			index.BuiltRows = len(table.Rows)
@@ -2110,7 +2140,7 @@ func ftsExtendPersistent(table *storage.Table, cols []int, index *storage.FTSInd
 			} else if bulk {
 				batch := batches[id]
 				if batch == nil {
-					batch = &ftsPostingBatch{rows: index.Postings[term], counts: index.PostingCounts[term]}
+					batch = &ftsPostingBatch{rows: index.Postings[term], counts: index.PostingMetadataFor(term).Counts}
 					batch.start = len(batch.rows)
 					batches[id] = batch
 				}
@@ -2124,7 +2154,9 @@ func ftsExtendPersistent(table *storage.Table, cols []int, index *storage.FTSInd
 					changedTerms[term] = len(postings)
 				}
 				index.Postings[term] = append(postings, int32(ri))
-				index.PostingCounts[term] = append(index.PostingCounts[term], count)
+				posting := index.PostingMetadataFor(term)
+				posting.Counts = append(posting.Counts, count)
+				index.SetPostingMetadata(term, posting)
 			}
 			counts.clear(id)
 		}
@@ -2153,7 +2185,9 @@ func ftsExtendPersistent(table *storage.Table, cols []int, index *storage.FTSInd
 			}
 			term := termNames[id]
 			index.Postings[term] = batch.rows
-			index.PostingCounts[term] = batch.counts
+			posting := index.PostingMetadataFor(term)
+			posting.Counts = batch.counts
+			index.SetPostingMetadata(term, posting)
 			ftsRebuildPostingBlocks(index, term, batch.start)
 		}
 	} else {
@@ -2163,6 +2197,9 @@ func ftsExtendPersistent(table *storage.Table, cols []int, index *storage.FTSInd
 	}
 	index.SetTermNames(termNames)
 	index.Format = ftsPersistentFormat
+	if index.PostingMetadata != nil {
+		index.Format = ftsDensePostingMetadataFormat
+	}
 	index.Version = table.Version
 	index.StructVersion = table.StructVersion()
 	index.BuiltRows = len(table.Rows)
@@ -2194,8 +2231,8 @@ func ftsBuildPackedPostings(index *storage.FTSIndex, terms []string, sizes []int
 	}
 	blocks := make([]storage.FTSPostingBlock, blockCount)
 	index.Postings = make(map[string][]int32, len(terms))
-	index.PostingCounts = make(map[string][]int32, len(terms))
-	index.PostingBlocks = make(map[string][]storage.FTSPostingBlock, len(terms))
+	index.PostingCounts, index.PostingBlocks = nil, nil
+	index.PostingMetadata = make([]storage.FTSPostingMetadata, len(terms))
 	start, blockStart := 0, 0
 	for id, term := range terms {
 		end := sizes[id]
@@ -2203,8 +2240,10 @@ func ftsBuildPackedPostings(index *storage.FTSIndex, terms []string, sizes []int
 		termCounts := counts[start:end:end]
 		blockEnd := blockStart + (end-start+blockSize-1)/blockSize
 		index.Postings[term] = termRows
-		index.PostingCounts[term] = termCounts
-		index.PostingBlocks[term] = ftsPostingBlocksFrom(index.Docs, termRows, termCounts, blocks[blockStart:blockEnd:blockEnd], 0)
+		index.PostingMetadata[id] = storage.FTSPostingMetadata{
+			Counts: termCounts,
+			Blocks: ftsPostingBlocksFrom(index.Docs, termRows, termCounts, blocks[blockStart:blockEnd:blockEnd], 0),
+		}
 		start, blockStart = end, blockEnd
 	}
 }
@@ -2810,7 +2849,9 @@ func ftsInsertCountedPosting(rows, counts []int32, row, count int32) ([]int32, [
 // Only a partial final block and appended blocks need rebuilding on INSERT.
 // UPDATE can shift posting offsets, so affected terms rebuild from block zero.
 func ftsRebuildPostingBlocks(index *storage.FTSIndex, term string, start int) {
-	index.PostingBlocks[term] = ftsPostingBlocksFrom(index.Docs, index.Postings[term], index.PostingCounts[term], index.PostingBlocks[term], start)
+	posting := index.PostingMetadataFor(term)
+	posting.Blocks = ftsPostingBlocksFrom(index.Docs, index.Postings[term], posting.Counts, posting.Blocks, start)
+	index.SetPostingMetadata(term, posting)
 }
 
 // ftsPostingBlocksFrom returns the block bounds of one posting list (rows with

@@ -140,9 +140,7 @@ func TestFTSAppendBatchesMatchFullBuild(t *testing.T) {
 		ftsExtendPersistent(table, []int{0}, incremental)
 		fresh := &storage.FTSIndex{}
 		ftsExtendPersistent(table, []int{0}, fresh)
-		if !reflect.DeepEqual(incremental, fresh) {
-			t.Fatalf("%d rows: incremental index differs from full build", end)
-		}
+		ftsIndexesEqual(t, incremental, fresh, fmt.Sprintf("append through row %d", end))
 		checkPostingMetadata(t, ftsCacheFromPersistent(table, incremental))
 	}
 }
@@ -186,7 +184,7 @@ func TestFTSBatchUpdateScratchIsolation(t *testing.T) {
 	}
 }
 
-// Bulk and single-row construction must produce the same persisted format,
+// Bulk and single-row construction must produce the same logical index,
 // including term-ID assignment, phrase positions, counts, and block bounds.
 func TestFTSDensePostingBuildMatchesRowwiseExtension(t *testing.T) {
 	for _, fixture := range []struct{ rows, stride int }{{63, 1}, {64, 1}, {65, 1}, {300, 1}, {1000, 10}} {
@@ -213,9 +211,7 @@ func TestFTSDensePostingBuildMatchesRowwiseExtension(t *testing.T) {
 				rowwiseTable.Version++
 				ftsExtendPersistent(rowwiseTable, cols, rowwise)
 			}
-			if !reflect.DeepEqual(bulk, rowwise) {
-				t.Fatal("bulk index differs from rowwise index")
-			}
+			ftsIndexesEqual(t, bulk, rowwise, "cold build")
 			// Leave empty old postings and introduce a new term before a large append.
 			for _, table := range []*storage.Table{bulkTable, rowwiseTable} {
 				table.Rows[1] = []any{"replacement replacement", nil}
@@ -233,9 +229,7 @@ func TestFTSDensePostingBuildMatchesRowwiseExtension(t *testing.T) {
 				ftsExtendPersistent(rowwiseTable, cols, rowwise)
 			}
 			ftsExtendPersistent(bulkTable, cols, bulk)
-			if !reflect.DeepEqual(bulk, rowwise) {
-				t.Fatal("bulk append after update differs from rowwise extension")
-			}
+			ftsIndexesEqual(t, bulk, rowwise, "append after update")
 			checkPostingMetadata(t, ftsCacheFromPersistent(bulkTable, bulk))
 		})
 	}
@@ -270,8 +264,8 @@ func TestFTSPackedPostingTermAppendIsolation(t *testing.T) {
 	index := &storage.FTSIndex{}
 	ftsExtendPersistent(table, []int{0}, index)
 	betaRows := index.Postings["beta"]
-	betaCounts := index.PostingCounts["beta"]
-	betaBlocks := index.PostingBlocks["beta"]
+	beta := index.PostingMetadataFor("beta")
+	betaCounts, betaBlocks := beta.Counts, beta.Blocks
 	wantRows := slices.Clone(betaRows)
 	wantCounts := slices.Clone(betaCounts)
 	wantBlocks := slices.Clone(betaBlocks)
@@ -283,7 +277,7 @@ func TestFTSPackedPostingTermAppendIsolation(t *testing.T) {
 	if !slices.Equal(betaRows, wantRows) || !slices.Equal(betaCounts, wantCounts) || !slices.Equal(betaBlocks, wantBlocks) {
 		t.Fatal("growing alpha overwrote beta's backing storage")
 	}
-	if !slices.Equal(index.Postings["beta"], wantRows) || !slices.Equal(index.PostingCounts["beta"], wantCounts) {
+	if !slices.Equal(index.Postings["beta"], wantRows) || !slices.Equal(index.PostingMetadataFor("beta").Counts, wantCounts) {
 		t.Fatal("growing alpha changed beta's postings")
 	}
 	rebuilt := &storage.FTSIndex{}
@@ -292,4 +286,12 @@ func TestFTSPackedPostingTermAppendIsolation(t *testing.T) {
 		t.Fatal("incremental packed index differs from rebuild")
 	}
 	checkPostingMetadata(t, ftsCacheFromPersistent(table, index))
+	clone := index.Clone()
+	clonedBeta := clone.PostingMetadataFor("beta")
+	clonedBeta.Counts[0]++
+	clonedBeta.Blocks[0].MaxFrequency++
+	originalBeta := index.PostingMetadataFor("beta")
+	if !slices.Equal(originalBeta.Counts, wantCounts) || !slices.Equal(originalBeta.Blocks, wantBlocks) {
+		t.Fatal("snapshot metadata shares the original index's storage")
+	}
 }

@@ -1362,6 +1362,29 @@ GOMAXPROCS=2 go test -p 1 ./internal/engine -run '^$' \
   -bench '^BenchmarkFTSParallelHighDistinctBuild$' -benchmem -benchtime=3x -count=5
 ```
 
+### Posting metadata by term ID
+
+Packed FTS builds store frequencies and block bounds in one slice indexed
+by the existing term ID. Candidate selection and prefix queries still use
+the term-to-row map. Derived indexes with the previous format-2 layout
+can still be read and maintained. Fresh packed builds write format 3.
+Both disk and paged-index storage preserve the metadata across reopen.
+
+Five alternating samples against `4e06034` on an Apple M2 Max with Go
+1.27.4 used the same fixtures and dependencies. These are medians.
+
+| Workload | Time before → after | Go B/op before → after | Allocs/op before → after |
+| --- | ---: | ---: | ---: |
+| SQL ingest, large vocabulary | 11.42 → 9.33 ms | 19,189,577 → 14,433,046 | 9,179 → 8,921 |
+| SQLite FTS5, same SQL fixture | 8.68 ms | 172,764 | 6,504 |
+| Parallel cold build, 65,536 terms | 31.30 → 20.04 ms | 61,666,936 → 52,218,936 | 2,475 → 1,960 |
+| Sequential cold build, three columns | 5.14 → 4.45 ms | 1,743,432 → 1,595,736 | 121 → 110 |
+| Warm BM25 ranking with block bounds | 4.844 → 4.851 µs | 544 → 544 | 2 → 2 |
+
+Use the commands above with 130 ms SQL ingest samples and 120 ms
+sequential build samples. The warm ranking control uses
+`BenchmarkFTSPostingMetadata/frequencies_blocks` with 120 ms samples.
+
 ## FTS hit projection
 
 For eligible column-list SELECTs over `FTS_SEARCH`, the resolver fetches only

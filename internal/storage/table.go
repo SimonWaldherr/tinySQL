@@ -315,6 +315,13 @@ type FTSPostingBlock struct {
 	MinDocLen    float64
 }
 
+// FTSPostingMetadata holds the frequencies and score bounds for one term.
+// Counts are position-aligned with the term's posting rows.
+type FTSPostingMetadata struct {
+	Counts []int32
+	Blocks []FTSPostingBlock
+}
+
 // FTSIndex is the backend-neutral persisted representation of the BM25
 // document index used by FTS_SEARCH. Format allows future encoding changes.
 type FTSIndex struct {
@@ -329,11 +336,14 @@ type FTSIndex struct {
 	// PostingCounts is position-aligned with Postings for each term (format 2).
 	PostingCounts map[string][]int32
 	PostingBlocks map[string][]FTSPostingBlock
-	NumDocs       int
-	TermIDs       map[string]int32
-	DocTermIDs    []int32
-	DocTermCounts []int32
-	DocTokenIDs   []int32
+	// PostingMetadata replaces the two metadata maps in format 3. Its
+	// entries are addressed by the term's dense ID.
+	PostingMetadata []FTSPostingMetadata `json:",omitempty"`
+	NumDocs         int
+	TermIDs         map[string]int32
+	DocTermIDs      []int32
+	DocTermCounts   []int32
+	DocTokenIDs     []int32
 	// Stale* count arena entries superseded by UPDATE-only maintenance. They
 	// let the executor compact before a long update-heavy workload retains an
 	// unbounded trail of obsolete document terms/tokens.
@@ -347,6 +357,31 @@ type FTSIndex struct {
 	// index.
 	verified  bool
 	termNames []string
+}
+
+// PostingMetadataFor returns the index-owned metadata for a term.
+func (i *FTSIndex) PostingMetadataFor(term string) FTSPostingMetadata {
+	if i.PostingMetadata == nil {
+		return FTSPostingMetadata{Counts: i.PostingCounts[term], Blocks: i.PostingBlocks[term]}
+	}
+	if id, ok := i.TermIDs[term]; ok && id >= 0 && int(id) < len(i.PostingMetadata) {
+		return i.PostingMetadata[id]
+	}
+	return FTSPostingMetadata{}
+}
+
+// SetPostingMetadata updates a term already registered in TermIDs.
+func (i *FTSIndex) SetPostingMetadata(term string, metadata FTSPostingMetadata) {
+	if i.PostingMetadata == nil {
+		i.PostingCounts[term] = metadata.Counts
+		i.PostingBlocks[term] = metadata.Blocks
+		return
+	}
+	id := int(i.TermIDs[term])
+	if id >= len(i.PostingMetadata) {
+		i.PostingMetadata = append(i.PostingMetadata, make([]FTSPostingMetadata, id+1-len(i.PostingMetadata))...)
+	}
+	i.PostingMetadata[id] = metadata
 }
 
 // Verified reports whether the engine has validated the whole structure

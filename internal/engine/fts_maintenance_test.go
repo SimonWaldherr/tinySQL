@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -25,26 +26,32 @@ func ftsMaintenanceRows(rng *rand.Rand, n, vocab int) [][]any {
 	return rows
 }
 
-// ftsIndexesEqual compares everything a query or a persisted copy can observe.
+// ftsIndexesEqual compares logical contents across the two persisted layouts.
 func ftsIndexesEqual(t *testing.T, got, want *storage.FTSIndex, label string) {
 	t.Helper()
 	type view struct {
-		Format, BuiltRows, NumDocs int
-		Docs                       []storage.FTSDocument
-		AvgDocLen, TotalDocLen     float64
-		Postings, PostingCounts    map[string][]int32
-		PostingBlocks              map[string][]storage.FTSPostingBlock
-		TermIDs                    map[string]int32
-		DocTermIDs, DocTermCounts  []int32
-		DocTokenIDs                []int32
+		BuiltRows, NumDocs        int
+		Docs                      []storage.FTSDocument
+		AvgDocLen, TotalDocLen    float64
+		Postings                  map[string][]int32
+		TermIDs                   map[string]int32
+		DocTermIDs, DocTermCounts []int32
+		DocTokenIDs               []int32
+		StaleTokens, StaleTerms   int
 	}
 	mk := func(i *storage.FTSIndex) view {
-		return view{i.Format, i.BuiltRows, i.NumDocs, i.Docs, i.AvgDocLen, i.TotalDocLen, i.Postings, i.PostingCounts, i.PostingBlocks,
-			i.TermIDs, i.DocTermIDs, i.DocTermCounts, i.DocTokenIDs}
+		return view{i.BuiltRows, i.NumDocs, i.Docs, i.AvgDocLen, i.TotalDocLen, i.Postings, i.TermIDs,
+			i.DocTermIDs, i.DocTermCounts, i.DocTokenIDs, i.StaleTokens, i.StaleTerms}
 	}
 	if !reflect.DeepEqual(mk(got), mk(want)) {
 		t.Fatalf("%s: index differs from a cold build (docs %d vs %d, terms %d vs %d, tokens %d vs %d)", label,
 			len(got.Docs), len(want.Docs), len(got.TermIDs), len(want.TermIDs), len(got.DocTokenIDs), len(want.DocTokenIDs))
+	}
+	for term := range want.Postings {
+		g, w := got.PostingMetadataFor(term), want.PostingMetadataFor(term)
+		if !slices.Equal(g.Counts, w.Counts) || !slices.Equal(g.Blocks, w.Blocks) {
+			t.Fatalf("%s: posting metadata differs for term %q", label, term)
+		}
 	}
 }
 
@@ -152,7 +159,7 @@ func TestFTSRefreshKeepsMaintenanceState(t *testing.T) {
 		// Live postings may keep empty lists for terms no document holds any
 		// more; compare the non-empty ones.
 		for term, rows := range want.postings {
-			if !reflect.DeepEqual(got.postings[term], rows) || !reflect.DeepEqual(got.postingCounts[term], want.postingCounts[term]) {
+			if !reflect.DeepEqual(got.postings[term], rows) || !reflect.DeepEqual(got.postingDetail(term).Counts, want.postingDetail(term).Counts) {
 				t.Fatalf("%s: postings of %q differ: %v vs %v", label, term, got.postings[term], rows)
 			}
 		}
@@ -183,7 +190,7 @@ func TestFTSPersistentUsableVerifiesOnce(t *testing.T) {
 	// without aliasing it; an unverified one (decoded, or touched by a mutation
 	// that did not finish) is checked before it is used.
 	var term string
-	for term = range index.PostingCounts {
+	for term = range index.Postings {
 		break
 	}
 	_ = index.TermNames()
@@ -214,7 +221,9 @@ func TestFTSPersistentUsableVerifiesOnce(t *testing.T) {
 	// Damage on an unverified index is rejected by the full check.
 	damaged := index.Clone()
 	damaged.SetVerified(false)
-	damaged.PostingCounts[term] = damaged.PostingCounts[term][:len(damaged.PostingCounts[term])-1]
+	posting := damaged.PostingMetadataFor(term)
+	posting.Counts = posting.Counts[:len(posting.Counts)-1]
+	damaged.SetPostingMetadata(term, posting)
 	if ftsPersistentUsable(damaged, table) {
 		t.Fatal("a posting list without its counts was accepted")
 	}

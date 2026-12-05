@@ -110,11 +110,13 @@ func TestFTSFollowDiscardsAnIndexThatDoesNotAddUp(t *testing.T) {
 		db, table := followTestTable(t, 120)
 		_ = getFTSDocCache("default", table, cols)
 		index := table.FTSIndexes["2"]
-		rows, counts := index.Postings["alpha"], index.PostingCounts["alpha"]
+		posting := index.PostingMetadataFor("alpha")
+		rows, counts := index.Postings["alpha"], posting.Counts
 		for i, row := range rows { // drop document 25 from one list, keeping the lists aligned
 			if row == 25 {
 				index.Postings["alpha"] = append(rows[:i:i], rows[i+1:]...)
-				index.PostingCounts["alpha"] = append(counts[:i:i], counts[i+1:]...)
+				posting.Counts = append(counts[:i:i], counts[i+1:]...)
+				index.SetPostingMetadata("alpha", posting)
 				ftsRebuildPostingBlocks(index, "alpha", 0)
 				break
 			}

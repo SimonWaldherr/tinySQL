@@ -318,10 +318,10 @@ func normalizeDecodedFTSIndex(index *FTSIndex) {
 	if index.Postings == nil {
 		index.Postings = make(map[string][]int32)
 	}
-	if index.PostingCounts == nil {
+	if index.PostingMetadata == nil && index.PostingCounts == nil {
 		index.PostingCounts = make(map[string][]int32)
 	}
-	if index.PostingBlocks == nil {
+	if index.PostingMetadata == nil && index.PostingBlocks == nil {
 		index.PostingBlocks = make(map[string][]FTSPostingBlock)
 	}
 	if index.TermIDs == nil {
