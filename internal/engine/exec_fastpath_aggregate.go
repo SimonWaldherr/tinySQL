@@ -261,7 +261,7 @@ func cachedConstraintMaximum(env ExecEnv, table *storage.Table, col int) (any, b
 func buildSimpleAggregateSourcePlan(plan *simpleAggregatePlan) (*simpleSelectPlan, error) {
 	rawPlan := &simpleSelectPlan{table: plan.table, colIndex: plan.colIndex, where: plan.where, filter: buildRawFilter(plan.colIndex, plan.where)}
 	resetSimplePlanAccess(rawPlan, len(plan.table.Rows))
-	if err := selectSimplePlanIndexRows(rawPlan, plan.where); err != nil {
+	if err := selectSimplePlanIndexRows(rawPlan, plan.where, false); err != nil {
 		return nil, err
 	}
 	// Aggregation still consumes stored rows after the candidate seek.

@@ -446,6 +446,26 @@ func streamSmallSelect(ctx context.Context, db *storage.DB, tenant string, sel *
 	if result != nil && candidates <= 1 && len(plan.projs) == 1 && len(plan.outputCols) == 1 {
 		valueColumn = plan.projs[0].colIdx
 	}
+	if valueColumn >= 0 && plan.filterFullyCovered {
+		completed := CompletedSelectRow{Cols: plan.outputCols, singleValue: true, ready: true}
+		if candidates == 0 || limit == 0 {
+			*result = completed
+			recordAudit(ctx, db, tenant, sel, nil)
+			return nil, nil
+		}
+		rowID := 0
+		if plan.rowIDs != nil {
+			rowID = plan.rowIDs[0]
+		}
+		if rowID >= 0 && rowID < len(rows) && (offset > 0 || valueColumn < len(rows[rowID])) {
+			if offset == 0 {
+				completed.value, completed.hasValue = rows[rowID][valueColumn], true
+			}
+			*result = completed
+			recordAudit(ctx, db, tenant, sel, nil)
+			return nil, nil
+		}
+	}
 	var value any
 	var out [syncStreamMaxRows]Row
 	produced := 0

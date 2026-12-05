@@ -125,7 +125,7 @@ func buildLoadedSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Sel
 	}
 	resetSimplePlanAccess(plan, len(table.Rows))
 	if s.Where != nil {
-		if err := selectSimplePlanIndexRows(plan, s.Where); err != nil {
+		if err := selectSimplePlanIndexRows(plan, s.Where, !s.Distinct && len(s.DistinctOn) == 0); err != nil {
 			return true, err
 		}
 	}
@@ -135,7 +135,7 @@ func buildLoadedSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Sel
 // selectSimplePlanIndexRows shares candidate selection between projections
 // and aggregates. Residual predicates are still evaluated against every
 // candidate, and sorted row IDs preserve scan-order accumulation semantics.
-func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr) error {
+func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr, allowOrderedPage bool) error {
 	table := plan.table
 	if idx, pos, key := simpleTextPointIndex(table, plan.colIndex, where); idx != nil {
 		column := table.Cols[pos]
@@ -158,6 +158,17 @@ func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr) error {
 		}
 		return seekSimplePlanSecondaryIndex(plan, idx, []any{key}, false)
 	}
+	if predicate, ok := where.(*Binary); ok && predicate.Op == "=" {
+		if col, value, found := literalEqualityTerm(predicate, plan.colIndex); found && isIntegerSQLValue(value) &&
+			table.Cols[col].Constraint == storage.PrimaryKey && table.Cols[col].Type == storage.IntType &&
+			!hasSecondaryIndexPrefix(table, table.Cols[col].Name) {
+			rows, name, residual, ok := selectConstraintIndexInto(table, plan.colIndex, where, plan.rowIDBuf[:0])
+			if ok {
+				setConstraintIndexAccess(plan, rows, name, residual)
+				return nil
+			}
+		}
+	}
 	idx, values, residual := selectSecondaryIndex(table, plan.colIndex, where)
 	rangePlan, haveRange := selectRangeIndex(table, plan.colIndex, where)
 	// A range plan is preferred only when it matches at least as many equality
@@ -175,6 +186,27 @@ func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr) error {
 	if idx != nil {
 		return seekSimplePlanSecondaryIndex(plan, idx, values, residual)
 	} else if haveRange {
+		keep := 0
+		if allowOrderedPage {
+			keep = coveredIntegerRangePage(plan, rangePlan, where)
+		}
+		if keep > 0 {
+			rows, err := table.LookupSecondaryIndexRangePage(rangePlan.index, rangePlan.prefix, rangePlan.lo, rangePlan.hi, keep)
+			if err == nil {
+				plan.rowIDs = rows
+				plan.orderedIndexPage = true
+				plan.scanType = "INDEX RANGE PAGE"
+				plan.indexName = rangePlan.index.Name
+				plan.indexPredicates = rangePlan.predicates
+				plan.filterFullyCovered = true
+				plan.coveringIndex = projectionsCoveredByIndex(plan.projs, rangePlan.index, table)
+				plan.estimatedRows = len(rows)
+				return nil
+			}
+			if !errors.Is(err, storage.ErrIndexRangeUnsupported) {
+				return err
+			}
+		}
 		// Equality prefix plus one range column. The range does not constrain
 		// trailing index columns, so the result is a superset and the residual
 		// WHERE still runs — which is what lets a two-dimensional predicate such
@@ -199,12 +231,7 @@ func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr) error {
 		// PRIMARY KEY and UNIQUE enforcement already maintains this hash index
 		// incrementally for DML. Reusing it here avoids a full table scan for
 		// the common key lookup shape without adding another persistent index.
-		plan.rowIDs = rowIDs
-		plan.scanType = "CONSTRAINT INDEX POINT SEEK"
-		plan.indexName = column
-		plan.residualFilter = residual
-		plan.filterFullyCovered = !residual
-		plan.estimatedRows = len(rowIDs)
+		setConstraintIndexAccess(plan, rowIDs, column, residual)
 	}
 	if plan.scanType == "TABLE SCAN" {
 		rowIDs, used, err := selectIndexChoices(table, plan.colIndex, where)
@@ -224,6 +251,24 @@ func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr) error {
 		plan.rowIDs = []int{}
 	}
 	return nil
+}
+
+func setConstraintIndexAccess(plan *simpleSelectPlan, rowIDs []int, column string, residual bool) {
+	plan.rowIDs = rowIDs
+	plan.scanType = "CONSTRAINT INDEX POINT SEEK"
+	plan.indexName = column
+	plan.residualFilter = residual
+	plan.filterFullyCovered = !residual
+	plan.estimatedRows = len(rowIDs)
+}
+
+func hasSecondaryIndexPrefix(table *storage.Table, column string) bool {
+	for _, index := range table.Indexes {
+		if index != nil && len(index.Columns) != 0 && strings.EqualFold(index.Columns[0], column) {
+			return true
+		}
+	}
+	return false
 }
 
 // A single text equality against the only index has no competing range or
@@ -283,6 +328,7 @@ func seekSimplePlanSecondaryIndex(plan *simpleSelectPlan, idx *storage.Secondary
 // path on every execution.
 func resetSimplePlanAccess(plan *simpleSelectPlan, rows int) {
 	plan.rowIDs = nil
+	plan.orderedIndexPage = false
 	plan.rows = nil
 	plan.pagedSource = nil
 	plan.scanType = "TABLE SCAN"

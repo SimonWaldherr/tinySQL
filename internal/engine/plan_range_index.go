@@ -28,6 +28,7 @@ package engine
 import (
 	"math"
 	"sort"
+	"strings"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -152,6 +153,50 @@ type rangeIndexPlan struct {
 	next       *storage.IndexNextBounds
 	predicates []string
 	rangeCol   string
+}
+
+// An ascending integer range can stop at the end of the page if every WHERE
+// term is already enforced by the seek and the range column ends the key.
+func coveredIntegerRangePage(plan *simpleSelectPlan, seek *rangeIndexPlan, where Expr) int {
+	if plan.limit == nil || *plan.limit <= 0 || len(plan.orderCols) != 1 || plan.orderBy[0].Desc ||
+		len(seek.index.Columns) != len(seek.prefix)+1 || seek.lo.Absent || !isIntegerSQLValue(seek.lo.Value) ||
+		!seek.hi.Absent && !isIntegerSQLValue(seek.hi.Value) {
+		return 0
+	}
+	col := plan.orderCols[0]
+	if !strings.EqualFold(plan.table.Cols[col].Name, seek.rangeCol) || !numericColumnIsIntegerOrNull(plan.table, col) ||
+		!integerRangePagePredicatesCovered(plan, seek, where, col) {
+		return 0
+	}
+	return boundedLimitRows(plan.limit, plan.offset, len(plan.table.Rows))
+}
+
+func integerRangePagePredicatesCovered(plan *simpleSelectPlan, seek *rangeIndexPlan, expr Expr, rangeCol int) bool {
+	b, ok := expr.(*Binary)
+	if !ok {
+		return false
+	}
+	if b.Op == "AND" {
+		return integerRangePagePredicatesCovered(plan, seek, b.Left, rangeCol) &&
+			integerRangePagePredicatesCovered(plan, seek, b.Right, rangeCol)
+	}
+	col, value, found := literalEqualityTerm(b, plan.colIndex)
+	n, integer := integerOperand(value)
+	if !found || !integer {
+		return false
+	}
+	switch b.Op {
+	case "<", "<=", ">", ">=":
+		return col == rangeCol
+	case "=":
+		for i, key := range seek.prefix {
+			if strings.EqualFold(seek.index.Columns[i], plan.table.Cols[col].Name) {
+				k, ok := integerOperand(key)
+				return ok && k == n && numericColumnIsIntegerOrNull(plan.table, col)
+			}
+		}
+	}
+	return false
 }
 
 // selectRangeIndex picks the index whose leading columns are equality-matched and

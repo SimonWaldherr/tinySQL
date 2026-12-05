@@ -58,10 +58,15 @@ func newColumnarResult(cols []string, capacity int) ColumnarResultSet {
 	return result
 }
 
-// SelectForOrderedColumns reports the unpaged, multi-column ORDER BY shape
-// that can write plain column projections directly into result columns.
+// SelectForOrderedColumns reports supported ORDER BY shapes that can write
+// plain column projections directly into result columns.
 func SelectForOrderedColumns(s *Select) bool {
-	if s == nil || len(s.OrderBy) < 2 || s.Limit != nil || s.Offset != nil || s.Distinct || !simpleSelectEligible(s) {
+	if s == nil || s.Distinct || !simpleSelectEligible(s) {
+		return false
+	}
+	multiOrder := len(s.OrderBy) >= 2 && s.Limit == nil && s.Offset == nil
+	filteredPage := len(s.OrderBy) == 1 && s.Where != nil && s.Limit != nil && *s.Limit > 0
+	if !multiOrder && !filteredPage {
 		return false
 	}
 	for _, projection := range s.Projs {

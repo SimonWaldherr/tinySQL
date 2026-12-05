@@ -17,7 +17,8 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 	if !ok || err != nil {
 		return nil, ok, err
 	}
-	if len(plan.rankedOrder) != 0 {
+	orderedRange := len(plan.rankedOrder) != 0 && s.Limit == nil
+	if len(plan.rankedOrder) != 0 && !orderedRange {
 		if uint64(max(len(plan.left.Rows), len(plan.right.Rows))) > maxRankedJoinRows {
 			return nil, false, nil
 		}
@@ -26,27 +27,6 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 			return nil, ok, err
 		}
 	}
-
-	var lookupPhase *queryPhase
-	if env.profile != nil {
-		_, lookupPhase = startQueryPhase(env, "JOIN LOOKUP", "build or reuse right hash index; distinct keys")
-	}
-	rightByKey, err := plan.rightRowsByKey()
-	if err != nil {
-		lookupPhase.finish(0)
-		return nil, true, err
-	}
-	lookupPhase.finish(int64(len(rightByKey.byKey)))
-	if len(plan.rankedOrder) != 0 {
-		result, err := executeRankedJoinPage(env, s, plan, rightByKey, columns)
-		return result, true, err
-	}
-	var probePhase *queryPhase
-	if env.profile != nil {
-		_, probePhase = startQueryPhase(env, "JOIN PROBE/FILTER/PROJECT", "raw equi-join")
-		defer probePhase.finish(-1)
-	}
-
 	leftRows := plan.left.Rows
 	leftFilter := plan.leftFilter
 	var bounds joinIntegerBounds
@@ -63,6 +43,42 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 			}
 		}
 	}
+	if orderedRange {
+		// The sorted primary-key range supplies the requested left order. Match
+		// the generic hash join's left-first encounter order for duplicate keys.
+		if leftFilter != nil || len(plan.left.Rows) <= len(plan.right.Rows) {
+			return nil, false, nil
+		}
+		ok, err := nativeHashJoinKeys(env, leftRows, plan.leftKey)
+		if !ok || err != nil {
+			return nil, ok, err
+		}
+		ok, err = nativeHashJoinKeys(env, plan.right.Rows, plan.rightKey)
+		if !ok || err != nil {
+			return nil, ok, err
+		}
+	}
+
+	var lookupPhase *queryPhase
+	if env.profile != nil {
+		_, lookupPhase = startQueryPhase(env, "JOIN LOOKUP", "build or reuse right hash index; distinct keys")
+	}
+	rightByKey, err := plan.rightRowsByKey()
+	if err != nil {
+		lookupPhase.finish(0)
+		return nil, true, err
+	}
+	lookupPhase.finish(int64(len(rightByKey.byKey)))
+	if len(plan.rankedOrder) != 0 && !orderedRange {
+		result, err := executeRankedJoinPage(env, s, plan, rightByKey, columns)
+		return result, true, err
+	}
+	var probePhase *queryPhase
+	if env.profile != nil {
+		_, probePhase = startQueryPhase(env, "JOIN PROBE/FILTER/PROJECT", "raw equi-join")
+		defer probePhase.finish(-1)
+	}
+
 	capacity := min(len(leftRows), len(plan.right.Rows))
 	var outRows []Row
 	if columns != nil && directJoinColumnarProjections(plan.projs) {
@@ -74,7 +90,11 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 			probePhase.finish(int64(columns.RowCount))
 			return nil, true, nil
 		}
-		*columns = newColumnarResult(plan.outputCols, min(capacity, 64))
+		if orderedRange && rightByKey.next == nil {
+			*columns = newColumnarResult(plan.outputCols, len(leftRows))
+		} else {
+			*columns = newColumnarResult(plan.outputCols, min(capacity, 64))
+		}
 	} else {
 		columns = nil
 		outRows = make([]Row, 0, capacity)
@@ -361,6 +381,13 @@ func buildSimpleJoinPlan(env ExecEnv, s *Select) (*simpleJoinPlan, bool, error) 
 		rowMapCap:   simpleProjectionMapCap(projs),
 	}
 	plan.leftFilter, plan.rightFilter, plan.where = buildSimpleJoinFilters(s.Where, leftIndex, rightIndex)
+	if ranked && s.Limit == nil {
+		bounds, ok := bindJoinIntegerBounds(s.Where, leftIndex)
+		if !ok || plan.leftFilter == nil || plan.rightFilter != nil || plan.where != nil ||
+			rankedOrder[0].side != 0 || rankedOrder[0].column != bounds.column {
+			return nil, false, nil
+		}
+	}
 	if cacheable {
 		cache.left = left
 		cache.right = right
@@ -567,8 +594,9 @@ func joinAndTerms(terms []Expr) Expr {
 func simpleJoinSelectEligible(s *Select) bool {
 	unpaged := len(s.OrderBy) == 0 && s.Limit == nil && s.Offset == nil
 	ranked := len(s.OrderBy) > 0 && s.Limit != nil && *s.Limit > 0 && s.Where == nil
+	orderedRange := len(s.OrderBy) == 1 && !s.OrderBy[0].Desc && s.Limit == nil && s.Offset == nil && s.Where != nil
 	if !(!s.Distinct && len(s.DistinctOn) <= 0 && len(s.CTEs) <= 0 && len(s.GroupBy) <= 0 &&
-		s.Having == nil && s.Union == nil && (unpaged || ranked) &&
+		s.Having == nil && s.Union == nil && (unpaged || ranked || orderedRange) &&
 		s.From.Table != "" && s.From.Subquery == nil && s.From.TableFunc == nil && len(s.Joins) == 1 &&
 		s.Joins[0].Type == JoinInner && s.Joins[0].Right.Table != "" && s.Pivot == nil &&
 		s.Joins[0].Right.Subquery == nil && s.Joins[0].Right.TableFunc == nil && !isSQLiteSchemaTable(s.From.Table) && !isSQLiteSchemaTable(s.Joins[0].Right.Table)) {

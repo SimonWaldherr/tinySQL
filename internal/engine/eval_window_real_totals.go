@@ -8,7 +8,8 @@ import (
 
 type windowRealTotals struct {
 	values    []float64 // NaN marks SQL NULL. Non-finite inputs use the evaluator.
-	prefix    []windowIntegerTotal
+	prefix    []int64
+	counts    []int // only exact prefixes with NULLs need a non-NULL count per row
 	unit      int
 	lastStart int
 	lastEnd   int
@@ -33,8 +34,10 @@ func (t *windowRealTotals) result(ctx context.Context, start, end int, function 
 	return sum, nil
 }
 
+// valueAt reads a fixed partition. The first pass selects the representation
+// so exact prefixes and rounded frames each allocate only their own storage.
 func buildWindowRealTotals(ctx context.Context, size int, valueAt func(int) (any, bool)) (*windowRealTotals, error) {
-	var values []float64
+	var hasValue, hasNull bool
 	unit := 1024
 	var magnitude float64
 	for i := range size {
@@ -48,46 +51,48 @@ func buildWindowRealTotals(ctx context.Context, size int, valueAt func(int) (any
 			return nil, nil
 		}
 		if value == nil {
-			if values != nil {
-				values[i] = math.NaN()
-			}
+			hasNull = true
 			continue
 		}
 		real, ok := value.(float64)
 		if !ok || math.IsNaN(real) || math.IsInf(real, 0) {
 			return nil, nil
 		}
-		if values == nil {
-			values = make([]float64, size)
-			for j := range i {
-				values[j] = math.NaN()
-			}
-		}
-		values[i] = real
+		hasValue = true
 		magnitude += math.Abs(real)
 		if real != 0 {
 			unit = min(unit, exactBinaryUnit(real))
 		}
 	}
-	if values == nil {
+	if !hasValue {
 		return nil, nil
 	}
 	if unit == 1024 {
 		unit = 0
 	}
-	totals := &windowRealTotals{values: values, unit: unit, lastStart: -1}
 	// This estimate only rejects expensive candidates. The integer check
 	// below proves that all partial sums, in any frame, fit exactly in a REAL.
 	if !math.IsInf(magnitude, 0) && math.Ldexp(magnitude, -unit) <= 1<<53 {
-		prefix, err := buildExactRealPrefix(ctx, values, unit)
-		if err != nil {
-			return nil, err
-		}
-		if prefix != nil {
-			totals.prefix, totals.values = prefix, nil
+		totals, err := buildExactRealPrefix(ctx, size, valueAt, unit, hasNull)
+		if totals != nil || err != nil {
+			return totals, err
 		}
 	}
-	return totals, nil
+	values := make([]float64, size)
+	for i := range values {
+		if i&255 == 0 {
+			if err := checkCtx(ctx); err != nil {
+				return nil, err
+			}
+		}
+		value, _ := valueAt(i)
+		if value == nil {
+			values[i] = math.NaN()
+		} else {
+			values[i] = value.(float64)
+		}
+	}
+	return &windowRealTotals{values: values, lastStart: -1}, nil
 }
 
 // exactBinaryUnit is the exponent of the least significant set bit of a
@@ -103,38 +108,48 @@ func exactBinaryUnit(value float64) int {
 	return max(exponent, 1) - 1075 + bits.TrailingZeros64(significand)
 }
 
-func buildExactRealPrefix(ctx context.Context, values []float64, unit int) ([]windowIntegerTotal, error) {
-	prefix := make([]windowIntegerTotal, len(values)+1)
-	var magnitude int64
-	for i, value := range values {
+func buildExactRealPrefix(ctx context.Context, size int, valueAt func(int) (any, bool), unit int, hasNull bool) (*windowRealTotals, error) {
+	prefix := make([]int64, size+1)
+	var counts []int
+	if hasNull {
+		counts = make([]int, size+1)
+	}
+	var magnitude, total int64
+	count := 0
+	for i := range size {
 		if i&255 == 0 {
 			if err := checkCtx(ctx); err != nil {
 				return nil, err
 			}
 		}
-		total := prefix[i]
-		if !math.IsNaN(value) {
-			scaled := math.Ldexp(value, -unit)
+		if value, _ := valueAt(i); value != nil {
+			scaled := math.Ldexp(value.(float64), -unit)
 			if math.Abs(scaled) > float64(1<<53-magnitude) {
 				return nil, nil
 			}
 			number := int64(scaled)
 			magnitude += max(number, -number)
-			total.sum += number
-			total.count++
+			total += number
+			count++
 		}
 		prefix[i+1] = total
+		if hasNull {
+			counts[i+1] = count
+		}
 	}
 	if math.IsInf(math.Ldexp(float64(magnitude), unit), 0) {
 		return nil, nil
 	}
-	return prefix, nil
+	return &windowRealTotals{prefix: prefix, counts: counts, unit: unit}, nil
 }
 
 func (t *windowRealTotals) frame(ctx context.Context, start, end int) (float64, int, error) {
 	if t.prefix != nil {
-		a, b := t.prefix[start], t.prefix[end]
-		return math.Ldexp(float64(b.sum-a.sum), t.unit), b.count - a.count, nil
+		count := end - start
+		if t.counts != nil {
+			count = t.counts[end] - t.counts[start]
+		}
+		return math.Ldexp(float64(t.prefix[end]-t.prefix[start]), t.unit), count, nil
 	}
 	if start == t.lastStart && end == t.lastEnd {
 		return t.lastSum, t.lastCount, nil

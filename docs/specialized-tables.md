@@ -146,6 +146,13 @@ version. The median Go allocations per query fell by 80–82%.
 | Binary fractions | 3.90 → 1.33 ms | 3,046,708 → 623,223 | 9.43 ms | 96,636 |
 | Decimal tenths stored as REAL | 6.29 → 3.52 ms | 2,947,210 → 524,543 | 9.40 ms | 96,623 |
 
+The executor uses source positions directly when the input is already in
+partition and window order. Exact REAL prefixes are built directly from
+the partition and store non-NULL counts only when the input contains NULLs.
+In five alternating samples against `260f540`, median Go allocations fell
+from 623,227 to 475,802 B/op for binary fractions and from 524,543 to
+475,450 B/op for decimal tenths. Median runtimes were 1.28 ms and 3.51 ms.
+
 ```sh
 GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -bench '^BenchmarkParityTimeSeriesForecast$' -benchmem -benchtime=140ms -count=5

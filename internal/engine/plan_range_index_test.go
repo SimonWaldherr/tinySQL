@@ -14,12 +14,41 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
+
+func TestOrderedIntegerRangePagePreservesTiesAndFilters(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	rangeExec(t, db, `CREATE TABLE ordered_range (bucket INT, id INT, label TEXT)`)
+	rangeExec(t, db, `INSERT INTO ordered_range VALUES (0, 4, 'four'), (0, 3, 'first'), (0, 3, 'second'),
+		(0, 1, 'one'), (1, 3, 'other bucket'), (0, NULL, 'null')`)
+	rangeExec(t, db, `CREATE INDEX ordered_range_idx ON ordered_range(bucket, id)`)
+	const predicate = `bucket = 0 AND 3 <= id AND id < 8`
+	const query = `SELECT id, label FROM ordered_range WHERE `
+	const page = ` ORDER BY id LIMIT 2 OFFSET 1`
+	stmt := mustParseSelect(t, query+predicate+page)
+	plan, ok, err := buildSimpleSelectPlan(ExecEnv{ctx: t.Context(), tenant: "default", db: db}, stmt)
+	if err != nil || !ok || !plan.orderedIndexPage || len(plan.rowIDs) != 3 {
+		t.Fatalf("ordered range not selected: %v, %t, %v", plan, ok, err)
+	}
+	want := rangeExec(t, db, query+predicate+` AND TRUE`+page)
+	if got := rangeExec(t, db, query+predicate+page); !reflect.DeepEqual(got, want) ||
+		len(got.Rows) != 2 || got.Rows[0]["label"] != "second" || got.Rows[1]["label"] != "four" {
+		t.Fatalf("ordered range = %v, want %v", got, want)
+	}
+	if got := rangeExec(t, db, query+predicate+` AND label <> 'first'`+page); len(got.Rows) != 1 || got.Rows[0]["label"] != "four" {
+		t.Fatalf("residual filter was applied too late: %v", got)
+	}
+	if got := rangeExec(t, db, `SELECT DISTINCT id FROM ordered_range WHERE `+predicate+page); len(got.Rows) != 1 || got.Rows[0]["id"] != 4 {
+		t.Fatalf("DISTINCT was applied too late: %v", got)
+	}
+}
 
 func rangeExec(t *testing.T, db *storage.DB, sql string) *ResultSet {
 	t.Helper()

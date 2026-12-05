@@ -113,6 +113,19 @@ func TestJoinOrderedPrimaryKeyRangeFollowsMutations(t *testing.T) {
 			t.Fatalf("%s: got %v, %v, want %v, %v", predicate, got, gotErr, want, wantErr)
 		}
 	}
+	// This range straddles the middle of the left table and has duplicate
+	// matches on the right, so both bounded access and tie order matter.
+	orderedRange := query + "l.id >= 1098 AND l.id < 1104"
+	stmt := parse(orderedRange + " ORDER BY id").(*Select)
+	env := ExecEnv{ctx: t.Context(), tenant: "default", db: db}
+	fast, used, err := executeSimpleJoinFastPath(env, stmt, nil)
+	if err != nil || !used {
+		t.Fatalf("ordered join range handled=%t, err=%v", used, err)
+	}
+	want := execSQL(t, db, orderedRange+" AND TRUE ORDER BY id")
+	if !reflect.DeepEqual(fast, want) || len(fast.Rows) != 4 {
+		t.Fatalf("ordered join range = %v, want %v", fast, want)
+	}
 	upper := joinIntegerBounds{minimum: math.MinInt64, maximum: 4}
 	check("l.id < 5", upper, true, 3)
 

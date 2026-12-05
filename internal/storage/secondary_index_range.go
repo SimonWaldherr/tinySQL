@@ -80,6 +80,20 @@ type IndexNextBounds struct {
 // pre-filter on the column after the range column. next may be nil. The result
 // is a superset of the matching rows, exactly as for the one-column form.
 func (t *Table) LookupSecondaryIndexRangeNext(idx *SecondaryIndex, prefix []any, lo, hi IndexRangeBound, next *IndexNextBounds) ([]int, error) {
+	return t.lookupSecondaryIndexRange(idx, prefix, lo, hi, next, 0)
+}
+
+// LookupSecondaryIndexRangePage reads up to limit rows in ascending key order
+// when the range is on the last index column. Equal keys retain table order.
+// The caller must establish that all range keys use the same numeric encoding.
+func (t *Table) LookupSecondaryIndexRangePage(idx *SecondaryIndex, prefix []any, lo, hi IndexRangeBound, limit int) ([]int, error) {
+	if idx == nil || len(idx.Columns) != len(prefix)+1 || limit <= 0 {
+		return nil, ErrIndexRangeUnsupported
+	}
+	return t.lookupSecondaryIndexRange(idx, prefix, lo, hi, nil, limit)
+}
+
+func (t *Table) lookupSecondaryIndexRange(idx *SecondaryIndex, prefix []any, lo, hi IndexRangeBound, next *IndexNextBounds, limit int) ([]int, error) {
 	if idx == nil {
 		return nil, nil
 	}
@@ -129,7 +143,11 @@ func (t *Table) LookupSecondaryIndexRangeNext(idx *SecondaryIndex, prefix []any,
 	// (0->1->2->4->...) that would otherwise run on every range seek: most
 	// seeks match at least a handful of rows, and even a seek that matches
 	// hundreds still reallocates only a few times instead of eight-plus.
-	out := make([]int, 0, 16)
+	capacity := 16
+	if limit > 0 {
+		capacity = min(limit, 64)
+	}
+	out := make([]int, 0, capacity)
 	var rangeErr error
 	i := 0
 	idx.visitRange(seek, func(key []byte, rowIDs []int) bool {
@@ -173,14 +191,27 @@ func (t *Table) LookupSecondaryIndexRangeNext(idx *SecondaryIndex, prefix []any,
 			i++
 			return true
 		}
-		out = append(out, rowIDs...)
+		if limit > 0 {
+			// An index bucket can be out of table order after row replacement.
+			start := len(out)
+			out = append(out, rowIDs...)
+			sort.Ints(out[start:])
+			if len(out) >= limit {
+				out = out[:limit]
+				return false
+			}
+		} else {
+			out = append(out, rowIDs...)
+		}
 		i++
 		return true
 	})
 	if rangeErr != nil {
 		return nil, rangeErr
 	}
-	sort.Ints(out)
+	if limit == 0 {
+		sort.Ints(out)
+	}
 	return out, nil
 }
 

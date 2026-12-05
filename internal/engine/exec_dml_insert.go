@@ -244,6 +244,14 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 	// success. A trigger or ON CONFLICT can change how many rows are appended.
 	copyStaged := needsInsertRow || len(t.CheckConstraints) != 0
 	if !hasBefore && !hasAfter && !s.OnConflictDoNothing && onConflictPrep == nil {
+		if !needsInsertRow && !wal.active() && rows.staged == nil {
+			if used, err := insertEmptyIntegerBatch(env, t, rows.values); used || err != nil {
+				if err != nil {
+					return nil, err
+				}
+				return finishInsert(env, s, t, &wal, rowCount, 0, nil)
+			}
+		}
 		if rows.staged != nil && !copyStaged && len(constrainedCols) == 0 && len(indexNames) == 0 && !wal.active() {
 			// Staging already owns the typed cells. With no per-row work,
 			// an empty table can adopt the batch, and a populated table

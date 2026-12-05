@@ -14,13 +14,26 @@ type joinIntegerBounds struct {
 	minimum, maximum int64
 }
 
-// For one pushed column/literal range predicate, native integers can be
+// For pushed range predicates on one column, native integers can be
 // compared directly in the probe. Other cell types retain the compiled filter.
 // Read the bound at execution time so a prepared query can rebind it.
 func bindJoinIntegerBounds(where Expr, leftIndex map[string]int) (joinIntegerBounds, bool) {
 	predicate, ok := where.(*Binary)
 	if !ok {
 		return joinIntegerBounds{}, false
+	}
+	if predicate.Op == "AND" {
+		left, ok := bindJoinIntegerBounds(predicate.Left, leftIndex)
+		if !ok {
+			return joinIntegerBounds{}, false
+		}
+		right, ok := bindJoinIntegerBounds(predicate.Right, leftIndex)
+		if !ok || left.column != right.column {
+			return joinIntegerBounds{}, false
+		}
+		left.minimum = max(left.minimum, right.minimum)
+		left.maximum = min(left.maximum, right.maximum)
+		return left, true
 	}
 	op := predicate.Op
 	ref, refOK := predicate.Left.(*VarRef)
@@ -80,7 +93,8 @@ func (bounds joinIntegerBounds) orderedPrimaryKeyRows(ctx context.Context, table
 		return nil, false, nil
 	}
 	value, integer := integerOperand(middle[bounds.column])
-	if !integer || (value >= bounds.minimum && value <= bounds.maximum) {
+	if !integer || (value >= bounds.minimum && value <= bounds.maximum &&
+		(bounds.minimum == math.MinInt64 || bounds.maximum == math.MaxInt64)) {
 		return nil, false, nil
 	}
 	if err := checkCtx(ctx); err != nil {

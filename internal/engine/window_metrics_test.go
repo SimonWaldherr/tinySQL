@@ -71,12 +71,13 @@ func TestWindowRealTotalsChooseExactPrefix(t *testing.T) {
 		name   string
 		values []any
 		exact  bool
+		counts bool
 	}{
-		{"dyadic", []any{nil, 2.25, 0.125, -0.5}, true},
-		{"zero", []any{math.Copysign(0, -1), 0.0, nil}, true},
-		{"subnormal", []any{math.SmallestNonzeroFloat64, -math.SmallestNonzeroFloat64}, true},
-		{"rounded", []any{1e16, 1.0, -1e16, nil}, false},
-		{"large exponent", []any{math.MaxFloat64, math.MaxFloat64, -math.MaxFloat64}, false},
+		{"dyadic", []any{nil, 2.25, 0.125, -0.5}, true, true},
+		{"zero", []any{math.Copysign(0, -1), 0.0, nil}, true, true},
+		{"subnormal", []any{math.SmallestNonzeroFloat64, -math.SmallestNonzeroFloat64}, true, false},
+		{"rounded", []any{1e16, 1.0, -1e16, nil}, false, false},
+		{"large exponent", []any{math.MaxFloat64, math.MaxFloat64, -math.MaxFloat64}, false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			rows := make([]Row, 160)
@@ -88,6 +89,9 @@ func TestWindowRealTotalsChooseExactPrefix(t *testing.T) {
 			})
 			if err != nil || totals == nil || (totals.prefix != nil) != tt.exact {
 				t.Fatalf("want exact prefix %t, err=%v", tt.exact, err)
+			}
+			if (totals.counts != nil) != tt.counts || (totals.values == nil) != tt.exact {
+				t.Fatalf("unexpected storage: %d counts, %d stored values", len(totals.counts), len(totals.values))
 			}
 			for start := range 11 {
 				var want float64

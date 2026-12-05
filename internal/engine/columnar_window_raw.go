@@ -63,10 +63,6 @@ func executeRawWindowColumns(env ExecEnv, s *Select, out *ColumnarResultSet) (bo
 			}
 		}
 	}
-	positions := make([]int, len(rows))
-	for i := range positions {
-		positions[i] = i
-	}
 	partitionKey := func(row int) string {
 		if plan.partition < 0 {
 			return ""
@@ -86,20 +82,35 @@ func executeRawWindowColumns(env ExecEnv, s *Select, out *ColumnarResultSet) (bo
 		}
 		return cmp.Compare(a, b) // Frame positions use encounter order for peers.
 	}
-	if !slices.IsSortedFunc(positions, comparePositions) {
+	var positions []int
+	firstUnordered := 1
+	for firstUnordered < len(rows) && comparePositions(firstUnordered-1, firstUnordered) <= 0 {
+		firstUnordered++
+	}
+	if firstUnordered < len(rows) {
+		positions = make([]int, len(rows))
+		for i := range positions {
+			positions[i] = i
+		}
 		slices.SortFunc(positions, comparePositions)
+	}
+	rowAt := func(i int) int {
+		if positions == nil {
+			return i
+		}
+		return positions[i]
 	}
 
 	metricValues := make([]any, len(rows))
-	for start := 0; start < len(positions); {
-		key := partitionKey(positions[start])
+	for start := 0; start < len(rows); {
+		key := partitionKey(rowAt(start))
 		end := start + 1
-		for end < len(positions) && partitionKey(positions[end]) == key {
+		for end < len(rows) && partitionKey(rowAt(end)) == key {
 			end++
 		}
-		partition := positions[start:end]
-		totals, err := buildWindowNumericTotals(env.ctx, len(partition), func(i int) (any, bool) {
-			return rows[partition[i]][input], true
+		size := end - start
+		totals, err := buildWindowNumericTotals(env.ctx, size, func(i int) (any, bool) {
+			return rows[rowAt(start+i)][input], true
 		})
 		if err != nil {
 			return true, err
@@ -107,18 +118,18 @@ func executeRawWindowColumns(env ExecEnv, s *Select, out *ColumnarResultSet) (bo
 		if totals.integer == nil && totals.real == nil {
 			return false, nil
 		}
-		for i, pos := range partition {
+		for i := range size {
 			if i&63 == 0 {
 				if err := checkCtx(env.ctx); err != nil {
 					return true, err
 				}
 			}
-			lo, hi := rowsWindowBounds(i, len(partition), function.Over.Frame)
+			lo, hi := rowsWindowBounds(i, size, function.Over.Frame)
 			value, err := totals.result(env.ctx, lo, hi, function.Name)
 			if err != nil {
 				return true, err
 			}
-			metricValues[pos] = value
+			metricValues[rowAt(start+i)] = value
 		}
 		start = end
 	}

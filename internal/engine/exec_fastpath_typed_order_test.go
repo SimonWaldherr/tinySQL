@@ -135,7 +135,7 @@ func TestTypedOrderHandlesSupportedColumns(t *testing.T) {
 		if plan.limit != nil {
 			keep = boundedLimitRows(plan.limit, plan.offset, candidates)
 		}
-		rs, handled, err := executeTypedOrderedSelect(env, plan, simplePlanRows(plan), column, keep)
+		rs, handled, err := executeTypedOrderedSelect(env, plan, simplePlanRows(plan), column, keep, nil)
 		if err != nil || !handled {
 			t.Fatalf("%s: handled=%v err=%v; want the typed path", tc.sql, handled, err)
 		}
@@ -173,7 +173,7 @@ func TestTypedOrderDeclinesUnsupportedKeys(t *testing.T) {
 			if err != nil || !ok {
 				t.Fatalf("plan ok=%v err=%v", ok, err)
 			}
-			_, handled, err := executeTypedOrderedSelect(env, plan, simplePlanRows(plan), 0, 2)
+			_, handled, err := executeTypedOrderedSelect(env, plan, simplePlanRows(plan), 0, 2, nil)
 			if err != nil || handled {
 				t.Fatalf("handled=%v err=%v; want the generic path", handled, err)
 			}
@@ -206,7 +206,7 @@ func TestTypedOrderHonorsCancellation(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("plan ok=%v err=%v", ok, err)
 	}
-	if _, _, err := executeTypedOrderedSelect(env, plan, simplePlanRows(plan), 1, 3); !errors.Is(err, context.Canceled) {
+	if _, _, err := executeTypedOrderedSelect(env, plan, simplePlanRows(plan), 1, 3, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled typed order returned %v", err)
 	}
 }

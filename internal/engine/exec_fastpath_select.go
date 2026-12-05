@@ -797,6 +797,9 @@ func executeSimpleSelectOrderedFastPath(env ExecEnv, plan *simpleSelectPlan, out
 		return &ResultSet{Cols: plan.outputCols, Rows: []Row{}}, true, nil
 	}
 	sourceRows := simplePlanRows(plan)
+	if plan.orderedIndexPage {
+		return projectOrderedIndexPage(env, plan, sourceRows, out)
+	}
 	rowCount := len(sourceRows)
 	if plan.rowIDs != nil {
 		rowCount = len(plan.rowIDs)
@@ -850,7 +853,7 @@ func executeSimpleSelectOrderedFastPath(env ExecEnv, plan *simpleSelectPlan, out
 	// A single stored column of one type (INT, TEXT, ...) sorts unboxed. Mixed,
 	// NaN or unsupported values decline and reach the generic path below.
 	if column, ok := simpleTypedOrderColumn(plan); ok {
-		rs, handled, err := executeTypedOrderedSelect(env, plan, sourceRows, column, keepCount)
+		rs, handled, err := executeTypedOrderedSelect(env, plan, sourceRows, column, keepCount, out)
 		if err != nil || handled {
 			return rs, true, err
 		}
@@ -864,6 +867,53 @@ func executeSimpleSelectOrderedFastPath(env ExecEnv, plan *simpleSelectPlan, out
 		}
 	}
 	return executeSimpleSelectRawOrder(env, plan, sourceRows, rowCount, keepCount, fullSort, out)
+}
+
+func projectOrderedIndexPage(env ExecEnv, plan *simpleSelectPlan, sourceRows [][]any, out *ColumnarResultSet) (*ResultSet, bool, error) {
+	if err := checkCtx(env.ctx); err != nil {
+		return nil, true, err
+	}
+	start := 0
+	if plan.offset != nil {
+		start = min(max(*plan.offset, 0), len(plan.rowIDs))
+	}
+	ids := plan.rowIDs[start:]
+	var phase *queryPhase
+	if env.profile != nil {
+		_, phase = startQueryPhase(env, "PROJECT", "ordered index page")
+		defer phase.finish(-1)
+	}
+	for i, id := range ids {
+		if i&63 == 0 {
+			if err := checkCtx(env.ctx); err != nil {
+				return nil, true, err
+			}
+		}
+		if id < 0 || id >= len(sourceRows) {
+			return nil, true, fmt.Errorf("index %q returned invalid row id %d", plan.indexName, id)
+		}
+	}
+	if out != nil {
+		*out = newColumnarResult(plan.outputCols, len(ids))
+		for _, id := range ids {
+			if err := appendColumnarRow(plan, sourceRows[id], out); err != nil {
+				return nil, true, err
+			}
+		}
+		out.RowCount = len(ids)
+		phase.finish(int64(len(ids)))
+		return nil, true, nil
+	}
+	rows := make([]Row, 0, len(ids))
+	for _, id := range ids {
+		row, err := projectRawRow(plan, sourceRows[id])
+		if err != nil {
+			return nil, true, err
+		}
+		rows = append(rows, row)
+	}
+	phase.finish(int64(len(ids)))
+	return &ResultSet{Cols: plan.outputCols, Rows: rows}, true, nil
 }
 
 // executeSimpleSelectRawOrder is the generic ordered path. It collects raw

@@ -51,7 +51,7 @@ func simpleTypedOrderColumn(plan *simpleSelectPlan) (int, bool) {
 // executeTypedOrderedSelect sorts the candidates by one column's typed keys. It
 // reports handled=false, without error, whenever the generic path must decide,
 // and it may be called only after the float and scorer paths declined.
-func executeTypedOrderedSelect(env ExecEnv, plan *simpleSelectPlan, sourceRows [][]any, column, keepCount int) (*ResultSet, bool, error) {
+func executeTypedOrderedSelect(env ExecEnv, plan *simpleSelectPlan, sourceRows [][]any, column, keepCount int, out *ColumnarResultSet) (*ResultSet, bool, error) {
 	candidates := len(sourceRows)
 	if plan.rowIDs != nil {
 		candidates = len(plan.rowIDs)
@@ -66,13 +66,13 @@ func executeTypedOrderedSelect(env ExecEnv, plan *simpleSelectPlan, sourceRows [
 	}
 	switch kind {
 	case typedOrderInt:
-		return runTypedOrderedSelect[int](env, plan, sourceRows, column, keepCount, candidates)
+		return runTypedOrderedSelect[int](env, plan, sourceRows, column, keepCount, candidates, out)
 	case typedOrderInt64:
-		return runTypedOrderedSelect[int64](env, plan, sourceRows, column, keepCount, candidates)
+		return runTypedOrderedSelect[int64](env, plan, sourceRows, column, keepCount, candidates, out)
 	case typedOrderFloat:
-		return runTypedOrderedSelect[float64](env, plan, sourceRows, column, keepCount, candidates)
+		return runTypedOrderedSelect[float64](env, plan, sourceRows, column, keepCount, candidates, out)
 	case typedOrderString:
-		return runTypedOrderedSelect[string](env, plan, sourceRows, column, keepCount, candidates)
+		return runTypedOrderedSelect[string](env, plan, sourceRows, column, keepCount, candidates, out)
 	}
 	return nil, false, nil
 }
@@ -131,7 +131,7 @@ func typedOrderKeyKind(env ExecEnv, plan *simpleSelectPlan, sourceRows [][]any, 
 // runTypedOrderedSelect scans the candidates with the plan's filter, keeps their
 // unboxed keys, orders them and projects the requested page. Its phase names and
 // row counts match the generic ordered path, so query profiles do not change.
-func runTypedOrderedSelect[K typedOrderKey](env ExecEnv, plan *simpleSelectPlan, sourceRows [][]any, column, keepCount, candidates int) (*ResultSet, bool, error) {
+func runTypedOrderedSelect[K typedOrderKey](env ExecEnv, plan *simpleSelectPlan, sourceRows [][]any, column, keepCount, candidates int, out *ColumnarResultSet) (*ResultSet, bool, error) {
 	// Keep the bounded heap only where it can discard candidates. Retaining
 	// nearly every candidate is cheaper to sort once, as the generic path decides.
 	useTopN := keepCount > 0 && keepCount <= candidates-candidates/10
@@ -234,6 +234,17 @@ func runTypedOrderedSelect[K typedOrderKey](env ExecEnv, plan *simpleSelectPlan,
 	if env.profile != nil {
 		_, projectPhase = startQueryPhase(env, "PROJECT", "materialize ordered page")
 		defer projectPhase.finish(-1)
+	}
+	if out != nil {
+		*out = newColumnarResult(plan.outputCols, len(items))
+		for _, item := range items {
+			if err := appendColumnarRow(plan, sourceRows[item.row], out); err != nil {
+				return nil, true, err
+			}
+		}
+		out.RowCount = len(items)
+		projectPhase.finish(int64(out.RowCount))
+		return nil, true, nil
 	}
 	outRows := make([]Row, 0, len(items))
 	for _, item := range items {
