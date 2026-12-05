@@ -70,6 +70,56 @@ convert time zones. Equal series/time pairs are allowed. The internal index
 not a separately registered user-created catalog index. There is no automatic
 retention, compaction, downsampling or append-only restriction.
 
+## Rolling forecasts
+
+A rolling mean gives a one-step-ahead baseline for each series. End the
+frame at `1 PRECEDING` to use only observations available before the value
+being predicted. The first observation has a `NULL` forecast.
+
+```sql
+SELECT series, time, value,
+       AVG(value) OVER (
+           PARTITION BY series ORDER BY time
+           ROWS BETWEEN 512 PRECEDING AND 1 PRECEDING
+       ) AS forecast
+FROM metrics
+ORDER BY series, time;
+```
+
+`ROWS` counts observations. Use `RANGE` with integer tick offsets when
+you want a fixed time interval over irregular samples. For duplicate
+timestamps, use a unique tie breaker with `ROWS` or aggregate to one
+observation per tick first. For backtesting on a later time interval,
+apply the output date filter outside the window query so the first
+forecast still has access to its training history.
+
+Wide windows over a direct `FLOAT` column reuse one typed value scan per
+partition. When every partial sum is exactly representable in binary64,
+the executor uses prefix totals. For other finite values it sums the typed
+frame in window order, preserving the existing floating-point
+rounding. The same paths apply to `SUM`, `MOVING_AVG` and `MOVING_SUM`.
+Expression inputs and mixed numeric types retain their general evaluator.
+
+Five alternating samples against `19e8772` on an Apple M2 Max with Go
+1.27.4 and one Go worker read all 6,000 forecasts through `database/sql`.
+The fixture has four series and a 512-observation lookback. Both engines
+use in-memory tables. Allocated bytes are Go allocations per query.
+
+| Input measurements | tinySQL before → after | tinySQL Go B/op before → after | SQLite time | SQLite Go B/op |
+| --- | ---: | ---: | ---: | ---: |
+| Binary fractions | 64.04 → 6.53 ms | 5,781,373 → 5,914,723 | 9.92 ms | 96,637 |
+| Decimal tenths stored as REAL | 63.97 → 8.88 ms | 5,764,714 → 5,814,443 | 10.00 ms | 96,624 |
+
+The integer `ROWS`, `RANGE` and moving-total controls ran 2–5% slower
+in these samples, with approximately the same allocation volume.
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^BenchmarkParityTimeSeriesForecast$' -benchmem -benchtime=140ms -count=5
+GOMAXPROCS=1 go test -p 1 ./internal/engine -run '^$' \
+  -bench '^BenchmarkWindowMetricTotals$' -benchmem -benchtime=115ms -count=5
+```
+
 ## Storage and compatibility
 
 Round-trip tests cover Memory, Disk, Hybrid, Index, JSON and Paged Index, including

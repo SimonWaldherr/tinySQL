@@ -431,7 +431,7 @@ type windowPartitionShape struct {
 type windowPartitionEntry struct {
 	rows                []Row
 	countPrefixes       map[string][]int
-	integerTotals       map[string][]windowIntegerTotal
+	numericTotals       map[string]windowNumericTotals
 	integerRange        []int64
 	integerRangeChecked bool
 	// posByOrigIdx maps a row's index within env.windowRows to that row's

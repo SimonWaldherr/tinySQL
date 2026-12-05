@@ -31,6 +31,9 @@ func TestWindowMetricTotalsMatchScalar(t *testing.T) {
 	// An intermediate overflow promotes SUM even if later terms undo it.
 	addRows("overflow", int64(math.MaxInt64), 1, -1, nil)
 	addRows("float", 1e16, 1.0, -1e16)
+	addRows("binary metrics", nil, -1.125, 3.25, 0.125, nil, -4.5)
+	addRows("decimal metrics", nil, 0.1, 0.3, -0.07, 0.23, nil)
+	addRows("subnormal metrics", math.SmallestNonzeroFloat64, -2*math.SmallestNonzeroFloat64, nil)
 	addRows("decimal", big.NewRat(1, 3), 1, nil)
 	table.Version++
 
@@ -61,6 +64,45 @@ func TestWindowMetricTotalsMatchScalar(t *testing.T) {
 	got := execSQL(t, db, "SELECT MOVING_SUM(100, value)"+over+" AS total, MOVING_AVG(100, value)"+over+" AS mean FROM metric_totals")
 	want := execSQL(t, db, "SELECT MOVING_SUM(100, COALESCE(value, NULL))"+over+" AS total, MOVING_AVG(100, COALESCE(value, NULL))"+over+" AS mean FROM metric_totals")
 	checkRows("moving totals", got.Rows, want.Rows)
+}
+
+func TestWindowRealTotalsChooseExactPrefix(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		values []any
+		exact  bool
+	}{
+		{"dyadic", []any{nil, 2.25, 0.125, -0.5}, true},
+		{"zero", []any{math.Copysign(0, -1), 0.0, nil}, true},
+		{"subnormal", []any{math.SmallestNonzeroFloat64, -math.SmallestNonzeroFloat64}, true},
+		{"rounded", []any{1e16, 1.0, -1e16, nil}, false},
+		{"large exponent", []any{math.MaxFloat64, math.MaxFloat64, -math.MaxFloat64}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rows := make([]Row, 160)
+			for i := range rows {
+				rows[i] = Row{"value": tt.values[i%len(tt.values)]}
+			}
+			totals, err := buildWindowRealTotals(t.Context(), rows, "value")
+			if err != nil || totals == nil || (totals.prefix != nil) != tt.exact {
+				t.Fatalf("want exact prefix %t, err=%v", tt.exact, err)
+			}
+			for start := range 11 {
+				var want float64
+				wantCount := 0
+				for _, row := range rows[start:] {
+					if value, ok := row["value"].(float64); ok {
+						want += value
+						wantCount++
+					}
+				}
+				got, count, err := totals.frame(t.Context(), start, len(rows))
+				if err != nil || count != wantCount || math.Float64bits(got) != math.Float64bits(want) {
+					t.Fatalf("start %d: (%g, %d, %v), want (%g, %d)", start, got, count, err, want, wantCount)
+				}
+			}
+		})
+	}
 }
 
 func TestWindowMetricCountsAgreeWithSQLite(t *testing.T) {

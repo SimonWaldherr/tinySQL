@@ -24,9 +24,21 @@ func cachedWindowTotal(env ExecEnv, entry *windowPartitionEntry, rows []Row, sta
 		}
 		return prefix[end] - prefix[start], true, nil
 	case "SUM", "AVG", "MOVING_SUM", "MOVING_AVG":
-		prefix, err := windowIntegerPrefix(env.ctx, entry, rows, name)
-		if prefix == nil || err != nil {
-			return nil, false, err
+		column, found := entry.numericTotals[name]
+		if !found {
+			var err error
+			column, err = cacheWindowNumericColumn(env.ctx, entry, rows, name)
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		prefix := column.integer
+		if prefix == nil {
+			if column.real != nil {
+				value, err := column.real.result(env.ctx, start, end, function)
+				return value, true, err
+			}
+			return nil, false, nil
 		}
 		total := prefix[end].sum - prefix[start].sum
 		count := prefix[end].count - prefix[start].count
@@ -77,18 +89,28 @@ type windowIntegerTotal struct {
 	count int
 }
 
-func windowIntegerPrefix(ctx context.Context, entry *windowPartitionEntry, rows []Row, name string) ([]windowIntegerTotal, error) {
-	if prefix, found := entry.integerTotals[name]; found {
-		return prefix, nil
-	}
+type windowNumericTotals struct {
+	integer []windowIntegerTotal
+	real    *windowRealTotals
+}
+
+func cacheWindowNumericColumn(ctx context.Context, entry *windowPartitionEntry, rows []Row, name string) (windowNumericTotals, error) {
 	prefix, err := buildWindowIntegerPrefix(ctx, rows, name)
-	if err == nil {
-		if entry.integerTotals == nil {
-			entry.integerTotals = make(map[string][]windowIntegerTotal)
-		}
-		entry.integerTotals[name] = prefix
+	if err != nil {
+		return windowNumericTotals{}, err
 	}
-	return prefix, err
+	column := windowNumericTotals{integer: prefix}
+	if prefix == nil {
+		column.real, err = buildWindowRealTotals(ctx, rows, name)
+		if err != nil {
+			return windowNumericTotals{}, err
+		}
+	}
+	if entry.numericTotals == nil {
+		entry.numericTotals = make(map[string]windowNumericTotals)
+	}
+	entry.numericTotals[name] = column
+	return column, nil
 }
 
 func buildWindowIntegerPrefix(ctx context.Context, rows []Row, name string) ([]windowIntegerTotal, error) {
@@ -124,8 +146,11 @@ func buildWindowIntegerPrefix(ctx context.Context, rows []Row, name string) ([]w
 				return nil, nil
 			}
 		}
-		if prefix == nil {
+		if prefix == nil && value != nil {
 			prefix = make([]windowIntegerTotal, len(rows)+1)
+		}
+		if prefix == nil {
+			continue
 		}
 		total := prefix[i]
 		if value != nil {
@@ -133,6 +158,9 @@ func buildWindowIntegerPrefix(ctx context.Context, rows []Row, name string) ([]w
 			total.count++
 		}
 		prefix[i+1] = total
+	}
+	if prefix == nil {
+		prefix = make([]windowIntegerTotal, len(rows)+1)
 	}
 	return prefix, nil
 }
