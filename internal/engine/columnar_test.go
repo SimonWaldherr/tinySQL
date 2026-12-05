@@ -109,6 +109,49 @@ func TestOrderedGroupedAggregateReturnsColumns(t *testing.T) {
 	}
 }
 
+func TestWindowProjectionReturnsColumns(t *testing.T) {
+	db := storage.NewDB()
+	execSQL(t, db, `CREATE TABLE samples (sensor TEXT, tick INT, value FLOAT)`)
+	execSQL(t, db, `INSERT INTO samples VALUES ('b', 2, 8), ('a', 2, 4), ('b', 1, 6),
+		('a', 1, NULL), ('a', 2, 2), ('a', 3, 10), ('b', 3, 8)`)
+	var guard sync.RWMutex
+	const forecast = `AVG(value) OVER (PARTITION BY sensor ORDER BY tick
+		ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING)`
+	const query = `SELECT sensor, tick, value, ` + forecast + ` AS "Forecast" FROM samples`
+	for _, tc := range []struct {
+		name    string
+		query   string
+		columns bool
+	}{
+		{"input order", query, true},
+		{"reorder", query + ` ORDER BY forecast DESC NULLS FIRST, sensor, tick`, true},
+		{"already sorted", query + ` WHERE sensor='a' ORDER BY tick`, true},
+		{"hidden order key", `SELECT value, ` + forecast + ` FROM samples ORDER BY sensor, tick`, false},
+		{"duplicate aliases", `SELECT value AS "Forecast", ` + forecast + ` AS forecast FROM samples`, false},
+		{"empty", query + ` WHERE tick<0`, false},
+		{"paged", query + ` ORDER BY sensor, tick LIMIT 2 OFFSET 3`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt := mustParse(tc.query).(*Select)
+			want, err := Execute(t.Context(), db, "default", stmt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, columns, err := ExecuteColumnarWithReadGuard(t.Context(), db, "default", stmt, &guard)
+			if err != nil || (columns != nil) != tc.columns {
+				t.Fatalf("expected direct result %t, got %t (%v)", tc.columns, columns != nil, err)
+			}
+			if columns == nil {
+				if !reflect.DeepEqual(rows, want) {
+					t.Fatalf("rows = %+v, want %+v", rows, want)
+				}
+			} else if wantColumns := columnarFromRows(want); !reflect.DeepEqual(*columns, wantColumns) {
+				t.Fatalf("columns = %+v, want %+v", *columns, wantColumns)
+			}
+		})
+	}
+}
+
 func TestColumnarErrorsPermissionsAndAudit(t *testing.T) {
 	db := columnarFixture(t, 4099, 4)
 	for _, sql := range []string{
@@ -116,6 +159,8 @@ func TestColumnarErrorsPermissionsAndAudit(t *testing.T) {
 		`SELECT missing FROM batch_facts LIMIT 0`,
 		`SELECT 1/(id-id) FROM batch_facts WHERE id>=0 LIMIT 1 OFFSET 1`,
 		`SELECT id,1/(id-257) FROM batch_facts WHERE id>=0`,
+		`SELECT id,ROW_NUMBER() OVER (ORDER BY id),1/(id-257) FROM batch_facts`,
+		`SELECT id,ROW_NUMBER() OVER (ORDER BY id) FROM batch_facts ORDER BY missing`,
 		`SELECT * FROM missing_table`,
 	} {
 		_, want := Execute(t.Context(), db, "default", mustParse(sql))

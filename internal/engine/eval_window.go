@@ -787,38 +787,56 @@ func (s orderedValuePermAsc) Swap(i, j int) { s.perm[i], s.perm[j] = s.perm[j], 
 // by buildOrderByValues) and the same original-position tie-break, so ties
 // resolve exactly as they do in sortRows -- by original relative order.
 func sortRowsIndexed(rows []Row, origIdx []int, orderBy []OrderItem) ([]Row, []int) {
-	sorted := make([]Row, len(rows))
-	copy(sorted, rows)
-	sortedIdx := make([]int, len(origIdx))
-	copy(sortedIdx, origIdx)
-	if len(orderBy) == 0 || len(sorted) <= 1 {
-		return sorted, sortedIdx
+	if len(orderBy) == 0 || len(rows) <= 1 {
+		return rows, origIdx
 	}
 
 	lcOrdCols := make([]string, len(orderBy))
 	for i, oi := range orderBy {
 		lcOrdCols[i] = strings.ToLower(oi.Col)
 	}
-	items := make([]orderedValueRow, len(sorted))
-	keys := make([]any, len(sorted)*len(orderBy))
-	for i, r := range sorted {
+	if windowRowsInOrder(rows, orderBy, lcOrdCols) {
+		return rows, origIdx
+	}
+	items := make([]orderedValueRow, len(rows))
+	keys := make([]any, len(rows)*len(orderBy))
+	for i, r := range rows {
 		start, end := i*len(orderBy), (i+1)*len(orderBy)
 		items[i] = buildOrderByValues(r, lcOrdCols, keys[start:end:end])
 	}
 
-	perm := make([]int, len(sorted))
+	perm := make([]int, len(rows))
 	for i := range perm {
 		perm[i] = i
 	}
 	sort.Sort(orderedValuePermAsc{orderBy: orderBy, items: items, perm: perm})
 
-	outRows := make([]Row, len(sorted))
-	outIdx := make([]int, len(sorted))
+	outRows := make([]Row, len(rows))
+	outIdx := make([]int, len(rows))
 	for pos, p := range perm {
 		outRows[pos] = items[p].row
-		outIdx[pos] = sortedIdx[p]
+		outIdx[pos] = origIdx[p]
 	}
 	return outRows, outIdx
+}
+
+// Reuse a partition's encounter order when it already satisfies OVER (ORDER BY).
+// The partition cache only reads these slices, and ties keep their positions.
+func windowRowsInOrder(rows []Row, orderBy []OrderItem, columns []string) bool {
+	for i := 1; i < len(rows); i++ {
+		prev, next := rows[i-1], rows[i]
+		for j, item := range orderBy {
+			column := columns[j]
+			c := compareOrderedValueNulls(prev[column], next[column], item.Desc, item.Nulls)
+			if c > 0 {
+				return false
+			}
+			if c < 0 {
+				break
+			}
+		}
+	}
+	return true
 }
 
 // filterPartition returns rows that match the partition of the current row

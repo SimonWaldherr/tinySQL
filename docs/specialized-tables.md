@@ -113,6 +113,23 @@ use in-memory tables. Allocated bytes are Go allocations per query.
 The integer `ROWS`, `RANGE` and moving-total controls ran 2–5% slower
 in these samples, with approximately the same allocation volume.
 
+Unpaged window queries such as the example can write directly into result
+columns when projection names are unique and the final `ORDER BY` uses those
+columns. Partitions that already satisfy the window's `ORDER BY` reuse their
+input order. The result also skips its final sort if it is already ordered.
+
+A separate run against `5325388` used the same fixture, machine and five
+alternating samples. Both builds used `modernc.org/sqlite` v1.64.0 for the
+SQLite comparison. The table shows medians.
+
+| Input measurements | tinySQL before → after | tinySQL Go B/op before → after | SQLite time | SQLite Go B/op |
+| --- | ---: | ---: | ---: | ---: |
+| Binary fractions | 7.40 → 4.75 ms | 5,915,107 → 3,047,016 | 10.49 ms | 96,638 |
+| Decimal tenths stored as REAL | 9.76 → 7.14 ms | 5,814,479 → 2,947,245 | 10.53 ms | 96,623 |
+
+The integer `ROWS`, `RANGE` and moving-total controls used row results and
+allocated about 8% fewer bytes. Their median runtimes fell by 1–3%.
+
 ```sh
 GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -bench '^BenchmarkParityTimeSeriesForecast$' -benchmem -benchtime=140ms -count=5

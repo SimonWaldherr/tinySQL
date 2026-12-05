@@ -177,6 +177,11 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 	if err != nil {
 		return nil, err
 	}
+	if columns != nil && env.applyOuter == nil && SelectForWindowColumns(term) {
+		if handled, err := projectWindowColumns(cteEnv, term, filtered, columns); handled || err != nil {
+			return nil, err
+		}
+	}
 
 	// GROUP/HAVING
 	phaseEnv = cteEnv

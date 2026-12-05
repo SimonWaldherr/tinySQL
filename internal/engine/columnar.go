@@ -23,7 +23,8 @@ type ColumnarResultSet struct {
 
 // ExecuteColumnar executes a SELECT with the usual authorization, statement
 // locking and SQL semantics. Simple unordered scans, eligible grouped
-// aggregates, and eligible ordered selects and equi-joins can write into columns.
+// aggregates, and eligible ordered selects, windows and equi-joins can write
+// into columns.
 // Other SELECT shapes transpose the ordinary executor's final result.
 // Non-SELECT statements are rejected without executing them.
 func ExecuteColumnar(ctx context.Context, db *storage.DB, tenant string, stmt Statement) (*ColumnarResultSet, error) {
