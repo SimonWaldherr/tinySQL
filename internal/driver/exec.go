@@ -20,6 +20,10 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 			return nil, err
 		}
 	}
+	query, args, err := bindNamedParameters(query, args)
+	if err != nil {
+		return nil, err
+	}
 	// database/sql routes db.Exec/tx.Exec straight here whenever the driver
 	// implements driver.ExecerContext (conn does) -- an explicit db.Prepare
 	// is never involved, so stmt.go's prepared/pooled AST reuse never
@@ -50,6 +54,10 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+	}
+	query, args, err := bindNamedParameters(query, args)
+	if err != nil {
+		return nil, err
 	}
 	// Mirrors ExecContext above for db.Query/tx.Query, but only takes the
 	// cached-AST path for a plain SELECT: querySQL's text path additionally

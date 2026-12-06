@@ -21,6 +21,7 @@ type stmt struct {
 	c        *conn
 	sql      string
 	prepared *preparedQuery
+	named    *namedParameters
 }
 
 // preparedBlob is an argument copy owned by a single positional bind slot.
@@ -80,10 +81,10 @@ type preparedExecution struct {
 
 func (s *stmt) Close() error { return nil }
 
-// Validated templates know their argument count independently of repeated
-// occurrences. Unsupported statement forms retain the binder's validation.
+// Positional templates know their argument count independently of repeated
+// occurrences. Named statements validate names and counts together.
 func (s *stmt) NumInput() int {
-	if s.prepared != nil {
+	if s.prepared != nil && s.named == nil {
 		return s.prepared.inputCount
 	}
 	return -1
@@ -111,6 +112,10 @@ func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (drive
 			return nil, err
 		}
 	}
+	args, err := s.named.order(args)
+	if err != nil {
+		return nil, err
+	}
 	if s.prepared != nil {
 		return s.execPrepared(ctx, args)
 	}
@@ -126,6 +131,10 @@ func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+	}
+	args, err := s.named.order(args)
+	if err != nil {
+		return nil, err
 	}
 	if s.prepared != nil {
 		return s.queryPrepared(ctx, args)

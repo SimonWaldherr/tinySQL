@@ -6,6 +6,8 @@
 //! e.g. when cross-compiling or when Go is not installed.
 
 use std::env;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -14,12 +16,21 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GO");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
-    let lib_dir = match env::var_os("TINYSQL_LIB_DIR") {
-        Some(dir) => PathBuf::from(dir),
-        None => build_with_go(&target_os),
+    let (lib_dir, lib_name) = match env::var_os("TINYSQL_LIB_DIR") {
+        Some(dir) => {
+            let dir = PathBuf::from(dir);
+            let archive = dir.join("libtinysql.a");
+            println!("cargo:rerun-if-changed={}", archive.display());
+            if matches!(target_os.as_str(), "macos" | "ios") {
+                (stage_prebuilt_archive(&archive), "tinysql_embed")
+            } else {
+                (dir, "tinysql")
+            }
+        }
+        None => (build_with_go(&target_os), "tinysql"),
     };
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
-    println!("cargo:rustc-link-lib=static=tinysql");
+    println!("cargo:rustc-link-lib=static={lib_name}");
 
     // System libraries required by the Go runtime inside the archive.
     match target_os.as_str() {
@@ -39,6 +50,23 @@ fn main() {
             }
         }
     }
+}
+
+fn stage_prebuilt_archive(archive: &Path) -> PathBuf {
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR"));
+    // Darwin's linker can prefer a dylib during the final name lookup.
+    // Stage under a separate name so a sibling shared library cannot match.
+    let staged = out.join("libtinysql_embed.a");
+    if let Err(err) = fs::remove_file(&staged) {
+        if err.kind() != ErrorKind::NotFound {
+            panic!("cannot replace {}: {err}", staged.display());
+        }
+    }
+    if fs::hard_link(archive, &staged).is_err() {
+        fs::copy(archive, &staged)
+            .unwrap_or_else(|err| panic!("cannot stage {}: {err}", archive.display()));
+    }
+    out
 }
 
 fn build_with_go(target_os: &str) -> PathBuf {

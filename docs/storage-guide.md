@@ -129,6 +129,25 @@ go test ./internal/storage/pager -run TestRecovery -count=3
 go test -race ./internal/storage/pager -run TestRecovery -count=3
 ```
 
+### Free-list space during checkpoints
+
+The pager keeps the existing free-list chain when the set of reusable pages
+has not changed. Repeated checkpoints then append no free-list pages, even
+after reopening the database. A changed set is written as a new chain so the
+previous superblock can still address its old chain. Allocation continues to
+reuse freed pages. Existing files use the same format, and their size on disk
+stays at its current high-water mark until it needs to grow again.
+
+With 8,192 free pages and no changes, the benchmark file used to grow by about
+40 KiB per checkpoint over 100 checkpoints. It now adds zero bytes. The
+benchmark uses the private-build pager to measure file growth without
+including WAL sync times.
+
+```sh
+go test ./internal/storage/pager -run '^$' \
+  -bench '^BenchmarkCheckpointWithFreePages$' -benchmem -benchtime=100x
+```
+
 ### Online snapshots and backups
 
 `SaveToFile`, `SaveToWriter`, and `SaveToBytes` capture tables and catalog as

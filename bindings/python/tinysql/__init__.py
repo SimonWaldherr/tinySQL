@@ -8,8 +8,8 @@
 >>> row, row["name"]
 (('Grace',), 'Grace')
 
-The module follows PEP 249 (``paramstyle = "qmark"``; ``$1`` and ``:1``
-placeholders work too). Unlike PEP 249's default, connections autocommit
+The module follows PEP 249 (``paramstyle = "qmark"``). Numbered placeholders
+and ``:name`` with a mapping are also supported. Connections autocommit
 unless opened with ``autocommit=False``; use :meth:`Connection.transaction`
 for explicit transactions.
 """
@@ -24,6 +24,7 @@ import json
 import math
 import re
 import uuid
+from collections.abc import Mapping
 from typing import Any, Callable, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from ._native import Library, NativeError, load_library
@@ -91,6 +92,9 @@ class NotSupportedError(DatabaseError):
 
 
 _ERROR_PATTERNS: Sequence[Tuple["re.Pattern[str]", type]] = (
+    (re.compile(r"^(?:row \d+: )?(?:tinysql: )?(?:missing named parameter|unused named parameter|"
+                r"more than one argument for named parameter|named parameter .+ requires|"
+                r"named placeholders require|cannot mix named)"), ProgrammingError),
     (re.compile(r"unique|primary key|foreign key|not null|constraint|duplicate", re.I), IntegrityError),
     (re.compile(r"conflict|read-only|read only|closed|locked|busy|timeout|i/o|no such file|permission", re.I), OperationalError),
     (re.compile(r"parse error|syntax|no such (table|column|view|index|function)|unknown (column|table|function)|"
@@ -174,13 +178,15 @@ def _encode_parameter(value: Any) -> Any:
     raise ProgrammingError(f"unsupported parameter type {type(value).__name__}")
 
 
-def _encode_list(parameters: Any) -> List[Any]:
+def _encode_parameters(parameters: Any) -> Any:
     if parameters is None:
         return []
-    if isinstance(parameters, dict):
-        raise ProgrammingError("named parameters are not supported; use ?, $1 or :1 placeholders")
+    if isinstance(parameters, Mapping):
+        if any(not isinstance(key, str) or not key for key in parameters):
+            raise ProgrammingError("named parameter keys must be nonempty strings")
+        return {key: _encode_parameter(value) for key, value in parameters.items()}
     if isinstance(parameters, (str, bytes)) or not isinstance(parameters, Sequence):
-        raise ProgrammingError("parameters must be a sequence such as a tuple or list")
+        raise ProgrammingError("parameters must be a sequence or a mapping")
     return [_encode_parameter(v) for v in parameters]
 
 
@@ -268,7 +274,7 @@ class Cursor:
         """Run one statement. Row-producing statements fill the result set."""
         self._check()
         _validate_text(sql)
-        values = _encode_list(parameters)
+        values = _encode_parameters(parameters)
         self.connection._before_statement(sql)
         result = self.connection._call("TinySQLDatabaseRun", sql, _dumps(values) if values else "")
         self._set_result(result)
@@ -296,14 +302,14 @@ class Cursor:
                 sets.clear()
 
             for parameters in seq_of_parameters:
-                sets.append(_encode_list(parameters))
+                sets.append(_encode_parameters(parameters))
                 if len(sets) == batch_size:
                     flush()
             if sets:
                 flush()
             self.rowcount = affected
             return self
-        sets = [_encode_list(p) for p in seq_of_parameters]
+        sets = [_encode_parameters(p) for p in seq_of_parameters]
         self._reset()
         if not sets:
             self.rowcount = 0

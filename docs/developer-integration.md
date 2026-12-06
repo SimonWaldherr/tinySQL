@@ -147,6 +147,21 @@ pool before closing the underlying database. With a persistent storage mode,
 the pool follows that mode's [durability policy](storage-guide.md#durability-and-recovery).
 The legacy `driver.SetDefaultDB` sets the database used for empty DSNs.
 
+Use `sql.Named` with `:name` in both direct calls and prepared statements.
+Argument order is independent of placeholder order. Names are case-sensitive,
+start with an ASCII letter, and may contain letters, digits and underscores.
+Provide one argument per distinct name and use one binding style per statement.
+
+```go
+var name string
+row := db.QueryRowContext(ctx,
+    "SELECT name FROM users WHERE id >= :min_id AND id <= :max_id ORDER BY id LIMIT 1",
+    sql.Named("max_id", 100), sql.Named("min_id", 10))
+if err := row.Scan(&name); err != nil {
+    return err
+}
+```
+
 Keep extensions on public APIs: register custom table-valued functions with
 `tinysql.RegisterExternalTableFunc`. Use `ImportCSV`, `ImportJSON`, `ImportFile`,
 or `OpenFile` for file ingestion; the import examples in `example_test.go` show

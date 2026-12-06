@@ -70,7 +70,7 @@ func TestDatabaseRoundTripAndIsolation(t *testing.T) {
 }
 
 func TestParametersAndErrorEnvelope(t *testing.T) {
-	for _, input := range []string{`[9223372036854775808]`, `[1e999]`, `[] []`, `[{}]`, `[[1]]`, `[{"blob":"!"}]`, `[{"real":"1"}]`, `[{"real":1e999}]`, `[{"real":1,"extra":2}]`, `{}`, `null`} {
+	for _, input := range []string{`[9223372036854775808]`, `[1e999]`, `[] []`, `[{}]`, `[[1]]`, `[{"blob":"!"}]`, `[{"real":"1"}]`, `[{"real":1e999}]`, `[{"real":1,"extra":2}]`, `{"":1}`, `{"value":[]}`, `{"value":1,"value":2}`, `{} {}`, `null`} {
 		if _, err := decodeParameters(input); err == nil {
 			t.Errorf("accepted %s", input)
 		}
@@ -84,6 +84,31 @@ func TestParametersAndErrorEnvelope(t *testing.T) {
 		if err := json.Unmarshal(encodeResponse(fn), &result); err != nil || result.Error == "" {
 			t.Fatalf("missing JSON error: %#v, %v", result, err)
 		}
+	}
+}
+
+func TestNamedParameterBatch(t *testing.T) {
+	id := testDatabase(t)
+	if _, err := runSQL(id, "CREATE TABLE t (id INT, payload BLOB)", "", modeExec); err != nil {
+		t.Fatal(err)
+	}
+	insert := "INSERT INTO t VALUES (:id, :payload)"
+	batch, err := executeBatch(id, insert, `[{"payload":{"blob":"AP8="},"id":2},{"id":1,"payload":{"blob":"AQI="}}]`)
+	if err != nil || batch.RowsAffected != 2 || batch.Statements != 2 {
+		t.Fatalf("named batch: %#v, %v", batch, err)
+	}
+	rows, err := runSQL(id, "SELECT payload FROM t WHERE id = :id OR id = :id", `{"id":2}`, modeQuery)
+	if err != nil || len(rows.Rows) != 1 || string(rows.Rows[0][0].([]byte)) != "\x00\xff" {
+		t.Fatalf("named query: %#v, %v", rows, err)
+	}
+	for _, input := range []string{`[{"payload":null,"id":2},[1,null]]`, `[[1,null],{"payload":null,"id":2}]`, `[{"id":3,"payload":null,"id":4}]`} {
+		if _, err := executeBatch(id, insert, input); err == nil {
+			t.Fatalf("accepted invalid batch %s", input)
+		}
+	}
+	inserted, err := runSQL(id, "INSERT INTO t VALUES (:id, :returning)", `{"id":3,"returning":null}`, modeAuto)
+	if err != nil || len(inserted.Columns) != 0 || inserted.RowsAffected != 1 {
+		t.Fatalf("named argument changed statement classification: %#v, %v", inserted, err)
 	}
 }
 

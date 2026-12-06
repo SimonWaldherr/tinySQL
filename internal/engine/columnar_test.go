@@ -20,6 +20,8 @@ func TestColumnarMatchesRows(t *testing.T) {
 	for _, sql := range []string{
 		`SELECT * FROM batch_facts LIMIT 5`,
 		`SELECT id,amount FROM batch_facts`,
+		`SELECT id,amount FROM batch_facts OFFSET 4096`,
+		`SELECT id,amount FROM batch_facts LIMIT 2 OFFSET 4096`,
 		`SELECT id AS "Identifier",amount FROM batch_facts WHERE id>=1024 LIMIT 513 OFFSET 7`,
 		`SELECT id,amount FROM batch_facts WHERE id<0`,
 		`SELECT id,amount FROM batch_facts LIMIT 0`,

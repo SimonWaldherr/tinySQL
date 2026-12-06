@@ -114,8 +114,10 @@ of `disk`, `json`, `index` and `hybrid`.
 - Inputs are borrowed NUL-terminated UTF-8 strings; `NULL` means empty.
 - Every returned `char *` must be released with `TinySQLDatabaseFree`.
 - A response is one JSON object; a nonempty `"error"` means failure.
-- Parameters: JSON array of `null`, booleans, int64 integers, finite numbers,
-  strings, `{"real": n}` or `{"blob": "base64"}`; placeholders `?`, `$1`, `:1`.
+- Use a JSON array for `?`, `$1` or `:1`, or a JSON object for `:name`.
+  For example, `{"id": 42}` binds `:id`. Values can be `null`, booleans,
+  int64 integers, finite numbers, strings, `{"real": n}` or
+  `{"blob": "base64"}`. Batch calls accept an array of parameter sets.
 - Results: integers as JSON integers, REALs as `{"real": n}`, BLOBs as
   `{"blob": "..."}`, timestamps as RFC 3339 strings.
 - Handles are never reused. Calls on one handle are serialized; separate

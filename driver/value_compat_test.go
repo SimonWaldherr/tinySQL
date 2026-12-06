@@ -96,13 +96,63 @@ func TestDatabaseSQLTimestampTextCompatibility(t *testing.T) {
 	}
 }
 
-func TestDatabaseSQLRejectsNativeNamedParameters(t *testing.T) {
-	db := testutil.Open(t)
-	for _, query := range []string{"SELECT :value", "SELECT ?"} {
+func TestDatabaseSQLNamedParameters(t *testing.T) {
+	db := testutil.Open(t, "CREATE TABLE items (id INT PRIMARY KEY, label TEXT, payload BLOB)")
+	ctx := t.Context()
+	const label = "O'Reilly :ignored ?"
+	if _, err := db.ExecContext(ctx, "INSERT INTO items VALUES (:id, :label, :payload)",
+		sql.Named("payload", []byte{0, 0xff}), sql.Named("label", compatValuer{ValueText: label}), sql.Named("id", 1)); err != nil {
+		t.Fatal(err)
+	}
+	var text, literal string
+	var payload []byte
+	err := db.QueryRowContext(ctx, `SELECT label, payload, ':id?' AS ":literal"
+		FROM items WHERE id = :id AND id <= :id /* :missing $2 ? */`, sql.Named("id", 1)).Scan(&text, &payload, &literal)
+	if err != nil || text != label || string(payload) != "\x00\xff" || literal != ":id?" {
+		t.Fatalf("got %q, %x, %q, %v", text, payload, literal, err)
+	}
+
+	stmt, err := db.PrepareContext(ctx, "UPDATE items SET label = :label WHERE id = :id RETURNING label")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	if err := stmt.QueryRowContext(ctx, sql.Named("id", 1), sql.Named("label", "updated")).Scan(&text); err != nil || text != "updated" {
+		t.Fatalf("prepared RETURNING: %q, %v", text, err)
+	}
+	if _, err := stmt.ExecContext(ctx, sql.Named("label", "discarded")); err == nil || !strings.Contains(err.Error(), `missing named parameter "id"`) {
+		t.Fatalf("prepared missing argument: %v", err)
+	}
+	if _, err := stmt.ExecContext(ctx, sql.Named("label", "discarded"), sql.Named("label", "also discarded")); err == nil || !strings.Contains(err.Error(), "more than one argument") {
+		t.Fatalf("prepared duplicate argument: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, "SELECT label FROM items").Scan(&text); err != nil || text != "updated" {
+		t.Fatalf("failed binding changed the row: %q, %v", text, err)
+	}
+	page, err := db.PrepareContext(ctx, "SELECT label FROM items ORDER BY id LIMIT :size")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer page.Close()
+	if err := page.QueryRowContext(ctx, sql.Named("size", 1)).Scan(&text); err != nil || text != "updated" {
+		t.Fatalf("prepared LIMIT: %q, %v", text, err)
+	}
+
+	for _, tc := range []struct {
+		query string
+		args  []any
+		want  string
+	}{
+		{"SELECT ?", []any{sql.Named("id", 1)}, "matching :name placeholder"},
+		{"SELECT :id, ?", []any{sql.Named("id", 1), 2}, "cannot mix"},
+		{"SELECT :id, $1", []any{sql.Named("id", 1)}, "cannot mix"},
+		{"SELECT :id", []any{1}, "require named parameters"},
+		{"SELECT :id", []any{sql.Named("ID", 1)}, `unused named parameter "ID"`},
+		{"SELECT :id", nil, `missing named parameter "id"`},
+	} {
 		var value any
-		err := db.QueryRow(query, sql.Named("value", 1)).Scan(&value)
-		if err == nil || !strings.Contains(err.Error(), "named parameters are not supported") {
-			t.Fatalf("%s: expected explicit rejection, got %v", query, err)
+		if err := db.QueryRowContext(ctx, tc.query, tc.args...).Scan(&value); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: want %q, got %v", tc.query, tc.want, err)
 		}
 	}
 }

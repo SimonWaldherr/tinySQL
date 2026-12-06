@@ -77,6 +77,7 @@ TinySQLDatabaseFree(rows);
 | Snapshot load/save | `LoadFromFile` / `SaveToFile` | `open_snapshot` / `save` | `connect(path)` / `save` | `Database(snapshot:)` / `save(to:)` |
 | Durable storage modes | `OpenDB(StorageConfig)` | `OpenOptions::mode` | `connect(dir, mode=...)` | `Database(directory:storage:)` |
 | Bound parameters `?`, `$1`, `:1` | `ExecSQLArgs`, `database/sql` | `params!` | DB-API `qmark` | `[SQLValue]` |
+| Named parameters `:name` | `database/sql` with `sql.Named` | — | Mapping | — |
 | Prepared batch | `database/sql` `Prepare` | `execute_batch` | `executemany` | `executeBatch` |
 | Multi-statement scripts | `ExecScript` | `execute_script` | `executescript` | `executeScript` |
 | Transactions | `database/sql` `BeginTx` or SQL `BEGIN` | `transaction(closure)` | `with conn.transaction():` | `transaction { isolatedDB in ... }` or SQL transaction control |
@@ -158,7 +159,9 @@ encryption scope.
 `bindings/c/include/tinysql.h` is the contract; its comments are normative.
 In short: functions take NUL-terminated UTF-8 strings, return one JSON object
 per call that the caller frees with `TinySQLDatabaseFree`, and report failures
-in an `"error"` member. Handles are opaque integers that are never reused.
+in an `"error"` member. Positional parameters use a JSON array. Named
+`:name` parameters use a JSON object, for example `{"id":42}` for `:id`.
+Handles are opaque integers that are never reused.
 `TinySQLABIVersion()` returns `2`; later versions only add functions and
 optional response members. The former single-database functions of the Python
 bridge (`TinySQLExec`, ...) remain exported for compatibility.

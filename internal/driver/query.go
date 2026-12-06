@@ -4,7 +4,6 @@ package driver
 import (
 	"context"
 	"database/sql/driver"
-	"fmt"
 	"reflect"
 	"sync"
 	"time"
@@ -188,9 +187,6 @@ func prefersColumnarResult(s *engine.Select) bool {
 // CheckNamedValue preserves tinySQL's vector/JSON extensions while honoring
 // database/sql's Valuer, pointer and scalar-alias conversion contracts.
 func (c *conn) CheckNamedValue(nv *driver.NamedValue) error {
-	if nv.Name != "" {
-		return fmt.Errorf("tinysql: named parameters are not supported; use ?, $1 or :1 placeholders")
-	}
 	value, err := normalizeDriverArgument(nv.Value)
 	if err != nil {
 		return err

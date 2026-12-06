@@ -1,8 +1,43 @@
 # Ordered SELECT performance
 
-Single-table `ORDER BY` over stored columns has two unboxed paths. Both return
-the same rows, in the same order, with the same errors as the generic ordered
-path. Any input outside their rules still takes that generic path.
+Single-table `ORDER BY` over stored columns can reuse their physical order or
+sort unboxed keys. Each path preserves SQL ordering and uses the generic
+comparators for values it cannot handle.
+
+## Large tables in physical integer order
+
+For an unfiltered `ORDER BY` on one stored `INT` or `INT64` column, tables
+with at least 1,024 resident rows can skip sorting. The first query checks
+that the keys are non-NULL and physically ascending. Reads reuse that proof,
+appends check the new suffix, and other row mutations invalidate it. The
+query profile reports any scan needed to verify the order as `VERIFY ORDER`.
+
+- `ASC` traverses the requested page in storage order, preserving ties.
+- `DESC` traverses it backwards when the keys are strictly increasing. With
+  ties it uses the usual sorter to preserve encounter order within each key.
+- With a valid proof, the executor uses `OFFSET` as a position and reads only
+  the rows needed by the result. Unordered data and queries with filters use
+  the usual scan, index or sort paths.
+
+Unfiltered `ExecuteColumnar` scans over direct projections also allocate
+their output at the exact page size. This especially helps a large `OFFSET`
+without a `LIMIT`, where the number of returned rows can be much smaller
+than the number of rows in the table.
+
+The following benchmarks use a resident table of one million rows on an
+Apple M2 Max with Go 1.27.4 and `GOMAXPROCS=1`. Times are medians of six
+samples against `b9726d4`. The ordered query warms the proof before timing.
+
+| Workload | Before | After | Allocated bytes per execution |
+| --- | ---: | ---: | ---: |
+| `ORDER BY sequence DESC LIMIT 20 OFFSET 500000` | 93.1 ms | 4.4 µs | 12,008,706 → 7,392 |
+| Two-column `ExecuteColumnar` full scan | 18.2 ms | 16.4 ms | about 32 MB in both versions |
+| Two-column `ExecuteColumnar` with `OFFSET 999980` | — | — | 32,014,949 → 1,232 |
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkLargeSelect$' -benchmem -benchtime=300ms -count=6
+```
 
 ## One column of one stored type
 
@@ -125,5 +160,4 @@ go test ./internal/engine -run '^$' \
 - Bounded multi-column pages (keeping at most 90% of the candidates) still use
   the generic heap, and measure about 7% slower here; see the note under the
   table.
-- Results that return many rows still pay for building one `Row` map per result
-  row. This work does not change that cost.
+- The row-oriented `Execute` API builds one `Row` map per result row.

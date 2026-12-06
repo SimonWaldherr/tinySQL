@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from types import MappingProxyType
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
@@ -70,6 +71,28 @@ class ConnectionTests(unittest.TestCase):
             self.conn.execute("SELECT ?", (math.inf,))
         with self.assertRaises(tinysql.ProgrammingError):
             self.conn.execute("SELECT ?", (object(),))
+
+    def test_named_parameters_and_batches(self):
+        self.conn.execute("CREATE TABLE named_items (id INT PRIMARY KEY, payload BLOB)")
+        insert = "INSERT INTO named_items VALUES (:id, :payload)"
+        for batch_size in (None, 1):
+            with self.subTest(batch_size=batch_size):
+                offset = 0 if batch_size is None else 2
+                rows = (MappingProxyType({"payload": b"\x00\xff", "id": offset + i}) for i in (1, 2))
+                self.assertEqual(self.conn.executemany(insert, rows, batch_size=batch_size).rowcount, 2)
+        row = self.conn.execute(
+            "SELECT payload, ':id' FROM named_items WHERE id = :id AND id <= :id -- :ignored",
+            {"id": 3},
+        ).fetchone()
+        self.assertEqual(tuple(row), (b"\x00\xff", ":id"))
+        with self.assertRaisesRegex(tinysql.ProgrammingError, "missing named parameter"):
+            self.conn.execute(insert, {"id": 5})
+        with self.assertRaisesRegex(tinysql.ProgrammingError, "unused named parameter"):
+            self.conn.execute(insert, {"id": 5, "payload": b"", "extra": 0})
+        with self.assertRaisesRegex(tinysql.ProgrammingError, "missing named parameter"):
+            self.conn.execute("SELECT :constraint")
+        with self.assertRaisesRegex(tinysql.ProgrammingError, "unused named parameter"):
+            self.conn.executemany(insert, [{"id": 5, "payload": b"", "locked": 0}])
 
     def test_nul_sql_is_rejected_before_native_side_effects(self):
         self.conn.execute("CREATE TABLE nul_rows (id INT)")

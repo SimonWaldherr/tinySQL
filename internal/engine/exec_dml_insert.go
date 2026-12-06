@@ -976,9 +976,9 @@ func validateOneRowConstraint(env ExecEnv, t *storage.Table, row []any, excludeR
 //     invalidateConstraintIndexes drops the cache outright and the next
 //     check rebuilds it from scratch.
 type constraintIndexSet struct {
-	checks        *tableCheckPlan
-	cols          map[int]*constraintIndexEntry
-	joinLeftOrder *joinIntegerOrder
+	checks       *tableCheckPlan
+	cols         map[int]*constraintIndexEntry
+	integerOrder *integerOrderProof
 }
 
 type constraintIndexEntry struct {

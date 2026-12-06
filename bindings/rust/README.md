@@ -26,6 +26,9 @@ GOOS=linux GOARCH=arm64 CGO_ENABLED=1 CC=aarch64-linux-gnu-gcc \
 TINYSQL_LIB_DIR=/opt/tinysql cargo build --target aarch64-unknown-linux-gnu
 ```
 
+On Apple platforms, `TINYSQL_LIB_DIR` can point directly at a release directory
+containing both `libtinysql.a` and `libtinysql.dylib`. Cargo links the archive.
+
 A process can contain only one Go runtime archive; do not link a second
 Go-based static library next to this crate.
 

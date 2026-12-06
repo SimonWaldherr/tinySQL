@@ -97,11 +97,8 @@ func (bounds joinIntegerBounds) orderedPrimaryKeyRows(ctx context.Context, table
 		(bounds.minimum == math.MinInt64 || bounds.maximum == math.MaxInt64)) {
 		return nil, false, nil
 	}
-	if err := checkCtx(ctx); err != nil {
-		return nil, false, err
-	}
-	ordered, err := joinPrimaryKeyOrdered(ctx, table, bounds.column)
-	if err != nil || !ordered {
+	order, err := physicalIntegerOrder(ExecEnv{ctx: ctx}, table, bounds.column)
+	if err != nil || order == integerOrderUnsorted {
 		return nil, false, err
 	}
 	start, end := 0, len(rows)
@@ -118,62 +115,4 @@ func (bounds joinIntegerBounds) orderedPrimaryKeyRows(ctx context.Context, table
 		})
 	}
 	return rows[start:end], true, nil
-}
-
-type joinIntegerOrder struct {
-	column, version, structVersion, rows int
-	last                                 int64
-	ordered                              bool
-}
-
-// The statement's content lock protects the rows. The derived-state lock
-// protects the proof, and statement rollback drops it with other derived
-// state. If only rows were appended, validate the suffix against the last key.
-func joinPrimaryKeyOrdered(ctx context.Context, table *storage.Table, column int) (bool, error) {
-	var previous joinIntegerOrder
-	table.DerivedLock()
-	if set := constraintIndexSetOf(table, false); set != nil && set.joinLeftOrder != nil {
-		previous = *set.joinLeftOrder
-	}
-	table.DerivedUnlock()
-	rows := table.Rows
-	order := joinIntegerOrder{column: column, version: table.Version, structVersion: table.StructVersion(), rows: len(rows), last: math.MinInt64, ordered: true}
-	start := 0
-	if previous.rows > 0 && previous.column == column && previous.structVersion == order.structVersion {
-		if previous.rows == len(rows) && previous.version == order.version {
-			return previous.ordered, nil
-		}
-		if previous.rows < len(rows) {
-			if !previous.ordered {
-				return false, nil
-			}
-			start, order.last = previous.rows, previous.last
-		}
-	}
-	for i := start; i < len(rows); i++ {
-		if i&63 == 0 {
-			if err := checkCtx(ctx); err != nil {
-				return false, err
-			}
-		}
-		row := rows[i]
-		if column >= len(row) {
-			order.ordered = false
-			break
-		}
-		value, ok := integerOperand(row[column])
-		if !ok || value < order.last {
-			order.ordered = false
-			break
-		}
-		order.last = value
-	}
-	table.DerivedLock()
-	set := constraintIndexSetOf(table, true)
-	if set.joinLeftOrder == nil {
-		set.joinLeftOrder = new(joinIntegerOrder)
-	}
-	*set.joinLeftOrder = order
-	table.DerivedUnlock()
-	return order.ordered, nil
 }

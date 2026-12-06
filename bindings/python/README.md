@@ -69,12 +69,22 @@ the `disk`, `json`, `index` and `hybrid` modes. See the
   `batch_size=1000` to consume an iterable in bounded native batches.
 - `executescript(script)` runs several statements; semicolons inside
   strings, comments and `CREATE TRIGGER ... BEGIN ... END` bodies are handled.
-- Placeholders: `?` (the declared `paramstyle`), `$1` or `:1`. Named
-  parameters are not supported.
+- Use a sequence for `?` (the declared `paramstyle`), `$1` or `:1`.
+  Use a mapping for `:name` with keys that match the names exactly. A
+  statement can repeat a name. Build the bundled native library from the
+  same checkout when using named parameters.
 - Rows are tuples that also accept case-insensitive column names
   (`row["name"]`). Set `conn.row_factory = tinysql.dict_row` for dictionaries.
 - Results are materialized. Page large results with `LIMIT`/`OFFSET` or a
   keyset condition.
+
+```python
+row = conn.execute("SELECT name FROM users WHERE id = :id", {"id": 42}).fetchone()
+conn.executemany(
+    "INSERT INTO users (id, name) VALUES (:id, :name)",
+    [{"id": 43, "name": "Ada"}, {"id": 44, "name": "Grace"}],
+)
+```
 
 | Python | SQL value | Returned as |
 | --- | --- | --- |

@@ -65,8 +65,8 @@ func SelectForOrderedColumns(s *Select) bool {
 		return false
 	}
 	multiOrder := len(s.OrderBy) >= 2 && s.Limit == nil && s.Offset == nil
-	filteredPage := len(s.OrderBy) == 1 && s.Where != nil && s.Limit != nil && *s.Limit > 0
-	if !multiOrder && !filteredPage {
+	singlePage := len(s.OrderBy) == 1 && s.Limit != nil && *s.Limit > 0
+	if !multiOrder && !singlePage {
 		return false
 	}
 	for _, projection := range s.Projs {
@@ -77,7 +77,7 @@ func SelectForOrderedColumns(s *Select) bool {
 	return true
 }
 
-func directOrderedColumnarProjections(projs []simpleProjection) bool {
+func directColumnarProjections(projs []simpleProjection) bool {
 	for _, projection := range projs {
 		if projection.colIdx < 0 || projection.altKey != "" {
 			return false
@@ -196,6 +196,20 @@ func executeSimpleColumnarSelect(env ExecEnv, s *Select, out *ColumnarResultSet)
 	}
 	rows := simplePlanRows(plan)
 	n := len(rows)
+	if plan.where == nil && plan.rowIDs == nil && (plan.limit == nil || *plan.limit >= 0) &&
+		directColumnarProjections(plan.projs) {
+		if n > 0 {
+			if err := checkCtx(env.ctx); err != nil {
+				return true, err
+			}
+		}
+		end := boundedLimitRows(plan.limit, plan.offset, n)
+		start := 0
+		if plan.offset != nil {
+			start = min(max(*plan.offset, 0), n)
+		}
+		return true, projectSequentialRawColumns(env.ctx, plan, rows, out, start, 1, end-start)
+	}
 	if plan.rowIDs != nil {
 		n = len(plan.rowIDs)
 	}
@@ -287,6 +301,34 @@ func executeSimpleColumnarSelect(env ExecEnv, s *Select, out *ColumnarResultSet)
 		}
 	}
 	return true, nil
+}
+
+// Project direct column references from a known-size page. Work on small
+// blocks so copying one output column at a time keeps the source rows hot.
+func projectSequentialRawColumns(ctx context.Context, plan *simpleSelectPlan, rows [][]any, out *ColumnarResultSet, first, step, count int) error {
+	result := newColumnarResult(plan.outputCols, count)
+	for c := range result.Values {
+		result.Values[c] = result.Values[c][:count]
+	}
+	for start := 0; start < count; start += 64 {
+		if start > 0 {
+			if err := checkCtx(ctx); err != nil {
+				return err
+			}
+		}
+		end := min(start+64, count)
+		for c, projection := range plan.projs {
+			values := result.Values[c][start:end]
+			row := first + start*step
+			for i := range values {
+				values[i] = rows[row][projection.colIdx]
+				row += step
+			}
+		}
+	}
+	result.RowCount = count
+	*out = result
+	return nil
 }
 
 // Evaluate projections in the same order as projectRawValues/projectRawRow,

@@ -8,7 +8,7 @@
 //   - `mode=` selects any storage.StorageMode (disk, json, hybrid, wal, ...)
 //     via storage.OpenDB instead of the default GOB-snapshot behavior.
 //   - Reader/writer pools and simple MVCC-style snapshots for transactions.
-//   - Simple, safe placeholder binding: sequential `?` and numbered `$1`/`:1`.
+//   - Placeholder binding with `?`, `$1`, `:1` or `:name` with sql.Named.
 //
 // Use `sql.Open("tinysql", dsn)` to create a connection. Each sql.Open call
 // creates one Connector which owns one lazily opened server/storage.DB. The

@@ -116,8 +116,9 @@ func (fl *FreeListPage) Bytes() []byte { return fl.buf }
 // FreeManager tracks free pages using an in-memory set backed by free-list
 // pages on disk. The pager calls its methods during allocation and deallocation.
 type FreeManager struct {
-	free map[PageID]struct{} // set of all free page IDs
-	head PageID              // head of the free-list chain on disk (superblock)
+	free    map[PageID]struct{} // set of all free page IDs
+	head    PageID              // head of the free-list chain on disk (superblock)
+	changed bool
 }
 
 // NewFreeManager creates a FreeManager. Call LoadFromDisk to populate.
@@ -157,6 +158,7 @@ func (fm *FreeManager) LoadFromDisk(head PageID, readPage func(PageID) ([]byte, 
 	}
 	fm.head = head
 	fm.free = free
+	fm.changed = false
 	return nil
 }
 
@@ -164,6 +166,7 @@ func (fm *FreeManager) LoadFromDisk(head PageID, readPage func(PageID) ([]byte, 
 func (fm *FreeManager) Alloc() PageID {
 	for pid := range fm.free {
 		delete(fm.free, pid)
+		fm.changed = true
 		return pid
 	}
 	return InvalidPageID
@@ -171,7 +174,10 @@ func (fm *FreeManager) Alloc() PageID {
 
 // Free marks a page ID as available for reuse.
 func (fm *FreeManager) Free(pid PageID) {
-	fm.free[pid] = struct{}{}
+	if _, alreadyFree := fm.free[pid]; !alreadyFree {
+		fm.free[pid] = struct{}{}
+		fm.changed = true
+	}
 }
 
 // Count returns the number of free pages.

@@ -71,13 +71,17 @@ func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 	// database/sql may call Prepare for arbitrary SQL. Failing to build the
 	// optional prepared-AST fast path must not change its historical behavior:
 	// QueryContext will use the text-binding fallback below.
+	query, named, err := rewriteNamedParameters(query)
+	if err != nil {
+		return nil, err
+	}
 	prepared, _ := buildPreparedQuery(query)
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 	}
-	return &stmt{c: c, sql: query, prepared: prepared}, nil
+	return &stmt{c: c, sql: query, prepared: prepared, named: named}, nil
 }
 
 func (c *conn) Close() error {

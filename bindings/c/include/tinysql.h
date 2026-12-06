@@ -31,9 +31,13 @@ extern "C" {
  * handle are serialized; different handles run in parallel. Each handle pins
  * one SQL connection, so BEGIN/COMMIT/ROLLBACK span calls on that handle.
  *
- * Parameters: a JSON array of null, bool, signed int64, finite double,
- * string, {"real":number} (keeps the double type for integral values) or
- * {"blob":"base64"}. NULL/empty means no parameters. Bind with ?, $1 or :1.
+ * Parameters: a JSON array for ?, $1 or :1, or a JSON object for :name.
+ * Object keys omit the colon and match names case-sensitively. A name starts
+ * with an ASCII letter and may contain letters, digits and underscores.
+ * Supply each name once per object.
+ * Values are null, bool, signed int64, finite double, string,
+ * {"real":number} (keeps the double type for integral values) or
+ * {"blob":"base64"}. NULL/empty means no parameters.
  *
  * Result values: "columns" is an ordered array of names and "rows" an array
  * of positional arrays. Integers are JSON integers, doubles {"real":n},
@@ -90,8 +94,8 @@ char *TinySQLDatabaseOpenWithOptions(const char *options);
  * "columns" has no result set. */
 char *TinySQLDatabaseRun(uint64_t handle, const char *sql, const char *parameters);
 
-/* Prepares sql once and executes it for every parameter array in
- * parameterSets (a JSON array of parameter arrays). Stops at the first
+/* Prepares sql once and executes it for every parameter set in
+ * parameterSets (a JSON array of arrays or an array of objects). Stops at the first
  * failing row ("row N: ..."). Returns {"rowsAffected": n, "statements": rows}.
  * Wrap the call in BEGIN/COMMIT to make the batch atomic. */
 char *TinySQLDatabaseExecuteBatch(uint64_t handle, const char *sql, const char *parameterSets);

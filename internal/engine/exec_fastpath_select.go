@@ -33,7 +33,7 @@ func executeSimpleSelectFastPath(env ExecEnv, s *Select, columns *ColumnarResult
 		return &ResultSet{Cols: plan.outputCols, Rows: []Row{}}, true, nil
 	}
 	if len(plan.orderBy) > 0 {
-		if columns != nil && (!SelectForOrderedColumns(s) || !directOrderedColumnarProjections(plan.projs)) {
+		if columns != nil && (!SelectForOrderedColumns(s) || !directColumnarProjections(plan.projs)) {
 			columns = nil
 		}
 		return executeSimpleSelectOrderedFastPath(env, plan, columns)
@@ -351,28 +351,38 @@ func executeSimpleSelectUnfilteredFastPath(env ExecEnv, plan *simpleSelectPlan) 
 	if plan.limit != nil && *plan.limit < end-start {
 		end = start + *plan.limit
 	}
+	return projectSequentialRawPage(env, plan, rows, nil, start, 1, end-start, "raw unfiltered page")
+}
 
+func projectSequentialRawPage(env ExecEnv, plan *simpleSelectPlan, rows [][]any, out *ColumnarResultSet, first, step, count int, detail string) (*ResultSet, bool, error) {
 	var scanPhase *queryPhase
 	if env.profile != nil {
-		_, scanPhase = startQueryPhase(env, "SCAN/PROJECT", "raw unfiltered page")
+		_, scanPhase = startQueryPhase(env, "SCAN/PROJECT", detail)
 		defer scanPhase.finish(-1)
 	}
-	outRows := make([]Row, 0, end-start)
-	for i, raw := range rows[start:end] {
-		// The first source row was checked above. Continue at the same 64-row
-		// cadence as the generic scan without checking it twice.
+	if out != nil {
+		err := projectSequentialRawColumns(env.ctx, plan, rows, out, first, step, count)
+		if err == nil {
+			scanPhase.finish(int64(count))
+		}
+		return nil, true, err
+	}
+	outRows := make([]Row, 0, count)
+	for i := range count {
+		// The caller checked the context before choosing the page.
 		if i > 0 && i&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
 				return nil, true, err
 			}
 		}
-		out, err := projectRawRow(plan, raw)
+		row, err := projectRawRow(plan, rows[first])
 		if err != nil {
 			return nil, true, err
 		}
-		outRows = append(outRows, out)
+		outRows = append(outRows, row)
+		first += step
 	}
-	scanPhase.finish(int64(len(outRows)))
+	scanPhase.finish(int64(count))
 	return &ResultSet{Cols: plan.outputCols, Rows: outRows}, true, nil
 }
 
@@ -799,6 +809,9 @@ func executeSimpleSelectOrderedFastPath(env ExecEnv, plan *simpleSelectPlan, out
 	sourceRows := simplePlanRows(plan)
 	if plan.orderedIndexPage {
 		return projectOrderedIndexPage(env, plan, sourceRows, out)
+	}
+	if rs, ok, err := executePhysicalIntegerPage(env, plan, sourceRows, out); ok || err != nil {
+		return rs, ok, err
 	}
 	rowCount := len(sourceRows)
 	if plan.rowIDs != nil {

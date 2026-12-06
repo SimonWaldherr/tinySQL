@@ -279,36 +279,41 @@ func decodeParameters(input string) ([]any, error) {
 	if input == "" {
 		return nil, nil
 	}
-	dec := json.NewDecoder(strings.NewReader(input))
-	dec.UseNumber()
+	if strings.HasPrefix(strings.TrimLeft(input, " \t\r\n"), "{") {
+		dec := json.NewDecoder(strings.NewReader(input))
+		dec.UseNumber()
+		args, err := readNamedParameters(dec)
+		if err == nil {
+			err = requireParameterJSONEnd(dec)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("parameters: %w", err)
+		}
+		return args, nil
+	}
 	var values []any
-	if err := dec.Decode(&values); err != nil {
+	if err := decodeParameterJSON(input, &values); err != nil {
 		return nil, fmt.Errorf("parameters: %w", err)
 	}
 	if values == nil {
 		return nil, errors.New("parameters must be a JSON array")
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, errors.New("parameters must contain one JSON array")
-	}
 	return convertParameters(values, "parameter")
 }
 
-// decodeBatch accepts a JSON array of parameter arrays.
+// decodeBatch accepts a JSON array of parameter arrays or named objects.
 func decodeBatch(input string) ([][]any, error) {
-	dec := json.NewDecoder(strings.NewReader(input))
-	dec.UseNumber()
+	batch := strings.TrimLeft(input, " \t\r\n")
+	if strings.HasPrefix(batch, "[") && strings.HasPrefix(strings.TrimLeft(batch[1:], " \t\r\n"), "{") {
+		return decodeNamedBatch(input)
+	}
+
 	var sets [][]any
-	if err := dec.Decode(&sets); err != nil {
+	if err := decodeParameterJSON(input, &sets); err != nil {
 		return nil, fmt.Errorf("parameters: %w", err)
 	}
 	if sets == nil {
 		return nil, errors.New("batch parameters must be a JSON array of arrays")
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, errors.New("batch parameters must contain one JSON array")
 	}
 	for i, set := range sets {
 		if set == nil {
@@ -323,47 +328,113 @@ func decodeBatch(input string) ([][]any, error) {
 	return sets, nil
 }
 
+func decodeParameterJSON(input string, target any) error {
+	dec := json.NewDecoder(strings.NewReader(input))
+	dec.UseNumber()
+	if err := dec.Decode(target); err != nil {
+		return err
+	}
+	return requireParameterJSONEnd(dec)
+}
+
+func requireParameterJSONEnd(dec *json.Decoder) error {
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return errors.New("expected a single JSON value")
+	}
+	return nil
+}
+
+func decodeNamedBatch(input string) ([][]any, error) {
+	dec := json.NewDecoder(strings.NewReader(input))
+	dec.UseNumber()
+	if _, err := dec.Token(); err != nil { // Opening bracket checked by decodeBatch.
+		return nil, err
+	}
+	var sets [][]any
+	for dec.More() {
+		args, err := readNamedParameters(dec)
+		if err != nil {
+			return nil, fmt.Errorf("row %d: %w", len(sets), err)
+		}
+		sets = append(sets, args)
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	return sets, requireParameterJSONEnd(dec)
+}
+
+func readNamedParameters(dec *json.Decoder) ([]any, error) {
+	open, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if open != json.Delim('{') {
+		return nil, errors.New("named parameters must be a JSON object")
+	}
+	names := make(map[string]struct{})
+	var args []any
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		name := key.(string) // The decoder validates JSON object keys.
+		if name == "" {
+			return nil, errors.New("parameter name must not be empty")
+		}
+		if _, exists := names[name]; exists {
+			return nil, fmt.Errorf("more than one argument for named parameter %q", name)
+		}
+		names[name] = struct{}{}
+		var raw any
+		if err := dec.Decode(&raw); err != nil {
+			return nil, fmt.Errorf("parameter %q: %w", name, err)
+		}
+		value, err := convertParameter(raw)
+		if err != nil {
+			return nil, fmt.Errorf("parameter %q: %w", name, err)
+		}
+		args = append(args, sql.Named(name, value))
+	}
+	_, err = dec.Token()
+	return args, err
+}
+
 func convertParameters(values []any, label string) ([]any, error) {
 	for i, value := range values {
-		switch v := value.(type) {
-		case nil, string, bool:
-		case json.Number:
-			if !strings.ContainsAny(string(v), ".eE") {
-				n, err := v.Int64()
-				if err != nil {
-					return nil, fmt.Errorf("%s %d: %w", label, i, err)
-				}
-				values[i] = n
-			} else {
-				n, err := v.Float64()
-				if err != nil {
-					return nil, fmt.Errorf("%s %d: %w", label, i, err)
-				}
-				values[i] = n
-			}
-		case map[string]any:
-			if real, ok := v["real"].(json.Number); ok && len(v) == 1 {
-				n, err := real.Float64()
-				if err != nil {
-					return nil, fmt.Errorf("%s %d: %w", label, i, err)
-				}
-				values[i] = n
-				continue
-			}
-			encoded, ok := v["blob"].(string)
-			if !ok || len(v) != 1 {
-				return nil, fmt.Errorf("%s %d: expected a real or base64 blob object", label, i)
-			}
-			blob, err := base64.StdEncoding.DecodeString(encoded)
-			if err != nil {
-				return nil, fmt.Errorf("%s %d: %w", label, i, err)
-			}
-			values[i] = blob
-		default:
-			return nil, fmt.Errorf("%s %d: unsupported value", label, i)
+		converted, err := convertParameter(value)
+		if err != nil {
+			return nil, fmt.Errorf("%s %d: %w", label, i, err)
 		}
+		values[i] = converted
 	}
 	return values, nil
+}
+
+func convertParameter(value any) (any, error) {
+	switch v := value.(type) {
+	case nil, string, bool:
+		return v, nil
+	case json.Number:
+		if strings.ContainsAny(string(v), ".eE") {
+			return v.Float64()
+		}
+		return v.Int64()
+	case map[string]any:
+		if len(v) == 1 {
+			if real, ok := v["real"].(json.Number); ok {
+				return real.Float64()
+			}
+			if blob, ok := v["blob"].(string); ok {
+				return base64.StdEncoding.DecodeString(blob)
+			}
+		}
+		return nil, errors.New("expected a real or base64 blob object")
+	default:
+		return nil, errors.New("unsupported value")
+	}
 }
 
 // statementMode selects the database/sql entry point for one call.
@@ -564,7 +635,7 @@ func containsWord(text, word string) bool {
 		for i < len(text) && isWordByte(text[i]) {
 			i++
 		}
-		if strings.EqualFold(text[start:i], word) {
+		if (start == 0 || text[start-1] != ':') && strings.EqualFold(text[start:i], word) {
 			return true
 		}
 	}

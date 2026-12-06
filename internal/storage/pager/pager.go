@@ -859,28 +859,26 @@ func (p *Pager) Checkpoint() error {
 		return err
 	}
 
-	// Free old free-list chain pages before writing the new one.
-	oldFLHead := p.sb.FreeListRoot
-	if oldFLHead != InvalidPageID {
-		p.freeOldFreeListChain(oldFLHead)
-	}
-
-	// Flush free-list to disk.
-	flHead, flPages := p.freeMgr.FlushToDisk(p.pageSize, func() (PageID, []byte) {
-		pid := p.sb.NextPageID
-		p.sb.NextPageID++
-		p.sb.PageCount++
-		return pid, make([]byte, p.pageSize)
-	})
-	for _, fb := range flPages {
-		pid := PageID(binary.LittleEndian.Uint32(fb[4:8]))
-		if err := p.writePageRaw(pid, fb); err != nil {
-			return fmt.Errorf("checkpoint freelist page: %w", err)
+	// Keep the published chain while the free set is unchanged. Rebuilding
+	// it appends metadata pages so the previous superblock can still read it.
+	if p.freeMgr.changed {
+		p.freeOldFreeListChain(p.sb.FreeListRoot)
+		flHead, flPages := p.freeMgr.FlushToDisk(p.pageSize, func() (PageID, []byte) {
+			pid := p.sb.NextPageID
+			p.sb.NextPageID++
+			p.sb.PageCount++
+			return pid, make([]byte, p.pageSize)
+		})
+		for _, fb := range flPages {
+			pid := PageID(binary.LittleEndian.Uint32(fb[4:8]))
+			if err := p.writePageRaw(pid, fb); err != nil {
+				return fmt.Errorf("checkpoint freelist page: %w", err)
+			}
 		}
+		p.sb.FreeListRoot = flHead
 	}
 
 	// Update superblock.
-	p.sb.FreeListRoot = flHead
 	p.sb.CheckpointLSN = lsn
 	sbBuf := MarshalSuperblock(p.sb, p.pageSize)
 	if err := p.writePageRaw(0, sbBuf); err != nil {
@@ -890,6 +888,7 @@ func (p *Pager) Checkpoint() error {
 	// Artifact batches flush pages to bound memory. Sync the completed
 	// database at Close before the importer validates and publishes it.
 	if p.wal == nil {
+		p.freeMgr.changed = false
 		p.trimArtifactCache()
 		return nil
 	}
@@ -898,6 +897,7 @@ func (p *Pager) Checkpoint() error {
 	if err := p.file.Sync(); err != nil {
 		return err
 	}
+	p.freeMgr.changed = false
 
 	// Truncate WAL.
 	return p.wal.Truncate()
