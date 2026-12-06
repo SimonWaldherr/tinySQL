@@ -66,6 +66,33 @@ func TestGeoSearchNearestValidatesInputs(t *testing.T) {
 	}
 }
 
+func TestGeoSearchProjectionMatchesGeneralPath(t *testing.T) {
+	db := storage.NewDB()
+	defer db.Close()
+	execSQL(t, db, `CREATE TABLE points (id INT, geom TEXT, label TEXT, _geo_rank INT)`)
+	execSQL(t, db, `INSERT INTO points VALUES
+		(4, '{"type":"Point","coordinates":[0,0]}', 'z', 40),
+		(2, '{"type":"Point","coordinates":[0,1]}', 'a', 20),
+		(3, '{"type":"Point","coordinates":[179,0]}', 'b', 30)`)
+	for _, tc := range []struct{ cols, args, order string }{
+		{"hits.id AS item, hits._geo_rank", "'bbox', -5,-5,5,5", "ORDER BY label"},
+		{"id", "'bbox_intersects', 178,-5,-178,5", "ORDER BY _geo_rank"},
+		{"DISTINCT label", "'radius', 0,0,500000", ""},
+		{"hits.id, _geo_distance_m AS meters", "'nearest', 0,0,500000,2", "ORDER BY hits._geo_rank LIMIT 1 OFFSET 1"},
+		{"id AS label", "'nearest', 0,0,500000,2", "ORDER BY label"},
+		{"_geo_rnak", "'bbox', -5,-5,5,5", ""},
+		{"_geo_distance_m", "'bbox', -5,-5,5,5", ""},
+		{"id, _geo_rank", "'bbox', -15,-10,-14,-9", ""},
+	} {
+		prefix := fmt.Sprintf("SELECT %s FROM GEO_SEARCH('points','geom',%s) AS hits ", tc.cols, tc.args)
+		got, err := Execute(t.Context(), db, "default", mustParse(prefix+tc.order))
+		want, refErr := Execute(t.Context(), db, "default", mustParse(prefix+"WHERE 1=1 "+tc.order))
+		if fmt.Sprint(err) != fmt.Sprint(refErr) || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s%s: got %v/%v, want %v/%v", prefix, tc.order, got, err, want, refErr)
+		}
+	}
+}
+
 func TestGeoSearchFindsCentroidOutsideExtent(t *testing.T) {
 	db := storage.NewDB()
 	defer db.Close()

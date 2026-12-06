@@ -90,7 +90,9 @@ Find more runnable examples in the [demo index](demos/README.md) and more
 tools in the [command index](cmd/README.md).
 
 SQLite, GeoPackage, and MBTiles need the `sqliteimport` build tag; Shapefile
-needs `shapefile`. The `tinysql_minimal` tag omits optional features for smaller
+needs `shapefile`. The Shapefile importer accepts `.shp` files and ZIP archives
+with an optional `.dbf` sidecar and imports XY coordinates from Z and M shapes.
+The `tinysql_minimal` tag omits optional features for smaller
 WASM builds; see the [browser build guide](cmd/wasm_browser/README.md).
 
 ## Develop

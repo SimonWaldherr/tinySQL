@@ -3,6 +3,7 @@ package importer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,29 @@ import (
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
+
+func BenchmarkImportKML(b *testing.B) {
+	const points = 4096
+	var source strings.Builder
+	source.WriteString("<kml><Document>")
+	for i := range points {
+		fmt.Fprintf(&source, "<Placemark><name>Point %d</name><Point><coordinates>%.4f,%.4f</coordinates></Point></Placemark>", i, 11+float64(i)/10000, 48+float64(i)/10000)
+	}
+	source.WriteString("</Document></kml>")
+	input := source.String()
+	b.ReportAllocs()
+	for b.Loop() {
+		db := storage.NewDB()
+		result, err := ImportKML(b.Context(), db, "default", "points", strings.NewReader(input), &ImportOptions{CreateTable: true})
+		_ = db.Close()
+		if err != nil {
+			b.Fatal(err)
+		}
+		if result.RowsInserted != points {
+			b.Fatalf("imported %d points, want %d", result.RowsInserted, points)
+		}
+	}
+}
 
 func TestImportGeoJSONCollectsPropertiesAcrossFeatures(t *testing.T) {
 	ctx := context.Background()
@@ -41,6 +65,26 @@ func TestImportGeoJSONCollectsPropertiesAcrossFeatures(t *testing.T) {
 	}
 	if _, ok := tbl.Rows[1][3].(json.RawMessage); !ok {
 		t.Fatalf("geometry = %T, want json.RawMessage", tbl.Rows[1][3])
+	}
+}
+
+func TestImportKMLInvalidGeometryLeavesDestinationIntact(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	const valid = `<kml><Placemark><name>original</name><Point><coordinates>1,2</coordinates></Point></Placemark></kml>`
+	if _, err := ImportKML(t.Context(), db, "default", "points", strings.NewReader(valid), &ImportOptions{CreateTable: true}); err != nil {
+		t.Fatal(err)
+	}
+	const invalid = `<kml><Document>
+		<Placemark><name>valid</name><Point><coordinates>1,2</coordinates></Point></Placemark>
+		<Placemark><name>invalid</name><Point><coordinates>NaN,2</coordinates></Point></Placemark>
+	</Document></kml>`
+	if _, err := ImportKML(t.Context(), db, "default", "points", strings.NewReader(invalid), &ImportOptions{Truncate: true}); err == nil {
+		t.Fatal("accepted a non-finite coordinate")
+	}
+	table, err := db.Get("default", "points")
+	if err != nil || len(table.Rows) != 1 || table.Rows[0][0] != "original" {
+		t.Fatalf("invalid import changed the destination: %v, %v", table, err)
 	}
 }
 

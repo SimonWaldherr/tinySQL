@@ -117,11 +117,6 @@ func ImportKML(
 	src io.Reader,
 	opts *ImportOptions,
 ) (*ImportResult, error) {
-	if opts == nil {
-		opts = &ImportOptions{}
-	}
-	applyDefaults(opts)
-
 	br := bufio.NewReader(src)
 	dec := xml.NewDecoder(br)
 	var root kml
@@ -141,12 +136,7 @@ func ImportKML(
 		features = append(features, map[string]any{"type": "Feature", "properties": props, "geometry": geom})
 	}
 
-	if len(features) == 0 {
-		return nil, fmt.Errorf("no features extracted from KML")
-	}
-
-	// Marshal to FeatureCollection and delegate to ImportGeoJSON
-	return marshalFeaturesAndImportGeoJSON(ctx, db, tenant, tableName, features, opts)
+	return importDecodedGeoFeatures(ctx, db, tenant, tableName, features, opts)
 }
 
 func collectKMLPlacemarks(root kml) []kmlPlacemark {

@@ -2,12 +2,12 @@ package importer
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"sort"
+	"unicode/utf8"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -114,21 +114,10 @@ func buildGeoJSONSampleData(features []map[string]any, propKeys []string) [][]st
 	sampleData := make([][]string, 0, len(features))
 	for _, f := range features {
 		row := make([]string, len(propKeys))
-		var props map[string]any
-		if p, ok := f["properties"].(map[string]any); ok {
-			props = p
-		} else {
-			// If properties absent, try top-level keys
-			props = make(map[string]any)
-			for _, k := range propKeys {
-				if v, ok := f[k]; ok {
-					props[k] = v
-				}
-			}
-		}
+		props := extractFeatureProperties(f)
 		for i, k := range propKeys {
 			if v, ok := props[k]; ok && v != nil {
-				row[i] = fmt.Sprintf("%v", v)
+				row[i] = geoPropertyText(v)
 			}
 		}
 		sampleData = append(sampleData, row)
@@ -137,28 +126,28 @@ func buildGeoJSONSampleData(features []map[string]any, propKeys []string) [][]st
 }
 
 // extractFeatureProperties extracts properties from a GeoJSON feature
-func extractFeatureProperties(f map[string]any, propKeys []string) map[string]any {
+func extractFeatureProperties(f map[string]any) map[string]any {
 	if p, ok := f["properties"].(map[string]any); ok {
 		return p
 	}
-	// If properties absent, try top-level keys
-	props := make(map[string]any)
-	for _, k := range propKeys {
-		if v, ok := f[k]; ok {
-			props[k] = v
-		}
+	return f
+}
+
+func geoPropertyText(value any) string {
+	if text, ok := value.(string); ok {
+		return text
 	}
-	return props
+	return fmt.Sprint(value)
 }
 
 // buildGeoJSONRow builds a row from a feature
 func buildGeoJSONRow(f map[string]any, propKeys []string, colTypes []storage.ColType, opts *ImportOptions, rowIndex int, result *ImportResult) []any {
 	row := make([]any, len(propKeys)+2)
-	props := extractFeatureProperties(f, propKeys)
+	props := extractFeatureProperties(f)
 
 	for j, k := range propKeys {
 		if v, ok := props[k]; ok && v != nil {
-			s := fmt.Sprintf("%v", v)
+			s := geoPropertyText(v)
 			conv, err := convertValue(s, colTypes[j], opts.DateTimeFormats, opts.NullLiterals)
 			if err != nil && opts.StrictTypes {
 				result.Errors = append(result.Errors, fmt.Sprintf("row %d, col %s: %v", rowIndex+1, k, err))
@@ -174,9 +163,10 @@ func buildGeoJSONRow(f map[string]any, propKeys []string, colTypes []storage.Col
 	}
 
 	// Geometry: marshal geometry object to JSON and store as json.RawMessage
-	var geom any
-	if g, ok := f["geometry"]; ok && g != nil {
-		geom = g
+	geom := f["geometry"]
+	if encoded, ok := geom.(encodedGeoGeometry); ok {
+		row[len(row)-2], row[len(row)-1] = encoded.kind, encoded.data
+		return row
 	}
 	if geomMap, ok := geom.(map[string]any); ok {
 		if typ, ok := geomMap["type"].(string); ok {
@@ -205,11 +195,9 @@ func importGeoFeatures(ctx context.Context, db *storage.DB, tenant, tableName st
 	colNames := sanitizeColumnNames(append([]string{}, propKeys...))
 	colNames = append(colNames, "geometry_type", "geometry")
 
-	sampleData := buildGeoJSONSampleData(features, propKeys)
-
 	var colTypes []storage.ColType
 	if opts.TypeInference {
-		colTypes = inferColumnTypes(sampleData, len(propKeys), opts)
+		colTypes = inferColumnTypes(buildGeoJSONSampleData(features, propKeys), len(propKeys), opts)
 	} else {
 		colTypes = make([]storage.ColType, len(propKeys))
 		for i := range colTypes {
@@ -268,14 +256,51 @@ func ImportGeoJSON(
 	return importGeoFeatures(ctx, db, tenant, tableName, features, opts)
 }
 
-// marshalFeaturesAndImportGeoJSON wraps features as a GeoJSON FeatureCollection
-// and imports it via ImportGeoJSON. Shared by the KML and Shapefile importers,
-// which build features via different decoders but converge on this same tail.
-func marshalFeaturesAndImportGeoJSON(ctx context.Context, db *storage.DB, tenant, tableName string, features []map[string]any, opts *ImportOptions) (*ImportResult, error) {
-	fc := map[string]any{"type": "FeatureCollection", "features": features}
-	b, err := json.Marshal(fc)
-	if err != nil {
-		return nil, fmt.Errorf("marshal featurecollection: %w", err)
+type encodedGeoGeometry struct {
+	kind string
+	data json.RawMessage
+}
+
+// KML and Shapefile already produce feature maps. Encode only the geometries
+// before changing the table, so an invalid coordinate still aborts the import.
+func importDecodedGeoFeatures(ctx context.Context, db *storage.DB, tenant, tableName string, features []map[string]any, opts *ImportOptions) (*ImportResult, error) {
+	if opts == nil {
+		opts = &ImportOptions{}
 	}
-	return ImportGeoJSON(ctx, db, tenant, tableName, bytes.NewReader(b), opts)
+	applyDefaults(opts)
+	for i, feature := range features {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if geom, ok := feature["geometry"].(map[string]any); ok {
+			data, err := json.Marshal(geom)
+			if err != nil {
+				return nil, fmt.Errorf("marshal featurecollection: %w", err)
+			}
+			kind, _ := geom["type"].(string)
+			feature["geometry"] = encodedGeoGeometry{kind: kind, data: data}
+		}
+		// DBF text can contain non-UTF-8 bytes. Keep JSON's replacement and
+		// duplicate-key rules for those property maps.
+		props, _ := feature["properties"].(map[string]any)
+		for key, value := range props {
+			text, _ := value.(string)
+			if utf8.ValidString(key) && utf8.ValidString(text) {
+				continue
+			}
+			data, err := json.Marshal(props)
+			if err != nil {
+				return nil, fmt.Errorf("marshal featurecollection: %w", err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(data, &decoded); err != nil {
+				return nil, fmt.Errorf("decode feature properties: %w", err)
+			}
+			feature["properties"] = decoded
+			break
+		}
+	}
+	return importGeoFeatures(ctx, db, tenant, tableName, features, opts)
 }

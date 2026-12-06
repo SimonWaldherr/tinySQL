@@ -1,8 +1,36 @@
 # Geospatial execution notes
 
-This page records the query-path optimizations behind GIS operations. It does
-not change the standards or coordinate-system contract in the
-[geospatial standards guide](geospatial-standards.md).
+This page records import and query optimizations for GIS operations. The
+[geospatial standards guide](geospatial-standards.md) describes the supported
+formats and coordinate systems.
+
+## Feature imports and result projection
+
+KML and Shapefile feed their parsed features to the common GeoJSON table
+importer. Each geometry is encoded once, before the destination is created or
+truncated. Type inference reads the parsed attributes directly. DBF fields
+with invalid UTF-8 use the same replacement and key handling as JSON decoding.
+
+Simple `GEO_SEARCH` column lists materialize only the requested source columns,
+metadata and any additional `ORDER BY` keys. The grid and exact residual checks
+still produce the hit list before projection. Joins, filters, computed
+projections and ambiguous columns use the general materialization path.
+
+Medians of five alternating runs on Apple M2 Max, Go 1.27.4, `GOMAXPROCS=1`.
+The import fixture contains 4,096 KML placemarks. The viewport benchmark
+selects IDs for 9,821 matches from a warm 20,000-point grid.
+
+| Workload | Time/op before → after | Go B/op before → after | Allocs/op before → after |
+| --- | ---: | ---: | ---: |
+| KML import | 34.76 → 20.22 ms | 25,743,830 → 15,288,510 | 469,888 → 309,815 |
+| Warm `GEO_SEARCH` viewport | 3.91 → 2.97 ms | 6,882,180 → 6,805,255 | 48,865 → 39,294 |
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./internal/importer -run '^$' \
+  -bench '^BenchmarkImportKML$' -benchmem -benchtime=200ms -count=5
+GOMAXPROCS=1 go test -p 1 ./internal/engine -run '^$' \
+  -bench '^BenchmarkGeoSearchWarm$' -benchmem -benchtime=200ms -count=5
+```
 
 ## Geometry predicates
 

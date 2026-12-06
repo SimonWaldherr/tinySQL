@@ -50,6 +50,22 @@ func evalGeoSearchFloatArg(env ExecEnv, args []Expr, row Row, idx int) (float64,
 }
 
 func (f *GeoSearchTableFunc) Execute(ctx context.Context, args []Expr, env ExecEnv, row Row) (*ResultSet, error) {
+	return f.execute(ctx, args, env, row, nil)
+}
+
+func (f *GeoSearchTableFunc) resolveProjected(env ExecEnv, s *Select) ([]Row, error) {
+	result, err := f.execute(env.ctx, s.From.TableFunc.Args, env, nil, s)
+	if err != nil {
+		return nil, err
+	}
+	// Projected rows already carry the names requested by the SELECT.
+	if result.Cols == nil {
+		return result.Rows, nil
+	}
+	return aliasRetrievalRows(f, result, s.From.Alias), nil
+}
+
+func (f *GeoSearchTableFunc) execute(ctx context.Context, args []Expr, env ExecEnv, row Row, projection *Select) (*ResultSet, error) {
 	if err := f.ValidateArgs(args); err != nil {
 		return nil, err
 	}
@@ -233,6 +249,11 @@ func (f *GeoSearchTableFunc) Execute(ctx context.Context, args []Expr, env ExecE
 		if err != nil {
 			return nil, err
 		}
+		if projection != nil {
+			if rows := projectGeoSearchRows(table, projection, nil, nearest, true); rows != nil {
+				return &ResultSet{Rows: rows}, nil
+			}
+		}
 		cols := geoSearchColumns(table, 2)
 		cols = append(cols, "_geo_distance_m")
 		result := &ResultSet{Cols: cols, Rows: make([]Row, len(nearest))}
@@ -261,6 +282,11 @@ func (f *GeoSearchTableFunc) Execute(ctx context.Context, args []Expr, env ExecE
 	}
 	slices.Sort(matched)
 
+	if projection != nil {
+		if rows := projectGeoSearchRows(table, projection, matched, nil, false); rows != nil {
+			return &ResultSet{Rows: rows}, nil
+		}
+	}
 	resultCols := geoSearchColumns(table, 1)
 	resultRows := make([]Row, 0, len(matched))
 	for rank, rowIdx := range matched {
@@ -270,6 +296,49 @@ func (f *GeoSearchTableFunc) Execute(ctx context.Context, args []Expr, env ExecE
 		resultRows = append(resultRows, geoSearchResultRow(table, int(rowIdx), len(resultCols), rank+1))
 	}
 	return &ResultSet{Cols: resultCols, Rows: resultRows}, nil
+}
+
+func projectGeoSearchRows(table *storage.Table, s *Select, matched []int32, nearest []vecScoredRow, hasDistance bool) []Row {
+	const rankColumn, distanceColumn = -1, -2
+	var scratch [8]retrievalSourceColumn
+	metadata := [...]string{"_geo_rank", "_geo_distance_m"}
+	numMetadata, count := 1, len(matched)
+	if hasDistance {
+		numMetadata, count = 2, len(nearest)
+	}
+	cols := bindRetrievalSourceColumns(table, s, scratch[:0], metadata[:numMetadata], true)
+	if cols == nil {
+		return nil
+	}
+	rows := make([]Row, 0, count)
+	for i := range count {
+		var rowID int
+		if hasDistance {
+			rowID = nearest[i].rowIdx
+		} else {
+			rowID = int(matched[i])
+			if rowID >= len(table.Rows) {
+				continue
+			}
+		}
+		source := table.Rows[rowID]
+		row := make(Row, len(cols))
+		for _, col := range cols {
+			switch col.index {
+			case rankColumn:
+				row[col.key] = i + 1
+			case distanceColumn:
+				row[col.key] = nearest[i].distance
+			default:
+				if col.index >= len(source) {
+					return nil
+				}
+				row[col.key] = source[col.index]
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 func geoSearchTopK(ctx context.Context, idx *geoGridIndex, candidates []int32, k int, radiusMeters float64, distance func(geoGridCentroid) float64) ([]vecScoredRow, error) {

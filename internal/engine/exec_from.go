@@ -163,9 +163,11 @@ func resolveTableFunc(env ExecEnv, s *Select) ([]Row, error) {
 		return nil, fmt.Errorf("%s: %v", fnName, err)
 	}
 	if canProjectRetrievalSearch(env, s, tf) {
-		switch tf.(type) {
+		switch fn := tf.(type) {
 		case *FTSSearchTableFunc, *FTSSearchFilteredTableFunc:
 			return resolveProjectedFTSSearch(env, s, tf)
+		case *GeoSearchTableFunc:
+			return fn.resolveProjected(env, s)
 		default:
 			return resolveProjectedVecSearch(env, s, tf)
 		}

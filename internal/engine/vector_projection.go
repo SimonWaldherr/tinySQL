@@ -11,7 +11,7 @@ import (
 func canProjectRetrievalSearch(env ExecEnv, s *Select, fn TableFunction) bool {
 	switch fn.(type) {
 	case *VecSearchTableFunc, *VecTopKTableFunc, *VecSearchFilteredTableFunc,
-		*FTSSearchTableFunc, *FTSSearchFilteredTableFunc:
+		*FTSSearchTableFunc, *FTSSearchFilteredTableFunc, *GeoSearchTableFunc:
 	default:
 		return false
 	}
