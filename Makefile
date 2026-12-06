@@ -35,7 +35,7 @@ STREAM_FIRST_ROW_MAX_B ?= 262144
 WASM_BROWSER_SCRIPT := ./$(CMD_DIR)/wasm_browser/build.sh
 WASM_NODE_SCRIPT := ./$(CMD_DIR)/wasm_node/build.sh
 # TinyGo 0.42 adds support for the Go 1.27 toolchain used by this module.
-TINYGO_IMAGE ?= tinygo/tinygo:0.42.0
+TINYGO_IMAGE ?= tinygo/tinygo:0.45.0
 TINYGO_STACK_SIZE ?= 1MB
 TINYGO_PATH := /usr/local/tinygo/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 TINYGO_DOCKER_USER := $(shell id -u):$(shell id -g)

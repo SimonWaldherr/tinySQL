@@ -7,7 +7,7 @@ WebAssembly apps needing a real SQL engine without a separate service.
 TinyGo build constraints are applied automatically — no fork, no special import
 path.
 
-Use TinyGo 0.42.0 or newer with the repository's Go 1.27 toolchain. TinyGo
+Use TinyGo 0.45.0 or newer with the repository's Go 1.27 toolchain. TinyGo
 0.41.1 supports Go only through 1.26; the Docker smoke test pins 0.42.0.
 
 ## Smoke test
@@ -62,7 +62,7 @@ result, err := tinysql.Execute(context.Background(), db, "default", stmt)
 ## Target support
 
 The following target results were recorded with TinyGo 0.41.1 and Go 1.26.
-Current CI checks WASM with TinyGo 0.42.0 and Go 1.27; bare-metal targets
+Current CI checks WASM with TinyGo 0.45.0 and Go 1.27; bare-metal targets
 should be rechecked with that toolchain before deployment.
 
 | Target | Result | Notes |
