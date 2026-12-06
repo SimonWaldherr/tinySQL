@@ -8,44 +8,53 @@ import (
 
 type orderedUnionTerm struct {
 	rows         [][]any
+	end          int // exclusive encounter position across all terms
 	width        int
 	cols         []string
 	projections  []int
 	orderColumns []int
 }
 
-// Select a small ordered UNION ALL page from two physical tables without
+// Select a small ordered UNION ALL page from physical tables without
 // projecting or aligning every row. Each heap item retains its encounter
 // position, which also identifies the source row to project.
 func executeOrderedUnionAllPage(env ExecEnv, s *Select) (*ResultSet, bool, error) {
 	union := s.Union
-	if union == nil || union.Type != UnionAll || union.Next != nil || len(s.OrderBy) == 0 ||
+	if union == nil || union.Type != UnionAll || len(s.OrderBy) == 0 ||
 		s.Limit == nil || *s.Limit <= 0 || env.triggerRow != nil || env.db.IsRBACEnabled() {
 		return nil, false, nil
 	}
 	left := *s
 	left.Union, left.OrderBy, left.Limit, left.Offset = nil, nil, nil, nil
-	var terms [2]orderedUnionTerm
-	for i, term := range [2]*Select{&left, union.Right} {
-		bound, ok := bindOrderedUnionTerm(env, term)
-		if !ok {
-			return nil, false, nil
-		}
-		terms[i] = bound
-	}
-	if len(terms[0].cols) != len(terms[1].cols) || len(terms[0].rows) > math.MaxInt-len(terms[1].rows) {
+	first, ok := bindOrderedUnionTerm(env, &left)
+	if !ok {
 		return nil, false, nil
 	}
-	if sameSetOperationColumns(terms[0].cols, terms[1].cols) {
-		// EqualFold can match Unicode aliases with different lowercase row
-		// keys. The materialized path retains the original right-side keys.
-		for i, col := range terms[0].cols {
-			if strings.ToLower(col) != strings.ToLower(terms[1].cols[i]) {
-				return nil, false, nil
+	rowCount := len(first.rows)
+	first.end = rowCount
+	terms := make([]orderedUnionTerm, 1, 2)
+	terms[0] = first
+	for clause := union; clause != nil; clause = clause.Next {
+		if clause.Type != UnionAll {
+			return nil, false, nil
+		}
+		bound, ok := bindOrderedUnionTerm(env, clause.Right)
+		if !ok || len(first.cols) != len(bound.cols) || rowCount > math.MaxInt-len(bound.rows) {
+			return nil, false, nil
+		}
+		if sameSetOperationColumns(first.cols, bound.cols) {
+			// EqualFold can match aliases with different lowercase row keys.
+			// The materialized path retains those original right-side keys.
+			for i, col := range first.cols {
+				if strings.ToLower(col) != strings.ToLower(bound.cols[i]) {
+					return nil, false, nil
+				}
 			}
 		}
+		rowCount += len(bound.rows)
+		bound.end = rowCount
+		terms = append(terms, bound)
 	}
-	rowCount := len(terms[0].rows) + len(terms[1].rows)
 	start := 0
 	if s.Offset != nil {
 		start = max(0, *s.Offset)
@@ -125,18 +134,22 @@ func bindOrderedUnionTerm(env ExecEnv, term *Select) (orderedUnionTerm, bool) {
 	return bound, true
 }
 
-func scanOrderedUnionAllPage(env ExecEnv, terms [2]orderedUnionTerm, order []OrderItem, start, keep int) (*ResultSet, bool, error) {
+func scanOrderedUnionAllPage(env ExecEnv, terms []orderedUnionTerm, order []OrderItem, start, keep int) (*ResultSet, bool, error) {
 	top := orderedValueRowHeap{orderBy: order, items: make([]orderedValueRow, 0, keep)}
 	keyArena := make([]any, 0, min(keep+1, rawKeyArenaChunkRows)*len(order))
 	var reusableKeys []any
-	base := 0
+	leading := order[0]
 	for _, term := range terms {
-		for i, row := range term.rows {
-			if i&(setOperationContextBatchRows-1) == 0 {
+		base := term.end - len(term.rows)
+		first, step := orderedScanDirection(term.rows, term.orderColumns[0], leading.Desc, leading.Nulls)
+		for scanned := range len(term.rows) {
+			if scanned&(setOperationContextBatchRows-1) == 0 {
 				if err := checkCtx(env.ctx); err != nil {
 					return nil, true, err
 				}
 			}
+			i := first + step*scanned
+			row := term.rows[i]
 			if len(row) < term.width {
 				return nil, false, nil
 			}
@@ -149,19 +162,15 @@ func scanOrderedUnionAllPage(env ExecEnv, terms [2]orderedUnionTerm, order []Ord
 			}
 			reusableKeys = top.pushBounded(orderedValueRow{keys: keys, idx: base + i}, keep)
 		}
-		base += len(term.rows)
 	}
 	sort.Sort(orderedValueRowsAsc{orderBy: order, items: top.items})
 	cols := terms[0].cols
 	keys := setOperationColumnKeys(cols)
 	result := &ResultSet{Cols: cols, Rows: make([]Row, 0, keep-start)}
-	leftCount := len(terms[0].rows)
 	for _, item := range top.items[start:] {
-		term, index := &terms[0], item.idx
-		if index >= leftCount {
-			term, index = &terms[1], index-leftCount
-		}
-		raw := term.rows[index]
+		source := sort.Search(len(terms), func(i int) bool { return item.idx < terms[i].end })
+		term := &terms[source]
+		raw := term.rows[item.idx-(term.end-len(term.rows))]
 		row := make(Row, len(keys))
 		for i, key := range keys {
 			row[key] = raw[term.projections[i]]

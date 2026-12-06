@@ -113,8 +113,8 @@ func (h *rankedJoinHeap) compare(a, b rankedJoinMatch) int {
 			return order
 		}
 	}
-	// The probe visits left rows in physical order and each right bucket
-	// preserves right physical order. The pair is the encounter tie break.
+	// Break ties by the original left and right row positions, regardless
+	// of the direction used to probe the left table.
 	if order := cmp.Compare(a[0], b[0]); order != 0 {
 		return order
 	}
@@ -145,14 +145,20 @@ func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightBy
 	if env.profile != nil {
 		_, probePhase = startQueryPhase(env, "JOIN PROBE/TOP-N", "rank joined row positions")
 	}
+	first, step := 0, 1
+	if key := plan.rankedOrder[0]; key.side == 0 {
+		first, step = orderedScanDirection(leftRows, key.column, key.desc, key.nulls)
+	}
 	var matched int64
-	for i, left := range leftRows {
-		if i&63 == 0 {
+	for scanned := range len(leftRows) {
+		if scanned&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
 				probePhase.finish(0)
 				return nil, err
 			}
 		}
+		i := first + step*scanned
+		left := leftRows[i]
 		key := left[plan.leftKey]
 		if key == nil {
 			continue

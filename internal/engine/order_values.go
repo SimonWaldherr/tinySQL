@@ -32,6 +32,17 @@ func compareOrderedValueNulls(a, b any, desc bool, nulls NullOrder) int {
 	return compareOrderedValue(a, b, desc)
 }
 
+// For a bounded heap, visit the end that appears better on the leading key
+// first. The endpoints only choose a scan direction. Callers still examine
+// every candidate and use its original position to break ties.
+func orderedScanDirection(rows [][]any, column int, desc bool, nulls NullOrder) (start, step int) {
+	if last := len(rows) - 1; last > 0 && column < len(rows[0]) && column < len(rows[last]) &&
+		compareOrderedValueNulls(rows[0][column], rows[last][column], desc, nulls) > 0 {
+		return last, -1
+	}
+	return 0, 1
+}
+
 // Return the ascending comparison for non-NULL keys. Direction only affects
 // the NULL sentinel here, so compareOrderedValue keeps default NULLs last.
 // Window peers use the same zero comparison as full sorts and bounded heaps.

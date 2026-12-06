@@ -113,9 +113,11 @@ func TestSetOperationNumericSignatureEquivalence(t *testing.T) {
 	}
 	identified := make(map[string]bool)
 	cols := []string{"v", "tail"}
-	for _, group := range groups {
+	var scalarRows []Row
+	for groupIndex, group := range groups {
 		var first string
 		for i, value := range group {
+			scalarRows = append(scalarRows, Row{"v": value, "group": groupIndex, "position": i})
 			key := string(appendSetOperationSignature(nil, Row{"v": value, "tail": "N;|D\x00"}, cols))
 			if i == 0 {
 				if identified[key] {
@@ -126,6 +128,15 @@ func TestSetOperationNumericSignatureEquivalence(t *testing.T) {
 			} else if key != first {
 				t.Fatalf("signature differs for equivalent %T %v and %T %v", group[0], group[0], value, value)
 			}
+		}
+	}
+	unique := distinctSetOperationRows(scalarRows, []string{"v"})
+	if len(unique) != len(groups) {
+		t.Fatalf("single-column UNION kept %d rows, want %d", len(unique), len(groups))
+	}
+	for i, row := range unique {
+		if row["group"] != i || row["position"] != 0 {
+			t.Fatalf("single-column UNION did not keep the first row of group %d: %v", i, row)
 		}
 	}
 }

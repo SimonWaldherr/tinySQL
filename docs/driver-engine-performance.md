@@ -277,6 +277,42 @@ go test ./internal/engine -run '^$' -bench '^(BenchmarkRawJoinLookupBuild|Benchm
 go test -race ./internal/engine -run 'TestRawJoin|TestCompactHashJoin|TestInSubqueryMembership|TestDerivedSubquery|TestOwnedSubqueryAliasing' -count=1
 ```
 
+## Ordered JOIN and UNION pages
+
+For eligible `ORDER BY … LIMIT` queries, the executor starts the bounded
+heap scan at the end of the input that has the better leading sort key.
+That cuts heap replacements when storage order is close to the requested
+order. It still checks every candidate and breaks ties by original input
+position. `UNION ALL` can use this path across any number of eligible
+physical-table terms. It resolves output aliases by position and projects
+only the final page. Materialized `UNION ALL` reserves the space for each
+term's row pointers before appending it in batches.
+
+For single-column `UNION` results, numeric values use the same normalized
+bits as compound-select signatures, including the treatment of signed
+zero and NaNs. A numeric key can go directly into the membership map.
+
+Medians from five alternating samples against `604bbf1` on Apple M2 Max
+with Go 1.27.4 and one Go worker. The ordered-page benchmarks use tinySQL's
+memory mode and return 20 rows after an offset. The chain has 64 terms with
+128 distinct numeric rows per term.
+
+| Workload | Time/op before → after | Go B/op before → after |
+| --- | ---: | ---: |
+| Ordered JOIN page, 10,000 probe rows | 1.685 → 0.287 ms | 3,640 → 3,620 |
+| Ordered UNION ALL page, two 10,000-row inputs | 1.995 → 0.316 ms | 18,238 → 18,226 |
+| Numeric set membership, 10,000 rows | 0.306 → 0.211 ms | 308,480 → 229,856 |
+| UNION chain, 64 terms with distinct results | 2.301 → 2.094 ms | 4,227,456 → 3,816,691 |
+
+```sh
+GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
+  -bench '^BenchmarkParity(OrderedJoinPage|UnionAllPage)$/^tinySQL$/^mem$' \
+  -benchmem -benchtime=300ms -count=5
+GOMAXPROCS=1 go test -p 1 ./internal/engine -run '^$' \
+  -bench '^Benchmark(DistinctSetOperationNumericRows|UnionDistinctChain)$' \
+  -benchmem -benchtime=220ms -count=5
+```
+
 ## BLOBs and vectors (2026-10-18)
 
 BLOB value kernels avoid full-source decoding for byte lengths and substrings.

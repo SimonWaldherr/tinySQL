@@ -106,6 +106,12 @@ func appendUnionAllRows(ctx context.Context, dst []Row, term *ResultSet, targetC
 // pointers before the engine gets another chance to observe cancellation.
 // The row maps themselves are not copied.
 func appendRowsWithContext(ctx context.Context, dst, src []Row) ([]Row, error) {
+	if len(src) > cap(dst)-len(dst) {
+		if err := checkCtx(ctx); err != nil {
+			return nil, err
+		}
+		dst = slices.Grow(dst, len(src))
+	}
 	for start := 0; start < len(src); start += setOperationContextBatchRows {
 		if err := checkCtx(ctx); err != nil {
 			return nil, err
@@ -299,17 +305,23 @@ func distinctSetOperationRowsWithContext(ctx context.Context, rows []Row, cols [
 type setOperationDistinctAccumulator struct {
 	columnKeys []string
 	seen       map[string]struct{}
+	numbers    map[uint64]struct{}
+	keyHint    int
 	rows       []Row
 	key        []byte
 }
 
 func newSetOperationDistinctAccumulator(cols []string, capacity int) *setOperationDistinctAccumulator {
-	return &setOperationDistinctAccumulator{
+	acc := &setOperationDistinctAccumulator{
 		columnKeys: setOperationColumnKeys(cols),
-		seen:       make(map[string]struct{}, capacity/2),
+		keyHint:    capacity / 2,
 		rows:       make([]Row, 0, capacity),
-		key:        make([]byte, 0, 64),
 	}
+	if len(cols) != 1 {
+		acc.seen = make(map[string]struct{}, acc.keyHint)
+		acc.key = make([]byte, 0, 64)
+	}
+	return acc
 }
 
 func (a *setOperationDistinctAccumulator) appendRows(ctx context.Context, rows []Row) error {
@@ -342,11 +354,9 @@ func (a *setOperationDistinctAccumulator) appendWithKeys(ctx context.Context, ro
 				return err
 			}
 		}
-		a.key = appendSetOperationSignature(a.key[:0], row, sourceKeys)
-		if _, found := a.seen[string(a.key)]; found {
+		if !a.remember(row, sourceKeys) {
 			continue
 		}
-		a.seen[string(a.key)] = struct{}{}
 		if rename {
 			// A discarded duplicate needs neither a result map nor alias copies.
 			row = copySetOperationRow(row, sourceKeys, a.columnKeys)
@@ -354,6 +364,45 @@ func (a *setOperationDistinctAccumulator) appendWithKeys(ctx context.Context, ro
 		a.rows = append(a.rows, row)
 	}
 	return nil
+}
+
+func (a *setOperationDistinctAccumulator) remember(row Row, sourceKeys []string) bool {
+	if len(sourceKeys) == 1 {
+		value := row[sourceKeys[0]]
+		if number, ok := numeric(value); ok {
+			// The numeric signature has its own tag, so it can be stored in a
+			// separate map without colliding with any other value type.
+			if a.numbers == nil {
+				hint := a.keyHint
+				if a.seen != nil {
+					hint = min(hint, 64)
+				}
+				a.numbers = make(map[uint64]struct{}, hint)
+			}
+			key := setOperationNumberBits(number)
+			if _, found := a.numbers[key]; found {
+				return false
+			}
+			a.numbers[key] = struct{}{}
+			return true
+		}
+		if a.seen == nil {
+			hint := a.keyHint
+			if a.numbers != nil {
+				hint = min(hint, 64)
+			}
+			a.seen = make(map[string]struct{}, hint)
+			a.key = make([]byte, 0, 64)
+		}
+		a.key = writeFmtKeyPart(a.key[:0], value)
+	} else {
+		a.key = appendSetOperationSignature(a.key[:0], row, sourceKeys)
+	}
+	if _, found := a.seen[string(a.key)]; found {
+		return false
+	}
+	a.seen[string(a.key)] = struct{}{}
+	return true
 }
 
 func setOperationColumnKeys(cols []string) []string {
@@ -377,20 +426,23 @@ func appendSetOperationSignature(buf []byte, row Row, columnKeys []string) []byt
 		}
 		value := row[col]
 		if number, ok := numeric(value); ok {
-			// Collapse signed zero and NaN payloads as the textual key did.
-			bits := math.Float64bits(number)
-			switch {
-			case number == 0:
-				bits = 0
-			case math.IsNaN(number):
-				bits = math.Float64bits(math.NaN())
-			}
-			buf = binary.LittleEndian.AppendUint64(append(buf, 'D'), bits)
+			buf = binary.LittleEndian.AppendUint64(append(buf, 'D'), setOperationNumberBits(number))
 			continue
 		}
 		buf = writeFmtKeyPart(buf, value)
 	}
 	return buf
+}
+
+// Collapse signed zeros and NaN payloads as the textual key did.
+func setOperationNumberBits(number float64) uint64 {
+	if number == 0 {
+		return 0
+	}
+	if math.IsNaN(number) {
+		return math.Float64bits(math.NaN())
+	}
+	return math.Float64bits(number)
 }
 
 func rowSignature(row Row, cols []string) string {

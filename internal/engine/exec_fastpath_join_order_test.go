@@ -44,6 +44,8 @@ func TestRankedJoinPageMatchesGeneric(t *testing.T) {
 		"score DESC NULLS FIRST, label NULLS LAST LIMIT 20 OFFSET 7",
 		"label NULLS LAST, score DESC NULLS LAST LIMIT 23 OFFSET 201",
 		"score NULLS FIRST LIMIT 20 OFFSET 7",
+		"score DESC NULLS LAST LIMIT 20 OFFSET 7",
+		"id DESC, label NULLS FIRST LIMIT 20 OFFSET 7",
 		"score NULLS FIRST LIMIT 10000",
 		"label LIMIT 10 OFFSET 10000",
 	} {

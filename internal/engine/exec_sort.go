@@ -60,10 +60,7 @@ func (h orderedValueRowHeap) Less(i, j int) bool {
 	// Root = worst retained row; among equal keys the later row is worse, so
 	// the bounded top-N keeps exactly the rows a full stable sort plus
 	// truncation would keep.
-	if cmp := compareOrderedValueRows(h.orderBy, h.items[i], h.items[j]); cmp != 0 {
-		return cmp > 0
-	}
-	return h.items[i].idx > h.items[j].idx
+	return compareOrderedValueRowsStable(h.orderBy, h.items[i], h.items[j]) > 0
 }
 
 func (h orderedValueRowHeap) Swap(i, j int) {
@@ -112,7 +109,7 @@ func (h *orderedValueRowHeap) pushBounded(item orderedValueRow, keepCount int) [
 		orderedValueRowHeapPush(h, item, keepCount)
 		return nil
 	}
-	if compareOrderedValueRows(h.orderBy, h.items[0], item) > 0 {
+	if compareOrderedValueRowsStable(h.orderBy, h.items[0], item) > 0 {
 		reusable := h.items[0].keys
 		h.items[0] = item
 		orderedValueRowHeapDown(*h, 0)
@@ -136,12 +133,16 @@ type orderedValueRowsAsc struct {
 
 func (s orderedValueRowsAsc) Len() int { return len(s.items) }
 func (s orderedValueRowsAsc) Less(i, j int) bool {
-	if cmp := compareOrderedValueRows(s.orderBy, s.items[i], s.items[j]); cmp != 0 {
-		return cmp < 0
-	}
-	return s.items[i].idx < s.items[j].idx
+	return compareOrderedValueRowsStable(s.orderBy, s.items[i], s.items[j]) < 0
 }
 func (s orderedValueRowsAsc) Swap(i, j int) { s.items[i], s.items[j] = s.items[j], s.items[i] }
+
+func compareOrderedValueRowsStable(orderBy []OrderItem, a, b orderedValueRow) int {
+	if order := compareOrderedValueRows(orderBy, a, b); order != 0 {
+		return order
+	}
+	return a.idx - b.idx
+}
 
 func compareOrderedValueRows(orderBy []OrderItem, a, b orderedValueRow) int {
 	for i, oi := range orderBy {

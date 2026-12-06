@@ -63,10 +63,22 @@ func TestOrderedUnionAllPageMatchesMaterializedResults(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("conflicting aliases: got %v, want %v", got.Rows, want.Rows)
 	}
+	const third = `SELECT a.id AS third_id, a.weight AS third_label, a.weight AS third_score FROM union_archive AS a`
+	const chainPage = " ORDER BY third_id DESC LIMIT 20 OFFSET 11"
+	chain := " UNION ALL " + right + " UNION ALL " + third + chainPage
+	got, profile, err = ExecuteWithProfile(t.Context(), db, "default", mustParse(left+chain))
+	if err != nil || !profiledOrderedUnionAllPage(profile) {
+		t.Fatalf("expected bounded UNION ALL chain page, err = %v", err)
+	}
+	want = execSQL(t, db, left+" WHERE 1=1"+chain)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("three terms with tied keys: got %v, want %v", got.Rows, want.Rows)
+	}
 
 	for _, sql := range []string{
 		left + " UNION ALL " + right + " ORDER BY ranked LIMIT 200",
 		left + " UNION " + right + " ORDER BY ranked LIMIT 7",
+		left + " UNION ALL " + right + " UNION " + third + " ORDER BY third_id LIMIT 7",
 		left + " UNION ALL " + right + " ORDER BY ranked LIMIT 0",
 		`SELECT label AS s FROM union_live UNION ALL SELECT label AS "ſ" FROM union_archive ORDER BY s NULLS FIRST LIMIT 7`,
 	} {
