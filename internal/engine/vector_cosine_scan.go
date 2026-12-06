@@ -18,6 +18,7 @@ func boundedCosineNorm(norm float64) bool {
 func scanVecCosineRange(ctx context.Context, segments []vecColumnSegment, query []float64, queryNorm float64, start, end, k int) (vecScoredHeap, error) {
 	rows := make(vecScoredHeap, 0, min(k, end-start))
 	boundedQuery := boundedCosineNorm(queryNorm)
+	similarityFloor := math.Inf(-1)
 	for i := range segments {
 		segment := &segments[i]
 		if segment.start >= end {
@@ -47,7 +48,15 @@ func scanVecCosineRange(ctx context.Context, segments []vecColumnSegment, query 
 			if boundedQuery && boundedCosineNorm(norm) {
 				dot := search.VectorDotEqualLength(vector, query)
 				if math.Abs(dot) <= math.MaxFloat64 {
-					similarity, ok = dot/(norm*queryNorm), true
+					denom := norm * queryNorm
+					// With positive denom and a representable dot, a strict
+					// comparison against the rounded product also holds against
+					// the exact product. The quotient then rounds to at most
+					// similarityFloor and cannot beat the cutoff.
+					if dot < similarityFloor*denom {
+						continue
+					}
+					similarity, ok = dot/denom, true
 				}
 			}
 			if !ok {
@@ -62,11 +71,13 @@ func scanVecCosineRange(ctx context.Context, segments []vecColumnSegment, query 
 				if distance < rows[0].distance {
 					rows[0] = vecScoredRow{rowIdx: row, distance: distance}
 					vecScoredHeapDown(rows, 0)
+					similarityFloor = vecCosineSimilarityFloor(rows[0].distance)
 				}
 			} else if !math.IsNaN(distance) {
 				rows = append(rows, vecScoredRow{rowIdx: row, distance: distance})
 				if len(rows) == k {
 					heapifyVecScoredRows(rows)
+					similarityFloor = vecCosineSimilarityFloor(rows[0].distance)
 				}
 			}
 		}
@@ -75,4 +86,9 @@ func scanVecCosineRange(ctx context.Context, segments []vecColumnSegment, query 
 		heapifyVecScoredRows(rows)
 	}
 	return rows, nil
+}
+
+func vecCosineSimilarityFloor(distance float64) float64 {
+	// Round outward to account for the subtraction used to form distance.
+	return math.Nextafter(1-distance, math.Inf(-1))
 }

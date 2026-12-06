@@ -152,7 +152,17 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 	}
 	// FROM (Tabelle, CTE oder Subselect) - now optional
 	phaseEnv, phase := startQueryPhase(cteEnv, "SOURCE", "materialize FROM rows")
-	leftRows, err := resolveFromClause(phaseEnv, phaseEnv, s)
+	var leftRows []Row
+	var handled bool
+	if s.From.TableFunc != nil && cteEnv.profile == nil {
+		result, leftRows, handled, err = executeRankedVecSelect(phaseEnv, s, columns)
+		if handled && (err != nil || result != nil || leftRows == nil) {
+			return result, err
+		}
+	}
+	if !handled {
+		leftRows, err = resolveFromClause(phaseEnv, phaseEnv, s)
+	}
 	phase.finish(int64(len(leftRows)))
 	if err != nil {
 		return nil, err

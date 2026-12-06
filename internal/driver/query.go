@@ -162,7 +162,7 @@ func prefersColumnarResult(s *engine.Select) bool {
 		return false
 	}
 	if len(s.Joins) == 0 {
-		return len(s.GroupBy) != 0 || engine.SelectForOrderedColumns(s) || engine.SelectForWindowColumns(s)
+		return len(s.GroupBy) != 0 || engine.SelectForOrderedColumns(s) || engine.SelectForWindowColumns(s) || engine.SelectForRankedVectorColumns(s)
 	}
 	if len(s.Joins) != 1 {
 		return false

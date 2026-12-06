@@ -254,6 +254,58 @@ Tests compare the resulting maps with the copying implementation, including
 qualified aliases, absent branch scores, context expansion, and repeated calls
 after a caller mutates its returned map.
 
+### Vector projections and index builds
+
+Direct column projections from `VEC_SEARCH`, `VEC_TOP_K`, and
+`VEC_SEARCH_FILTERED` can materialize only the requested page. The executor
+uses the search order for ascending `_vec_rank` or `_vec_distance` and
+descending `_vec_similarity`, including when the SELECT aliases that column.
+Ranks count from the start of the search results. The SQL driver receives
+these projections in columnar form. Queries with other sorts, expressions or
+an outer filter use the general projection path.
+
+Flat cosine scans with cached, bounded norms can compare the dot product
+against a conservative cutoff before dividing. An outward rounding step
+accounts for the subtraction used to form distance. Candidates near the
+cutoff receive the original calculation, so distance bits and row-ID ties
+follow the same ordering as before.
+
+IVF builds use up to eight workers for centroid assignment from 2,048 valid
+vectors onward. The build reuses one byte per row for labels and accumulates
+centroid sums in physical row order. The worker count therefore leaves the
+centroid values and inverted lists identical to the serial build. Fresh HNSW
+graphs reserve fewer initial neighbor slots for nodes with short lists and
+reuse released link buffers during construction. Neighbor selection and
+traversal use the same graph as before.
+
+The following are medians of five runs per version on an Apple M2 Max with
+Go 1.27.4. The IVF build used `GOMAXPROCS=4`. The other measurements used
+`GOMAXPROCS=1`.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| SQL projection, 4 source columns and 20 hits | 22.7 µs, 15,640 B/op | 16.4 µs, 7,960 B/op |
+| SQL projection, 36 source columns and 200 hits | 115 µs, 150,014 B/op | 61.9 µs, 74,395 B/op |
+| Filtered SQL projection, 36 source columns and 200 hits | 104 µs, 150,070 B/op | 53.8 µs, 74,451 B/op |
+| IVF build, 4,096 × 64, cosine | 7.86 ms, 104,848 B/op | 2.44 ms, 107,665 B/op |
+| HNSW build, 4,096 × 32, reserved link bytes | 718,976 B | 624,704 B |
+| Flat cosine scan, 8,192 × 8 | 68.8 µs | 63.5 µs |
+| Wide flat search with a concurrent INSERT, allocated bytes | 28,627 B/op | 21,683 B/op |
+
+In `BenchmarkVecSearchRecallByIndex`, the 12,000 × 128 corpus uses 64
+held-out cosine queries. Recall@20 was 100% for Flat and IVF and 99.69% for
+HNSW before and after the changes. Warm search latency in this workload
+varied by less than 2%. The graph measurement counts reserved neighbor
+storage. The figures in B/op count Go allocations during the timed workload.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^Benchmark(VecSearchRecallByIndex|VecHNSWBuildMemory|VecSearchSQLProjection|FilteredRetrievalSQLProjection|VecSearchWithConcurrentAppend|VecCosinePackedScan)$' \
+  -benchtime=200ms -count=5 -benchmem
+GOMAXPROCS=4 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkIVFBuild/dims64$' -benchtime=200ms -count=5 -benchmem
+```
+
 ## Identity and authorization
 
 Context lookup and overlapping-window deduplication preserve exact `BIGINT`

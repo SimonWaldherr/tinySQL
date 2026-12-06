@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 
@@ -30,6 +31,14 @@ func canProjectRetrievalSearch(env ExecEnv, s *Select, fn TableFunction) bool {
 // results have a known output schema. Reuse the same hits if name resolution
 // needs the complete rows, for example to suggest a misspelled column.
 func resolveProjectedVecSearch(env ExecEnv, s *Select, fn TableFunction) ([]Row, error) {
+	table, hits, metric, err := projectedVecCandidates(env, s, fn)
+	if err != nil {
+		return nil, err
+	}
+	return projectedVecSourceRows(s, fn, table, hits, metric), nil
+}
+
+func projectedVecCandidates(env ExecEnv, s *Select, fn TableFunction) (*storage.Table, []vecScoredRow, string, error) {
 	var table *storage.Table
 	var hits []vecScoredRow
 	var metric string
@@ -39,7 +48,7 @@ func resolveProjectedVecSearch(env ExecEnv, s *Select, fn TableFunction) ([]Row,
 	} else {
 		args, parseErr := vecParseArgs(env, s.From.TableFunc.Args, nil)
 		if parseErr != nil {
-			return nil, parseErr
+			return nil, nil, "", parseErr
 		}
 		metric = args.metric
 		allowConcurrent := env.vectorReadRoot == s && len(s.CTEs) == 0
@@ -53,13 +62,14 @@ func resolveProjectedVecSearch(env ExecEnv, s *Select, fn TableFunction) ([]Row,
 		}
 		table, hits, err = findVecSearchCandidates(env.ctx, env, args, allowConcurrent)
 	}
-	if err != nil {
-		return nil, err
-	}
+	return table, hits, metric, err
+}
+
+func projectedVecSourceRows(s *Select, fn TableFunction, table *storage.Table, hits []vecScoredRow, metric string) []Row {
 	if rows := projectVecSource(table, hits, metric, s); rows != nil {
-		return rows, nil
+		return rows
 	}
-	return aliasRetrievalRows(fn, materializeVecCandidates(table, hits, metric), s.From.Alias), nil
+	return aliasRetrievalRows(fn, materializeVecCandidates(table, hits, metric), s.From.Alias)
 }
 
 type retrievalSourceColumn struct {
@@ -73,9 +83,174 @@ const (
 	vecSourceRank
 )
 
+var vecSourceMetadata = [...]string{"_vec_distance", "_vec_similarity", "_vec_rank"}
+
+// SelectForRankedVectorColumns identifies direct projections that may use
+// vector search's rank order. Source columns are bound at execution time.
+func SelectForRankedVectorColumns(s *Select) bool {
+	return rankedVecSelectFunction(s) != nil
+}
+
+func rankedVecSelectFunction(s *Select) TableFunction {
+	if s == nil || s.From.TableFunc == nil || s.From.Subquery != nil || s.Distinct || len(s.OrderBy) > 1 ||
+		(s.Limit != nil && *s.Limit < 0) {
+		return nil
+	}
+	fn, _ := GetTableFunc(s.From.TableFunc.Name)
+	switch fn.(type) {
+	case *VecSearchTableFunc, *VecTopKTableFunc, *VecSearchFilteredTableFunc:
+		if canProjectRetrievalSearch(ExecEnv{}, s, fn) {
+			return fn
+		}
+	}
+	return nil
+}
+
+// executeRankedVecSelect can project the requested page directly when the
+// executor can use the order returned by vector search. If column binding
+// needs the general resolver, pass it the existing hits without re-ranking.
+func executeRankedVecSelect(env ExecEnv, s *Select, columns *ColumnarResultSet) (*ResultSet, []Row, bool, error) {
+	if env.applyOuter != nil || env.triggerRow != nil {
+		return nil, nil, false, nil
+	}
+	fn := rankedVecSelectFunction(s)
+	if fn == nil {
+		return nil, nil, false, nil
+	}
+	call := s.From.TableFunc
+	if err := fn.ValidateArgs(call.Args); err != nil {
+		return nil, nil, true, fmt.Errorf("%s: %v", call.Name, err)
+	}
+	table, hits, metric, err := projectedVecCandidates(env, s, fn)
+	if err != nil {
+		return nil, nil, true, err
+	}
+	result, ok, err := projectRankedVecSelect(env, s, table, hits, metric, columns)
+	if ok || err != nil {
+		return result, nil, true, err
+	}
+	return nil, projectedVecSourceRows(s, fn, table, hits, metric), true, nil
+}
+
+func projectRankedVecSelect(env ExecEnv, s *Select, table *storage.Table, hits []vecScoredRow, metric string, columns *ColumnarResultSet) (*ResultSet, bool, error) {
+	var scratch [8]retrievalSourceColumn
+	bound := bindRetrievalSourceColumns(table, s, scratch[:0], vecSourceMetadata[:], false)
+	if bound == nil {
+		return nil, false, nil
+	}
+	var projectionScratch [8]retrievalSourceColumn
+	projections := projectionScratch[:0]
+	names := make([]string, 0, len(s.Projs))
+	maxSourceIndex := -1
+	for i, item := range s.Projs {
+		ref := item.Expr.(*VarRef)
+		key := ref.Lower
+		if key == "" {
+			key = strings.ToLower(ref.Name)
+		}
+		if key == "" {
+			return nil, false, nil
+		}
+		pos := slices.IndexFunc(bound, func(col retrievalSourceColumn) bool { return col.key == key })
+		index := bound[pos].index
+		name := projName(item, i)
+		output := strings.ToLower(name)
+		if slices.ContainsFunc(projections, func(col retrievalSourceColumn) bool { return col.key == output }) {
+			return nil, false, nil
+		}
+		maxSourceIndex = max(maxSourceIndex, index)
+		names = append(names, name)
+		projections = append(projections, retrievalSourceColumn{key: output, index: index})
+	}
+	if len(s.OrderBy) == 1 {
+		order := s.OrderBy[0]
+		key := strings.ToLower(order.Col)
+		matchesOrder := func(col retrievalSourceColumn) bool { return col.key == key }
+		projected := slices.IndexFunc(projections, matchesOrder)
+		var col retrievalSourceColumn
+		if projected >= 0 {
+			col = projections[projected]
+		} else if pos := slices.IndexFunc(bound, matchesOrder); pos >= 0 {
+			col = bound[pos]
+		} else {
+			return nil, false, nil
+		}
+		if order.Desc && col.index != vecSourceSimilarity || !order.Desc && col.index != vecSourceRank && col.index != vecSourceDistance {
+			return nil, false, nil
+		}
+		// Row-shaped results also carry an unprojected ORDER BY key.
+		if projected < 0 && columns == nil {
+			projections = append(projections, col)
+		}
+	}
+	// The general executor validates all hits before LIMIT/OFFSET. Check
+	// legacy rows with missing cells even if they fall outside the page.
+	for i, hit := range hits {
+		if i&63 == 0 {
+			if err := checkCtx(env.ctx); err != nil {
+				return nil, true, err
+			}
+		}
+		if uint(hit.rowIdx) >= uint(len(table.Rows)) || maxSourceIndex >= len(table.Rows[hit.rowIdx]) {
+			return nil, false, nil
+		}
+	}
+	start, end := 0, len(hits)
+	if s.Offset != nil {
+		start = min(end, max(0, *s.Offset))
+	}
+	if s.Limit != nil {
+		end = start + min(end-start, *s.Limit)
+	}
+	if columns != nil {
+		*columns = newColumnarResult(names, end-start)
+		for i := start; i < end; i++ {
+			if (i-start)&63 == 0 {
+				if err := checkCtx(env.ctx); err != nil {
+					return nil, true, err
+				}
+			}
+			hit := hits[i]
+			for c, col := range projections {
+				columns.Values[c] = append(columns.Values[c], vecProjectionValue(table.Rows[hit.rowIdx], hit, col.index, i+1, metric))
+			}
+		}
+		columns.RowCount = end - start
+		return nil, true, nil
+	}
+	result := &ResultSet{Cols: names, Rows: make([]Row, 0, end-start)}
+	for i := start; i < end; i++ {
+		if (i-start)&63 == 0 {
+			if err := checkCtx(env.ctx); err != nil {
+				return nil, true, err
+			}
+		}
+		hit := hits[i]
+		row := make(Row, len(projections))
+		for _, col := range projections {
+			row[col.key] = vecProjectionValue(table.Rows[hit.rowIdx], hit, col.index, i+1, metric)
+		}
+		result.Rows = append(result.Rows, row)
+	}
+	return result, true, nil
+}
+
+func vecProjectionValue(source []any, hit vecScoredRow, index, rank int, metric string) any {
+	switch index {
+	case vecSourceDistance:
+		return hit.distance
+	case vecSourceSimilarity:
+		return vecSimilarityFromDistance(metric, hit.distance)
+	case vecSourceRank:
+		return rank
+	default:
+		return source[index]
+	}
+}
+
 func projectVecSource(table *storage.Table, hits []vecScoredRow, metric string, s *Select) []Row {
 	var scratch [8]retrievalSourceColumn
-	cols := bindRetrievalSourceColumns(table, s, scratch[:0], []string{"_vec_distance", "_vec_similarity", "_vec_rank"}, false)
+	cols := bindRetrievalSourceColumns(table, s, scratch[:0], vecSourceMetadata[:], false)
 	if cols == nil {
 		return nil
 	}
@@ -87,20 +262,11 @@ func projectVecSource(table *storage.Table, hits []vecScoredRow, metric string, 
 		source := table.Rows[hit.rowIdx]
 		row := make(Row, len(cols))
 		for _, col := range cols {
-			switch col.index {
-			case vecSourceDistance:
-				row[col.key] = hit.distance
-			case vecSourceSimilarity:
-				row[col.key] = vecSimilarityFromDistance(metric, hit.distance)
-			case vecSourceRank:
-				row[col.key] = len(rows) + 1
-			default:
-				if col.index >= len(source) {
-					// Keep the normal missing-column error and suggestions.
-					return nil
-				}
-				row[col.key] = source[col.index]
+			if col.index >= len(source) {
+				// Keep the normal missing-column error and suggestions.
+				return nil
 			}
+			row[col.key] = vecProjectionValue(source, hit, col.index, len(rows)+1, metric)
 		}
 		rows = append(rows, row)
 	}

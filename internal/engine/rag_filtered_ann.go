@@ -266,7 +266,7 @@ func (idx *vecHNSWIndex) buildFilteredGraph(ctx context.Context, buildCache vecS
 	if compact {
 		buildCache = *idx.filteredCache
 		idx.filteredRows = append([]int(nil), rows...)
-		arena = &hnswBuildArena{}
+		arena = &hnswBuildArena{batchLayers: true}
 	}
 	idx.levels = make([]int, buildCache.rowCount())
 	idx.neighbors = make([][][]int, buildCache.rowCount())

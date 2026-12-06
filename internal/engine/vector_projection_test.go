@@ -30,14 +30,24 @@ func TestVecSearchProjectedSQLMatchesGeneralPath(t *testing.T) {
 	for _, tc := range []struct {
 		projection, source, tail string
 	}{
+		{"hits.ID AS item, _vec_distance", "VEC_SEARCH" + call, "ORDER BY _vec_rank LIMIT 1 OFFSET 1"},
+		{"hits.ID AS item", "VEC_SEARCH" + call, "ORDER BY hits._vec_distance LIMIT 2"},
+		{"id, _vec_similarity AS score", "VEC_SEARCH" + call, "ORDER BY score DESC LIMIT 1"},
+		{"id, hits._vec_rank AS position", "VEC_TOP_K" + call, "ORDER BY position LIMIT 1 OFFSET 1"},
+		{"id, _vec_rank", "VEC_SEARCH" + call, "ORDER BY hits._vec_rank LIMIT 0"},
+		{"id", "VEC_SEARCH" + call, "ORDER BY _vec_rank OFFSET 9"},
+		{"id AS _vec_rank", "VEC_SEARCH('vec_project', 'embedding', '[-1,0]', 3) AS hits", "ORDER BY _vec_rank"},
+		{"id, _vec_rank AS ID", "VEC_SEARCH" + call, "ORDER BY _vec_rank"},
 		{"hits.ID AS item, _vec_distance", "VEC_SEARCH" + call, "ORDER BY tag DESC LIMIT 2 OFFSET 1"},
 		{"id, hits._vec_rank, hits._vec_similarity", "VEC_TOP_K" + call, "ORDER BY hits._vec_distance DESC"},
 		{"id, _vec_rank AS tag", "VEC_SEARCH" + call, "ORDER BY tag DESC"},
 		{"id AS item", "VEC_SEARCH" + call, "ORDER BY item DESC"},
 		{"DISTINCT id, hits.ID AS duplicate", "VEC_SEARCH" + call, ""},
 		{"id, notes", "VEC_SEARCH" + call, ""}, // The last row lacks a stored cell.
+		{"id, notes", "VEC_SEARCH" + call, "ORDER BY _vec_rank LIMIT 1"},
 		{"_vec_rnak", "VEC_SEARCH" + call, ""},
 		{"wrong.id", "VEC_SEARCH" + call, ""},
+		{"id, _vec_rank", "VEC_SEARCH('vec_project', 'embedding', '[0,0]', 3)", "ORDER BY _vec_rank"},
 		{"missing", "VEC_SEARCH('vec_project', 'embedding', '[0,0]', 3)", ""},
 	} {
 		prefix := fmt.Sprintf("SELECT %s FROM %s", tc.projection, tc.source)
@@ -46,6 +56,10 @@ func TestVecSearchProjectedSQLMatchesGeneralPath(t *testing.T) {
 		want, refErr := Execute(t.Context(), db, "default", mustParse(prefix+" WHERE 1 = 1 "+tc.tail))
 		if fmt.Sprint(err) != fmt.Sprint(refErr) || !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s: got %v/%v, want %v/%v", query, got, err, want, refErr)
+		}
+		gotColumns, err := ExecuteColumnar(t.Context(), db, "default", mustParse(query))
+		if fmt.Sprint(err) != fmt.Sprint(refErr) || (err == nil && !reflect.DeepEqual(*gotColumns, columnarFromRows(want))) {
+			t.Fatalf("%s: columnar result %v/%v differs from rows %v/%v", query, gotColumns, err, want, refErr)
 		}
 	}
 

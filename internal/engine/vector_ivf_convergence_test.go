@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/rand"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -82,6 +83,33 @@ func TestIVFConvergencePreservesTrainingResults(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestIVFParallelAssignmentPreservesTrainingResults(t *testing.T) {
+	previous := runtime.GOMAXPROCS(3)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+	const rows, dims = 5001, 256
+	for _, metric := range []string{"cosine", "l2"} {
+		t.Run(metric, func(t *testing.T) {
+			table, cache := ivfConvergenceFixture(rows, dims, false)
+			assertIVFConvergenceParity(t, table, cache, metric, dims)
+		})
+	}
+}
+
+func TestIVFParallelAssignmentCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	labels := make([]uint8, 5001)
+	err := assignIVFCentroidsParallel(ctx, 3, labels, func(i int) int {
+		if i == 0 {
+			cancel()
+		}
+		return 1
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("parallel assignment returned %v, want context cancellation", err)
 	}
 }
 

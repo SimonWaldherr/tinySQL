@@ -49,9 +49,14 @@ func TestVecCosineFlatScanMatchesGeneric(t *testing.T) {
 	for i := range 128 {
 		rows = append(rows, []any{[]float64{1, float64(i % 5)}})
 	}
+	for i := range 32 {
+		// Adjacent distances can round to the same value after subtracting
+		// cosine similarity from one. The earlier physical row still wins.
+		rows = append(rows, []any{[]float64{1, float64(31-i) * 0x1p-30}})
+	}
 	for _, ends := range [][]int{{len(rows)}, {5, 65, 65, len(rows)}} {
 		cache := segmentScanCache(rows, ends, true)
-		for _, query := range [][]float64{{1, 2}, {0, 0}, {math.MaxFloat64, 1}} {
+		for _, query := range [][]float64{{1, 2}, {1, 0}, {-1, 0}, {0, 0}, {math.MaxFloat64, 1}} {
 			norm := vectorL2Norm(query)
 			for _, k := range []int{1, 7, 64, len(rows) + 1} {
 				got, err := vecSearchFlat(t.Context(), rows, "cosine", query, norm, k, cache)

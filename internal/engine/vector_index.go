@@ -664,6 +664,19 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 	needNorm := metricNeedsNorms(metric)
 	resolver := newVecRowResolver(&cache, needNorm)
 	pruneL2 := metric == "l2" && dims >= ivfL2PruneMinDims && nlist >= ivfL2PruneMinCentroids
+	workers := min(8, vecBuildWorkerCount(len(rows)))
+	assign := func(i int, vec []float64, norm float64, prune bool) int {
+		if prune {
+			return nearestCentroidL2Pruned(vec, idx.centroids, int(assignments[i]))
+		}
+		return nearestCentroid(metric, vec, norm, idx.centroids, idx.centroidNorms)
+	}
+	assignParallel := func(prune bool) error {
+		return assignIVFCentroidsParallel(ctx, workers, assignments, func(i int) int {
+			vec, norm, _ := resolver.resolve(rows[i])
+			return assign(i, vec, norm, prune)
+		})
+	}
 	for iter := 0; iter < vecIVFKMeansIters; iter++ {
 		if err := checkCtx(ctx); err != nil {
 			return nil, err
@@ -675,6 +688,14 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 		}
 		clear(sums)
 		clear(counts)
+		prune := pruneL2 && iter > 0
+		if workers > 1 {
+			if err := assignParallel(prune); err != nil {
+				return nil, err
+			}
+		}
+		// Accumulate in physical row order regardless of the worker count.
+		// Combining partial sums would change centroid rounding and training.
 		for i, rowIdx := range rows {
 			if i&1023 == 0 {
 				if err := checkCtx(ctx); err != nil {
@@ -682,13 +703,10 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 				}
 			}
 			vec, norm, _ := resolver.resolve(rowIdx)
-			var c int
-			if pruneL2 && iter > 0 {
-				c = nearestCentroidL2Pruned(vec, idx.centroids, int(assignments[i]))
-			} else {
-				c = nearestCentroid(metric, vec, norm, idx.centroids, idx.centroidNorms)
+			if workers == 1 {
+				assignments[i] = uint8(assign(i, vec, norm, prune))
 			}
-			assignments[i] = uint8(c)
+			c := int(assignments[i])
 			counts[c]++
 			base := c * dims
 			search.VectorAccumulate(sums[base:base+dims], vec)
@@ -730,21 +748,22 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 	// every inverted list separately.
 	if !converged {
 		clear(counts)
+		if workers > 1 {
+			if err := assignParallel(pruneL2); err != nil {
+				return nil, err
+			}
+		}
 		for i, rowIdx := range rows {
 			if i&1023 == 0 {
 				if err := checkCtx(ctx); err != nil {
 					return nil, err
 				}
 			}
-			vec, norm, _ := resolver.resolve(rowIdx)
-			var c int
-			if pruneL2 {
-				c = nearestCentroidL2Pruned(vec, idx.centroids, int(assignments[i]))
-			} else {
-				c = nearestCentroid(metric, vec, norm, idx.centroids, idx.centroidNorms)
+			if workers == 1 {
+				vec, norm, _ := resolver.resolve(rowIdx)
+				assignments[i] = uint8(assign(i, vec, norm, pruneL2))
 			}
-			assignments[i] = uint8(c)
-			counts[c]++
+			counts[assignments[i]]++
 		}
 	}
 	listRows := make([]int, len(rows))
@@ -768,6 +787,29 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 		counts[c]++
 	}
 	return idx, nil
+}
+
+func assignIVFCentroidsParallel(ctx context.Context, workers int, labels []uint8, assign func(int) int) error {
+	var group sync.WaitGroup
+	chunk := (len(labels) + workers - 1) / workers
+	for start := 0; start < len(labels); start += chunk {
+		end := min(start+chunk, len(labels))
+		run := func() {
+			for i := start; i < end; i++ {
+				if (i-start)&1023 == 0 && checkCtx(ctx) != nil {
+					return
+				}
+				labels[i] = uint8(assign(i))
+			}
+		}
+		if end == len(labels) {
+			run()
+		} else {
+			group.Go(run)
+		}
+	}
+	group.Wait()
+	return checkCtx(ctx)
 }
 
 func (idx *vecIVFIndex) search(ctx context.Context, query []float64, queryNorm float64, k int, cache vecSearchColumnCacheEntry) ([]vecScoredRow, error) {
@@ -1252,6 +1294,7 @@ func buildVecHNSWIndex(ctx context.Context, table *storage.Table, metric string,
 	// insertions instead of round-tripping through the pool per row.
 	scratch := acquireHNSWScratch()
 	defer releaseHNSWScratch(scratch)
+	var arena hnswBuildArena
 	for rowIdx := 0; rowIdx < cache.rowCount(); rowIdx++ {
 		if rowIdx&1023 == 0 {
 			if err := checkCtx(ctx); err != nil {
@@ -1261,7 +1304,7 @@ func buildVecHNSWIndex(ctx context.Context, table *storage.Table, metric string,
 		if !validCacheRow(cache, rowIdx, dims) {
 			continue
 		}
-		idx.insertHNSWNode(rowIdx, cache, visited, scratch)
+		idx.insertHNSWNodeWithArena(rowIdx, cache, visited, scratch, &arena)
 	}
 	return idx, nil
 }
@@ -1347,19 +1390,21 @@ func (idx *vecHNSWIndex) insertHNSWNode(rowIdx int, cache vecSearchColumnCacheEn
 
 const (
 	vecHNSWSmallForward    = vecHNSWM / 4
+	vecHNSWMediumForward   = vecHNSWM / 2
 	vecHNSWLayerBatchSlots = 256
 )
 
-// hnswBuildArena is local to one unpublished filtered graph. It allocates
-// layer headers in batches and keeps one released link buffer of each forward
-// capacity for the next node. Mutable global graphs use standalone storage.
+// hnswBuildArena is local to one unpublished graph. It keeps one released
+// link buffer of each forward capacity for the next node. Filter-local graphs
+// can also batch layer headers because they never remove individual nodes.
 type hnswBuildArena struct {
+	batchLayers bool
 	layers      [][]int
 	freeForward [vecHNSWM + 1][]int
 }
 
 func (a *hnswBuildArena) nodeLayers(count int) [][]int {
-	if a == nil {
+	if a == nil || !a.batchLayers {
 		return make([][]int, count)
 	}
 	if len(a.layers) < count {
@@ -1428,10 +1473,13 @@ func (idx *vecHNSWIndex) insertHNSWNodeWithArena(rowIdx int, cache vecSearchColu
 		// degree limit only if reverse links need the space. Pruning a
 		// full list stages its extra candidate in scratch.
 		capacity := vecHNSWM
-		if arena != nil && len(candidates) >= vecHNSWM && len(selected) <= vecHNSWSmallForward {
+		if arena != nil && len(candidates) >= vecHNSWM && len(selected) <= vecHNSWMediumForward {
 			// A strongly clustered node can start with just a few neighbors.
 			// Reserve the other slots only when reverse links need them.
-			capacity = vecHNSWSmallForward
+			capacity = vecHNSWMediumForward
+			if len(selected) <= vecHNSWSmallForward {
+				capacity = vecHNSWSmallForward
+			}
 		}
 		links := arena.forwardLinks(len(selected), capacity)
 		for i, nb := range selected {
@@ -1462,7 +1510,14 @@ func (idx *vecHNSWIndex) addHNSWReverseLink(s *vecRowScorer, from, to int, dist 
 	nbs := idx.neighbors[from][layer]
 	maxNeighbors := hnswMaxNeighbors(layer)
 	if len(nbs) < maxNeighbors {
-		links := append(nbs, to)
+		var links []int
+		if arena != nil && len(nbs) == cap(nbs) && cap(nbs) < vecHNSWM {
+			links = arena.forwardLinks(len(nbs)+1, max(1, 2*cap(nbs)))
+			copy(links, nbs)
+			links[len(nbs)] = to
+		} else {
+			links = append(nbs, to)
+		}
 		idx.neighbors[from][layer] = links
 		if capacity := cap(nbs); len(nbs) == capacity {
 			if idx.trackTopology {
@@ -1471,7 +1526,7 @@ func (idx *vecHNSWIndex) addHNSWReverseLink(s *vecRowScorer, from, to int, dist 
 					capacity = 0
 				}
 				idx.topologyBytes += uint64(cap(links)-capacity) * vecHNSWLinkBytes
-			} else if arena != nil && (capacity == vecHNSWSmallForward || capacity == vecHNSWM) {
+			} else if arena != nil && (capacity == vecHNSWSmallForward || capacity == vecHNSWMediumForward || capacity == vecHNSWM) {
 				// A later forward list can reuse the replaced backing array.
 				arena.freeForward[capacity] = nbs
 			}
@@ -1895,7 +1950,7 @@ func vecRankingDistanceKind(kind int, a, b []float64, normA, normB float64) (flo
 	var d float64
 	switch kind {
 	case vecMetricCosine:
-		similarity, ok := search.VectorCosineWithNorms(a, b, normA, normB)
+		similarity, ok := search.VectorCosineWithNormsEqualLength(a, b, normA, normB)
 		if !ok {
 			return 0, false
 		}
