@@ -3,6 +3,7 @@ package tinysql
 import (
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -645,6 +646,30 @@ func (ib *InsertBuilder) Values(values ...ExprBuilder) *InsertBuilder {
 		row[i] = v.Build()
 	}
 	ib.rows = append(ib.rows, row)
+	return ib
+}
+
+// ValueRows appends rows of Go values as SQL literals. It copies the row
+// slices' cells, with the same shallow ownership as Val for each value.
+// Use Values for computed SQL expressions.
+func (ib *InsertBuilder) ValueRows(rows ...[]any) *InsertBuilder {
+	cells := 0
+	for _, row := range rows {
+		cells += len(row)
+	}
+	literals := make([]engine.Literal, cells)
+	exprs := make([]engine.Expr, cells)
+	ib.rows = slices.Grow(ib.rows, len(rows))
+	pos := 0
+	for _, row := range rows {
+		start := pos
+		for _, value := range row {
+			literals[pos].Val = value
+			exprs[pos] = &literals[pos]
+			pos++
+		}
+		ib.rows = append(ib.rows, exprs[start:pos:pos])
+	}
 	return ib
 }
 

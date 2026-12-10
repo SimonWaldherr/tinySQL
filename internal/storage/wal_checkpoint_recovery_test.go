@@ -15,12 +15,32 @@
 package storage
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestLoadFromFileReadOnlyLeavesDamagedWALUntouched(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db.gob")
+	if err := SaveToFile(NewDB(), path); err != nil {
+		t.Fatal(err)
+	}
+	walPath := walPathForCheckpoint(path)
+	garbage := []byte{0, 0, 0}
+	if err := os.WriteFile(walPath, garbage, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFromFileReadOnly(path); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected a damaged WAL error, got %v", err)
+	}
+	if got, err := os.ReadFile(walPath); err != nil || !bytes.Equal(got, garbage) {
+		t.Fatalf("read-only load modified the WAL: %v", err)
+	}
+}
 
 func openWALDB(t *testing.T, base string) *DB {
 	t.Helper()
@@ -319,7 +339,7 @@ func TestTornWALTailIsTruncatedExactly(t *testing.T) {
 	// Inspect replay itself: OpenDB now checkpoints the recovered state
 	// and starts a fresh Gob stream before accepting further writes.
 	first := NewDB()
-	_, _, _, wasTruncated, err := replayWAL(first, walPath, 0)
+	_, _, _, wasTruncated, err := replayWAL(first, walPath, 0, true)
 	if !wasTruncated {
 		t.Fatal("replay did not report the torn tail")
 	}

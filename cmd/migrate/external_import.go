@@ -51,10 +51,19 @@ func externalTinyType(kind string) tinysql.ColType {
 	}
 }
 
-// Scan into *any gives ownership of byte slices to the caller. Keep each
-// row's value slice separate from the reusable scan destinations.
 func normalizeExternalRow(values []any, kinds []string) ([]any, int, error) {
 	owned := make([]any, len(values))
+	size, err := normalizeExternalCells(owned, values, kinds)
+	if err != nil {
+		return nil, 0, err
+	}
+	return owned, size, nil
+}
+
+// normalizeExternalCells permits dst to be values for in-place conversion.
+// Scan into *any gives ownership of byte slices to the caller, so retained
+// BLOB values can outlive the reusable scan destinations.
+func normalizeExternalCells(dst, values []any, kinds []string) (int, error) {
 	size := len(values) * 16
 	for i, v := range values {
 		if bytes, ok := v.([]byte); ok && kinds[i] != "BLOB" {
@@ -64,10 +73,10 @@ func normalizeExternalRow(values []any, kinds []string) ([]any, int, error) {
 			var ok bool
 			v, ok = new(big.Rat).SetString(fmt.Sprint(v))
 			if !ok {
-				return nil, 0, fmt.Errorf("column %d: invalid decimal %v", i+1, values[i])
+				return 0, fmt.Errorf("column %d: invalid decimal %v", i+1, values[i])
 			}
 		}
-		owned[i] = v
+		dst[i] = v
 		switch value := v.(type) {
 		case string:
 			size += len(value)
@@ -77,7 +86,7 @@ func normalizeExternalRow(values []any, kinds []string) ([]any, int, error) {
 			size += (value.Num().BitLen()+value.Denom().BitLen())/8 + 32
 		}
 	}
-	return owned, size, nil
+	return size, nil
 }
 
 func externalImportSkipError(stats importStats, table string) error {
@@ -94,15 +103,13 @@ func insertExternalBatch(ctx context.Context, db *tinysql.DB, tenant, table stri
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	builder := tinysql.InsertInto(table).Columns(names...)
-	literals := make([]tinysql.ExprBuilder, len(names))
+	var rows [externalImportBatchRows][]any
+	values := rows[:0]
 	for _, row := range batch {
-		for i, v := range row.values {
-			literals[i] = tinysql.Val(v)
-		}
-		builder.Values(literals...)
+		values = append(values, row.values)
 	}
-	if _, err := tinysql.Execute(ctx, db, tenant, builder.Build()); err == nil {
+	stmt := tinysql.InsertInto(table).Columns(names...).ValueRows(values...).Build()
+	if _, err := tinysql.Execute(ctx, db, tenant, stmt); err == nil {
 		stats.Imported += len(batch)
 		return nil
 	}
@@ -115,10 +122,7 @@ func insertExternalBatch(ctx context.Context, db *tinysql.DB, tenant, table stri
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		for i, v := range row.values {
-			literals[i] = tinysql.Val(v)
-		}
-		stmt := tinysql.InsertInto(table).Columns(names...).Values(literals...).Build()
+		stmt := tinysql.InsertInto(table).Columns(names...).ValueRows(row.values).Build()
 		if _, err := tinysql.Execute(ctx, db, tenant, stmt); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()

@@ -335,6 +335,13 @@ func LoadFromFile(filename string) (*DB, error) {
 	return storage.LoadFromFile(filename)
 }
 
+// LoadFromFileReadOnly restores an existing snapshot and replays any basic
+// WAL alongside it without modifying either file. A damaged WAL is reported
+// as an error. Use a checkpointed or stopped source for a consistent view.
+func LoadFromFileReadOnly(filename string) (*DB, error) {
+	return storage.LoadFromFileReadOnly(filename)
+}
+
 // LoadFromReader restores a database snapshot from r without requiring a
 // temporary file. Callers should bound untrusted input before passing it here.
 func LoadFromReader(r io.Reader) (*DB, error) {

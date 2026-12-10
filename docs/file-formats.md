@@ -109,6 +109,12 @@ optimizations preserve the existing file formats.
 | XLSX worksheet decode, 4,096 × 8 cells | 33.84 → 31.07 ms | 30.19 → 22.06 MB |
 | Compact GOB snapshot load, 262,144 rows | 31.63 → 29.82 ms | 60.80 → 51.20 MB |
 
+A follow-up on the same GOB workload fills the final row directory directly
+after validating at least half the rows. It also reuses the boxed string for
+runs of equal values in a packed text column. In five alternating runs per
+build, median load time fell from 29.85 to 25.97 ms and allocation from 51.20
+to 44.27 MB per load. The snapshot layout stays the same.
+
 The pager encodes Snappy page blocks directly into the WAL record buffer with
 no Snappy module dependency. Version 2 files are compatible in both directions.
 The log stores full pages when compression saves less than 256 bytes. For the

@@ -86,13 +86,18 @@ func canonicalKeyPartToLiteral(s string) any {
 // KeyValues, suitable for deleteRowsFromTinySQL/deleteRowsFromExternal
 // (both of which document that they only read .KeyValues off entries like
 // these).
-func deletedRowsFromKeys(keys []string) []IncrementalRow {
+func deletedRowsFromKeys(keys []string, textKeys []bool) []IncrementalRow {
 	out := make([]IncrementalRow, len(keys))
 	for i, k := range keys {
 		parts := decodeRowKey(k)
 		vals := make([]any, len(parts))
 		for j, p := range parts {
-			vals[j] = canonicalKeyPartToLiteral(p)
+			if j < len(textKeys) && textKeys[j] && p != "\x00NULL" {
+				// Keep the full persisted text, including leading zeroes.
+				vals[j] = p
+			} else {
+				vals[j] = canonicalKeyPartToLiteral(p)
+			}
 		}
 		out[i] = IncrementalRow{KeyValues: vals}
 	}
@@ -103,7 +108,7 @@ func deletedRowsFromKeys(keys []string) []IncrementalRow {
 // returned by fetchExternalRows or fetchTinySQLRows) into IncrementalRows
 // keyed by keyCols, optionally carrying a watermark value read from
 // watermarkCol (ignored when watermarkCol is "").
-func buildIncrementalRows(cols []string, rows [][]any, keyCols []string, watermarkCol string) ([]IncrementalRow, error) {
+func buildIncrementalRows(cols []string, rows [][]any, keyCols []string, watermarkCol string, sqliteKeys bool) ([]IncrementalRow, error) {
 	keyIdx := make([]int, len(keyCols))
 	for i, kc := range keyCols {
 		idx := indexOfColumn(cols, kc)
@@ -125,6 +130,9 @@ func buildIncrementalRows(cols []string, rows [][]any, keyCols []string, waterma
 		keyVals := make([]any, len(keyCols))
 		for j, idx := range keyIdx {
 			keyVals[j] = row[idx]
+			if sqliteKeys {
+				keyVals[j] = sqliteMigrationValue(keyVals[j])
+			}
 		}
 		var wm any
 		if wmIdx >= 0 {
@@ -142,14 +150,25 @@ func buildIncrementalRows(cols []string, rows [][]any, keyCols []string, waterma
 
 // currentKeysFromRows extracts the canonical key string for every row in
 // rows, given the positions of the key columns within each row.
-func currentKeysFromRows(rows [][]any, keyIdx []int) []string {
+func currentKeysFromRows(rows [][]any, keyIdx []int, sqliteKeys bool) []string {
 	keys := make([]string, len(rows))
+	vals := make([]any, len(keyIdx))
 	for i, row := range rows {
-		vals := make([]any, len(keyIdx))
 		for j, idx := range keyIdx {
 			vals[j] = row[idx]
+			if sqliteKeys {
+				vals[j] = sqliteMigrationValue(vals[j])
+			}
 		}
 		keys[i] = computeRowKey(vals)
+	}
+	return keys
+}
+
+func keysFromIncrementalRows(rows []IncrementalRow) []string {
+	keys := make([]string, len(rows))
+	for i, row := range rows {
+		keys[i] = row.Key
 	}
 	return keys
 }
@@ -224,11 +243,15 @@ func fetchTinySQLRows(ctx context.Context, db *tinysql.DB, tenant, query string)
 		return nil, nil, nil
 	}
 	cols = result.Cols
+	columnKeys := make([]string, len(cols))
+	for i, col := range cols {
+		columnKeys[i] = strings.ToLower(col)
+	}
 	rowsOut = make([][]any, len(result.Rows))
 	for i, row := range result.Rows {
 		values := make([]any, len(cols))
-		for j, c := range cols {
-			values[j] = row[strings.ToLower(c)]
+		for j, key := range columnKeys {
+			values[j] = row[key]
 		}
 		rowsOut[i] = values
 	}
@@ -359,10 +382,10 @@ func runIncrementalImport(ctx context.Context, db *tinysql.DB, tenant string, ex
 		return fmt.Errorf("failed to load sync state: %w", err)
 	}
 
-	currentKeys := currentKeysFromRows(fullRows, keyIdx)
-
+	var currentKeys []string
 	var changedRows []IncrementalRow
 	if hasWatermark && prev.Watermark != nil {
+		currentKeys = currentKeysFromRows(fullRows, keyIdx, false)
 		wmVal, werr := prev.Watermark.Value()
 		if werr != nil {
 			return fmt.Errorf("failed to decode persisted watermark: %w", werr)
@@ -372,9 +395,10 @@ func runIncrementalImport(ctx context.Context, db *tinysql.DB, tenant string, ex
 		if ferr != nil {
 			return fmt.Errorf("failed to fetch changed rows: %w", ferr)
 		}
-		changedRows, err = buildIncrementalRows(changedCols, changedRawRows, keyCols, cfg.watermarkCol)
+		changedRows, err = buildIncrementalRows(changedCols, changedRawRows, keyCols, cfg.watermarkCol, false)
 	} else {
-		changedRows, err = buildIncrementalRows(fullCols, fullRows, keyCols, cfg.watermarkCol)
+		changedRows, err = buildIncrementalRows(fullCols, fullRows, keyCols, cfg.watermarkCol, false)
+		currentKeys = keysFromIncrementalRows(changedRows)
 	}
 	if err != nil {
 		return err
@@ -387,7 +411,7 @@ func runIncrementalImport(ctx context.Context, db *tinysql.DB, tenant string, ex
 		return fmt.Errorf("upsert into %s failed after %d rows: %w", cfg.targetTable, upserted, err)
 	}
 
-	deleted, err := deleteRowsFromTinySQL(ctx, db, tenant, cfg.targetTable, keyCols, deletedRowsFromKeys(toDeleteKeys))
+	deleted, err := deleteRowsFromTinySQL(ctx, db, tenant, cfg.targetTable, keyCols, deletedRowsFromKeys(toDeleteKeys, nil))
 	if err != nil {
 		return fmt.Errorf("delete from %s failed after %d rows: %w", cfg.targetTable, deleted, err)
 	}
@@ -432,6 +456,7 @@ type exportDBIncrementalConfig struct {
 	watermarkCol      string
 	stateFilePath     string
 	filesFlag         string
+	dbFile            string
 	verbose           bool
 }
 
@@ -440,19 +465,13 @@ type exportDBIncrementalConfig struct {
 // (including -files loading, matching runExportDB's full-mode behavior) and
 // delegates the actual sync to runIncrementalExport.
 func runExportDBIncremental(cfg exportDBIncrementalConfig) error {
-	driver, connStr := parseDSN(cfg.dsn)
-	extDB, err := sql.Open(driver, connStr)
-	if err != nil {
-		return fmt.Errorf("failed to connect to %s: %v", driver, err)
-	}
-	defer extDB.Close()
-	if err := extDB.Ping(); err != nil {
-		return fmt.Errorf("failed to ping %s: %v", driver, err)
-	}
-
 	ctx := context.Background()
 	tenant := "default"
-	db := tinysql.NewDB()
+	db, err := openMigrationExportSource(cfg.dbFile)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
 
 	if cfg.filesFlag != "" {
 		for _, f := range strings.Split(cfg.filesFlag, ",") {
@@ -464,6 +483,15 @@ func runExportDBIncremental(cfg exportDBIncrementalConfig) error {
 		}
 	}
 
+	driver, connStr := parseDSN(cfg.dsn)
+	extDB, err := sql.Open(driver, connStr)
+	if err != nil {
+		return fmt.Errorf("failed to connect to %s: %v", driver, err)
+	}
+	defer extDB.Close()
+	if err := extDB.Ping(); err != nil {
+		return fmt.Errorf("failed to ping %s: %v", driver, err)
+	}
 	return runIncrementalExport(ctx, db, tenant, extDB, driver, cfg)
 }
 
@@ -507,10 +535,11 @@ func runIncrementalExport(ctx context.Context, db *tinysql.DB, tenant string, ex
 		return fmt.Errorf("failed to load sync state: %w", err)
 	}
 
-	currentKeys := currentKeysFromRows(fullRows, keyIdx)
-
+	var currentKeys []string
 	var changedRows []IncrementalRow
+	sqliteKeys := driver == "sqlite"
 	if hasWatermark && prev.Watermark != nil {
+		currentKeys = currentKeysFromRows(fullRows, keyIdx, sqliteKeys)
 		wmVal, werr := prev.Watermark.Value()
 		if werr != nil {
 			return fmt.Errorf("failed to decode persisted watermark: %w", werr)
@@ -520,9 +549,10 @@ func runIncrementalExport(ctx context.Context, db *tinysql.DB, tenant string, ex
 		if ferr != nil {
 			return fmt.Errorf("failed to fetch changed rows: %w", ferr)
 		}
-		changedRows, err = buildIncrementalRows(changedCols, changedRawRows, keyCols, cfg.watermarkCol)
+		changedRows, err = buildIncrementalRows(changedCols, changedRawRows, keyCols, cfg.watermarkCol, sqliteKeys)
 	} else {
-		changedRows, err = buildIncrementalRows(fullCols, fullRows, keyCols, cfg.watermarkCol)
+		changedRows, err = buildIncrementalRows(fullCols, fullRows, keyCols, cfg.watermarkCol, sqliteKeys)
+		currentKeys = keysFromIncrementalRows(changedRows)
 	}
 	if err != nil {
 		return err
@@ -541,7 +571,15 @@ func runIncrementalExport(ctx context.Context, db *tinysql.DB, tenant string, ex
 		return fmt.Errorf("upsert into %s failed after %d rows: %w", cfg.targetTable, upserted, err)
 	}
 
-	deleted, err := deleteRowsFromExternal(ctx, tx, driver, cfg.targetTable, keyCols, deletedRowsFromKeys(toDeleteKeys))
+	var textKeys []bool
+	if sqliteKeys && len(toDeleteKeys) > 0 {
+		textKeys, err = sqliteTextKeyColumns(ctx, tx, cfg.targetTable, keyCols)
+		if err != nil {
+			tx.Rollback()
+			return fmt.Errorf("read key types for %s: %w", cfg.targetTable, err)
+		}
+	}
+	deleted, err := deleteRowsFromExternal(ctx, tx, driver, cfg.targetTable, keyCols, deletedRowsFromKeys(toDeleteKeys, textKeys))
 	if err != nil {
 		tx.Rollback()
 		return fmt.Errorf("delete from %s failed after %d rows: %w", cfg.targetTable, deleted, err)

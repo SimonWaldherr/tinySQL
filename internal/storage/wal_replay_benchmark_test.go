@@ -51,7 +51,7 @@ func BenchmarkWALReplayRowDeltas(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		db := NewDB()
-		_, _, commits, truncated, err := replayWAL(db, path, 0)
+		_, _, commits, truncated, err := replayWAL(db, path, 0, true)
 		if err != nil || truncated || commits != transactions {
 			b.Fatalf("replay returned %d commits, truncated=%t, err=%v", commits, truncated, err)
 		}

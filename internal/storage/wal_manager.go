@@ -81,6 +81,10 @@ func OpenWAL(db *DB, cfg WALConfig) (*WALManager, error) {
 	return openWAL(db, cfg, nil)
 }
 
+func walPathForCheckpoint(path string) string {
+	return strings.TrimSuffix(path, ".gz") + ".wal"
+}
+
 func openWAL(db *DB, cfg WALConfig, checkpointWatermark *uint64) (*WALManager, error) {
 	if cfg.Path == "" {
 		return nil, nil
@@ -94,11 +98,7 @@ func openWAL(db *DB, cfg WALConfig, checkpointWatermark *uint64) (*WALManager, e
 	if cfg.SyncMode != WALSyncFull && cfg.SyncMode != WALSyncNormal {
 		return nil, fmt.Errorf("unsupported WAL sync mode %q", cfg.SyncMode)
 	}
-	basePath := cfg.Path
-	if strings.HasSuffix(strings.ToLower(basePath), ".gz") {
-		basePath = strings.TrimSuffix(basePath, ".gz")
-	}
-	walPath := basePath + ".wal"
+	walPath := walPathForCheckpoint(cfg.Path)
 	// The checkpoint that OpenDB has already loaded into db records how far it
 	// reflects the log. Records at or below that mark are already in db; applying
 	// them again would duplicate rows appended by an append-rows delta.
@@ -112,7 +112,7 @@ func openWAL(db *DB, cfg WALConfig, checkpointWatermark *uint64) (*WALManager, e
 	} else {
 		watermark = *checkpointWatermark
 	}
-	nextSeq, nextTxID, committed, truncated, err := replayWAL(db, walPath, watermark)
+	nextSeq, nextTxID, committed, truncated, err := replayWAL(db, walPath, watermark, true)
 	if err != nil {
 		return nil, err
 	}
@@ -343,7 +343,7 @@ func (w *WALManager) flushSync() error {
 
 // replayWAL applies the log to db. Records at or below watermark are skipped:
 // the checkpoint db was loaded from already reflects them.
-func replayWAL(db *DB, walPath string, watermark uint64) (nextSeq, nextTxID, committed uint64, truncated bool, err error) {
+func replayWAL(db *DB, walPath string, watermark uint64, repairTail bool) (nextSeq, nextTxID, committed uint64, truncated bool, err error) {
 	f, err := os.Open(walPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -386,6 +386,12 @@ func replayWAL(db *DB, walPath string, watermark uint64) (nextSeq, nextTxID, com
 					rebuildTouchedIndexes(db, touched)
 					return lastSeq + 1, lastTx + 1, committed, false, nil
 				}
+			}
+			if !repairTail {
+				if errors.Is(err, io.EOF) {
+					err = io.ErrUnexpectedEOF
+				}
+				return 0, 0, 0, false, fmt.Errorf("read WAL %s after offset %d: %w", walPath, lastGood, err)
 			}
 			// The tail is damaged: a write interrupted by a crash, a partially
 			// flushed buffer, a corrupted or zero-filled byte range. Everything up

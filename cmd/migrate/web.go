@@ -219,20 +219,13 @@ func (s *webState) handleCopyQuery(ctx context.Context, w http.ResponseWriter, s
 	}
 
 	start := time.Now()
-	result, err := tinysql.Execute(ctx, s.db, s.tenant, stmt)
+	count, err := exportExternalQuery(ctx, s.db, s.tenant, stmt, extDB, driver, targetTable, true)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, apiResponse{Error: fmt.Sprintf("execute error: %v", err)})
+		writeJSON(w, http.StatusInternalServerError, apiResponse{Error: err.Error()})
 		return
 	}
-
-	if result == nil || len(result.Rows) == 0 {
+	if count == 0 {
 		writeJSON(w, http.StatusOK, apiResponse{Success: true, Message: "No data to copy", RowCount: 0})
-		return
-	}
-
-	count, err := exportToExternalContext(ctx, extDB, driver, result, targetTable, true)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, apiResponse{Error: fmt.Sprintf("export error: %v", err)})
 		return
 	}
 

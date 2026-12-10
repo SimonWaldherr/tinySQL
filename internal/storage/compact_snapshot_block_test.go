@@ -14,7 +14,8 @@ func TestCompactGobBlockTypedValues(t *testing.T) {
 		{int(1), int64(math.MinInt64), math.Copysign(0, -1), "", false, []byte(nil), []float64{1.25, 2}, nil},
 		{nil, int64(math.MaxInt64), nil, " \t text \n", nil, []byte{0, 0xff}, nil, nil},
 		{int(-2), nil, 1.25, nil, true, nil, []float64(nil), nil},
-		{int(3), int64(4), 2.5, "tail", false, []byte{}, []float64{}, nil},
+		{int(3), int64(4), 2.5, " \t text \n", false, []byte{}, []float64{}, nil},
+		{int(4), int64(5), 3.5, "", true, nil, nil, nil},
 	}
 	width := len(rows[0])
 	var packer compactGobPacker
@@ -95,7 +96,7 @@ func TestCompactGobBlockRejectsCorruptShape(t *testing.T) {
 	}
 	for name, block := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, err := block.unpack(1); err == nil {
+			if err := block.validate(1); err == nil {
 				t.Fatal("decoded a malformed block")
 			}
 		})
@@ -112,11 +113,10 @@ func compactGobBlockRoundTrip(t *testing.T, block compactGobBlock, width int) []
 	if err := gob.NewDecoder(&wire).Decode(&decoded); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := decoded.unpack(width)
-	if err != nil {
+	if err := decoded.validate(width); err != nil {
 		t.Fatal(err)
 	}
-	return rows
+	return decoded.unpack(nil, width)
 }
 
 func legacyGobRowsRoundTrip(t *testing.T, rows [][]any) [][]any {

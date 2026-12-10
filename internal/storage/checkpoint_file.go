@@ -165,6 +165,25 @@ func LoadFromFile(filename string) (*DB, error) {
 	return db, nil
 }
 
+// LoadFromFileReadOnly loads a snapshot and replays its basic WAL without
+// opening the database for writes or changing either file.
+func LoadFromFileReadOnly(filename string) (*DB, error) {
+	var checkpoint checkpointMetadata
+	snapshot, err := readSnapshotFile(filename, &checkpoint)
+	if err != nil {
+		return nil, err
+	}
+	db := NewDB()
+	snapshot.restore(db)
+	if snapshot.present {
+		if _, _, _, _, err := replayWAL(db, walPathForCheckpoint(filename), checkpoint.watermark, false); err != nil {
+			return nil, err
+		}
+	}
+	db.SetReadOnly(true)
+	return db, nil
+}
+
 func readSnapshotFile(filename string, checkpoint *checkpointMetadata) (gobSnapshot, error) {
 	var snapshot gobSnapshot
 	err := withSnapshotFile(filename, func(r io.Reader) (err error) {

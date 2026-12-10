@@ -17,7 +17,7 @@ cd cmd/migrate
 go build -o ../../bin/migrate .
 go test ./...
 
-# SQLite, GeoPackage, and MBTiles support
+# GeoPackage and MBTiles file import
 go build -tags=sqliteimport -o ../../bin/migrate .
 ```
 
@@ -93,6 +93,33 @@ migrate export-db \
 Full-mode imports append rows, and full-mode exports append to the target. Check
 the selected target before using a production database.
 
+### SQLite round trip
+
+Use the snapshot written by `import-db` as the source for `export-db`:
+
+```bash
+migrate import-db -dsn "sqlite:///tmp/source.db" \
+  -source-table readings -db-file readings.gob.gz
+
+migrate export-db -db-file readings.gob.gz -table readings \
+  -dsn "sqlite:///tmp/target.db" -target readings_copy
+```
+
+The normal migration binary supports SQLite DSNs. New tinySQL snapshots use
+compact GOB blocks. `-db-file` works in both export modes and replaces `-files`.
+Exports read a standalone snapshot directly and recover committed changes if
+the snapshot has a basic WAL. This leaves both files untouched. A damaged WAL
+stops the export so the source can be repaired separately. Use a checkpointed
+or stopped source when copying a database between processes.
+
+Full export creates a table with `TEXT` columns by default. To preserve SQLite
+column affinities and constraints, create the destination table first and pass
+`-create=false` in full mode. The export binds BLOBs and `NULL` directly and
+binds exact tinySQL `DECIMAL` values as text. Use a target column with `TEXT`
+affinity when exact decimal digits matter.
+
+### Incremental sync
+
 For delete-aware upsert synchronization, choose incremental mode, provide a
 stable key, and persist the tinySQL workspace across runs:
 
@@ -111,6 +138,28 @@ migrate export-db \
 Incremental mode accepts a plain table, not a source query. It tracks keys,
 row hashes, and an optional watermark in a durable state file. Use
 -allow-hash-identity only when a full-row synthetic identity is suitable.
+
+### SQLite migration benchmarks
+
+Full export streams simple queries and writes bounded batches in one SQLite
+transaction. Incremental export reuses prepared `UPDATE` and `INSERT`
+statements. Imports reuse the temporary rows and literal storage within each
+bounded batch.
+
+| Workload | Median time before → after | Go allocation per operation |
+| --- | --- | --- |
+| Full import, 5,000 rows | 2.30 → 2.00 ms | 2.36 → 1.77 MB |
+| Full export, 10,000 rows | 12.72 → 6.99 ms | 8.33 → 1.86 MB |
+| Incremental upsert, 4,096 rows | 17.67 → 8.04 ms | 3.93 → 2.85 MB |
+
+Measured on an Apple M2 Max with Go 1.27.5 and `GOMAXPROCS=2`. The full export
+includes a SQLite commit. The incremental benchmark measures a mix of existing
+and new rows and rolls back each transaction to keep the workload constant.
+
+```bash
+cd cmd/migrate
+GOMAXPROCS=2 go test -run '^$' -bench '^(BenchmarkExternalImport|BenchmarkSQLiteMigrationExport|BenchmarkSQLiteIncrementalUpsert)$' -benchmem -count=5 -benchtime=300ms
+```
 
 ## Pipeline and interactive shell
 

@@ -92,6 +92,43 @@ func TestWebQuery(t *testing.T) {
 	}
 }
 
+func TestWebCopyQueryToSQLite(t *testing.T) {
+	state := newTestWebState(t)
+	t.Cleanup(func() { _ = state.db.Close() })
+	dst := migrationSource(t)
+	const conn = "web_copy_sqlite"
+	connRegistryMux.Lock()
+	connRegistry[conn], connDrivers[conn] = dst, "sqlite"
+	connRegistryMux.Unlock()
+	t.Cleanup(func() {
+		connRegistryMux.Lock()
+		delete(connRegistry, conn)
+		delete(connDrivers, conn)
+		connRegistryMux.Unlock()
+	})
+	for _, test := range []struct {
+		sql    string
+		status int
+		count  int
+		text   string
+	}{
+		{`COPY SELECT * FROM users WHERE id < 0 INTO ` + conn + `.empty`, http.StatusOK, 0, "No data to copy"},
+		{`COPY SELECT * FROM missing INTO ` + conn + `.missing`, http.StatusInternalServerError, 0, "execute error:"},
+		{`COPY SELECT * FROM users INTO ` + conn + `.copied`, http.StatusOK, 2, "Copied 2 rows"},
+	} {
+		body, err := json.Marshal(map[string]string{"sql": test.sql})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		state.handleQuery(w, httptest.NewRequest(http.MethodPost, "/api/query", bytes.NewReader(body)))
+		var resp apiResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || w.Code != test.status || resp.RowCount != test.count || !strings.Contains(resp.Message+resp.Error, test.text) {
+			t.Fatalf("%s: status=%d, response=%s, error=%v", test.sql, w.Code, w.Body, err)
+		}
+	}
+}
+
 func TestWebQueryError(t *testing.T) {
 	state := newTestWebState(t)
 

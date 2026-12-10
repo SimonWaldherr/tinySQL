@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,73 @@ import (
 
 	tinysql "github.com/SimonWaldherr/tinySQL"
 )
+
+func TestIncrementalSQLiteExportPreservesDecimalAndTextKeys(t *testing.T) {
+	ctx := t.Context()
+	const tenant = "default"
+	db := tinysql.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	execTestSQL(t, ctx, db, tenant, "CREATE TABLE source (amount DECIMAL, code TEXT, label TEXT)")
+	const exact = "123456789012345.123456789"
+	amount, ok := new(big.Rat).SetString(exact)
+	if !ok {
+		t.Fatal("could not parse test decimal")
+	}
+	stmt := tinysql.InsertInto("source").Columns("amount", "code", "label").
+		ValueRows([]any{big.NewRat(1, 2), "003", "delete"}, []any{amount, "004", "before"}).Build()
+	if _, err := tinysql.Execute(ctx, db, tenant, stmt); err != nil {
+		t.Fatal(err)
+	}
+	target := openExternalTestDB(t)
+	cfg := exportDBIncrementalConfig{
+		table: "source", targetTable: "replica", keyCols: []string{"amount", "code"},
+		stateFilePath: filepath.Join(t.TempDir(), "state.json"),
+	}
+	if err := runIncrementalExport(ctx, db, tenant, target, "sqlite", cfg); err != nil {
+		t.Fatal(err)
+	}
+	execTestSQL(t, ctx, db, tenant, "DELETE FROM source WHERE code = '003'")
+	execTestSQL(t, ctx, db, tenant, "UPDATE source SET label = 'after' WHERE code = '004'")
+	if err := runIncrementalExport(ctx, db, tenant, target, "sqlite", cfg); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	var wantAmount, wantCode, wantLabel string
+	if err := target.QueryRowContext(ctx, `SELECT COUNT(*), MIN(amount), MIN(code), MIN(label) FROM replica`).Scan(&count, &wantAmount, &wantCode, &wantLabel); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || wantAmount != exact || wantCode != "004" || wantLabel != "after" {
+		t.Fatalf("replica has %d rows, amount=%q, code=%q, label=%q", count, wantAmount, wantCode, wantLabel)
+	}
+}
+
+func TestIncrementalSQLiteDeletePreservesNumericBindingForUntypedKey(t *testing.T) {
+	ctx := t.Context()
+	const tenant = "default"
+	db := tinysql.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	execTestSQL(t, ctx, db, tenant, "CREATE TABLE source (id INT)")
+	execTestSQL(t, ctx, db, tenant, "INSERT INTO source VALUES (42)")
+	target := openExternalTestDB(t)
+	if _, err := target.ExecContext(ctx, "CREATE TABLE replica (id)"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := exportDBIncrementalConfig{
+		table: "source", targetTable: "replica", keyCols: []string{"id"},
+		stateFilePath: filepath.Join(t.TempDir(), "state.json"),
+	}
+	if err := runIncrementalExport(ctx, db, tenant, target, "sqlite", cfg); err != nil {
+		t.Fatal(err)
+	}
+	execTestSQL(t, ctx, db, tenant, "DELETE FROM source WHERE id = 42")
+	if err := runIncrementalExport(ctx, db, tenant, target, "sqlite", cfg); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := target.QueryRowContext(ctx, "SELECT COUNT(*) FROM replica").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("expected the numeric key to be deleted, got %d rows: %v", count, err)
+	}
+}
 
 // ============================================================================
 // -mode flag validation (no I/O -- these must fail before opening any

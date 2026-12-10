@@ -23,6 +23,38 @@ func openExternalTestDB(t *testing.T) *sql.DB {
 	return db
 }
 
+func BenchmarkSQLiteIncrementalUpsert(b *testing.B) {
+	ctx := b.Context()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = db.Close() })
+	if _, err := db.ExecContext(ctx, `CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER)`); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `WITH RECURSIVE seq(id) AS (SELECT 0 UNION ALL SELECT id+1 FROM seq WHERE id < 2047) INSERT INTO items SELECT id, 'old', 0 FROM seq`); err != nil {
+		b.Fatal(err)
+	}
+	rows := make([]IncrementalRow, 4096)
+	for i := range rows {
+		rows[i] = IncrementalRow{KeyValues: []any{i}, Columns: []any{i, "incoming", i + 1}}
+	}
+	keyCols, colNames := []string{"id"}, []string{"id", "name", "qty"}
+	b.ReportAllocs()
+	for b.Loop() {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		count, err := upsertRowsIntoExternal(ctx, tx, "sqlite", "items", keyCols, colNames, rows)
+		rollbackErr := tx.Rollback()
+		if err != nil || count != int64(len(rows)) || rollbackErr != nil {
+			b.Fatalf("upserted %d rows: %v, rollback: %v", count, err, rollbackErr)
+		}
+	}
+}
+
 func TestUpsertRowsIntoExternal_MixNewAndExisting(t *testing.T) {
 	ctx := context.Background()
 	extDB := openExternalTestDB(t)

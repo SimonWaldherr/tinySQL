@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -109,7 +110,7 @@ Examples:
   migrate import-db -dsn "postgres://user:pass@localhost/mydb?sslmode=disable" -query "SELECT * FROM users" -table users
 
   # Export tinySQL table to MySQL
-  migrate export-db -dsn "mysql://user:pass@tcp(localhost:3306)/mydb" -table users -target users_copy
+  migrate export-db -db-file users.gob -table users -dsn "sqlite:///tmp/users.db" -target users_copy
 
   # Interactive mode for building data pipelines
   migrate interactive
@@ -283,6 +284,7 @@ func runImportDB(args []string) error {
 	} else {
 		db = tinysql.NewDB()
 	}
+	defer db.Close()
 	ctx := context.Background()
 	tenant := "default"
 
@@ -302,9 +304,8 @@ func runImportDB(args []string) error {
 	}
 
 	if *dbFile != "" {
-		saveErr := checkpointAndClose(db, *dbFile)
-		if saveErr != nil && runErr == nil {
-			runErr = fmt.Errorf("failed to save db file %s: %v", *dbFile, saveErr)
+		if err := checkpointAndClose(db, *dbFile); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("failed to save db file %s: %w", *dbFile, err))
 		}
 	}
 
@@ -313,7 +314,7 @@ func runImportDB(args []string) error {
 
 // checkpointAndClose persists db through its attached WAL when present so the
 // snapshot and replay watermark advance atomically. Fresh in-memory databases
-// have no WAL and use the regular atomic snapshot path.
+// have no WAL and use the compact atomic snapshot path.
 func checkpointAndClose(db *tinysql.DB, path string) error {
 	var saveErr error
 	if wal := db.AdvancedWAL(); wal != nil {
@@ -321,12 +322,9 @@ func checkpointAndClose(db *tinysql.DB, path string) error {
 	} else if wal := db.WAL(); wal != nil {
 		saveErr = wal.Checkpoint(db)
 	} else {
-		saveErr = tinysql.SaveToFile(db, path)
+		saveErr = tinysql.SaveCompactToFile(db, path)
 	}
-	if closeErr := db.Close(); closeErr != nil && saveErr == nil {
-		saveErr = closeErr
-	}
-	return saveErr
+	return errors.Join(saveErr, db.Close())
 }
 
 // ============================================================================
@@ -394,6 +392,7 @@ func runExportDB(args []string) error {
 	fs := flag.NewFlagSet("export-db", flag.ExitOnError)
 	dsn := fs.String("dsn", "", "Target database connection string")
 	files := fs.String("files", "", "Comma-separated input files to load first")
+	dbFile := fs.String("db-file", "", "Existing tinySQL snapshot to export (alternative to -files)")
 	query := fs.String("query", "", "SQL query to select data for export")
 	table := fs.String("table", "", "Source table name in tinySQL")
 	target := fs.String("target", "", "Target table name in external database")
@@ -411,6 +410,9 @@ func runExportDB(args []string) error {
 
 	if *mode != "full" && *mode != "incremental" {
 		return fmt.Errorf(`invalid -mode %q: must be "full" or "incremental"`, *mode)
+	}
+	if *dbFile != "" && *files != "" {
+		return fmt.Errorf("-db-file and -files are mutually exclusive")
 	}
 
 	if *mode == "incremental" {
@@ -440,6 +442,7 @@ func runExportDB(args []string) error {
 			watermarkCol:      *watermarkCol,
 			stateFilePath:     *stateFile,
 			filesFlag:         *files,
+			dbFile:            *dbFile,
 			verbose:           *verbose,
 		})
 	}
@@ -464,6 +467,12 @@ func runExportDB(args []string) error {
 		*query = fmt.Sprintf("SELECT * FROM %s", *table)
 	}
 
+	db, err := openMigrationExportSource(*dbFile)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
 	driver, connStr := parseDSN(*dsn)
 	extDB, err := sql.Open(driver, connStr)
 	if err != nil {
@@ -475,7 +484,6 @@ func runExportDB(args []string) error {
 		return fmt.Errorf("failed to ping %s: %v", driver, err)
 	}
 
-	db := tinysql.NewDB()
 	ctx := context.Background()
 	tenant := "default"
 
@@ -496,29 +504,32 @@ func runExportDB(args []string) error {
 		return fmt.Errorf("parse error: %v", err)
 	}
 
-	result, err := tinysql.Execute(ctx, db, tenant, stmt)
-	if err != nil {
-		return fmt.Errorf("execute error: %v", err)
-	}
-
-	if result == nil || len(result.Rows) == 0 {
-		if *verbose {
-			fmt.Fprintf(os.Stderr, "No data to export\n")
-		}
-		return nil
-	}
-
 	start := time.Now()
-	count, err := exportToExternalContext(ctx, extDB, driver, result, *target, *createTable)
+	count, err := exportExternalQuery(ctx, db, tenant, stmt, extDB, driver, *target, *createTable)
 	if err != nil {
 		return err
 	}
 
 	if *verbose {
-		fmt.Fprintf(os.Stderr, "✓ Exported %d rows to %s.%s in %v\n", count, driver, *target, time.Since(start))
+		if count == 0 {
+			fmt.Fprintln(os.Stderr, "No data to export")
+		} else {
+			fmt.Fprintf(os.Stderr, "✓ Exported %d rows to %s.%s in %v\n", count, driver, *target, time.Since(start))
+		}
 	}
 
 	return nil
+}
+
+func openMigrationExportSource(path string) (*tinysql.DB, error) {
+	if path == "" {
+		return tinysql.NewDB(), nil
+	}
+	db, err := tinysql.LoadFromFileReadOnly(path)
+	if err != nil {
+		return nil, fmt.Errorf("load source snapshot %s: %w", path, err)
+	}
+	return db, nil
 }
 
 // ============================================================================
@@ -901,21 +912,14 @@ func handleExport(db *tinysql.DB, ctx context.Context, tenant, input string) {
 		return
 	}
 
-	result, err := tinysql.Execute(ctx, db, tenant, stmt)
-	if err != nil {
-		fmt.Printf("✗ Execute error: %v\n", err)
-		return
-	}
-
-	if result == nil || len(result.Rows) == 0 {
-		fmt.Println("No data to export")
-		return
-	}
-
 	start := time.Now()
-	count, err := exportToExternalContext(ctx, extDB, driver, result, targetTable, true)
+	count, err := exportExternalQuery(ctx, db, tenant, stmt, extDB, driver, targetTable, true)
 	if err != nil {
-		fmt.Printf("✗ Export error: %v\n", err)
+		fmt.Printf("✗ %v\n", err)
+		return
+	}
+	if count == 0 {
+		fmt.Println("No data to export")
 		return
 	}
 	fmt.Printf("✓ Exported %d rows to %s.%s (%v)\n", count, connName, targetTable, time.Since(start))
@@ -988,21 +992,14 @@ func handleCopy(db *tinysql.DB, ctx context.Context, tenant, input string) {
 		return
 	}
 
-	result, err := tinysql.Execute(ctx, db, tenant, stmt)
-	if err != nil {
-		fmt.Printf("✗ Execute error: %v\n", err)
-		return
-	}
-
-	if result == nil || len(result.Rows) == 0 {
-		fmt.Println("No data to copy")
-		return
-	}
-
 	start := time.Now()
-	count, err := exportToExternalContext(ctx, extDB, driver, result, targetTable, true)
+	count, err := exportExternalQuery(ctx, db, tenant, stmt, extDB, driver, targetTable, true)
 	if err != nil {
-		fmt.Printf("✗ Export error: %v\n", err)
+		fmt.Printf("✗ %v\n", err)
+		return
+	}
+	if count == 0 {
+		fmt.Println("No data to copy")
 		return
 	}
 	fmt.Printf("✓ Copied %d rows to %s.%s (%v)\n", count, connName, targetTable, time.Since(start))
@@ -1206,10 +1203,21 @@ func importFromExternal(db *tinysql.DB, ctx context.Context, tenant string, extD
 	for i := range values {
 		valuePtrs[i] = &values[i]
 	}
-	batch := make([]externalImportRow, 0, externalImportBatchRows)
+	width := len(cols)
+	batchRows := max(1, min(externalImportBatchRows, externalImportBatchBytes/max(1, width*16)))
+	batch := make([]externalImportRow, 0, batchRows)
+	var batchCells []any
 	batchBytes := 0
 	flush := func() error {
+		// Finalize row slices after the cell buffer has finished growing.
+		for i := range batch {
+			start := i * width
+			end := start + width
+			batch[i].values = batchCells[start:end:end]
+		}
 		err := insertExternalBatch(ctx, db, tenant, tableName, names, batch, &stats)
+		clear(batchCells)
+		batchCells = batchCells[:0]
 		clear(batch)
 		batch = batch[:0]
 		batchBytes = 0
@@ -1227,7 +1235,7 @@ func importFromExternal(db *tinysql.DB, ctx context.Context, tenant string, extD
 			}
 			stats.note(rowNum, "scan", err)
 		} else {
-			owned, size, err := normalizeExternalRow(values, kinds)
+			size, err := normalizeExternalCells(values, values, kinds)
 			if err != nil {
 				if flushErr := flush(); flushErr != nil {
 					return stats, flushErr
@@ -1239,9 +1247,10 @@ func importFromExternal(db *tinysql.DB, ctx context.Context, tenant string, extD
 						return stats, err
 					}
 				}
-				batch = append(batch, externalImportRow{values: owned, number: rowNum})
+				batchCells = append(batchCells, values...)
+				batch = append(batch, externalImportRow{number: rowNum})
 				batchBytes += size
-				if len(batch) >= externalImportBatchRows || batchBytes >= externalImportBatchBytes {
+				if len(batch) >= batchRows || batchBytes >= externalImportBatchBytes {
 					if err := flush(); err != nil {
 						return stats, err
 					}
@@ -1265,6 +1274,15 @@ func exportToExternal(extDB *sql.DB, driver string, result *tinysql.ResultSet, t
 func exportToExternalContext(ctx context.Context, extDB *sql.DB, driver string, result *tinysql.ResultSet, targetTable string, createTable bool) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	if driver == "sqlite" {
+		return exportSQLiteRows(ctx, extDB, targetTable, result.Cols, createTable, func(yield func(tinysql.Row, error) bool) {
+			for _, row := range result.Rows {
+				if !yield(row, nil) {
+					return
+				}
+			}
+		})
 	}
 	if createTable {
 		createSQL := buildExternalCreateTable(driver, targetTable, result.Cols)

@@ -8,7 +8,7 @@ import (
 )
 
 // upsertRowsIntoExternal applies rows to table in the external database tx
-// belongs to, one round-trip per row: a parameterized UPDATE by key first,
+// belongs to: a parameterized UPDATE by key first,
 // falling back to a parameterized INSERT only when that UPDATE affects zero
 // rows (i.e. the row does not exist yet). This mirrors
 // upsertRowsIntoTinySQL's UPDATE-then-INSERT-if-zero-rows-affected strategy
@@ -85,6 +85,33 @@ func upsertRowsIntoExternal(ctx context.Context, tx *sql.Tx, driver, table strin
 	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)",
 		quotedTable, strings.Join(quotedCols, ", "), strings.Join(insertPlaceholders, ", "))
 
+	var update strings.Builder
+	update.WriteString("UPDATE ")
+	update.WriteString(quotedTable)
+	update.WriteString(" SET ")
+	for i, idx := range setColIdx {
+		if i > 0 {
+			update.WriteString(", ")
+		}
+		update.WriteString(quotedCols[idx])
+		update.WriteByte('=')
+		update.WriteString(placeholderFor(driver, i))
+	}
+	update.WriteString(" WHERE ")
+	for i, col := range quotedKeyCols {
+		if i > 0 {
+			update.WriteString(" AND ")
+		}
+		update.WriteString(col)
+		update.WriteByte('=')
+		update.WriteString(placeholderFor(driver, len(setColIdx)+i))
+	}
+	updateSQL := update.String()
+	args := make([]any, len(setColIdx)+len(keyCols))
+	var insertArgs []any
+	var updateStmt, insertStmt *sql.Stmt
+	sqlite := driver == "sqlite"
+
 	for _, row := range rows {
 		if err := ctx.Err(); err != nil {
 			return upserted, err
@@ -96,36 +123,32 @@ func upsertRowsIntoExternal(ctx context.Context, tx *sql.Tx, driver, table strin
 			return upserted, fmt.Errorf("upsertRowsIntoExternal: row for key %q has %d key values, want %d", row.Key, len(row.KeyValues), len(keyCols))
 		}
 
-		var sb strings.Builder
-		args := make([]any, 0, len(setColIdx)+len(keyCols))
-		ph := 0
-
-		sb.WriteString("UPDATE ")
-		sb.WriteString(quotedTable)
-		sb.WriteString(" SET ")
 		for i, idx := range setColIdx {
-			if i > 0 {
-				sb.WriteString(", ")
-			}
-			sb.WriteString(quotedCols[idx])
-			sb.WriteString("=")
-			sb.WriteString(placeholderFor(driver, ph))
-			ph++
-			args = append(args, row.Columns[idx])
+			args[i] = row.Columns[idx]
 		}
-		sb.WriteString(" WHERE ")
-		for i, col := range quotedKeyCols {
-			if i > 0 {
-				sb.WriteString(" AND ")
+		copy(args[len(setColIdx):], row.KeyValues)
+		if sqlite {
+			for i, value := range args {
+				args[i] = sqliteMigrationValue(value)
 			}
-			sb.WriteString(col)
-			sb.WriteString("=")
-			sb.WriteString(placeholderFor(driver, ph))
-			ph++
-			args = append(args, row.KeyValues[i])
 		}
 
-		result, eerr := tx.ExecContext(ctx, sb.String(), args...)
+		// Other drivers keep their existing execution path. Preparing once
+		// saves SQLite from compiling this identical SQL for each row.
+		if sqlite && updateStmt == nil {
+			updateStmt, err = tx.PrepareContext(ctx, updateSQL)
+			if err != nil {
+				return upserted, fmt.Errorf("prepare update for table %s: %w", table, err)
+			}
+			defer updateStmt.Close()
+		}
+		var result sql.Result
+		var eerr error
+		if updateStmt != nil {
+			result, eerr = updateStmt.ExecContext(ctx, args...)
+		} else {
+			result, eerr = tx.ExecContext(ctx, updateSQL, args...)
+		}
 		if eerr != nil {
 			return upserted, fmt.Errorf("execute update for table %s: %w", table, eerr)
 		}
@@ -141,13 +164,56 @@ func upsertRowsIntoExternal(ctx context.Context, tx *sql.Tx, driver, table strin
 
 		// UPDATE affected nothing: the row doesn't exist yet. INSERT is the
 		// only write for it -- never both, to avoid double-writing.
-		if _, eerr := tx.ExecContext(ctx, insertSQL, row.Columns...); eerr != nil {
+		if sqlite && insertStmt == nil {
+			insertStmt, err = tx.PrepareContext(ctx, insertSQL)
+			if err != nil {
+				return upserted, fmt.Errorf("prepare insert for table %s: %w", table, err)
+			}
+			defer insertStmt.Close()
+			insertArgs = make([]any, len(colNames))
+		}
+		if insertStmt != nil {
+			for i, value := range row.Columns {
+				insertArgs[i] = sqliteMigrationValue(value)
+			}
+			_, eerr = insertStmt.ExecContext(ctx, insertArgs...)
+		} else {
+			_, eerr = tx.ExecContext(ctx, insertSQL, row.Columns...)
+		}
+		if eerr != nil {
 			return upserted, fmt.Errorf("execute insert for table %s: %w", table, eerr)
 		}
 		upserted++
 	}
 
 	return upserted, nil
+}
+
+// Text-affinity keys need their original text when restoring a deleted key
+// from state. Keep typed bindings for numeric values in untyped columns.
+func sqliteTextKeyColumns(ctx context.Context, tx *sql.Tx, table string, keyCols []string) ([]bool, error) {
+	quoted := make([]string, len(keyCols))
+	for i, col := range keyCols {
+		quoted[i] = quoteIdentifier("sqlite", col)
+	}
+	query := "SELECT " + strings.Join(quoted, ", ") + " FROM " + quoteIdentifier("sqlite", table) + " LIMIT 0"
+	rows, err := tx.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	types, err := rows.ColumnTypes()
+	if err != nil {
+		return nil, err
+	}
+	textKeys := make([]bool, len(types))
+	for i, col := range types {
+		base, _, _ := strings.Cut(strings.ToUpper(col.DatabaseTypeName()), "(")
+		// SQLite tests INT before CHAR, CLOB or TEXT when selecting affinity.
+		textKeys[i] = !strings.Contains(base, "INT") &&
+			(strings.Contains(base, "CHAR") || strings.Contains(base, "CLOB") || strings.Contains(base, "TEXT"))
+	}
+	return textKeys, nil
 }
 
 // deleteRowsFromExternal removes rows identified by keys from table in the

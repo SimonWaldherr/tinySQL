@@ -4,6 +4,7 @@ package storage
 
 import (
 	"encoding/json"
+	"math/big"
 	"sort"
 )
 
@@ -253,7 +254,7 @@ func restoreDiskRows(cols []diskColumn, rows [][]any, owned bool) [][]any {
 	normalize := !owned
 	if owned {
 		for _, col := range cols {
-			if col.Type == JsonType || col.Type == VectorType {
+			if col.Type == JsonType || col.Type == VectorType || col.Type == DecimalType {
 				normalize = true
 				break
 			}
@@ -307,6 +308,13 @@ func restoreDiskRows(cols []diskColumn, rows [][]any, owned bool) [][]any {
 				// (which type-switch on []float64) work regardless of the
 				// backend that produced this row.
 				row[ci] = normalizeVectorValue(v)
+			case DecimalType:
+				// An interface containing a GOB-decoded big.Rat value is
+				// unaddressable. Its next save needs the pointer's GobEncode.
+				if value, ok := v.(big.Rat); ok {
+					v = &value
+				}
+				row[ci] = v
 			default:
 				row[ci] = v
 			}

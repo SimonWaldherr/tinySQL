@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 )
 
 // 0xf7 would specify a nine-byte GOB length, which legacy decoders reject.
@@ -118,30 +117,40 @@ func readSnapshotTables(dec *gob.Decoder, compact, skip bool) ([]diskTable, erro
 			if block.RowCount <= 0 || block.RowCount > min(remaining, compactGobMaxBlockRows) {
 				return nil, fmt.Errorf("invalid row count in table %q block %d", table.Name, j)
 			}
+			start := header.Rows - remaining
 			remaining -= block.RowCount
+			width := len(table.Cols)
+			if err := block.validate(width); err != nil {
+				return nil, fmt.Errorf("decode table %q block %d: %w", table.Name, j, err)
+			}
 			if skip {
-				if err := block.validate(len(table.Cols)); err != nil {
-					return nil, fmt.Errorf("decode table %q block %d: %w", table.Name, j, err)
+				continue
+			}
+			end := start + block.RowCount
+			// With at least half the rows validated, the final directory
+			// costs at most twice the space justified by decoded data.
+			if table.Rows == nil && remaining <= end {
+				if start == 0 && remaining == 0 {
+					table.Rows = block.unpack(nil, width)
+					continue
 				}
+				table.Rows = make([][]any, header.Rows)
+				pos := 0
+				for _, rows := range rowBlocks {
+					pos += copy(table.Rows[pos:], rows)
+				}
+				rowBlocks = nil
+			}
+			if table.Rows != nil {
+				block.unpack(table.Rows[start:end], width)
 			} else {
-				rows, err := block.unpack(len(table.Cols))
-				if err != nil {
-					return nil, fmt.Errorf("decode table %q block %d: %w", table.Name, j, err)
-				}
-				rowBlocks = append(rowBlocks, rows)
+				rowBlocks = append(rowBlocks, block.unpack(nil, width))
 			}
 		}
 		if remaining != 0 {
 			return nil, fmt.Errorf("incomplete compact GOB table %q", table.Name)
 		}
 		if !skip {
-			// Use only validated blocks to size the row directory. A corrupt
-			// header can claim any total without providing the matching rows.
-			if len(rowBlocks) == 1 {
-				table.Rows = rowBlocks[0]
-			} else {
-				table.Rows = slices.Concat(rowBlocks...)
-			}
 			dump = append(dump, table)
 		}
 	}

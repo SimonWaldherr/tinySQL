@@ -261,6 +261,22 @@ func TestBuilderLiteralGenerationCompatibility(t *testing.T) {
 	}
 }
 
+func TestInsertBuilderValueRowsCopiesCells(t *testing.T) {
+	rows := [][]any{{2, "second"}, {3, nil}}
+	builder := InsertInto("items").Columns("id", "label").
+		Values(Val(1), Val("first")).ValueRows(rows...)
+	stmt := builder.Build()
+	rows[0][0] = 9
+	rows[1] = []any{10, "changed"}
+	builder.ValueRows([]any{4, "fourth"})
+	if got, want := ToSQL(stmt), "INSERT INTO items (id, label) VALUES (1, 'first'), (2, 'second'), (3, NULL)"; got != want {
+		t.Fatalf("built statement changed: %q, want %q", got, want)
+	}
+	if got, want := ToSQL(builder.Build()), "INSERT INTO items (id, label) VALUES (1, 'first'), (2, 'second'), (3, NULL), (4, 'fourth')"; got != want {
+		t.Fatalf("extended statement = %q, want %q", got, want)
+	}
+}
+
 func TestGeneratedInsertRoundTrip(t *testing.T) {
 	db := NewDB()
 	defer db.Close()

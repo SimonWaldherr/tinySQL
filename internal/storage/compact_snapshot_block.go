@@ -215,14 +215,19 @@ func (b compactGobBlock) validate(width int) error {
 	return nil
 }
 
-func (b compactGobBlock) unpack(width int) ([][]any, error) {
-	if err := b.validate(width); err != nil {
-		return nil, err
-	}
+// unpack reconstructs a validated block. If supplied, rows is the destination
+// slice of the table's row directory.
+func (b compactGobBlock) unpack(rows [][]any, width int) [][]any {
 	if b.Rows != nil {
-		return b.Rows, nil
+		if rows == nil {
+			return b.Rows
+		}
+		copy(rows, b.Rows)
+		return rows
 	}
-	rows := make([][]any, b.RowCount)
+	if rows == nil {
+		rows = make([][]any, b.RowCount)
+	}
 	for i := range rows {
 		// Rows are independently owned so a surviving row cannot keep an
 		// entire decoded block live after a DELETE.
@@ -237,7 +242,7 @@ func (b compactGobBlock) unpack(width int) ([][]any, error) {
 		case compactGobFloat64:
 			fillCompactGobColumn(rows, i, c.Nulls, c.Floats)
 		case compactGobText:
-			fillCompactGobColumn(rows, i, c.Nulls, c.Text)
+			fillCompactGobText(rows, i, c.Nulls, c.Text)
 		case compactGobBool:
 			fillCompactGobColumn(rows, i, c.Nulls, c.Bools)
 		case compactGobBytes:
@@ -246,7 +251,7 @@ func (b compactGobBlock) unpack(width int) ([][]any, error) {
 			fillCompactGobColumn(rows, i, c.Nulls, c.Vectors)
 		}
 	}
-	return rows, nil
+	return rows
 }
 
 func (c compactGobColumn) validate(n int) error {
@@ -293,6 +298,22 @@ func fillCompactGobColumn[T any](rows [][]any, column int, nulls []byte, values 
 	for i, row := range rows {
 		if len(nulls) == 0 || nulls[i/8]&(1<<(i%8)) == 0 {
 			row[column] = values[0]
+			values = values[1:]
+		}
+	}
+}
+
+func fillCompactGobText(rows [][]any, column int, nulls []byte, values []string) {
+	// Reuse the boxed string across runs of equal values. This also lets
+	// duplicate string data from the decoder die when the block is reset.
+	var last string
+	var boxed any = ""
+	for i, row := range rows {
+		if len(nulls) == 0 || nulls[i/8]&(1<<(i%8)) == 0 {
+			if value := values[0]; value != last {
+				last, boxed = value, value
+			}
+			row[column] = boxed
 			values = values[1:]
 		}
 	}
