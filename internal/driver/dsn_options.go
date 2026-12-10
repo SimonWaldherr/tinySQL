@@ -90,6 +90,12 @@ func applyDSNOption(c *cfg, key, value string) error {
 			return err
 		}
 		c.rowBlockFiles = v
+	case "compact_integer_rows":
+		v, err := parseDSNBool(value, key)
+		if err != nil {
+			return err
+		}
+		c.compactIntegerRows = v
 	case "checkpoint_every":
 		v, err := parseNonNegativeUint(value, key)
 		if err != nil {

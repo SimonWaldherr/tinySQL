@@ -32,6 +32,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 )
 
@@ -150,7 +151,7 @@ func (t *Table) lookupSecondaryIndexRange(idx *SecondaryIndex, prefix []any, lo,
 	out := make([]int, 0, capacity)
 	var rangeErr error
 	i := 0
-	idx.visitRange(seek, func(key []byte, rowIDs []int) bool {
+	idx.visitRange(seek, func(key []byte, rowIDs []int, sorted bool) bool {
 		if !bytes.HasPrefix(key, prefixKey) {
 			return false // left the equality prefix; entries are sorted, so nothing follows
 		}
@@ -192,12 +193,13 @@ func (t *Table) lookupSecondaryIndexRange(idx *SecondaryIndex, prefix []any, lo,
 			return true
 		}
 		if limit > 0 {
-			// An index bucket can be out of table order after row replacement.
-			start := len(out)
-			out = append(out, rowIDs...)
-			sort.Ints(out[start:])
-			if len(out) >= limit {
-				out = out[:limit]
+			keep := min(len(rowIDs), limit-len(out))
+			if sorted || len(rowIDs) <= 1 {
+				out = append(out, rowIDs[:keep]...)
+			} else {
+				out = appendSmallestRowIDs(out, rowIDs, keep)
+			}
+			if len(out) == limit {
 				return false
 			}
 		} else {
@@ -213,6 +215,47 @@ func (t *Table) lookupSecondaryIndexRange(idx *SecondaryIndex, prefix []any, lo,
 		sort.Ints(out)
 	}
 	return out, nil
+}
+
+// Older persisted postings may be unsorted. Keep only the lowest row IDs
+// when a posting spills past the page so even that case has bounded storage.
+func appendSmallestRowIDs(out, rowIDs []int, keep int) []int {
+	start := len(out)
+	out = append(out, rowIDs[:keep]...)
+	selected := out[start:]
+	if keep == len(rowIDs) {
+		slices.Sort(selected)
+		return out
+	}
+	if slices.IsSorted(rowIDs) {
+		return out
+	}
+
+	for root := keep/2 - 1; root >= 0; root-- {
+		siftDownRowID(selected, root)
+	}
+	for _, rowID := range rowIDs[keep:] {
+		if rowID < selected[0] {
+			selected[0] = rowID
+			siftDownRowID(selected, 0)
+		}
+	}
+	slices.Sort(selected)
+	return out
+}
+
+func siftDownRowID(rowIDs []int, root int) {
+	for root < len(rowIDs)/2 {
+		child := 2*root + 1
+		if child+1 < len(rowIDs) && rowIDs[child+1] > rowIDs[child] {
+			child++
+		}
+		if rowIDs[root] >= rowIDs[child] {
+			return
+		}
+		rowIDs[root], rowIDs[child] = rowIDs[child], rowIDs[root]
+		root = child
+	}
 }
 
 // nextComponentFilter compares the component after the range column with its

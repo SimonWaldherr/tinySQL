@@ -2,6 +2,7 @@ package storage
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 )
 
@@ -75,5 +76,30 @@ func TestCreateIndexPreservesExistingStructures(t *testing.T) {
 	clone := original.clone()
 	if got := clone.lookup(CanonicalIndexKey([]any{3})); len(got) != 1 || got[0] != 2 {
 		t.Fatal("snapshot lost index")
+	}
+}
+
+func TestCreateIndexRetainsPostingsAfterOrderedPrefix(t *testing.T) {
+	table := NewTable("build_index", []Column{{Name: "value", Type: IntType}}, false)
+	for _, value := range []int{10, 10, 20, 20, 30, 10, 25, 30, 30} {
+		table.Rows = append(table.Rows, []any{value})
+	}
+	if err := table.CreateSecondaryIndex("value_idx", []string{"value"}, false); err != nil {
+		t.Fatal(err)
+	}
+	fast := table.Indexes["value_idx"].hydrate()
+	checkSkipListShape(t, fast)
+	entries := fast.All()
+	want := []struct {
+		key  int
+		rows []int
+	}{{10, []int{0, 1, 5}}, {20, []int{2, 3}}, {25, []int{6}}, {30, []int{4, 7, 8}}}
+	if len(entries) != len(want) {
+		t.Fatalf("got %d entries, want %d", len(entries), len(want))
+	}
+	for i, entry := range entries {
+		if !slices.Equal(entry.Key, CanonicalIndexKey([]any{want[i].key})) || !slices.Equal(entry.RowIDs, want[i].rows) {
+			t.Errorf("entry %d: got %x -> %v, want %d -> %v", i, entry.Key, entry.RowIDs, want[i].key, want[i].rows)
+		}
 	}
 }

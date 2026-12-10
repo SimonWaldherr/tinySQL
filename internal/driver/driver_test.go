@@ -1614,3 +1614,33 @@ func TestParseDSNRowBlockFiles(t *testing.T) {
 		t.Fatal("a malformed boolean must be rejected")
 	}
 }
+
+func TestParseDSNCompactIntegerRows(t *testing.T) {
+	const paged = "file:/tmp/tiny?mode=paged_index"
+	for _, tt := range []struct {
+		dsn  string
+		want bool
+	}{
+		{paged, false},
+		{paged + "&compact_integer_rows=off", false},
+		{paged + "&compact_integer_rows=true", true},
+		{"file:/tmp/tiny?compact_integer_rows=1&mode=page_index", true},
+		{"file:/tmp/tiny?mode=disk&compact_integer_rows=0", false},
+	} {
+		cfg, err := parseDSN(tt.dsn)
+		if err != nil || cfg.compactIntegerRows != tt.want {
+			t.Errorf("parseDSN(%q) compactIntegerRows = %t, err = %v", tt.dsn, cfg.compactIntegerRows, err)
+		}
+	}
+
+	for _, dsn := range []string{
+		paged + "&compact_integer_rows=maybe",
+		"file:/tmp/tiny?compact_integer_rows=1",
+		"file:/tmp/tiny?mode=hybrid&compact_integer_rows=1",
+		"mem://?mode=paged_index&compact_integer_rows=1",
+	} {
+		if _, err := parseDSN(dsn); err == nil || !strings.Contains(err.Error(), "compact_integer_rows") {
+			t.Errorf("parseDSN(%q) error = %v, want compact_integer_rows error", dsn, err)
+		}
+	}
+}

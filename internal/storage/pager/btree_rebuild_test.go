@@ -116,6 +116,38 @@ func TestSaveTableUnorderedIndexRetainsLastEntry(t *testing.T) {
 	}
 }
 
+func TestSaveTableIndexPostingLengths(t *testing.T) {
+	fixture := benchTableData("points", 1250)
+	long := make([]int, 1200)
+	for i := range long {
+		long[i] = i
+	}
+	fixture.Indexes = []IndexInfo{{Name: "groups", Columns: []string{"id"}, Entries: []IndexEntry{
+		{Key: []byte("a"), RowIDs: long},
+		{Key: []byte("b"), RowIDs: []int{1200}},
+		{Key: []byte("c"), RowIDs: []int{1201, 1202}},
+	}}}
+	pb, err := NewPageBackend(PageBackendConfig{Path: filepath.Join(t.TempDir(), "points.pages")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pb.Close() })
+	if err := pb.SaveTable("default", fixture); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range fixture.Indexes[0].Entries {
+		rows, found, err := pb.LookupIndexRows("default", fixture.Name, "groups", entry.Key)
+		if err != nil || !found || len(rows) != len(entry.RowIDs) {
+			t.Fatalf("posting %q: found=%t rows=%d error=%v", entry.Key, found, len(rows), err)
+		}
+		for i, rowID := range entry.RowIDs {
+			if !reflect.DeepEqual(rows[i], fixture.Rows[rowID]) {
+				t.Fatalf("posting %q row %d: got %v, want %v", entry.Key, i, rows[i], fixture.Rows[rowID])
+			}
+		}
+	}
+}
+
 func TestPagePoolEvictionResumesAfterUnpinAndCheckpoint(t *testing.T) {
 	pool := newPageBufferPool(2, false)
 	pinned := &PageFrame{id: 1, pinned: 1}
@@ -138,6 +170,30 @@ func TestPagePoolEvictionResumesAfterUnpinAndCheckpoint(t *testing.T) {
 
 func BenchmarkPageBackendSaveTileTable(b *testing.B) {
 	benchmarkSaveTileTable(b, rebuildTileFixture(1536), WALVersion)
+}
+
+func BenchmarkPageBackendSaveLargeIndexedTable(b *testing.B) {
+	const rowCount = 40_000
+	fixture := &TableData{
+		Name:    "points",
+		Columns: []ColumnInfo{{Name: "id"}},
+		Rows:    make([][]any, rowCount),
+		Indexes: []IndexInfo{{Name: "points_id", Columns: []string{"id"}, Unique: true, Entries: make([]IndexEntry, rowCount)}},
+	}
+	for i := range fixture.Rows {
+		fixture.Rows[i] = []any{int64(i)}
+		fixture.Indexes[0].Entries[i] = IndexEntry{Key: RowKey(int64(i)), RowIDs: []int{i}}
+	}
+	pb := newBenchPageBackend(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := pb.SaveTable("default", fixture); err != nil {
+			b.Fatal(err)
+		}
+		if err := pb.Sync(); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 func BenchmarkPageBackendSaveRandomTileTable(b *testing.B) {

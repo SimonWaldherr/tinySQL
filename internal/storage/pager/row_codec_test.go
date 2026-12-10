@@ -2,6 +2,7 @@ package pager
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"testing"
 )
@@ -131,6 +132,96 @@ func TestUnmarshalRowIntoExactIntegers(t *testing.T) {
 	}
 	if got[0] != large || got[1] != 1.25 {
 		t.Fatalf("decoded row %v, want exact integer %d and REAL 1.25", got, large)
+	}
+}
+
+func TestCompactRowIntegerBoundaries(t *testing.T) {
+	want := []byte{2, 0, 0x0a, 0x01, 0x0a, 0x80, 0x01}
+	if got := marshalRow([]any{int(-1), int64(64)}, nil, true); !bytes.Equal(got, want) {
+		t.Fatalf("compact row wire bytes %x, want %x", got, want)
+	}
+	tests := []struct {
+		value int64
+		bytes int
+	}{
+		{math.MinInt64, 8}, {-1<<48 - 1, 8}, {-1 << 48, 7},
+		{-8193, 3}, {-8192, 2}, {-65, 2}, {-64, 1}, {-1, 1},
+		{0, 1}, {63, 1}, {64, 2}, {8191, 2}, {8192, 3},
+		{1<<48 - 1, 7}, {1 << 48, 8}, {math.MaxInt64, 8},
+	}
+	for _, tt := range tests {
+		row := []any{tt.value}
+		legacy := binary.LittleEndian.AppendUint64([]byte{1, 0, tagInt64}, uint64(tt.value))
+		if got := MarshalRow(row, nil); !bytes.Equal(got, legacy) {
+			t.Fatalf("legacy integer %d has bytes %x, want %x", tt.value, got, legacy)
+		}
+		compact := marshalRow(row, nil, true)
+		tag := tagCompactInt
+		if tt.bytes == 8 {
+			tag = tagInt64
+		}
+		if len(compact) != 3+tt.bytes || compact[2] != tag {
+			t.Fatalf("integer %d has bytes %x, want tag %02x and %d payload bytes", tt.value, compact, tag, tt.bytes)
+		}
+		for _, data := range [][]byte{legacy, compact} {
+			exact, err := unmarshalRowInto(data, true, nil, true)
+			if err != nil || exact[0] != tt.value {
+				t.Fatalf("decode exact %d: %v, %v", tt.value, exact, err)
+			}
+			decoded, err := UnmarshalRow(data)
+			if err != nil || decoded[0] != float64(tt.value) {
+				t.Fatalf("decode legacy number %d: %v, %v", tt.value, decoded, err)
+			}
+			column, err := UnmarshalRowColumn(data, 0)
+			if err != nil || column != float64(tt.value) {
+				t.Fatalf("decode column %d: %v, %v", tt.value, column, err)
+			}
+			exactColumn, err := unmarshalRowColumnValue(data, 0, true, true)
+			if err != nil || exactColumn != tt.value {
+				t.Fatalf("decode exact column %d: %v, %v", tt.value, exactColumn, err)
+			}
+		}
+	}
+}
+
+func TestCompactRowIntegerPrefix(t *testing.T) {
+	encoded := marshalRow([]any{int(8), int64(math.MaxInt64), float64(-3), []byte("tile")}, nil, true)
+	var integers [3]int64
+	payload, err := DecodeIntegerPrefixPayload(encoded, integers[:], false)
+	if err != nil || integers != [3]int64{8, math.MaxInt64, -3} || string(payload) != "tile" {
+		t.Fatalf("decode integer prefix: %v, %q, %v", integers, payload, err)
+	}
+	payload, err = unmarshalRowBytesColumn(encoded, 3, true)
+	if err != nil || string(payload) != "tile" {
+		t.Fatalf("decode BLOB after integers: %q, %v", payload, err)
+	}
+	partial, err := UnmarshalRowColumn(encoded, 3)
+	if err != nil || !bytes.Equal(partial.([]byte), []byte("tile")) {
+		t.Fatalf("decode column after integers: %v, %v", partial, err)
+	}
+}
+
+func TestCompactRowRejectsIncompleteOrOverlongInteger(t *testing.T) {
+	header := []byte{2, 0, tagCompactInt}
+	for _, payload := range [][]byte{
+		nil,
+		{0x80},
+		{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 1, tagBytes, 0, 0},
+	} {
+		data := append(bytes.Clone(header), payload...)
+		if _, err := UnmarshalRow(data); err == nil {
+			t.Errorf("full row accepted malformed compact integer %x", data)
+		}
+		if _, err := UnmarshalRowColumn(data, 0); err == nil {
+			t.Errorf("single column accepted malformed compact integer %x", data)
+		}
+		if _, err := unmarshalRowBytesColumn(data, 1, false); err == nil {
+			t.Errorf("BLOB column accepted malformed compact integer %x", data)
+		}
+		var integer [1]int64
+		if _, err := DecodeIntegerPrefixPayload(data, integer[:], false); err == nil {
+			t.Errorf("integer prefix accepted malformed compact integer %x", data)
+		}
 	}
 }
 

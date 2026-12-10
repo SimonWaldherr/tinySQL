@@ -61,6 +61,7 @@ rejects unknown options and malformed values.
 | `persist_debounce_ms` | non-negative integer milliseconds (`0` by default) | Coalesce driver-triggered persistence into a background sync. See [durability and recovery](#durability-and-recovery). |
 | `skip_search_index_persistence` | strict boolean | Keep FTS/vector index images out of table files (`disk`/`json`/`hybrid`/`index`) |
 | `row_block_files` | strict boolean | Write table files as independent CRC-checked row blocks (`disk`/`hybrid`/`index`, unencrypted) |
+| `compact_integer_rows` | strict boolean | Use compact integer encoding in a new `paged_index` database |
 | `checkpoint_every` | unsigned integer | WAL checkpoint cadence (transactions in `wal`; row-operation records in `advanced_wal`) |
 | `checkpoint_interval` | non-negative Go duration | WAL checkpoint interval |
 | `checkpoint_max_bytes` | size, or `-1` to disable | WAL size trigger |
@@ -146,6 +147,29 @@ including WAL sync times.
 ```sh
 go test ./internal/storage/pager -run '^$' \
   -bench '^BenchmarkCheckpointWithFreePages$' -benchmem -benchtime=100x
+```
+
+### Compact integer rows in paged files
+
+Set `StorageConfig.CompactIntegerRows` when creating a `ModePagedIndex`
+database, or open a DSN such as
+`file:./readings?mode=paged_index&compact_integer_rows=1`. The encoder uses
+signed variable-length integers when the payload fits in one to seven bytes,
+and eight-byte integers for the rest. The row decoder preserves signed
+64-bit integers through scans, index reads, and table rewrites.
+
+The superblock records the format. Reopen compact databases with the usual
+options, including read-only mode. Older readers reject the compact format
+at open. Legacy files retain their original format, and switching a legacy
+database to the compact encoding requires copying its data into a new one.
+
+With 8 KiB pages, a table of 32,768 rows containing a sequence, timestamp,
+sensor ID, and signed measurement occupied 1,171,456 bytes instead of
+1,875,968 bytes, a 37.6% reduction. The measurement covers the database
+file. Savings depend on the share of small and medium integers in the rows.
+
+```sh
+go test ./internal/storage -run '^TestPagedIndexCompactIntegerFileSize$' -v
 ```
 
 ### Online snapshots and backups

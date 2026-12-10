@@ -59,6 +59,11 @@ type OpenConfig struct {
 	// hybrid and index; opening with json mode or with an encryption key is an
 	// error. Files written this way cannot be read by older binaries.
 	RowBlockFiles bool
+	// CompactIntegerRows enables compact integer encoding when creating a
+	// paged_index database (DSN option compact_integer_rows). Its format is
+	// detected automatically when reopening. Existing files in the original
+	// format cannot be switched in place.
+	CompactIntegerRows bool
 	// CheckpointEvery and CheckpointInterval control WAL checkpoint cadence.
 	CheckpointEvery    uint64
 	CheckpointInterval time.Duration
@@ -207,6 +212,9 @@ func (c OpenConfig) DSN() (string, error) {
 	if c.RowBlockFiles {
 		q.Set("row_block_files", "1")
 	}
+	if c.CompactIntegerRows {
+		q.Set("compact_integer_rows", "1")
+	}
 	if c.CheckpointEvery > 0 {
 		q.Set("checkpoint_every", strconv.FormatUint(c.CheckpointEvery, 10))
 	}
@@ -288,22 +296,19 @@ func validateOpenConfig(c OpenConfig, mode string) error {
 	if c.BusyTimeout < 0 {
 		return fmt.Errorf("tinysql: BusyTimeout must be >= 0")
 	}
-	storageMode := strings.ToLower(strings.TrimSpace(c.StorageMode))
-	if storageMode != "" {
-		// Delegate to the same alias table internal/driver's DSN layer uses at
-		// Open time (storage.ParseStorageMode), rather than a second,
-		// separately-maintained copy: a mode this switch accepted or rejected
-		// used to be able to drift from what the DSN's mode= option actually
-		// resolves once the connection opens.
-		if _, err := storage.ParseStorageMode(storageMode); err != nil {
-			return fmt.Errorf("tinysql: unsupported StorageMode %q", c.StorageMode)
-		}
-		if mode != "file" && storageMode != "memory" && storageMode != "mem" && storageMode != "ram" {
-			return fmt.Errorf("tinysql: StorageMode %q requires file mode and FilePath", c.StorageMode)
-		}
-		if c.ReadOnly && (storageMode == "wal" || storageMode == "advanced_wal" || storageMode == "advancedwal") {
-			return fmt.Errorf("tinysql: ReadOnly is not supported with StorageMode %q", c.StorageMode)
-		}
+	// Use the same mode and alias resolution as the DSN parser.
+	storageMode, err := storage.ParseStorageMode(c.StorageMode)
+	if err != nil {
+		return fmt.Errorf("tinysql: unsupported StorageMode %q", c.StorageMode)
+	}
+	if c.CompactIntegerRows && (mode != "file" || storageMode != storage.ModePagedIndex || strings.EqualFold(filepath.Clean(c.FilePath), ":memory:")) {
+		return fmt.Errorf("tinysql: CompactIntegerRows requires file mode with StorageMode paged_index")
+	}
+	if mode != "file" && storageMode != storage.ModeMemory {
+		return fmt.Errorf("tinysql: StorageMode %q requires file mode and FilePath", c.StorageMode)
+	}
+	if c.ReadOnly && (storageMode == storage.ModeWAL || storageMode == storage.ModeAdvancedWAL) {
+		return fmt.Errorf("tinysql: ReadOnly is not supported with StorageMode %q", c.StorageMode)
 	}
 	if c.MaxMemoryBytes < 0 {
 		return fmt.Errorf("tinysql: MaxMemoryBytes must be >= 0")

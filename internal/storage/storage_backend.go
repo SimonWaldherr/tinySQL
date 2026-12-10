@@ -311,6 +311,12 @@ type StorageConfig struct {
 	// switched back off, but a file written with it cannot be read by older
 	// binaries.
 	RowBlockFiles bool
+
+	// CompactIntegerRows opts a new ModePagedIndex database into variable-
+	// width integer storage. Existing files use the format selected when
+	// they were created. Compact files require a reader supporting the
+	// compact-integer feature flag.
+	CompactIntegerRows bool
 }
 
 // DefaultStorageConfig returns a StorageConfig with sensible defaults for

@@ -5,8 +5,10 @@ package pager
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,8 +27,9 @@ type PageBackendConfig struct {
 	ReadOnly      bool
 	// CompactAppendRows packs larger records inline when adding sequential
 	// row IDs to an artifact. The on-disk record encoding stays the same.
-	CompactAppendRows bool
-	ArtifactBuild     bool // create a fresh, unpublished database without a WAL
+	CompactAppendRows  bool
+	CompactIntegerRows bool
+	ArtifactBuild      bool // create a fresh, unpublished database without a WAL
 }
 
 // PageBackend implements a disk-based key-value store backed by B+Trees,
@@ -53,17 +56,19 @@ func NewPageBackend(cfg PageBackendConfig) (*PageBackend, error) {
 	walPath := cfg.Path + ".wal"
 
 	pager, err := OpenPager(PagerConfig{
-		DBPath:        cfg.Path,
-		WALPath:       walPath,
-		PageSize:      ps,
-		MaxCachePages: cfg.MaxCachePages,
-		MaxCacheBytes: cfg.MaxCacheBytes,
-		ReadOnly:      cfg.ReadOnly,
-		ArtifactBuild: cfg.ArtifactBuild,
+		DBPath:             cfg.Path,
+		WALPath:            walPath,
+		PageSize:           ps,
+		MaxCachePages:      cfg.MaxCachePages,
+		MaxCacheBytes:      cfg.MaxCacheBytes,
+		ReadOnly:           cfg.ReadOnly,
+		ArtifactBuild:      cfg.ArtifactBuild,
+		CompactIntegerRows: cfg.CompactIntegerRows,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open page backend: %w", err)
 	}
+	cfg.CompactIntegerRows = pager.Superblock().FeatureFlags&FeatureCompactIntegers != 0
 
 	var cat *Catalog
 	if cfg.ReadOnly {
@@ -191,14 +196,20 @@ func (pb *PageBackend) LoadTable(tenant, name string) (*TableData, error) {
 	// Read all rows from the table's B+Tree.
 	bt := NewBTree(pb.pager, entry.RootPageID)
 	rows := make([][]any, 0, entry.RowCount)
-	err = bt.scanRange(RowKey(0), nil, func(key, val []byte, owned bool) bool {
-		row, decErr := unmarshalRow(val, !owned)
-		if decErr != nil {
+	var scratch overflowReadScratch
+	var decodeErr error
+	err = bt.scanRangeWithScratch(RowKey(0), nil, nil, &scratch, func(key, val []byte, owned bool) bool {
+		var row []any
+		row, decodeErr = pb.decodeRow(val, !owned)
+		if decodeErr != nil {
 			return false
 		}
 		rows = append(rows, row)
 		return true
 	})
+	if decodeErr != nil {
+		err = decodeErr
+	}
 	if err != nil {
 		return nil, fmt.Errorf("load table %s/%s: %w", tenant, name, err)
 	}
@@ -213,6 +224,12 @@ func (pb *PageBackend) LoadTable(tenant, name string) (*TableData, error) {
 		FTSIndexes:    append([]byte(nil), entry.FTSIndexes...),
 		VectorIndexes: append([]byte(nil), entry.VectorIndexes...),
 	}, nil
+}
+
+// Compact files keep integer cells as int64 when materializing rows. A
+// subsequent table rebuild can then write the same values and tags.
+func (pb *PageBackend) decodeRow(data []byte, copyBytes bool) ([]any, error) {
+	return unmarshalRowInto(data, copyBytes, nil, pb.config.CompactIntegerRows)
 }
 
 // ScanTableRows streams a table's rows to fn in key order, one B+Tree leaf
@@ -237,9 +254,10 @@ func (pb *PageBackend) ScanTableRows(tenant, name string, fn func(row []any) boo
 	}
 
 	bt := NewBTree(pb.pager, entry.RootPageID)
+	var scratch overflowReadScratch
 	var decodeErr error
-	err = bt.scanRange(RowKey(0), nil, func(key, val []byte, owned bool) bool {
-		row, decErr := unmarshalRow(val, !owned)
+	err = bt.scanRangeWithScratch(RowKey(0), nil, nil, &scratch, func(key, val []byte, owned bool) bool {
+		row, decErr := pb.decodeRow(val, !owned)
 		if decErr != nil {
 			decodeErr = decErr
 			return false
@@ -285,13 +303,15 @@ func (pb *PageBackend) ScanTableRowsBatch(tenant, name string, afterKey []byte, 
 	}
 	rows = make([][]any, 0, limit)
 	bt := NewBTree(pb.pager, entry.RootPageID)
+	var scratch overflowReadScratch
 	var decodeErr error
 	full := false
-	err = bt.scanRange(start, nil, func(key, value []byte, owned bool) bool {
+	err = bt.scanRangeWithScratch(start, nil, nil, &scratch, func(key, value []byte, owned bool) bool {
 		if len(afterKey) > 0 && bytes.Compare(key, afterKey) <= 0 {
 			return true
 		}
-		row, decodeErr := unmarshalRow(value, !owned)
+		var row []any
+		row, decodeErr = pb.decodeRow(value, !owned)
 		if decodeErr != nil {
 			return false
 		}
@@ -396,7 +416,7 @@ func (pb *PageBackend) rebuildTableRows(txID TxID, rows [][]any) (PageID, error)
 	var key [8]byte
 	for i, row := range rows {
 		binary.BigEndian.PutUint64(key[:], uint64(i))
-		encBuf = MarshalRow(row, encBuf)
+		encBuf = marshalRow(row, encBuf, pb.config.CompactIntegerRows)
 		if err := builder.append(key[:], encBuf); err != nil {
 			return InvalidPageID, fmt.Errorf("insert row %d: %w", i, err)
 		}
@@ -430,8 +450,10 @@ func (pb *PageBackend) rebuildIndex(txID TxID, index IndexInfo) (PageID, error) 
 		}
 		insert = func(key, value []byte) error { return tree.Insert(txID, key, value) }
 	}
+	var encoded []byte
 	for _, entry := range index.Entries {
-		if err := insert(entry.Key, marshalRowIDs(entry.RowIDs)); err != nil {
+		encoded = appendRowIDs(encoded[:0], entry.RowIDs)
+		if err := insert(entry.Key, encoded); err != nil {
 			return InvalidPageID, err
 		}
 	}
@@ -594,7 +616,7 @@ func (pb *PageBackend) appendTableRows(tree *BTree, txID TxID, firstRowID int64,
 	var encoded []byte
 	for i, row := range rows {
 		binary.BigEndian.PutUint64(key[:], uint64(firstRowID+int64(i)))
-		encoded = MarshalRow(row, encoded)
+		encoded = marshalRow(row, encoded, pb.config.CompactIntegerRows)
 		var err error
 		if builder != nil {
 			err = builder.append(key[:], encoded)
@@ -687,7 +709,7 @@ func (pb *PageBackend) LookupUniqueIndexRowByRoot(tableRoot, indexRoot PageID, i
 	var row []any
 	found, err := pb.visitUniqueIndexRow(tableRoot, indexRoot, indexName, key, nil, func(encoded []byte, owned bool) error {
 		var err error
-		row, err = unmarshalRow(encoded, !owned)
+		row, err = pb.decodeRow(encoded, !owned)
 		return err
 	})
 	return row, found, err
@@ -698,7 +720,7 @@ func (pb *PageBackend) LookupUniqueIndexRowByRoot(tableRoot, indexRoot PageID, i
 // outer rows slice and values for columns the typed caller does not consume.
 func (pb *PageBackend) LookupUniqueIndexRowColumnByRoot(tableRoot, indexRoot PageID, indexName string, key []byte, column int, visit func(any) error) (bool, error) {
 	return pb.visitUniqueIndexRow(tableRoot, indexRoot, indexName, key, nil, func(encoded []byte, owned bool) error {
-		value, err := unmarshalRowColumn(encoded, column, !owned)
+		value, err := unmarshalRowColumnValue(encoded, column, !owned, pb.config.CompactIntegerRows)
 		if err != nil {
 			return err
 		}
@@ -988,7 +1010,7 @@ func (pb *PageBackend) ScanIndexBorrowedRowsSeekingByRoot(tableRoot, indexRoot P
 func (pb *PageBackend) scanIndexRowsByRoot(tableRoot, indexRoot PageID, indexName string, startKey, endKey []byte, selectKey func([]byte) ([]byte, bool), rowBuffer []any, fn func([]any) bool) error {
 	borrowRow := rowBuffer != nil
 	return pb.scanIndexEncodedRowsByRoot(tableRoot, indexRoot, indexName, startKey, endKey, selectKey, func(encoded []byte, owned bool) (bool, error) {
-		row, err := unmarshalRowInto(encoded, !owned, rowBuffer, borrowRow)
+		row, err := unmarshalRowInto(encoded, !owned, rowBuffer, borrowRow || pb.config.CompactIntegerRows)
 		if err != nil {
 			return false, err
 		}
@@ -1012,27 +1034,22 @@ func (pb *PageBackend) scanIndexEncodedRowsByRoot(tableRoot, indexRoot PageID, i
 	lookup := btreeLeafLookup{tree: *NewBTree(pb.pager, tableRoot)}
 	defer lookup.close()
 	var scanErr error
-	var rowKey [8]byte
 	err := indexTree.scanRangeSeeking(startKey, endKey, selectKey, func(_ []byte, value []byte, _ bool) bool {
-		var single [1]int64
-		ids := single[:]
-		if len(value) == 12 && binary.BigEndian.Uint32(value[:4]) == 1 {
-			single[0] = int64(binary.BigEndian.Uint64(value[4:]))
-		} else {
-			ids, scanErr = unmarshalRowIDs(value)
-			if scanErr != nil {
-				return false
-			}
+		ids, decodeErr := rowLocatorPayload(value)
+		if decodeErr != nil {
+			scanErr = decodeErr
+			return false
 		}
-		for _, id := range ids {
-			binary.BigEndian.PutUint64(rowKey[:], uint64(id))
-			slot, found, getErr := lookup.seek(rowKey[:])
+		for len(ids) != 0 {
+			rowKey := ids[:8]
+			ids = ids[8:]
+			slot, found, getErr := lookup.seek(rowKey)
 			if getErr != nil {
 				scanErr = getErr
 				return false
 			}
 			if !found {
-				scanErr = fmt.Errorf("index %s refers to missing row %d", indexName, id)
+				scanErr = fmt.Errorf("index %s refers to missing row %d", indexName, int64(binary.BigEndian.Uint64(rowKey)))
 				return false
 			}
 			var keepGoing bool
@@ -1095,11 +1112,12 @@ func (pb *PageBackend) ScanIndexRowsRangeBatch(tenant, table, indexName string, 
 	}
 	rows = make([][]any, 0, limit)
 	indexTree := NewBTree(pb.pager, index.RootPageID)
-	tableTree := NewBTree(pb.pager, entry.RootPageID)
+	lookup := btreeLeafLookup{tree: *NewBTree(pb.pager, entry.RootPageID)}
+	defer lookup.close()
 	var scanErr error
 	full := false
 	err = indexTree.ScanRange(start, endKey, func(key, value []byte) bool {
-		ids, decodeErr := unmarshalRowIDs(value)
+		ids, decodeErr := rowLocatorPayload(value)
 		if decodeErr != nil {
 			scanErr = decodeErr
 			return false
@@ -1108,12 +1126,14 @@ func (pb *PageBackend) ScanIndexRowsRangeBatch(tenant, table, indexName string, 
 		if resuming && bytes.Equal(key, resumeKey) {
 			rowStart = skipAtResumeKey
 		}
-		for rowPos := rowStart; rowPos < len(ids); rowPos++ {
-			id := ids[rowPos]
+		// Read row keys directly from the posting, starting at the resume
+		// position. Unselected locators need no decoded slice.
+		for rowPos := rowStart; rowPos < len(ids)/8; rowPos++ {
+			rowKey := ids[rowPos*8 : rowPos*8+8]
 			var row []any
-			found, getErr := tableTree.getValue(RowKey(id), func(encoded []byte, owned bool) error {
+			found, getErr := lookup.visitValue(rowKey, nil, func(encoded []byte, owned bool) error {
 				var err error
-				row, err = unmarshalRow(encoded, !owned)
+				row, err = pb.decodeRow(encoded, !owned)
 				return err
 			})
 			if getErr != nil {
@@ -1121,7 +1141,7 @@ func (pb *PageBackend) ScanIndexRowsRangeBatch(tenant, table, indexName string, 
 				return false
 			}
 			if !found {
-				scanErr = fmt.Errorf("index %s refers to missing row %d", indexName, id)
+				scanErr = fmt.Errorf("index %s refers to missing row %d", indexName, int64(binary.BigEndian.Uint64(rowKey)))
 				return false
 			}
 			rows = append(rows, row)
@@ -1164,7 +1184,7 @@ func (pb *PageBackend) lookupIndexRowsLocked(tableRoot, indexRoot PageID, indexN
 		var row []any
 		found, err := rowsTree.getValue(RowKey(rowID), func(encoded []byte, owned bool) error {
 			var decodeErr error
-			row, decodeErr = unmarshalRow(encoded, !owned)
+			row, decodeErr = pb.decodeRow(encoded, !owned)
 			return decodeErr
 		})
 		if err != nil {
@@ -1185,28 +1205,44 @@ func (pb *PageBackend) TableEntry(tenant, table string) (*CatalogEntry, error) {
 	return pb.catalog.GetEntry(tenant, table)
 }
 
-func marshalRowIDs(ids []int) []byte {
-	buf := make([]byte, 4+8*len(ids))
-	binary.BigEndian.PutUint32(buf[:4], uint32(len(ids)))
-	for i, id := range ids {
-		binary.BigEndian.PutUint64(buf[4+i*8:], uint64(id))
+func appendRowIDs(buf []byte, ids []int) []byte {
+	buf = slices.Grow(buf, 4+8*len(ids))
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(ids)))
+	for _, id := range ids {
+		buf = binary.BigEndian.AppendUint64(buf, uint64(id))
 	}
 	return buf
 }
 
 func unmarshalRowIDs(data []byte) ([]int64, error) {
-	if len(data) < 4 {
-		return nil, fmt.Errorf("short row locator")
+	payload, err := rowLocatorPayload(data)
+	if err != nil {
+		return nil, err
 	}
-	n := int(binary.BigEndian.Uint32(data[:4]))
-	if n < 1 || n > (len(data)-4)/8 || len(data) != 4+n*8 {
-		return nil, fmt.Errorf("invalid row locator length")
-	}
-	ids := make([]int64, n)
+	ids := make([]int64, len(payload)/8)
 	for i := range ids {
-		ids[i] = int64(binary.BigEndian.Uint64(data[4+i*8:]))
+		ids[i] = int64(binary.BigEndian.Uint64(payload[i*8:]))
 	}
 	return ids, nil
+}
+
+var (
+	errShortRowLocator   = errors.New("short row locator")
+	errInvalidRowLocator = errors.New("invalid row locator length")
+)
+
+// rowLocatorPayload validates the count and returns borrowed keys. Both table
+// row keys and secondary-index locators use the same big-endian encoding.
+func rowLocatorPayload(data []byte) ([]byte, error) {
+	if len(data) < 4 {
+		return nil, errShortRowLocator
+	}
+	n := int(binary.BigEndian.Uint32(data[:4]))
+	payload := data[4:]
+	if n < 1 || len(payload)%8 != 0 || n != len(payload)/8 {
+		return nil, errInvalidRowLocator
+	}
+	return payload, nil
 }
 
 func cloneIndexInfos(in []IndexInfo) []IndexInfo {

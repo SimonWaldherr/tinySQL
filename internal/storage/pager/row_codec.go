@@ -32,6 +32,8 @@ import (
 //   0x06 — vector []float64 (uint32 LE element count + count*8 bytes LE)
 //   0x07 — long string (uint32 LE length prefix + UTF-8), for len > 65535
 //   0x08 — long []byte (uint32 LE length prefix + raw), for len > 65535
+//   0x09 — JSON (uint32 LE length prefix + JSON)
+//   0x0a — compact int64 (signed varint of at most 7 bytes)
 //
 // Total overhead per row: 2 + N*(1 + payload).  For a typical 3-column row
 // (int, string, float64) this is ~30 bytes vs ~60+ for JSON.
@@ -51,6 +53,14 @@ const (
 	tagLongString byte = 0x07
 	tagLongBytes  byte = 0x08
 	tagJSON       byte = 0x09
+	tagCompactInt byte = 0x0a
+)
+
+// A signed varint spends one bit on the sign and uses seven bits per byte.
+// The compact tag is used only when its payload is shorter than eight bytes.
+const (
+	compactIntMaxBytes       = 7
+	compactIntLimit    int64 = 1 << (7*compactIntMaxBytes - 1)
 )
 
 // MaxValueBytes is the defensive decoder bound for one variable-length row
@@ -58,9 +68,13 @@ const (
 // boundary keeps damaged on-disk lengths from allocating excessive memory.
 const MaxValueBytes = 64 << 20
 
-// MarshalRow encodes a row into the compact binary format.
+// MarshalRow encodes a row using the original binary tags.
 // It reuses the provided buf if large enough.
 func MarshalRow(row []any, buf []byte) []byte {
+	return marshalRow(row, buf, false)
+}
+
+func marshalRow(row []any, buf []byte, compactIntegers bool) []byte {
 	// Estimate size: header + per column (1 tag + 8 payload avg).
 	est := 2 + len(row)*9
 	if cap(buf) >= est {
@@ -86,15 +100,9 @@ func MarshalRow(row []any, buf []byte) []byte {
 				buf = append(buf, 0)
 			}
 		case int:
-			buf = append(buf, tagInt64)
-			var b [8]byte
-			binary.LittleEndian.PutUint64(b[:], uint64(int64(val)))
-			buf = append(buf, b[:]...)
+			buf = appendTaggedInteger(buf, int64(val), compactIntegers)
 		case int64:
-			buf = append(buf, tagInt64)
-			var b [8]byte
-			binary.LittleEndian.PutUint64(b[:], uint64(val))
-			buf = append(buf, b[:]...)
+			buf = appendTaggedInteger(buf, val, compactIntegers)
 		case float64:
 			buf = append(buf, tagFloat64)
 			var b [8]byte
@@ -145,6 +153,31 @@ func MarshalRow(row []any, buf []byte) []byte {
 		}
 	}
 	return buf
+}
+
+func appendTaggedInteger(buf []byte, value int64, compactIntegers bool) []byte {
+	if compactIntegers && value >= -compactIntLimit && value < compactIntLimit {
+		return binary.AppendVarint(append(buf, tagCompactInt), value)
+	}
+	return binary.LittleEndian.AppendUint64(append(buf, tagInt64), uint64(value))
+}
+
+// readRowInteger reports an invalid or truncated payload with size <= 0.
+func readRowInteger(data []byte, tag byte) (value int64, size int) {
+	if tag == tagCompactInt {
+		return binary.Varint(data[:min(len(data), compactIntMaxBytes)])
+	}
+	if len(data) < 8 {
+		return 0, 0
+	}
+	return int64(binary.LittleEndian.Uint64(data[:8])), 8
+}
+
+func rowIntegerError(tag byte, column int) error {
+	if tag == tagCompactInt {
+		return fmt.Errorf("truncated or invalid compact integer at column %d", column)
+	}
+	return fmt.Errorf("truncated int64 at column %d", column)
 }
 
 // appendTaggedString appends a string column, switching to the uint32-length
@@ -206,17 +239,17 @@ func unmarshalRowInto(data []byte, copyBytes bool, row []any, exactIntegers bool
 			}
 			row[i] = data[off] != 0
 			off++
-		case tagInt64:
-			if off+8 > len(data) {
-				return nil, fmt.Errorf("truncated int64 at column %d", i)
+		case tagInt64, tagCompactInt:
+			value, size := readRowInteger(data[off:], tag)
+			if size <= 0 {
+				return nil, rowIntegerError(tag, i)
 			}
-			value := int64(binary.LittleEndian.Uint64(data[off : off+8]))
 			if exactIntegers {
 				row[i] = value
 			} else {
 				row[i] = float64(value)
 			}
-			off += 8
+			off += size
 		case tagFloat64:
 			if off+8 > len(data) {
 				return nil, fmt.Errorf("truncated float64 at column %d", i)
@@ -372,6 +405,12 @@ func rowColumnPayload(data []byte, column int, shortTag, longTag byte) ([]byte, 
 				return nil, fmt.Errorf("truncated number at column %d", i)
 			}
 			off += 8
+		case tagCompactInt:
+			_, size := readRowInteger(data[off:], tag)
+			if size <= 0 {
+				return nil, rowIntegerError(tag, i)
+			}
+			off += size
 		case tagString, tagBytes, tagLongString, tagLongBytes, tagJSON:
 			wide := tag == tagLongString || tag == tagLongBytes || tag == tagJSON
 			payload, next, err := readRowPayload(data, off, i, wide)
@@ -427,24 +466,33 @@ func DecodeIntegerPrefixPayload(data []byte, integers []int64, text bool) ([]byt
 	}
 	off := 2
 	for i := range integers {
-		if len(data)-off < 9 {
+		if off >= len(data) {
 			return nil, fmt.Errorf("truncated integer at column %d", i)
 		}
-		bits := binary.LittleEndian.Uint64(data[off+1 : off+9])
-		switch data[off] {
-		case tagInt64:
-			integers[i] = int64(bits)
+		tag := data[off]
+		off++
+		switch tag {
+		case tagInt64, tagCompactInt:
+			value, size := readRowInteger(data[off:], tag)
+			if size <= 0 {
+				return nil, rowIntegerError(tag, i)
+			}
+			integers[i] = value
+			off += size
 		case tagFloat64:
-			value := math.Float64frombits(bits)
+			if len(data)-off < 8 {
+				return nil, fmt.Errorf("truncated integer at column %d", i)
+			}
+			value := math.Float64frombits(binary.LittleEndian.Uint64(data[off : off+8]))
 			integer := int64(value)
 			if value < -0x1p63 || value >= 0x1p63 || value != float64(integer) {
 				return nil, fmt.Errorf("row column %d is not an integer", i)
 			}
 			integers[i] = integer
+			off += 8
 		default:
 			return nil, fmt.Errorf("row column %d is not an integer", i)
 		}
-		off += 9
 	}
 	return readFinalRowPayload(data, off, len(integers), text)
 }
@@ -487,6 +535,10 @@ func readFinalRowPayload(data []byte, off, column int, text bool) ([]byte, error
 }
 
 func unmarshalRowColumn(data []byte, column int, copyBytes bool) (any, error) {
+	return unmarshalRowColumnValue(data, column, copyBytes, false)
+}
+
+func unmarshalRowColumnValue(data []byte, column int, copyBytes, exactIntegers bool) (any, error) {
 	if len(data) < 2 {
 		return nil, fmt.Errorf("row data too short")
 	}
@@ -516,14 +568,17 @@ func unmarshalRowColumn(data []byte, column int, copyBytes bool) (any, error) {
 			if want {
 				return value, nil
 			}
-		case tagInt64:
-			if off+8 > len(data) {
-				return nil, fmt.Errorf("truncated int64 at column %d", i)
+		case tagInt64, tagCompactInt:
+			value, size := readRowInteger(data[off:], tag)
+			if size <= 0 {
+				return nil, rowIntegerError(tag, i)
 			}
-			value := float64(int64(binary.LittleEndian.Uint64(data[off : off+8])))
-			off += 8
+			off += size
 			if want {
-				return value, nil
+				if exactIntegers {
+					return value, nil
+				}
+				return float64(value), nil
 			}
 		case tagFloat64:
 			if off+8 > len(data) {

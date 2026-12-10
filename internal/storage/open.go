@@ -74,6 +74,9 @@ func OpenPagedArtifactBuilder(path string, maxMemoryBytes int64, pageSize int) (
 }
 
 func openDB(cfg StorageConfig, artifactPageSize int) (*DB, error) {
+	if cfg.CompactIntegerRows && cfg.Mode != ModePagedIndex {
+		return nil, fmt.Errorf("CompactIntegerRows requires paged_index storage")
+	}
 	if len(cfg.EncryptionKey) != 0 {
 		switch cfg.Mode {
 		case ModeDisk, ModeJSON, ModeIndex, ModeHybrid:
@@ -299,11 +302,7 @@ func openDB(cfg StorageConfig, artifactPageSize int) (*DB, error) {
 		if cfg.Path == "" {
 			return nil, fmt.Errorf("ModePagedIndex requires a Path")
 		}
-		mem := cfg.MaxMemoryBytes
-		if mem <= 0 {
-			mem = 64 * 1024 * 1024
-		}
-		backend, err := newPagedIndexBackend(cfg.Path, mem, cfg.ReadOnly, artifactPageSize)
+		backend, err := newPagedIndexBackend(cfg, artifactPageSize)
 		if err != nil {
 			return nil, fmt.Errorf("open paged index db: %w", err)
 		}

@@ -197,15 +197,21 @@ func newSkipListFromEntries(entries []IndexEntry) *SkipList {
 				forward: make([]*skipListNode, height),
 			}
 		}
-		for level := range node.forward {
-			last[level].forward[level] = node
-			last[level] = node
-		}
-		list.level = max(list.level, height)
-		list.length++
-		list.mutations += uint64(len(entry.RowIDs))
+		list.appendBuildNode(&last, node, len(entry.RowIDs))
 	}
 	return list
+}
+
+// appendBuildNode links a new last key using the current tails at each level.
+// It is only used to populate a private skip list before publishing it.
+func (s *SkipList) appendBuildNode(last *[skipListMaxLevel]*skipListNode, node *skipListNode, postings int) {
+	for level := range node.forward {
+		last[level].forward[level] = node
+		last[level] = node
+	}
+	s.level = max(s.level, len(node.forward))
+	s.length++
+	s.mutations += uint64(postings)
 }
 
 // randomLevel draws a tower height via repeated coin flips at p=0.5, capped

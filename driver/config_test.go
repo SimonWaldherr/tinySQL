@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"math"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -82,6 +83,9 @@ func TestOpenConfigValidation(t *testing.T) {
 		{cfg: OpenConfig{Mode: "mem", ConnMaxIdleTime: -1 * time.Second}, msg: "ConnMaxIdleTime"},
 		{cfg: OpenConfig{Mode: "mem", PingTimeout: -1 * time.Second}, msg: "PingTimeout"},
 		{cfg: OpenConfig{Mode: "other"}, msg: "unsupported mode"},
+		{cfg: OpenConfig{CompactIntegerRows: true}, msg: "CompactIntegerRows requires"},
+		{cfg: OpenConfig{Mode: "file", FilePath: "x", StorageMode: "disk", CompactIntegerRows: true}, msg: "CompactIntegerRows requires"},
+		{cfg: OpenConfig{Mode: "file", FilePath: "./:MEMORY:", StorageMode: "paged_index", CompactIntegerRows: true}, msg: "CompactIntegerRows requires"},
 	}
 
 	for _, tc := range tests {
@@ -252,5 +256,70 @@ func TestOpenConfigDSNCarriesRowBlockFiles(t *testing.T) {
 	}
 	if got := query.Get("row_block_files"); got != "1" {
 		t.Fatalf("row_block_files = %q in %s", got, dsn)
+	}
+}
+
+func TestOpenWithConfigCompactIntegerRows(t *testing.T) {
+	ctx := t.Context()
+	cfg := OpenConfig{
+		Mode:               "file",
+		FilePath:           t.TempDir(),
+		StorageMode:        "page_index",
+		CompactIntegerRows: true,
+	}
+	dsn, err := cfg.DSN()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rawQuery := splitPublicTestDSN(dsn)
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := query.Get("compact_integer_rows"); got != "1" {
+		t.Fatalf("compact_integer_rows = %q in %s", got, dsn)
+	}
+
+	db, err := OpenWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.ExecContext(ctx, "CREATE TABLE readings (value INT64)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO readings VALUES (?), (?)", -17, int64(math.MaxInt64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.CompactIntegerRows = false
+	cfg.ReadOnly = true
+	reopened, err := OpenWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	for _, want := range []int64{-17, math.MaxInt64} {
+		var got int64
+		if err := reopened.QueryRowContext(ctx, "SELECT value FROM readings WHERE value = ?", want).Scan(&got); err != nil || got != want {
+			t.Fatalf("read-only reopen: value = %d, want %d, error = %v", got, want, err)
+		}
+	}
+
+	cfg.FilePath = t.TempDir()
+	cfg.ReadOnly = false
+	legacy, err := OpenWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.CompactIntegerRows = true
+	if unexpected, err := OpenWithConfig(ctx, cfg); err == nil {
+		_ = unexpected.Close()
+		t.Fatal("enabled compact integer encoding on an existing legacy file")
 	}
 }

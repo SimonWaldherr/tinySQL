@@ -59,7 +59,7 @@ func TestPagedArtifactBuilderLimitsRetainedPageCache(t *testing.T) {
 		{4 << 20, 3 << 20, pager.DefaultPageSize},
 		{64 << 20, 48 << 20, 0},
 	} {
-		backend, err := newPagedIndexBackend(t.TempDir(), tt.budget, false, tt.artifactPageSize)
+		backend, err := newPagedIndexBackend(StorageConfig{Path: t.TempDir(), MaxMemoryBytes: tt.budget}, tt.artifactPageSize)
 		if err != nil {
 			t.Fatal(err)
 		}

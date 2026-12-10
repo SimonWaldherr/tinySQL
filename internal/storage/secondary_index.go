@@ -178,22 +178,23 @@ func (idx *SecondaryIndex) Len() int {
 	return idx.fast.Len()
 }
 
-// visitRange seeks into the authoritative representation. The cold path keeps
-// the representation stable for the callback; callbacks must not mutate or
-// re-enter the index. Callers still hold the DB content lock, as with lookup.
-func (idx *SecondaryIndex) visitRange(start []byte, visit func([]byte, []int) bool) {
+// visitRange seeks into the authoritative representation. The visitor is told
+// whether row IDs in each posting are known to be sorted. The cold path keeps
+// its representation stable while the callback runs; callbacks must not mutate
+// or re-enter the index. Callers still hold the DB content lock, as with lookup.
+func (idx *SecondaryIndex) visitRange(start []byte, visit func([]byte, []int, bool) bool) {
 	idx.mu.RLock()
 	fast := idx.fast
 	if fast != nil {
 		idx.mu.RUnlock()
-		fast.Range(start, visit)
+		fast.Range(start, func(key []byte, rowIDs []int) bool { return visit(key, rowIDs, true) })
 		return
 	}
 	defer idx.mu.RUnlock()
 	pos := sort.Search(len(idx.Entries), func(i int) bool { return bytes.Compare(idx.Entries[i].Key, start) >= 0 })
 	for ; pos < len(idx.Entries); pos++ {
 		entry := idx.Entries[pos]
-		if !visit(entry.Key, entry.RowIDs) {
+		if !visit(entry.Key, entry.RowIDs, false) {
 			return
 		}
 	}
@@ -554,7 +555,7 @@ func (t *Table) LookupSecondaryIndexPrefix(idx *SecondaryIndex, values []any) ([
 	var scratch [128]byte
 	key := canonicalIndexKeyInto(scratch[:0], values)
 	var out []int
-	idx.visitRange(key, func(entryKey []byte, rowIDs []int) bool {
+	idx.visitRange(key, func(entryKey []byte, rowIDs []int, _ bool) bool {
 		if !bytes.HasPrefix(entryKey, key) {
 			return false
 		}
@@ -898,6 +899,11 @@ func (t *Table) buildSecondaryIndex(idx *SecondaryIndex) (*SkipList, error) {
 		positions[i] = pos
 	}
 	fast := NewSkipList()
+	var last [skipListMaxLevel]*skipListNode
+	for i := range last {
+		last[i] = fast.head
+	}
+	ordered := true
 	for rowID, row := range t.Rows {
 		if len(row) < len(positions) {
 			return nil, fmt.Errorf("index %q row %d: row has %d values for %d index columns", idx.Name, rowID, len(row), len(positions))
@@ -909,6 +915,25 @@ func (t *Table) buildSecondaryIndex(idx *SecondaryIndex) (*SkipList, error) {
 				return nil, fmt.Errorf("index %q row %d: row lacks indexed column %q", idx.Name, rowID, idx.Columns[i])
 			}
 			key = appendCanonicalIndexValue(key, row[pos])
+		}
+		// Ordered input can link the new key at each tower's tail. After
+		// the first inversion, the general insert handles all later rows.
+		if ordered {
+			previous := last[0]
+			cmp := -1
+			if previous != fast.head {
+				cmp = bytes.Compare(previous.key, key)
+			}
+			if cmp < 0 {
+				fast.appendBuildNode(&last, newSinglePostingNode(key, rowID, fast.randomLevel()), 1)
+				continue
+			}
+			if cmp == 0 && !idx.Unique {
+				previous.rowIDs = append(previous.rowIDs, rowID)
+				fast.mutations++
+				continue
+			}
+			ordered = false
 		}
 		if !fast.insert(key, rowID, idx.Unique) {
 			return nil, fmt.Errorf("unique index %q: duplicate key", idx.Name)

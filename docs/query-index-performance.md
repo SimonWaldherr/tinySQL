@@ -82,3 +82,34 @@ The full root-module suite passed with `go test ./... -count=1`. Both engine
 and storage passed their complete race suites. `go vet` passed for those
 packages, and the separate `tests/gorm` and `tests/sqlpackages` compatibility
 suites also passed. Changed Go files are gofmt-clean.
+
+## Ordered index builds and small range pages
+
+The in-memory builder links new ascending keys at the skip-list tails.
+General insertion takes over at the first key that sorts earlier. For a
+bounded ordered range, the executor copies just the requested row IDs from
+sorted postings. For older unsorted postings, a bounded heap selects the
+lowest row IDs, preserving table order within equal keys.
+
+Paged-index cursors read row keys directly from the validated locator bytes
+and reuse the last table leaf within each batch. The encoded posting can
+still require overflow-page reads.
+
+The following are medians of six runs per version on an Apple M2 Max with
+Go 1.27.5 and `GOMAXPROCS=1`. The two page benchmarks time index access and
+row decoding where needed. They exclude SQL parsing and fixture creation.
+
+| Workload | Before | After | Allocated bytes per operation |
+| --- | ---: | ---: | ---: |
+| Build a unique index over 16,384 ascending keys | 2.96 ms | 1.85 ms | 1.94 MB in both runs |
+| Build the same index with shuffled keys | 5.24 ms | 5.33 ms | 1.94 MB in both runs |
+| Read 20 of 100,000 row IDs at one key in a live index | 121 µs | 70 ns | 802,976 → 160 |
+| Same page from a cold unsorted posting | 3.20 ms | 49.6 µs | 802,976 → 160 |
+| Resume a paged-index cursor for 32 of 32,768 rows at one key | 76.8 µs | 24.4 µs | 536,260 → 274,100 |
+
+```sh
+GOMAXPROCS=1 go test ./internal/storage -run '^$' \
+  -bench '^Benchmark(CreateUniqueIndex|SecondaryIndexRangePage)$' -benchmem -count=6
+GOMAXPROCS=1 go test ./internal/storage/pager -run '^$' \
+  -bench '^BenchmarkIndexRangeBatchLargePosting$' -benchmem -count=6
+```

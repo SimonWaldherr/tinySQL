@@ -873,8 +873,8 @@ func (bt *BTree) scanRangeSeeking(startKey, endKey []byte, selectKey func([]byte
 	return bt.scanRangeWithScratch(startKey, endKey, selectKey, nil, fn)
 }
 
-// When scratch is provided, the callback borrows all values, even overflow
-// values. It must consume them before returning.
+// Inline values and overflow values assembled in scratch are borrowed until
+// the callback returns. Larger overflow values have their own allocation.
 func (bt *BTree) scanRangeWithScratch(startKey, endKey []byte, selectKey func([]byte) (seek []byte, stop bool), scratch *overflowReadScratch, fn func(key, value []byte, owned bool) bool) error {
 	p := bt.pager
 	leafID, buf, err := bt.findLeafPinned(startKey)
@@ -946,7 +946,7 @@ leaves:
 					return err
 				}
 			}
-			if !fn(key, val, overflow && scratch == nil) {
+			if !fn(key, val, overflow && !scratch.reusesValue(totalSize)) {
 				return nil
 			}
 			slot++
@@ -1052,6 +1052,10 @@ type overflowReadScratch struct {
 	readAhead *pageReadWindow
 }
 
+func (s *overflowReadScratch) reusesValue(size uint32) bool {
+	return s != nil && size <= overflowScratchMaxValue
+}
+
 func (p *Pager) auditOverflowScratch() overflowReadScratch {
 	// Avoid reserving a read window for a small archive whose overflow pages
 	// are already inexpensive to retain for the rest of the audit.
@@ -1123,9 +1127,10 @@ func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scra
 		readAhead = scratch.readAhead
 	}
 	// Avoid retaining a large one-off BLOB for the rest of the scan.
-	if scratch != nil && totalSize <= overflowScratchMaxValue {
-		if cap(scratch.value) < int(totalSize) {
-			scratch.value = make([]byte, 0, int(totalSize))
+	if scratch.reusesValue(totalSize) {
+		if size := int(totalSize); size > cap(scratch.value) {
+			capacity := max(size, min(2*cap(scratch.value), overflowScratchMaxValue))
+			scratch.value = make([]byte, 0, capacity)
 		}
 		result = scratch.value[:0]
 	} else {

@@ -60,10 +60,11 @@ type pagedIndexTableMetadata struct {
 const pagedIndexFilename = "tinysql.pages"
 
 func NewPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly bool) (*PagedIndexBackend, error) {
-	return newPagedIndexBackend(dir, maxMemoryBytes, readOnly, 0)
+	return newPagedIndexBackend(StorageConfig{Path: dir, MaxMemoryBytes: maxMemoryBytes, ReadOnly: readOnly}, 0)
 }
 
-func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly bool, artifactPageSize int) (*PagedIndexBackend, error) {
+func newPagedIndexBackend(cfg StorageConfig, artifactPageSize int) (*PagedIndexBackend, error) {
+	dir, readOnly := cfg.Path, cfg.ReadOnly
 	if readOnly {
 		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 			if err == nil {
@@ -75,7 +76,7 @@ func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly bool, artif
 		return nil, err
 	}
 	path := filepath.Join(dir, pagedIndexFilename)
-	maxMemoryBytes = normalizePagedIndexMemoryLimit(maxMemoryBytes)
+	maxMemoryBytes := normalizePagedIndexMemoryLimit(cfg.MaxMemoryBytes)
 	// The page cache and table-object pool are separate residents. Splitting
 	// the caller's budget here makes MaxMemoryBytes a backend-wide limit rather
 	// than allowing each cache to consume the full amount independently.
@@ -88,12 +89,13 @@ func newPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly bool, artif
 		pageBudget = min(pageBudget, 8<<20)
 	}
 	pb, err := pager.NewPageBackend(pager.PageBackendConfig{
-		Path:              path,
-		PageSize:          artifactPageSize,
-		MaxCacheBytes:     pageBudget,
-		ReadOnly:          readOnly,
-		CompactAppendRows: artifactBuild,
-		ArtifactBuild:     artifactBuild,
+		Path:               path,
+		PageSize:           artifactPageSize,
+		MaxCacheBytes:      pageBudget,
+		ReadOnly:           readOnly,
+		CompactAppendRows:  artifactBuild,
+		CompactIntegerRows: cfg.CompactIntegerRows,
+		ArtifactBuild:      artifactBuild,
 	})
 	if err != nil {
 		if readOnly && errors.Is(err, os.ErrNotExist) {

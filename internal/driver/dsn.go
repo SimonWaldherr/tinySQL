@@ -41,7 +41,10 @@ type cfg struct {
 	skipSearchIndexPersistence bool
 	// rowBlockFiles writes table files in the row-block layout
 	// (storage.StorageConfig.RowBlockFiles).
-	rowBlockFiles      bool
+	rowBlockFiles bool
+	// compactIntegerRows opts a new paged_index file into compact integer
+	// encoding (storage.StorageConfig.CompactIntegerRows).
+	compactIntegerRows bool
 	checkpointEvery    uint64
 	checkpointInterval time.Duration
 	checkpointMaxBytes int64
@@ -127,6 +130,9 @@ func parseDSN(dsn string) (cfg, error) {
 		if err := applyQueryOptions(query, &c); err != nil {
 			return c, err
 		}
+	}
+	if c.compactIntegerRows && (!c.modeSet || c.mode != storage.ModePagedIndex || c.filePath == "") {
+		return c, fmt.Errorf("tinysql: compact_integer_rows requires mode=paged_index and a file path")
 	}
 	return c, nil
 }

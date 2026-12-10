@@ -277,6 +277,8 @@ type PagerConfig struct {
 	// ArtifactBuild is only for a fresh, disposable database whose caller
 	// abandons it on error and syncs it before publishing it.
 	ArtifactBuild bool
+	// CompactIntegerRows selects the row encoding when creating the file.
+	CompactIntegerRows bool
 }
 
 // Pager manages page-level I/O, WAL, buffer pool, and free-list.
@@ -345,6 +347,9 @@ func OpenPager(cfg PagerConfig) (*Pager, error) {
 
 	if isNew {
 		sb := NewSuperblock(uint32(ps))
+		if cfg.CompactIntegerRows {
+			sb.FeatureFlags |= FeatureCompactIntegers
+		}
 		buf := MarshalSuperblock(sb, ps)
 		if _, err := f.WriteAt(buf, 0); err != nil {
 			_ = f.Close()
@@ -362,6 +367,10 @@ func OpenPager(cfg PagerConfig) (*Pager, error) {
 		if err != nil {
 			_ = f.Close()
 			return nil, err
+		}
+		if cfg.CompactIntegerRows && sb.FeatureFlags&FeatureCompactIntegers == 0 {
+			_ = f.Close()
+			return nil, fmt.Errorf("compact integer rows require a new paged file or one already using this format")
 		}
 		p.sb = sb
 		p.pageSize = int(sb.PageSize) // honour on-disk page size

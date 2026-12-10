@@ -9,6 +9,42 @@ import (
 	"testing"
 )
 
+func TestCompactIntegerCorruptionStopsTableReads(t *testing.T) {
+	backend, err := NewPageBackend(PageBackendConfig{
+		Path: filepath.Join(t.TempDir(), "rows.pages"), CompactIntegerRows: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = backend.Close() })
+	data := &TableData{Name: "events", Columns: []ColumnInfo{{Name: "id"}}, Rows: [][]any{{1}, {2}}}
+	if err := backend.SaveTable("default", data); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := backend.TableEntry("default", data.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := backend.pager.BeginTx()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := NewBTree(backend.pager, entry.RootPageID)
+	// Replace the last row with a valid leaf record carrying a truncated varint.
+	if err := tree.Insert(tx, RowKey(1), []byte{1, 0, tagCompactInt, 0x80}); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.pager.CommitTx(tx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.LoadTable("default", data.Name); err == nil || !strings.Contains(err.Error(), "compact integer") {
+		t.Fatalf("table load accepted a corrupt row: %v", err)
+	}
+	if _, _, _, err := backend.ScanTableRowsBatch("default", data.Name, nil, 2); err == nil || !strings.Contains(err.Error(), "compact integer") {
+		t.Fatalf("table cursor accepted a corrupt row: %v", err)
+	}
+}
+
 func TestPackedArchiveOverflowTailRoundTrip(t *testing.T) {
 	capacity := OverflowCapacity(DefaultPageSize)
 	tests := []struct {

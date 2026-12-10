@@ -143,6 +143,7 @@ func (c *connector) openServer() (*server, error) {
 		sc.CompressFiles = c.cfg.compressFiles
 		sc.SkipSearchIndexPersistence = c.cfg.skipSearchIndexPersistence
 		sc.RowBlockFiles = c.cfg.rowBlockFiles
+		sc.CompactIntegerRows = c.cfg.compactIntegerRows
 		sc.CheckpointEvery = c.cfg.checkpointEvery
 		sc.CheckpointInterval = c.cfg.checkpointInterval
 		sc.CheckpointMaxBytes = c.cfg.checkpointMaxBytes
