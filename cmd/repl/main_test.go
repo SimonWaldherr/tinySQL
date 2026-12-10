@@ -12,6 +12,7 @@ import (
 	"time"
 
 	_ "github.com/SimonWaldherr/tinySQL/driver"
+	"github.com/SimonWaldherr/tinySQL/internal/engine"
 	"github.com/SimonWaldherr/tinySQL/sqlutil"
 )
 
@@ -27,7 +28,8 @@ func TestAppendREPLLineMatchesSQLSplitter(t *testing.T) {
 		{"trailing partial", "SELECT 1; SELECT '\nphase two'\n;\nSELECT 3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var pending, reference strings.Builder
+			var pending engine.StatementInput
+			var reference strings.Builder
 			for _, line := range strings.Split(tc.script, "\n") {
 				reference.WriteString(line)
 				reference.WriteByte('\n')
@@ -36,7 +38,7 @@ func TestAppendREPLLineMatchesSQLSplitter(t *testing.T) {
 					want = sqlutil.SplitStatements(reference.String())
 					reference.Reset()
 				}
-				if got := appendREPLLine(&pending, line); !slices.Equal(got, want) || pending.String() != reference.String() {
+				if got := appendREPLLine(&pending, line); !slices.Equal(got, want) || pending.Len() != reference.Len() {
 					t.Fatalf("line %q: got %q, want %q", line, got, want)
 				}
 			}

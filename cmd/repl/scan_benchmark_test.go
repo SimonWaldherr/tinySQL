@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/SimonWaldherr/tinySQL/internal/engine"
 )
 
 func BenchmarkREPLMultilineInsert(b *testing.B) {
@@ -23,7 +25,7 @@ func BenchmarkREPLMultilineInsert(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				var buf strings.Builder
+				var buf engine.StatementInput
 				for i, line := range lines {
 					got := appendREPLLine(&buf, line)
 					if (i == len(lines)-1 && len(got) != 1) || (i < len(lines)-1 && len(got) != 0) {
@@ -32,6 +34,23 @@ func BenchmarkREPLMultilineInsert(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkREPLMultilineTrigger(b *testing.B) {
+	lines := []string{"CREATE TRIGGER copy AFTER INSERT ON src BEGIN"}
+	for i := 0; i < 1000; i++ {
+		lines = append(lines, "INSERT INTO audit VALUES (CASE WHEN NEW.id > 0 THEN NEW.id ELSE 0 END);")
+	}
+	lines = append(lines, "END;")
+	b.ReportAllocs()
+	for b.Loop() {
+		var buf engine.StatementInput
+		for i, line := range lines {
+			if got := appendREPLLine(&buf, line); (len(got) == 1) != (i == len(lines)-1) {
+				b.Fatalf("line %d returned %d statements", i, len(got))
+			}
+		}
 	}
 }
 

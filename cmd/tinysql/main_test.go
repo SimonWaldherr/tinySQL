@@ -939,6 +939,83 @@ func TestReplHandleMeta_Dump(t *testing.T) {
 	}
 }
 
+func TestReplHandleMetaSave(t *testing.T) {
+	db := setupTestDB(t)
+	t.Cleanup(func() { _ = db.Close() })
+	users, err := db.Get("default", "users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 256 {
+		users.Rows = append(users.Rows, []any{i + 3, "Ada", "ada@example.com"})
+	}
+	r := NewRepl(db, &Config{Tenant: "default"}, "", io.Discard)
+	t.Chdir(t.TempDir())
+	const path = "snapshot.gob"
+	for _, invalid := range []string{
+		".save", ".save --compact", ".save --unknown", ".save " + path + " --unknown",
+		".save " + path + " --compact --compact",
+	} {
+		if err := r.handleMeta(invalid); err == nil || !strings.Contains(err.Error(), ".save FILE [--compact]") {
+			t.Errorf("%q: want usage error, got %v", invalid, err)
+		}
+	}
+	for _, file := range []string{path, "--compact", "--unknown"} {
+		if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("malformed .save touched %q: %v", file, err)
+		}
+	}
+
+	var legacySize int64
+	for _, variant := range []struct {
+		filename string
+		option   string
+	}{{"legacy.gob", ""}, {"compact.gob", " --compact"}} {
+		path := variant.filename
+		if err := r.handleMeta(".save " + path + variant.option); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if variant.option == "" {
+			legacySize = info.Size()
+		} else if info.Size() >= legacySize {
+			t.Fatalf("compact snapshot is %d bytes; legacy file is %d bytes", info.Size(), legacySize)
+		}
+		restored, err := tsql.LoadFromFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = restored.Close() })
+		rows, err := restored.Get("default", "users")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows.Rows) != len(users.Rows) || rows.Rows[0][1] != "Alice" {
+			t.Fatalf("%s: restored %d rows", variant.filename, len(rows.Rows))
+		}
+	}
+}
+
+func TestReplCompactSaveRejectsDiskStorage(t *testing.T) {
+	db, err := tsql.OpenDB(tsql.StorageConfig{Mode: tsql.ModeDisk, Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	t.Chdir(t.TempDir())
+	const path = "snapshot.gob"
+	r := NewRepl(db, &Config{Tenant: "default"}, "", io.Discard)
+	if err := r.handleMeta(".save " + path + " --compact"); err == nil || !strings.Contains(err.Error(), "compact") {
+		t.Fatalf("expected an unsupported compact snapshot error, got %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected .save created %q: %v", path, err)
+	}
+}
+
 func TestReplHandleMeta_Unknown(t *testing.T) {
 	db := setupTestDB(t)
 	cfg := &Config{Tenant: "default"}

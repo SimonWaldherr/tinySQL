@@ -212,26 +212,12 @@ func (lx *lexer) tokenizeQuotedIdent(start int) token {
 // of the SQL source.
 func (lx *lexer) tokenizeQuoted(start int, quote byte, typ tokenType) token {
 	begin := start + 1
-	end := begin
-	escapes := 0
-	for {
-		i := strings.IndexByte(lx.s[end:], quote)
-		if i < 0 {
-			end = len(lx.s)
-			lx.pos = end
-			if lx.boundariesOnly {
-				lx.scriptIssue = &ScriptIssue{Offset: start, Message: "unterminated quoted value"}
-			}
-			break
-		}
-		end += i
-		if end+1 < len(lx.s) && lx.s[end+1] == quote {
-			escapes++
-			end += 2
-			continue
-		}
-		lx.pos = end + 1
-		break
+	end, escapes := scanQuotedEnd(lx.s, begin, quote)
+	lx.pos = end
+	if end < len(lx.s) {
+		lx.pos++
+	} else if lx.boundariesOnly {
+		lx.scriptIssue = &ScriptIssue{Offset: start, Message: "unterminated quoted value"}
 	}
 	if lx.boundariesOnly {
 		return token{Typ: typ, Pos: start}
@@ -256,6 +242,21 @@ func (lx *lexer) tokenizeQuoted(start int, quote byte, typ tokenType) token {
 	}
 	value.WriteString(content)
 	return token{Typ: typ, Val: value.String(), Pos: start}
+}
+
+func scanQuotedEnd(s string, pos int, quote byte) (end, escapes int) {
+	for {
+		i := strings.IndexByte(s[pos:], quote)
+		if i < 0 {
+			return len(s), escapes
+		}
+		end = pos + i
+		if end+1 == len(s) || s[end+1] != quote {
+			return end, escapes
+		}
+		pos = end + 2
+		escapes++
+	}
 }
 
 func (lx *lexer) tokenizeQuotedRunes(start int, quote byte, typ tokenType) token {

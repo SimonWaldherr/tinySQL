@@ -387,7 +387,7 @@ type Repl struct {
 	cfg      *Config
 	savePath string
 	out      io.Writer
-	buf      strings.Builder
+	buf      engine.StatementInput
 
 	mu           sync.Mutex
 	activeCancel context.CancelFunc
@@ -414,7 +414,7 @@ func (r *Repl) Run() error {
 	}
 
 	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 1024*1024), 10*1024*1024) // 10MB buffer
+	scanner.Buffer(nil, 10<<20)
 
 	// A signal listener may cancel an active query, but it must never call
 	// os.Exit from its goroutine. A second channel lets the main REPL loop
@@ -491,7 +491,7 @@ func (r *Repl) Run() error {
 				continue
 			}
 
-			if sqlText := engine.AppendStatementLine(&r.buf, line); sqlText != "" {
+			if sqlText := r.buf.AppendLine(line); sqlText != "" {
 				dirty, err := r.execute(sqlText)
 				if err != nil {
 					if errors.Is(err, context.Canceled) {
@@ -628,8 +628,15 @@ func (r *Repl) handleMeta(line string) error {
 		_, err = r.execute(string(data))
 		return err
 	case ".save":
-		if len(args) < 1 {
-			return errors.New("usage: .save FILE")
+		const usage = "usage: .save FILE [--compact]"
+		if len(args) == 0 || strings.HasPrefix(args[0], "--") || len(args) > 2 {
+			return errors.New(usage)
+		}
+		if len(args) == 2 {
+			if args[1] != "--compact" {
+				return errors.New(usage)
+			}
+			return tsql.SaveCompactToFile(r.db, args[0])
 		}
 		return tsql.SaveToFile(r.db, args[0])
 	case ".dump":
@@ -660,7 +667,7 @@ func printHelp(out io.Writer) {
 .mode MODE             Set output mode (column, list, csv, json, jsonl/ndjson, table, geojson, topojson)
 .nullvalue STRING      Use STRING in place of NULL values
 .read FILENAME         Execute SQL in FILENAME
-.save FILENAME         Write in-memory database into FILENAME
+.save FILE [--compact] Write a snapshot (compact for memory, wal, and advanced_wal)
 .schema ?TABLE?        Show the CREATE statements
 .stats                 Show database statistics
 .tables                List names of tables
@@ -1042,20 +1049,12 @@ func printResultStream(out io.Writer, stream *tsql.ResultStream, cfg *Config) er
 }
 
 func printListStream(out io.Writer, stream *tsql.ResultStream, cols []string, cfg *Config) error {
+	var line []byte
 	for stream.Next() {
 		row := stream.Row()
-		for i, col := range cols {
-			if i > 0 {
-				if _, err := io.WriteString(out, "|"); err != nil {
-					return err
-				}
-			}
-			value, _ := tsql.GetVal(row, col)
-			if _, err := io.WriteString(out, fmtScalar(value, cfg.NullValue)); err != nil {
-				return err
-			}
-		}
-		if _, err := io.WriteString(out, "\n"); err != nil {
+		line = appendListRow(line[:0], row, cols, cfg.NullValue)
+		stream.ReleaseRow(row)
+		if err := writeListRow(out, line); err != nil {
 			return err
 		}
 	}
@@ -1080,6 +1079,7 @@ func printCSVStream(out io.Writer, stream *tsql.ResultStream, cols []string, cfg
 			value, _ := tsql.GetVal(row, col)
 			values[i] = csvScalar(value)
 		}
+		stream.ReleaseRow(row)
 		if err := csvWriter.Write(values); err != nil {
 			return err
 		}
@@ -1098,7 +1098,9 @@ func printJSONStream(out io.Writer, stream *tsql.ResultStream, cols []string, li
 	if lines {
 		encoder := json.NewEncoder(out)
 		for stream.Next() {
-			fillStreamJSONRow(values, stream.Row(), cols)
+			row := stream.Row()
+			fillStreamJSONRow(values, row, cols)
+			stream.ReleaseRow(row)
 			if err := encoder.Encode(values); err != nil {
 				return err
 			}
@@ -1111,7 +1113,9 @@ func printJSONStream(out io.Writer, stream *tsql.ResultStream, cols []string, li
 	}
 	written := 0
 	for stream.Next() {
-		fillStreamJSONRow(values, stream.Row(), cols)
+		row := stream.Row()
+		fillStreamJSONRow(values, row, cols)
+		stream.ReleaseRow(row)
 		encoded, err := json.MarshalIndent(values, "  ", "  ")
 		if err != nil {
 			return err
@@ -1266,23 +1270,33 @@ func (cp *ColumnPrinter) Print(out io.Writer, rs *tsql.ResultSet, cfg *Config) e
 type ListPrinter struct{}
 
 func (lp *ListPrinter) Print(out io.Writer, rs *tsql.ResultSet, cfg *Config) error {
+	var line []byte
 	for _, row := range rs.Rows {
-		for i, col := range rs.Cols {
-			if i > 0 {
-				if _, err := io.WriteString(out, "|"); err != nil {
-					return err
-				}
-			}
-			val, _ := tsql.GetVal(row, col)
-			if _, err := io.WriteString(out, fmtScalar(val, cfg.NullValue)); err != nil {
-				return err
-			}
-		}
-		if _, err := io.WriteString(out, "\n"); err != nil {
+		line = appendListRow(line[:0], row, rs.Cols, cfg.NullValue)
+		if err := writeListRow(out, line); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func appendListRow(line []byte, row tsql.Row, cols []string, nullValue string) []byte {
+	for i, col := range cols {
+		if i > 0 {
+			line = append(line, '|')
+		}
+		value, _ := tsql.GetVal(row, col)
+		line = append(line, fmtScalar(value, nullValue)...)
+	}
+	return append(line, '\n')
+}
+
+func writeListRow(out io.Writer, line []byte) error {
+	n, err := out.Write(line)
+	if err == nil && n != len(line) {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 type CSVPrinter struct{}
@@ -1431,6 +1445,8 @@ func fmtScalar(v any, nullVal string) string {
 		return nullVal
 	}
 	switch val := v.(type) {
+	case string:
+		return val
 	case time.Time:
 		return val.Format(time.RFC3339)
 	case []byte:

@@ -70,9 +70,9 @@ existing automation, but new scripts and documentation should prefer the main
 For `SELECT` statements, `-mode list`, `csv`, `json`, `jsonl`, and `ndjson`
 consume the engine stream directly. `jsonl` and `ndjson` emit one complete JSON
 object per line, which is ideal for pipes and long-running exports. `json`
-emits one valid JSON array while rows arrive. `column`, `table`, `geojson`, and
-`topojson` retain materialized output because they need whole-result layout or
-topology construction.
+emits one valid JSON array while rows arrive. `list` writes each row in one
+operation. `column`, `table`, `geojson`, and `topojson` retain materialized
+output because they need whole-result layout or topology construction.
 
 The engine preserves exact semantics: queries requiring a global result first
 (for example `ORDER BY`, `GROUP BY`, joins, or `DISTINCT`) begin output after
@@ -84,6 +84,8 @@ in the REPL it returns to the prompt rather than terminating a goroutine.
 Prompt is `tinysql> ` (`   ...> ` while a statement is incomplete). Ctrl+C
 discards a partial statement; on an empty buffer it exits. While a query is
 running, Ctrl+C cancels that query and returns to the prompt.
+Both shells resume scanning from the last checked line when you paste a
+multiline statement, including triggers and quoted values.
 
 | Command | Description |
 |---------|-------------|
@@ -96,11 +98,23 @@ running, Ctrl+C cancels that query and returns to the prompt.
 | `.timer on\|off\|profile` | Show total or detailed SQL timing, or report the current mode without an argument |
 | `.nullvalue STRING` | Print STRING for NULL values |
 | `.read FILENAME` | Execute SQL in FILENAME |
-| `.save FILENAME` | Write in-memory database to FILENAME |
+| `.save FILE [--compact]` | Write a GOB snapshot. Compact snapshots support `memory`, `wal`, and `advanced_wal`. |
 | `.dump [TABLE...]` | Dump tables as INSERT statements |
 | `.import FILE [TABLE]` | Import a file into a table (CSV, JSON, GeoJSON, TopoJSON, KML, OSM XML, GeoPackage, MBTiles, ...) |
 | `.count [TABLE...]` | Show row counts |
 | `.stats` | Database statistics |
+
+### REPL benchmarks
+
+On an Apple M2 Max with Go 1.27.5, scanning and splitting the input for a
+1,000-statement trigger took 0.83 ms, down from 171 ms. Streaming 10,000 rows
+as `list` output used one write per row, down from six in the three-column
+fixture. The output benchmark includes query execution.
+
+```sh
+GOMAXPROCS=2 go test ./cmd/repl -run '^$' -bench '^BenchmarkREPLMultilineTrigger$' -benchmem -count=3
+GOMAXPROCS=2 go test ./cmd/tinysql -run '^$' -bench '^BenchmarkCLI(ListOutput|ResultExport)$' -benchmem -count=3
+```
 
 ## Query timing
 

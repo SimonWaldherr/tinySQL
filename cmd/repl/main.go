@@ -111,7 +111,7 @@ func runREPL(db *sql.DB, echo bool, format string, beautiful bool, htmlMode bool
 	// Scanner token limit is 64K by default; allow larger statements/files.
 	sc.Buffer(make([]byte, 1024), 4*1024*1024)
 
-	var buf strings.Builder
+	var buf engine.StatementInput
 	firstPrompt := true
 
 	// If stdin is not a terminal (e.g., redirected from a file) suppress
@@ -185,8 +185,8 @@ func runREPL(db *sql.DB, echo bool, format string, beautiful bool, htmlMode bool
 	}
 }
 
-func appendREPLLine(buf *strings.Builder, line string) []string {
-	script := engine.AppendStatementLine(buf, line)
+func appendREPLLine(buf *engine.StatementInput, line string) []string {
+	script := buf.AppendLine(line)
 	if script == "" {
 		return nil
 	}

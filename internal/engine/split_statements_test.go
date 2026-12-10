@@ -2,6 +2,7 @@ package engine
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -98,6 +99,38 @@ func FuzzSplitStatements(f *testing.F) {
 			if statement == "" {
 				t.Fatal("empty statement")
 			}
+		}
+	})
+}
+
+func FuzzStatementInput(f *testing.F) {
+	for _, seed := range []string{
+		"SELECT 1;\nSELECT 2\nGO -- end\nSELECT 3",
+		"SELECT 1; /* still open;\n comment ;\n*/\nSELECT 2;",
+		"SELECT 'literal;\nGO; ''quote''\nclosed';\nSELECT \"a;\n\"\"b\";",
+		"SELECT X'00;\n01\n02';\rGO",
+		"CREATE TRIGGER t BEGIN\nSELECT CASE WHEN x THEN y END;\nGO\nEND;",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, script string) {
+		var input StatementInput
+		var reference strings.Builder
+		for line := range strings.SplitSeq(script, "\n") {
+			reference.WriteString(line)
+			reference.WriteByte('\n')
+			var want string
+			if StatementComplete(reference.String()) {
+				want = reference.String()
+				reference.Reset()
+			}
+			if got := input.AppendLine(line); got != want || input.Len() != reference.Len() {
+				t.Fatalf("after %q: completed %q (want %q), pending %d bytes (want %d)", line, got, want, input.Len(), reference.Len())
+			}
+		}
+		input.Reset()
+		if got := input.AppendLine("SELECT 1;"); got != "SELECT 1;\n" {
+			t.Fatalf("after reset: got %q", got)
 		}
 	})
 }

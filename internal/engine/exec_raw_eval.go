@@ -60,17 +60,11 @@ func projectRawRowInto(plan *simpleSelectPlan, raw []any, out Row) error {
 // nearly-free scalar functions, dwarfing the cost of the functions
 // themselves. Pooling is safe specifically here because ResultStream.Row's
 // own doc comment already establishes the invariant this relies on: "Row is
-// valid until the next call to Next." database/sql's driver (the only
-// current caller of ReleaseRow) reads every value it needs out of a row via
-// copyRow before its next call to stream.Next(), so by the time it calls
-// ReleaseRow the map is not referenced anywhere else -- not by the stream
-// (Next overwrites its one `current` field before producing another row),
-// not by the channel (the row has already been received off it), and not by
-// the driver itself (copyRow copies values out, never the map). A consumer
-// that never calls ReleaseRow (a caller using ExecuteStream directly, e.g.
-// cmd/server or cmd/tinysql) simply forgoes the reuse; sync.Pool.Get/Put are
-// safe under concurrent use from the producer and consumer goroutines, and
-// Put accepts a map regardless of which path allocated it.
+// valid until the next call to Next." The database/sql driver and CLI output
+// formatters call ReleaseRow once they have extracted the values they need.
+// The consumer owns the row at that point, and Next overwrites its reference
+// before exposing another row. Consumers that keep the map forgo the reuse.
+// The pool is safe for the producer and consumer to use concurrently.
 var rawRowPool = sync.Pool{
 	New: func() any { return make(Row) },
 }

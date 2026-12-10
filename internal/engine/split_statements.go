@@ -55,11 +55,24 @@ func StatementComplete(script string) bool {
 	return complete
 }
 
-// AppendStatementLine appends a line to an incomplete REPL buffer. It resets
-// the buffer and returns the script once the final statement is complete.
-func AppendStatementLine(buf *strings.Builder, line string) string {
-	buf.WriteString(line)
-	buf.WriteByte('\n')
+// StatementInput collects lines in an interactive shell. Its zero value is
+// ready to use. It must not be copied after the first AppendLine call.
+type StatementInput struct {
+	buf        strings.Builder
+	boundaries statementBoundaries
+	pos        int
+	open       byte // first byte of an unfinished comment or literal
+}
+
+func (s *StatementInput) Len() int { return s.buf.Len() }
+
+func (s *StatementInput) Reset() { *s = StatementInput{} }
+
+// AppendLine returns and clears the buffered script when its last statement
+// completes. Each check starts at the end of the last one.
+func (s *StatementInput) AppendLine(line string) string {
+	s.buf.WriteString(line)
+	s.buf.WriteByte('\n')
 	// Look for a terminator or the end of a trailing block comment. A carriage
 	// return can precede a GO separator within a bufio.Scanner line.
 	if !strings.ContainsAny(line, ";\r") && !strings.Contains(line, "*/") {
@@ -68,87 +81,135 @@ func AppendStatementLine(buf *strings.Builder, line string) string {
 			return ""
 		}
 	}
-	script := buf.String()
-	if !StatementComplete(script) {
+	script := s.buf.String()
+	lx := lexer{s: script, pos: s.pos, boundariesOnly: true}
+	if s.open != 0 {
+		end := statementContinuationEnd(script[s.pos:], s.open)
+		if end < 0 {
+			s.pos = len(script)
+			return ""
+		}
+		s.open = 0
+		lx.pos += end
+	}
+	s.boundaries.scan(&lx, nil)
+	s.pos = lx.pos
+	if lx.scriptIssue != nil {
+		// Lines are separated by '\n', so a quote pair or comment closer
+		// cannot straddle the saved position.
+		s.open = script[lx.scriptIssue.Offset]
 		return ""
 	}
-	buf.Reset()
+	if !s.boundaries.finished || s.boundaries.tokens != 0 {
+		return ""
+	}
+	s.Reset()
 	return script
+}
+
+// statementContinuationEnd skips the remainder of an open token. Its first
+// part was already lexed, including its contribution to statement boundaries.
+func statementContinuationEnd(s string, open byte) int {
+	switch open {
+	case '/':
+		if end := strings.Index(s, "*/"); end >= 0 {
+			return end + 2
+		}
+	case 'X', 'x':
+		if end := strings.IndexByte(s, '\''); end >= 0 {
+			return end + 1
+		}
+	default:
+		end, _ := scanQuotedEnd(s, 0, open)
+		if end < len(s) {
+			return end + 1
+		}
+	}
+	return -1
 }
 
 // scanStatements optionally visits SQL text and reports whether the input
 // ends after at least one complete statement.
 func scanStatements(script string, visit func(string, int) bool) (complete bool, issue *ScriptIssue) {
 	lx := lexer{s: script, boundariesOnly: true}
-	var (
-		start    = -1 // byte offset of the current statement's first token
-		tokens   int  // tokens seen in the current statement
-		create   bool // statement starts with CREATE
-		trigger  bool // statement is CREATE [...] TRIGGER
-		depth    int  // BEGIN/CASE nesting inside a trigger body
-		parens   int
-		finished bool
-	)
+	var boundaries statementBoundaries
+	if !boundaries.scan(&lx, visit) {
+		return false, nil
+	}
+	if visit != nil && boundaries.tokens != 0 {
+		if statement := strings.TrimSpace(script[boundaries.start:]); statement != "" {
+			visit(statement, boundaries.start)
+		}
+	}
+	return boundaries.finished && boundaries.tokens == 0 && lx.scriptIssue == nil, lx.scriptIssue
+}
+
+type statementBoundaries struct {
+	start    int // byte offset of the current statement's first token
+	tokens   int // tokens seen in the current statement
+	create   bool
+	trigger  bool
+	depth    int // BEGIN/CASE nesting inside a trigger body
+	parens   int
+	finished bool
+}
+
+// scan advances the statement boundaries and reports false if the visitor stops.
+func (s *statementBoundaries) scan(lx *lexer, visit func(string, int) bool) bool {
 	for {
 		tok := lx.nextToken()
 		if tok.Typ == tEOF {
-			break
+			return true
 		}
 		isSemicolon := tok.Typ == tSymbol && tok.Val == ";"
-		isGo := depth == 0 && parens == 0 && tok.Typ == tIdent && lx.pos-tok.Pos == 2 &&
-			strings.EqualFold(tok.Val, "GO") && isGOBatchLine(script, tok.Pos, lx.pos)
-		if depth == 0 && (isSemicolon || isGo) {
-			if start >= 0 {
-				finished = true
-				if visit != nil && !visit(strings.TrimSpace(script[start:tok.Pos]), start) {
-					return false, nil
+		isGo := s.depth == 0 && s.parens == 0 && tok.Typ == tIdent && lx.pos-tok.Pos == 2 &&
+			strings.EqualFold(tok.Val, "GO") && isGOBatchLine(lx.s, tok.Pos, lx.pos)
+		if s.depth == 0 && (isSemicolon || isGo) {
+			if s.tokens != 0 {
+				s.finished = true
+				if visit != nil && !visit(strings.TrimSpace(lx.s[s.start:tok.Pos]), s.start) {
+					return false
 				}
 			}
-			start, tokens, parens, create, trigger = -1, 0, 0, false, false
+			s.tokens, s.parens, s.create, s.trigger = 0, 0, false, false
 			continue
 		}
-		if start < 0 {
-			start = tok.Pos
+		if s.tokens == 0 {
+			s.start = tok.Pos
 		}
 		if tok.Typ == tSymbol {
 			switch tok.Val {
 			case "(":
-				parens++
+				s.parens++
 			case ")":
-				parens = max(0, parens-1)
+				s.parens = max(0, s.parens-1)
 			}
 		}
-		tokens++
+		s.tokens++
 		if tok.Typ != tIdent || tok.Val == "" {
 			continue
 		}
 		switch {
-		case tokens == 1:
-			create = lx.canonicalKeyword(tok.Val) == "CREATE"
-		case create && !trigger && tokens <= 5:
+		case s.tokens == 1:
+			s.create = lx.canonicalKeyword(tok.Val) == "CREATE"
+		case s.create && !s.trigger && s.tokens <= 5:
 			// CREATE [OR REPLACE] [TEMP] TRIGGER
-			trigger = lx.canonicalKeyword(tok.Val) == "TRIGGER"
-		case trigger:
+			s.trigger = lx.canonicalKeyword(tok.Val) == "TRIGGER"
+		case s.trigger:
 			switch lx.canonicalKeyword(tok.Val) {
 			case "BEGIN":
-				depth++
+				s.depth++
 			case "CASE":
-				if depth > 0 {
-					depth++
+				if s.depth > 0 {
+					s.depth++
 				}
 			case "END":
-				if depth > 0 {
-					depth--
+				if s.depth > 0 {
+					s.depth--
 				}
 			}
 		}
 	}
-	if visit != nil && start >= 0 {
-		if statement := strings.TrimSpace(script[start:]); statement != "" {
-			visit(statement, start)
-		}
-	}
-	return finished && start < 0 && lx.scriptIssue == nil, lx.scriptIssue
 }
 
 func isGOBatchLine(script string, start, end int) bool {
