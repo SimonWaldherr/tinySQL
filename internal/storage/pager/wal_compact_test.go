@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/golang/snappy"
 )
 
 func TestWALReplaysRawAndCompactPages(t *testing.T) {
@@ -124,7 +122,7 @@ func TestRecoveryRejectsMalformedCompactWALPage(t *testing.T) {
 		payload []byte
 		wantErr string
 	}{
-		{"wrong size", snappy.Encode(nil, make([]byte, DefaultPageSize/2)), "Snappy page size"},
+		{"wrong size", binary.AppendUvarint(nil, DefaultPageSize/2), "Snappy page size"},
 		{"invalid block", binary.AppendUvarint(nil, DefaultPageSize), "decode WAL page"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

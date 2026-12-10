@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"fmt"
 	"math/big"
 	"strings"
 )
@@ -50,8 +49,8 @@ func (db *DB) AppendStagedInsertRow(tenant, owner string, target *Table, row []a
 
 // stagedInsertTableForAppend requires db.mu for writing.
 func (db *DB) stagedInsertTableForAppend(tenant, owner string, target *Table) (*Table, error) {
-	if db.closed || db.closing {
-		return nil, fmt.Errorf("database is closed or closing")
+	if err := db.CheckOpenForWrite(); err != nil {
+		return nil, err
 	}
 	key := stagedInsertKey(tenant, target.Name)
 	if db.stagedInserts == nil {

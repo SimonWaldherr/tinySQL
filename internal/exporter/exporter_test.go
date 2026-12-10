@@ -2,9 +2,14 @@ package exporter
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/gob"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -171,6 +176,19 @@ func TestExportBinaryValuesAreUnambiguous(t *testing.T) {
 	}
 }
 
+func TestBinaryRenderingAcrossChunks(t *testing.T) {
+	data := make([]byte, 1027)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	if got, want := valueToString(data, "base64"), "base64:"+base64.StdEncoding.EncodeToString(data); got != want {
+		t.Fatal("base64 output differs from whole-value encoding")
+	}
+	if got, want := valueToString(data, "HEX"), "hex:"+hex.EncodeToString(data); got != want {
+		t.Fatal("hex output differs from whole-value encoding")
+	}
+}
+
 func TestExportTableManifest(t *testing.T) {
 	db := storage.NewDB()
 	table := storage.NewTable("places", []storage.Column{
@@ -194,6 +212,36 @@ func TestExportTableManifest(t *testing.T) {
 	}
 	if manifest.Columns[0].DeclaredType != "VARCHAR(80)" || !manifest.Columns[0].NotNull {
 		t.Fatalf("schema manifest = %#v", manifest.Columns)
+	}
+}
+
+func TestManifestFingerprintMatchesOriginalEncoding(t *testing.T) {
+	type code int
+	rows := [][]any{
+		{nil, []byte(nil), []byte{0xab, 0x27, 0xff}, true, code(4)},
+		{time.Date(2026, 2, 24, 16, 5, 6, 7, time.FixedZone("zone", 3600)), "a:b\x00é", -25, math.Copysign(0, -1), 1.25e42},
+		{},
+	}
+	h := sha256.New()
+	for _, row := range rows {
+		for _, cell := range row {
+			var kind, value string
+			switch x := cell.(type) {
+			case nil:
+				kind = "null"
+			case []byte:
+				kind, value = "blob", base64.StdEncoding.EncodeToString(x)
+			case time.Time:
+				kind, value = "time", x.UTC().Format(time.RFC3339Nano)
+			default:
+				kind, value = fmt.Sprintf("%T", cell), fmt.Sprint(cell)
+			}
+			fmt.Fprintf(h, "%s:%d:%s\x00", kind, len(value), value)
+		}
+		h.Write([]byte{0xff})
+	}
+	if got, want := tableDataSHA256(rows), fmt.Sprintf("%x", h.Sum(nil)); got != want {
+		t.Fatalf("fingerprint = %s, want %s", got, want)
 	}
 }
 
@@ -222,8 +270,39 @@ func TestExportXML(t *testing.T) {
 	}
 }
 
+func TestExportXMLPreservesEscapingAndEmptyFields(t *testing.T) {
+	rs := &engine.ResultSet{
+		Cols: []string{"Name", "", "Data"},
+		Rows: []engine.Row{
+			{"name": "a<&\nb", "data": []byte{0, 0xff}},
+			nil,
+		},
+	}
+	const want = `<rows>
+  <row>
+    <Name>a&lt;&amp;&#xA;b</Name>
+    <Fields></Fields>
+    <Data>base64:AP8=</Data>
+  </row>
+  <row>
+    <Name></Name>
+    <Fields></Fields>
+    <Data></Data>
+  </row>
+</rows>`
+	var got bytes.Buffer
+	if err := ExportXML(&got, rs); err != nil {
+		t.Fatal(err)
+	}
+	if got.String() != want {
+		t.Fatalf("exported XML:\n%s\nwant:\n%s", got.String(), want)
+	}
+}
+
 func TestExportGOB(t *testing.T) {
 	rs := makeSample()
+	rs.Cols[0] = "ID"
+	rs.Rows[0]["unselected"] = "filtered"
 	var buf bytes.Buffer
 	if err := ExportGOB(&buf, rs); err != nil {
 		t.Fatalf("ExportGOB failed: %v", err)
@@ -236,7 +315,10 @@ func TestExportGOB(t *testing.T) {
 	if err := dec.Decode(&got); err != nil {
 		t.Fatalf("gob decode failed: %v", err)
 	}
-	if len(got.Rows) != 2 {
-		t.Fatalf("expected 2 gob rows, got %d", len(got.Rows))
+	if len(got.Rows) != 2 || got.Cols[0] != "ID" || got.Rows[0]["ID"] != 1 {
+		t.Fatalf("unexpected GOB projection: %#v", got)
+	}
+	if len(got.Rows[0]) != len(rs.Cols) {
+		t.Fatalf("GOB projection leaked unselected cells: %#v", got.Rows[0])
 	}
 }

@@ -209,6 +209,9 @@ type rowUpdateHistory struct {
 	sealed  []atomic.Pointer[rowUpdateBlock] // full blocks of rowUpdateChunk deltas
 	open    *rowUpdateBlock
 	openLen uint32
+	// Each branch owns the first pending event until a second event needs a
+	// block. A single update followed by an invalidation allocates no block.
+	first rowUpdateDelta
 	// removedTotal is the number of positions held by the removal events of the
 	// log and of the folds that carry removals (kept by add; foldRowUpdateLog and
 	// shedRemovedPositions subtract what they forget).
@@ -221,6 +224,9 @@ func (h *rowUpdateHistory) at(i int) rowUpdateDelta {
 	if block := i / rowUpdateChunk; block < len(h.sealed) {
 		return h.sealed[block].Load().deltas[i%rowUpdateChunk]
 	}
+	if h.open == nil && h.openLen == 1 && i == len(h.sealed)*rowUpdateChunk {
+		return h.first
+	}
 	return h.open.deltas[:h.openLen][i-len(h.sealed)*rowUpdateChunk]
 }
 
@@ -232,19 +238,25 @@ func (h *rowUpdateHistory) add(delta rowUpdateDelta) {
 		h.sealOpenBlock()
 		h.open, h.openLen = nil, 0
 	}
+	if h.openLen == 0 {
+		h.first = delta
+		h.openLen = 1
+		return
+	}
 
 	pos := h.openLen
-	if h.open == nil || pos == uint32(len(h.open.deltas)) || !h.open.claimed.CompareAndSwap(pos, pos+1) {
+	if h.open == nil {
+		block := &rowUpdateBlock{deltas: make([]rowUpdateDelta, rowUpdateChunk)}
+		block.deltas[0] = h.first
+		block.claimed.Store(2)
+		h.first = rowUpdateDelta{}
+		h.open = block
+	} else if pos == uint32(len(h.open.deltas)) || !h.open.claimed.CompareAndSwap(pos, pos+1) {
 		// A competing branch or a full buffer requires a private copy.
 		// Reserve less for an early fork, then grow geometrically.
-		capacity := rowUpdateChunk
-		if pos > 0 {
-			capacity = min(rowUpdateChunk, 2*int(pos))
-		}
+		capacity := min(rowUpdateChunk, 2*int(pos))
 		block := &rowUpdateBlock{deltas: make([]rowUpdateDelta, capacity)}
-		if pos > 0 {
-			copy(block.deltas, h.open.deltas[:pos])
-		}
+		copy(block.deltas, h.open.deltas[:pos])
 		block.claimed.Store(pos + 1)
 		h.open = block
 	}

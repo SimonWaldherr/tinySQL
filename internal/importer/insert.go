@@ -106,6 +106,7 @@ func insertAllRecords(
 
 	errors = make([]string, 0)
 	batch := make([][]any, 0, opts.BatchSize)
+	nulls := newNullMatcher(opts.NullLiterals)
 
 	// Helper to flush batch
 	flushBatch := func() error {
@@ -121,7 +122,7 @@ func insertAllRecords(
 	// Process all records
 	for rowNum, rec := range allRecords {
 		// Convert and validate row
-		row, err := convertRow(rec, colNames, colTypes, opts)
+		row, err := convertRow(rec, colNames, colTypes, opts, nulls)
 		if err != nil {
 			if opts.StrictTypes {
 				errors = append(errors, fmt.Sprintf("row %d: %v", rowNum+1, err))
@@ -175,6 +176,7 @@ func insertCSVRecords(
 ) (rowsInserted int64, rowsSkipped int64, errors []string, fatalErr error) {
 	errors = make([]string, 0)
 	batch := make([][]any, 0, opts.BatchSize)
+	nulls := newNullMatcher(opts.NullLiterals)
 	rowNum := 0
 
 	flushBatch := func() error {
@@ -189,7 +191,7 @@ func insertCSVRecords(
 
 	processRecord := func(rec []string) bool {
 		rowNum++
-		row, err := convertRow(rec, colNames, colTypes, opts)
+		row, err := convertRow(rec, colNames, colTypes, opts, nulls)
 		if err != nil {
 			if opts.StrictTypes {
 				errors = append(errors, fmt.Sprintf("row %d: %v", rowNum, err))
@@ -257,7 +259,7 @@ func insertCSVRecords(
 }
 
 // convertRow converts a CSV record to a typed row for insertion.
-func convertRow(rec []string, colNames []string, colTypes []storage.ColType, opts *ImportOptions) ([]any, error) {
+func convertRow(rec []string, colNames []string, colTypes []storage.ColType, opts *ImportOptions, nulls nullMatcher) ([]any, error) {
 	row := make([]any, len(colNames))
 
 	for i := 0; i < len(colNames); i++ {
@@ -266,7 +268,7 @@ func convertRow(rec []string, colNames []string, colTypes []storage.ColType, opt
 			val = rec[i]
 		}
 
-		converted, err := convertValue(val, colTypes[i], opts.DateTimeFormats, opts.NullLiterals)
+		converted, err := convertValue(val, colTypes[i], opts.DateTimeFormats, nulls)
 		if err != nil {
 			// On error, fall back to string if not strict
 			if !opts.StrictTypes {

@@ -1,21 +1,21 @@
 package storage
 
+import "io"
+
 // MemoryBackend is a no-op backend used by ModeMemory. All data lives
 // exclusively in the DB's in-memory tenants map; the backend simply reports
 // that tables don't exist on any backing store (so the DB never tries to
-// load from disk). Save/Sync are intentional no-ops – persistence is the
-// caller's responsibility (via SaveToFile or the WAL).
+// load from disk). An optional snapshot is written at shutdown.
 type MemoryBackend struct {
-	// savePath is set when the user configures a path even for memory mode.
-	// On Close we'll do a final GOB checkpoint to this path.
-	savePath string
-	db       *DB // back-pointer for Close-time save
+	savePath       string // optional final snapshot destination
+	compactOnClose bool   // use compact blocks for a new file
+	db             *DB    // back-pointer for Close-time save
 }
 
 // NewMemoryBackend creates a MemoryBackend. If savePath is non-empty, Close
 // saves a final snapshot of a writable database to that path.
 func NewMemoryBackend(savePath string) *MemoryBackend {
-	return &MemoryBackend{savePath: savePath}
+	return &MemoryBackend{savePath: savePath, compactOnClose: true}
 }
 
 func (m *MemoryBackend) setDB(db *DB) { m.db = db }
@@ -39,10 +39,24 @@ func (m *MemoryBackend) TableExists(_, _ string) bool { return false }
 func (m *MemoryBackend) Sync() error { return nil }
 
 func (m *MemoryBackend) Close() error {
-	if m.savePath != "" && m.db != nil && !m.db.IsReadOnly() {
-		return SaveToFile(m.db, m.savePath)
+	db := m.db
+	if m.savePath == "" || db == nil || db.IsReadOnly() {
+		return nil
 	}
-	return nil
+	if err := rejectLiveWALCheckpointPath(db, m.savePath); err != nil {
+		return err
+	}
+	// Writers already running finish before capture. Keep their row storage
+	// stable until encoding ends, without cloning every row header.
+	db.LockContentForRead()
+	defer db.UnlockContentForRead()
+	db.mu.RLock()
+	dump, catalog := snapshotForCheckpointLocked(db, true)
+	compact := m.compactOnClose || db.compactFileSnapshots
+	db.mu.RUnlock()
+	return writeSnapshotFile(m.savePath, func(w io.Writer) error {
+		return encodeSnapshot(w, dump, catalog, compact, true, nil)
+	})
 }
 
 func (m *MemoryBackend) Mode() StorageMode { return ModeMemory }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -118,5 +119,51 @@ func TestCommitCanceledWhileWaitingForContentLockDoesNotPublish(t *testing.T) {
 	}
 	if err := c.rollbackTx(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMemoryShutdownRejectsLateWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db.gob")
+	db, err := storage.OpenDB(storage.StorageConfig{Mode: storage.ModeMemory, Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"CREATE TABLE items (id INT)", "INSERT INTO items VALUES (1)"} {
+		stmt, err := engine.NewParser(query).ParseStatement()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := engine.Execute(t.Context(), db, "default", stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := &conn{srv: newServer(db, cfg{maxWriters: 1}), tenant: "default"}
+	tx, err := c.BeginTx(t.Context(), driver.TxOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback() })
+	if _, err := c.ExecContext(t.Context(), "INSERT INTO items VALUES (2)", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); !errors.Is(err, storage.ErrDatabaseClosing) {
+		t.Fatalf("commit after shutdown: %v", err)
+	}
+	stmt, err := engine.NewParser("INSERT INTO items VALUES (3)").ParseStatement()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Execute(t.Context(), db, "default", stmt); !errors.Is(err, storage.ErrDatabaseClosing) {
+		t.Fatalf("statement after shutdown: %v", err)
+	}
+	items, err := db.Get("default", "items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items.Rows) != 1 || items.Rows[0][0] != 1 {
+		t.Fatalf("late write modified the closed database: %v", items.Rows)
 	}
 }

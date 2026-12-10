@@ -8,9 +8,8 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"slices"
 	"sync"
-
-	"github.com/golang/snappy"
 )
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -95,15 +94,14 @@ type WALRecord struct {
 
 // WALFile manages the append-only WAL file.
 type WALFile struct {
-	mu             sync.Mutex
-	f              *os.File
-	path           string
-	pageSize       int
-	version        uint32
-	nextLSN        LSN
-	writePos       int64 // current write offset — avoids Seek syscall
-	recordBuf      []byte
-	compressedPage []byte
+	mu        sync.Mutex
+	f         *os.File
+	path      string
+	pageSize  int
+	version   uint32
+	nextLSN   LSN
+	writePos  int64 // current write offset — avoids Seek syscall
+	recordBuf []byte
 }
 
 // OpenWALFile opens or creates a WAL file. If the file exists, it validates
@@ -215,12 +213,13 @@ func (wf *WALFile) AppendRecord(rec *WALRecord) (LSN, error) {
 	payload := rec.Data
 	var flags uint32
 	if wf.version == WALVersion && rec.Type == WALRecordPageImage {
-		if wf.compressedPage == nil {
-			wf.compressedPage = make([]byte, snappy.MaxEncodedLen(wf.pageSize))
-		}
-		encoded := snappy.Encode(wf.compressedPage, payload)
-		if len(encoded) <= len(payload)-walMinSnappySavings {
-			payload, flags = encoded, walFlagSnappy
+		// Reserve the frame header and compress directly into the final
+		// record buffer. Raw pages reuse it too if compression falls short.
+		header := slices.Grow(wf.recordBuf[:0], WALRecHdrSize)[:WALRecHdrSize]
+		encoded, smaller := compressWALPage(header, payload)
+		wf.recordBuf = encoded
+		if smaller {
+			payload, flags = encoded[WALRecHdrSize:], walFlagSnappy
 		}
 	}
 	wf.recordBuf = marshalWALRecord(wf.recordBuf, rec, flags, payload)
@@ -381,17 +380,6 @@ func scanWALRecords(r io.Reader, frame []byte, version uint32, visit func(WALRec
 		}
 		offset += int64(frameSize)
 	}
-}
-
-func decodeSnappyWALPage(page, payload []byte) ([]byte, error) {
-	size, err := snappy.DecodedLen(payload)
-	if err != nil {
-		return nil, err
-	}
-	if size != len(page) {
-		return nil, fmt.Errorf("Snappy page size %d, want %d", size, len(page))
-	}
-	return snappy.Decode(page, payload)
 }
 
 func scanWALFile(path string, visit func(WALRecord, walFrameInfo) error) (int, error) {

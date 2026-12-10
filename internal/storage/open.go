@@ -137,9 +137,12 @@ func openDB(cfg StorageConfig, artifactPageSize int) (*DB, error) {
 		db.backend = mb
 		// If a path is given, try loading an existing GOB file.
 		if cfg.Path != "" {
-			if _, err := loadGOBInto(db, cfg.Path, nil); err != nil {
+			snapshot, err := readSnapshotFile(cfg.Path, nil)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil, fmt.Errorf("open memory db: %w", err)
 			}
+			snapshot.restore(db)
+			mb.compactOnClose = !snapshot.present
 		}
 
 	case ModeWAL:

@@ -65,6 +65,69 @@ func TestSQLiteBackend_BasicCRUD(t *testing.T) {
 	}
 }
 
+func BenchmarkSQLiteTableFile(b *testing.B) {
+	const rowCount = 8192
+	backend, err := NewSQLiteBackend(filepath.Join(b.TempDir(), "rows.sqlite"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = backend.Close() })
+	table := benchTable("rows", rowCount)
+	if err := backend.SaveTable("default", table); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("load", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			loaded, err := backend.LoadTable("default", table.Name)
+			if err != nil || len(loaded.Rows) != rowCount {
+				b.Fatalf("could not restore %d rows: %v", rowCount, err)
+			}
+		}
+	})
+	b.Run("save", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := backend.SaveTable("default", table); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func TestSQLiteBackend_RowBatchBoundaries(t *testing.T) {
+	backend, err := NewSQLiteBackend(filepath.Join(t.TempDir(), "rows.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = backend.Close() })
+	table := NewTable("rows", []Column{{Name: "id", Type: Int64Type}, {Name: "payload", Type: BlobType}}, false)
+	for i := 0; i < 131; i++ {
+		table.Rows = append(table.Rows, []any{int64(i), []byte{byte(i), 0xff}})
+	}
+	// This row shares a bind slot with an earlier non-NULL BLOB.
+	table.Rows[64] = table.Rows[64][:1]
+	if err := backend.SaveTable("default", table); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := backend.LoadTable("default", table.Name)
+	if err != nil || len(loaded.Rows) != len(table.Rows) {
+		t.Fatalf("could not restore table: %v", err)
+	}
+	for i, row := range loaded.Rows {
+		if row[0] != int64(i) {
+			t.Fatalf("row %d: id = %v", i, row[0])
+		}
+		if i == 64 {
+			if row[1] != nil {
+				t.Fatalf("missing cell at a batch boundary read as %v", row[1])
+			}
+		} else if b, ok := row[1].([]byte); !ok || len(b) != 2 || b[0] != byte(i) || b[1] != 0xff {
+			t.Fatalf("row %d: payload = %v", i, row[1])
+		}
+	}
+}
+
 // TestSQLiteBackend_NativeColumnTypes verifies the resulting .sqlite file
 // really is a plain SQLite table with native columns for the common types —
 // the whole point of ModeSQLite over a JSON/GOB blob — by reopening the raw

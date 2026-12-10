@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,6 +33,46 @@ func BenchmarkImportKML(b *testing.B) {
 		if result.RowsInserted != points {
 			b.Fatalf("imported %d points, want %d", result.RowsInserted, points)
 		}
+	}
+}
+
+func BenchmarkImportGeospatialStreams(b *testing.B) {
+	const points = 4096
+	var geojson, osm, routing strings.Builder
+	geojson.WriteString(`{"type":"FeatureCollection","features":[`)
+	osm.WriteString(`<osm version="0.6">`)
+	for i := 1; i <= points; i++ {
+		if i > 1 {
+			geojson.WriteByte(',')
+		}
+		fmt.Fprintf(&geojson, `{"type":"Feature","properties":{"id":%d,"name":"Point %d","active":true,"value":%.4f},"geometry":{"type":"Point","coordinates":[%.4f,48]}}`, i, i, float64(i)/3, 11+float64(i)/10000)
+		fmt.Fprintf(&osm, `<node id="%d" lon="%.4f" lat="48"/>`, i, 11+float64(i)/10000)
+		fmt.Fprintf(&routing, "{\"edge_id\":%d,\"source\":\"%d\",\"target\":\"%d\",\"cost\":1.25,\"mode\":\"walk\"}\n", i, i, i+1)
+	}
+	geojson.WriteString(`]}`)
+	osm.WriteString(`</osm>`)
+	for _, fixture := range []struct {
+		name, body string
+		importData func(context.Context, *storage.DB, string, string, io.Reader, *ImportOptions) (*ImportResult, error)
+	}{
+		{"GeoJSON", geojson.String(), ImportGeoJSON},
+		{"OSM", osm.String(), ImportOSM},
+		{"RoutingNDJSON", routing.String(), ImportRoutingGraph},
+	} {
+		b.Run(fixture.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				db := storage.NewDB()
+				result, err := fixture.importData(b.Context(), db, "default", "points", strings.NewReader(fixture.body), nil)
+				_ = db.Close()
+				if err != nil {
+					b.Fatal(err)
+				}
+				if result.RowsInserted != points {
+					b.Fatalf("imported %d points, want %d", result.RowsInserted, points)
+				}
+			}
+		})
 	}
 }
 

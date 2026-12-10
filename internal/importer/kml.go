@@ -88,22 +88,24 @@ func parseCoordinates(s string) [][]float64 {
 	parts := strings.Fields(s)
 	coords := make([][]float64, 0, len(parts))
 	for _, p := range parts {
-		comps := strings.Split(strings.TrimSpace(p), ",")
-		if len(comps) < 2 {
+		x, rest, ok := strings.Cut(p, ",")
+		if !ok {
 			continue
 		}
-		lon, errLon := strconv.ParseFloat(strings.TrimSpace(comps[0]), 64)
-		lat, errLat := strconv.ParseFloat(strings.TrimSpace(comps[1]), 64)
+		y, tail, hasAltitude := strings.Cut(rest, ",")
+		lon, errLon := strconv.ParseFloat(strings.TrimSpace(x), 64)
+		lat, errLat := strconv.ParseFloat(strings.TrimSpace(y), 64)
 		if errLon != nil || errLat != nil {
 			continue
 		}
-		coord := []float64{lon, lat}
-		if len(comps) > 2 {
-			if alt, err := strconv.ParseFloat(strings.TrimSpace(comps[2]), 64); err == nil {
-				coord = append(coord, alt)
+		if hasAltitude {
+			z, _, _ := strings.Cut(tail, ",")
+			if altitude, err := strconv.ParseFloat(strings.TrimSpace(z), 64); err == nil {
+				coords = append(coords, []float64{lon, lat, altitude})
+				continue
 			}
 		}
-		coords = append(coords, coord)
+		coords = append(coords, []float64{lon, lat})
 	}
 	return coords
 }
@@ -193,7 +195,7 @@ func kmlProperties(p kmlPlacemark) map[string]any {
 	return props
 }
 
-func kmlPlacemarkGeometry(p kmlPlacemark) any {
+func kmlPlacemarkGeometry(p kmlPlacemark) decodedGeometry {
 	if p.Point != nil {
 		return kmlPointGeometry(*p.Point)
 	}
@@ -209,28 +211,28 @@ func kmlPlacemarkGeometry(p kmlPlacemark) any {
 	return nil
 }
 
-func kmlPointGeometry(point kmlPoint) any {
+func kmlPointGeometry(point kmlPoint) decodedGeometry {
 	coords := parseCoordinates(point.Coordinates)
 	if len(coords) == 0 {
 		return nil
 	}
-	return map[string]any{"type": "Point", "coordinates": coords[0]}
+	return geoCoordinates[[]float64]{Coordinates: coords[0], Type: "Point"}
 }
 
-func kmlLineStringGeometry(line kmlLineString) any {
+func kmlLineStringGeometry(line kmlLineString) decodedGeometry {
 	coords := parseCoordinates(line.Coordinates)
 	if len(coords) == 0 {
 		return nil
 	}
-	return map[string]any{"type": "LineString", "coordinates": coords}
+	return geoCoordinates[[][]float64]{Coordinates: coords, Type: "LineString"}
 }
 
-func kmlPolygonGeometry(poly kmlPolygon) any {
+func kmlPolygonGeometry(poly kmlPolygon) decodedGeometry {
 	outer := parseCoordinates(poly.OuterBoundary.LinearRing.Coordinates)
 	if len(outer) == 0 {
 		return nil
 	}
-	rings := make([]any, 0, 1+len(poly.InnerBoundaries))
+	rings := make([][][]float64, 0, 1+len(poly.InnerBoundaries))
 	rings = append(rings, outer)
 	for _, inner := range poly.InnerBoundaries {
 		hole := parseCoordinates(inner.LinearRing.Coordinates)
@@ -238,11 +240,18 @@ func kmlPolygonGeometry(poly kmlPolygon) any {
 			rings = append(rings, hole)
 		}
 	}
-	return map[string]any{"type": "Polygon", "coordinates": rings}
+	return geoCoordinates[[][][]float64]{Coordinates: rings, Type: "Polygon"}
 }
 
-func kmlMultiGeometryValue(multi kmlMultiGeometry) any {
-	geometries := make([]any, 0, len(multi.Points)+len(multi.LineStrings)+len(multi.Polygons)+len(multi.MultiGeometries))
+type kmlGeometryCollection struct {
+	Geometries []decodedGeometry `json:"geometries"`
+	Type       string            `json:"type"`
+}
+
+func (g kmlGeometryCollection) geometryType() string { return g.Type }
+
+func kmlMultiGeometryValue(multi kmlMultiGeometry) decodedGeometry {
+	geometries := make([]decodedGeometry, 0, len(multi.Points)+len(multi.LineStrings)+len(multi.Polygons)+len(multi.MultiGeometries))
 	for _, point := range multi.Points {
 		if geom := kmlPointGeometry(point); geom != nil {
 			geometries = append(geometries, geom)
@@ -266,5 +275,5 @@ func kmlMultiGeometryValue(multi kmlMultiGeometry) any {
 	if len(geometries) == 0 {
 		return nil
 	}
-	return map[string]any{"type": "GeometryCollection", "geometries": geometries}
+	return kmlGeometryCollection{Geometries: geometries, Type: "GeometryCollection"}
 }

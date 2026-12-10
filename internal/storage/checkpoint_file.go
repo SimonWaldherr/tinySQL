@@ -74,12 +74,18 @@ func saveSnapshotFile(db *DB, filename string, explicitCompact bool, extra ...an
 		if explicitCompact && !resident {
 			return nil, diskCatalog{}, false, fmt.Errorf("compact snapshot export requires memory, wal, or advanced_wal storage, got %s", mode)
 		}
-		dump, catalog := snapshotForCheckpointLocked(db)
+		dump, catalog := snapshotForCheckpointLocked(db, false)
 		return dump, catalog, resident && (explicitCompact || db.compactFileSnapshots), nil
 	}()
 	if err != nil {
 		return err
 	}
+	return writeSnapshotFile(filename, func(w io.Writer) error {
+		return encodeSnapshot(w, dump, catalog, compact, false, extra)
+	})
+}
+
+func writeSnapshotFile(filename string, encode func(io.Writer) error) error {
 	if err := os.MkdirAll(filepath.Dir(filename), 0o755); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
@@ -109,7 +115,7 @@ func saveSnapshotFile(db *DB, filename string, explicitCompact bool, extra ...an
 		defer releaseDiskGzipWriter(gz)
 		w = gz
 	}
-	if err := encodeSnapshot(w, dump, catalog, compact, extra); err != nil {
+	if err := encode(w); err != nil {
 		return fail(err)
 	}
 	if gz != nil {
@@ -179,19 +185,26 @@ func withSnapshotFile(filename string, read func(io.Reader) error) error {
 	br := borrowDiskReader(f)
 	defer releaseDiskReader(br)
 	var r io.Reader = br
+	var archive *gzip.Reader
 	if strings.HasSuffix(strings.ToLower(filename), ".gz") {
 		gr, err := borrowDiskGzipReader(br)
 		if err != nil {
 			return err
 		}
 		defer releaseDiskGzipReader(gr)
-		r = &gr.Reader
+		archive = &gr.Reader
+		// GOB's format probe needs a buffered reader over the decoded data.
+		decoded := borrowDiskReader(archive)
+		defer releaseDiskReader(decoded)
+		r = decoded
 	}
 	if err := read(r); err != nil {
 		return err
 	}
-	if err := finishCompressedRead(r); err != nil {
-		return fmt.Errorf("verify compressed checkpoint %s: %w", filename, err)
+	if archive != nil {
+		if err := finishCompressedRead(archive); err != nil {
+			return fmt.Errorf("verify compressed checkpoint %s: %w", filename, err)
+		}
 	}
 	return nil
 }
@@ -208,13 +221,13 @@ func withSnapshotFile(filename string, read func(io.Reader) error) error {
 func SaveToWriter(db *DB, w io.Writer, extra ...any) error {
 	dump, catalog := snapshotForCheckpoint(db)
 	bw := bufio.NewWriterSize(w, serializationBufferSize)
-	if err := encodeSnapshot(bw, dump, catalog, false, extra); err != nil {
+	if err := encodeSnapshot(bw, dump, catalog, false, false, extra); err != nil {
 		return err
 	}
 	return bw.Flush()
 }
 
-func encodeSnapshot(w io.Writer, dump []diskTable, catalog diskCatalog, compact bool, extra []any) error {
+func encodeSnapshot(w io.Writer, dump []diskTable, catalog diskCatalog, compact, borrowedRows bool, extra []any) error {
 	if compact {
 		if _, err := io.WriteString(w, compactSnapshotMagic); err != nil {
 			return err
@@ -222,11 +235,21 @@ func encodeSnapshot(w io.Writer, dump []diskTable, catalog diskCatalog, compact 
 	}
 	enc := gob.NewEncoder(w)
 	if compact {
-		if err := writeCompactSnapshotTables(enc, dump); err != nil {
+		if err := writeCompactSnapshotTables(enc, dump, borrowedRows); err != nil {
 			return err
 		}
-	} else if err := enc.Encode(dump); err != nil {
-		return err
+	} else {
+		if borrowedRows {
+			for i := range dump {
+				table := &dump[i]
+				if hasDiskJSONColumns(table.Cols) {
+					table.Rows = diskRowsFromTable(table.Cols, table.Rows)
+				}
+			}
+		}
+		if err := enc.Encode(dump); err != nil {
+			return err
+		}
 	}
 	if err := enc.Encode(catalog); err != nil {
 		return err
@@ -245,10 +268,12 @@ func encodeSnapshot(w io.Writer, dump []diskTable, catalog diskCatalog, compact 
 func snapshotForCheckpoint(db *DB) ([]diskTable, diskCatalog) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
-	return snapshotForCheckpointLocked(db)
+	return snapshotForCheckpointLocked(db, false)
 }
 
-func snapshotForCheckpointLocked(db *DB) ([]diskTable, diskCatalog) {
+// borrowedRows requires the content lock to remain held until encoding has
+// finished. The encoder normalizes JSON without changing the table's rows.
+func snapshotForCheckpointLocked(db *DB, borrowedRows bool) ([]diskTable, diskCatalog) {
 	var totalTables int
 	for _, tdb := range db.tenants {
 		totalTables += len(tdb.tables)
@@ -258,7 +283,9 @@ func snapshotForCheckpointLocked(db *DB) ([]diskTable, diskCatalog) {
 		for _, t := range tdb.tables {
 			table := tableToDiskMetadata(tn, t, true, true)
 			detachDiskColumnReferences(table.Cols)
-			if hasDiskJSONColumns(table.Cols) {
+			if borrowedRows {
+				table.Rows = t.Rows
+			} else if hasDiskJSONColumns(table.Cols) {
 				table.Rows = diskRowsFromTable(table.Cols, t.Rows)
 			} else {
 				// Stored rows are immutable. Copy the row headers so later

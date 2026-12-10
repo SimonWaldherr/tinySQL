@@ -313,14 +313,14 @@ func importGeoPackageLayer(
 		return nil
 	}
 
+	values := make([]any, len(columns))
+	destinations := make([]any, len(columns))
+	for i := range values {
+		destinations[i] = &values[i]
+	}
 	rowNumber := int64(0)
 	for sourceRows.Next() {
 		rowNumber++
-		values := make([]any, len(columns))
-		destinations := make([]any, len(columns))
-		for i := range values {
-			destinations[i] = &values[i]
-		}
 		if err := sourceRows.Scan(destinations...); err != nil {
 			return nil, fmt.Errorf("scan GeoPackage layer %q row %d: %w", layer.TableName, rowNumber, err)
 		}
@@ -453,6 +453,8 @@ func geoPackageGeometryMode(requested string, srid int64) (string, storage.ColTy
 	}
 }
 
+// values come from scanning into *any, which gives each []byte its own copy.
+// The output can own those BLOBs even when the input slots are reused.
 func convertGeoPackageRow(values []any, columnTypes []storage.ColType, geometryIndex int, layer GeoPackageLayer, mode string) ([]any, error) {
 	row := make([]any, len(values))
 	for i, value := range values {
@@ -469,7 +471,10 @@ func convertGeoPackageRow(values []any, columnTypes []storage.ColType, geometryI
 			if columnTypes[i] == storage.TextType {
 				row[i] = string(value)
 			} else {
-				row[i] = append([]byte(nil), value...)
+				if len(value) == 0 {
+					value = nil
+				}
+				row[i] = value
 			}
 		case int64:
 			if columnTypes[i] == storage.BoolType {
@@ -517,9 +522,12 @@ func convertGeoPackageGeometry(value any, layer GeoPackageLayer, mode string) (a
 	}
 	switch mode {
 	case "gpkg":
-		return append([]byte(nil), body...), nil
+		return body, nil
 	case "wkb":
-		return append([]byte(nil), geometry.WKB...), nil
+		if len(geometry.WKB) == 0 {
+			return []byte(nil), nil
+		}
+		return geometry.WKB[:len(geometry.WKB):len(geometry.WKB)], nil
 	case "geojson":
 		if geometry.Empty {
 			return nil, nil

@@ -51,14 +51,15 @@ func (db *DB) HealthCheck() DBHealth {
 	for _, tdb := range db.tenants {
 		tableCount += len(tdb.tables)
 	}
+	state := db.closeState.Load()
 	health := DBHealth{
-		OK:                !db.closed && !db.closing,
+		OK:                state == dbOpen,
 		ReadOnly:          db.IsReadOnly(),
 		Mode:              db.storageMode,
 		ModeName:          db.storageMode.String(),
 		Path:              path,
-		Closed:            db.closed,
-		Closing:           db.closing,
+		Closed:            state == dbClosed,
+		Closing:           state == dbClosing,
 		SchedulerRunning:  db.scheduler != nil,
 		WALActive:         db.wal != nil,
 		AdvancedWALActive: db.advancedWAL != nil,
@@ -188,18 +189,12 @@ func (db *DB) Close() error {
 	if db == nil {
 		return nil
 	}
-	shouldClose := func() bool {
-		db.mu.Lock()
-		defer db.mu.Unlock()
-		if db.closed || db.closing {
-			return false
-		}
-		db.closing = true
-		return true
-	}()
-	if !shouldClose {
+	db.closeMu.Lock()
+	defer db.closeMu.Unlock()
+	if db.IsClosed() {
 		return nil
 	}
+	db.closeState.Store(dbClosing)
 	db.closeChangeWatchers()
 
 	var closeErr error
@@ -238,14 +233,14 @@ func (db *DB) Close() error {
 	}
 
 	db.mu.Lock()
-	db.closing = false
 	db.lastCloseAt = time.Now()
 	if closeErr == nil {
-		db.closed = true
 		db.stagedInserts = nil
 		db.lastError = ""
+		db.closeState.Store(dbClosed)
 	} else {
 		db.lastError = closeErr.Error()
+		db.closeState.Store(dbOpen)
 	}
 	db.mu.Unlock()
 

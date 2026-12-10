@@ -359,33 +359,30 @@ func encodeColumn(rows [][]any, c int, typ byte) ([]byte, byte, error) {
 	return encodeText(rows, c)
 }
 
-// appendNulls writes the presence flag of a numeric column: 0 when no value is NULL (no
-// bitmap follows), else 1 and one bit per row, set for a value that is present.
-func appendNulls(b []byte, rows [][]any, c int) []byte {
-	hasNull := false
+// numericBlock reserves space for the values and the optional presence
+// bitmap together. The bitmap is written directly into the block.
+func numericBlock(rows [][]any, c, valueBytes int) []byte {
 	for _, row := range rows {
-		if row[c] == nil {
-			hasNull = true
-			break
-		}
-	}
-	if !hasNull {
-		return append(b, 0)
-	}
-	b = append(b, 1)
-	bits := make([]byte, (len(rows)+7)/8)
-	for i, row := range rows {
 		if row[c] != nil {
-			bits[i>>3] |= 1 << (i & 7)
+			continue
 		}
+		headerLen := 1 + (len(rows)+7)/8
+		block := make([]byte, headerLen, headerLen+valueBytes)
+		block[0] = 1
+		bits := block[1:]
+		for i, row := range rows {
+			if row[c] != nil {
+				bits[i>>3] |= 1 << (i & 7)
+			}
+		}
+		return block
 	}
-	return append(b, bits...)
+	return make([]byte, 1, 1+valueBytes)
 }
 
 func encodeInts(rows [][]any, c int) ([]byte, error) {
 	// Three bytes per row accommodates common medium-sized zigzag varints.
-	b := make([]byte, 0, len(rows)*3+16)
-	b = appendNulls(b, rows, c)
+	b := numericBlock(rows, c, len(rows)*3+15)
 	for i, row := range rows {
 		switch v := row[c].(type) {
 		case nil:
@@ -402,8 +399,7 @@ func encodeInts(rows [][]any, c int) ([]byte, error) {
 }
 
 func encodeFloats(rows [][]any, c int) ([]byte, error) {
-	b := make([]byte, 0, len(rows)*8+16)
-	b = appendNulls(b, rows, c)
+	b := numericBlock(rows, c, len(rows)*8)
 	for i, row := range rows {
 		switch v := row[c].(type) {
 		case nil:
@@ -767,28 +763,26 @@ func decodeColumn(f io.ReaderAt, m *colMeta, rows [][]any, c int) error {
 	return nil
 }
 
-// readNulls reads the presence flag and bitmap written by appendNulls; present(i) tells
-// whether row i holds a value.
-func readNulls(r *reader, n int) func(int) bool {
+// readPresence returns nil for a dense column or a bitmap of present cells.
+func readPresence(r *reader, n int) []byte {
 	switch r.byte1() {
 	case 0:
-		return func(int) bool { return true }
+		return nil
 	case 1:
-		bits := r.take(uint64((n + 7) / 8))
-		return func(i int) bool { return bits[i>>3]&(1<<(i&7)) != 0 }
+		return r.take(uint64((n + 7) / 8))
 	}
 	r.fail("bad presence flag")
-	return func(int) bool { return false }
+	return nil
 }
 
 func decodeInts(r *reader, rows [][]any, c int) {
-	present := readNulls(r, len(rows))
+	present := readPresence(r, len(rows))
 	for i := range rows {
 		u := r.uvarint()
 		if r.err != nil {
 			return
 		}
-		if !present(i) {
+		if present != nil && present[i>>3]&(1<<(i&7)) == 0 {
 			continue
 		}
 		v := unzigzag(u)
@@ -801,13 +795,13 @@ func decodeInts(r *reader, rows [][]any, c int) {
 }
 
 func decodeFloats(r *reader, rows [][]any, c int) {
-	present := readNulls(r, len(rows))
+	present := readPresence(r, len(rows))
 	data := r.take(8 * uint64(len(rows)))
 	if r.err != nil {
 		return
 	}
 	for i := range rows {
-		if present(i) {
+		if present == nil || present[i>>3]&(1<<(i&7)) != 0 {
 			rows[i][c] = math.Float64frombits(binary.LittleEndian.Uint64(data[8*i:]))
 		}
 	}

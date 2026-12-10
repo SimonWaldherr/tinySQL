@@ -46,6 +46,21 @@ func BenchmarkJSONMarshalNormalization(b *testing.B) {
 	}
 }
 
+func BenchmarkJSONTableFile(b *testing.B) {
+	backend, err := NewJSONBackend(b.TempDir(), false)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = backend.Close() })
+	table := loadBenchmarkTable()
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := backend.SaveTable("default", table); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 var benchmarkJSONRows [][]any
 
 func BenchmarkJSONDiskRowNormalization(b *testing.B) {

@@ -143,30 +143,30 @@ func ImportOSM(
 }
 
 func osmNodeRow(n osmNode) []any {
-	geom := map[string]any{"type": "Point", "coordinates": []float64{n.Lon, n.Lat}}
+	geom := geoCoordinates[[2]float64]{Coordinates: [2]float64{n.Lon, n.Lat}, Type: "Point"}
 	return []any{"node", n.ID, n.Version, n.Timestamp, n.UID, n.User, n.Lat, n.Lon, osmTagsJSON(n.Tags), nil, nil, "Point", marshalJSONValue(geom)}
 }
 
 func osmWayRow(w osmWay, nodeCoords map[int64]osmCoord) []any {
 	refs := make([]int64, len(w.Nds))
-	coords := make([][]float64, 0, len(w.Nds))
+	coords := make([][2]float64, 0, len(w.Nds))
 	for i, nd := range w.Nds {
 		refs[i] = nd.Ref
 		if c, ok := nodeCoords[nd.Ref]; ok {
-			coords = append(coords, []float64{c.Lon, c.Lat})
+			coords = append(coords, [2]float64{c.Lon, c.Lat})
 		}
 	}
 
 	var geomType string
 	var geom any
 	if len(coords) == len(refs) && len(coords) >= 2 {
-		closed := len(coords) >= 4 && coords[0][0] == coords[len(coords)-1][0] && coords[0][1] == coords[len(coords)-1][1]
+		closed := len(coords) >= 4 && coords[0] == coords[len(coords)-1]
 		if closed {
 			geomType = "Polygon"
-			geom = map[string]any{"type": geomType, "coordinates": []any{coords}}
+			geom = geoCoordinates[[][][2]float64]{Coordinates: [][][2]float64{coords}, Type: geomType}
 		} else {
 			geomType = "LineString"
-			geom = map[string]any{"type": geomType, "coordinates": coords}
+			geom = geoCoordinates[[][2]float64]{Coordinates: coords, Type: geomType}
 		}
 	}
 

@@ -48,7 +48,7 @@ func snapshotDecoder(r io.Reader) (*gob.Decoder, bool, error) {
 	return gob.NewDecoder(br), true, nil
 }
 
-func writeCompactSnapshotTables(enc *gob.Encoder, dump []diskTable) error {
+func writeCompactSnapshotTables(enc *gob.Encoder, dump []diskTable, borrowedRows bool) error {
 	if err := enc.Encode(len(dump)); err != nil {
 		return err
 	}
@@ -64,12 +64,19 @@ func writeCompactSnapshotTables(enc *gob.Encoder, dump []diskTable) error {
 			return fmt.Errorf("encode table %q: %w", table.Name, err)
 		}
 		var packer compactGobPacker
+		normalizeJSON := borrowedRows && hasDiskJSONColumns(table.Cols)
 		for i, span := range spans {
-			block := packer.pack(rows[span.start:span.end], len(table.Cols))
+			blockRows := rows[span.start:span.end]
+			if normalizeJSON {
+				blockRows = diskRowsFromTable(table.Cols, blockRows)
+			}
+			block := packer.pack(blockRows, len(table.Cols))
 			if err := enc.Encode(block); err != nil {
 				return fmt.Errorf("encode table %q block %d: %w", table.Name, i, err)
 			}
-			clear(rows[span.start:span.end])
+			if !borrowedRows {
+				clear(blockRows)
+			}
 		}
 	}
 	return nil
@@ -102,8 +109,9 @@ func readSnapshotTables(dec *gob.Decoder, compact, skip bool) ([]diskTable, erro
 		table := header.Table
 		remaining := header.Rows
 		var rowBlocks [][][]any
+		var block compactGobBlock
 		for j := 0; j < header.Blocks; j++ {
-			var block compactGobBlock
+			block.resetForDecode()
 			if err := dec.Decode(&block); err != nil {
 				return nil, fmt.Errorf("decode table %q block %d: %w", table.Name, j, err)
 			}

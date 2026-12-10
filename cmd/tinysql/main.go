@@ -188,14 +188,18 @@ func runCLI(args []string) (runErr error) {
 	if err != nil {
 		return err
 	}
+	var stopSignals context.CancelFunc
 	defer func() {
+		if stopSignals != nil {
+			defer stopSignals() // Keep signals registered through the final save.
+		}
 		if savePath != "" {
-			if err := saveLegacyDatabase(db, savePath); err != nil && runErr == nil {
-				runErr = err
+			if err := saveLegacyDatabase(db, savePath); err != nil {
+				runErr = errors.Join(runErr, fmt.Errorf("save database: %w", err))
 			}
 		}
-		if err := db.Close(); err != nil && runErr == nil {
-			runErr = err
+		if err := db.Close(); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("close database: %w", err))
 		}
 	}()
 
@@ -211,10 +215,10 @@ func runCLI(args []string) (runErr error) {
 	}
 
 	runBatch := func(sql string) error {
-		return runWithSignalContext(func(ctx context.Context) error {
-			_, err := execute(ctx, db, cfg, sql, out)
-			return err
-		})
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		stopSignals = stop
+		_, err := execute(ctx, db, cfg, sql, out)
+		return err
 	}
 
 	// Scenario A: -cmd flag
@@ -243,7 +247,9 @@ func runCLI(args []string) (runErr error) {
 
 	// Scenario E: Interactive Shell (REPL)
 	repl := NewRepl(db, cfg, savePath, out)
-	return repl.Run()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	stopSignals = stop
+	return repl.Run(ctx)
 }
 
 // runWithSignalContext turns Ctrl+C and SIGTERM into context cancellation for
@@ -404,7 +410,14 @@ func NewRepl(db *tsql.DB, cfg *Config, savePath string, out io.Writer) *Repl {
 
 var errREPLExit = errors.New("leave repl")
 
-func (r *Repl) Run() error {
+func (r *Repl) Run(ctx context.Context) error {
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt)
+	defer signal.Stop(sigChan)
+	return r.run(ctx, os.Stdin, sigChan)
+}
+
+func (r *Repl) run(ctx context.Context, input io.Reader, sigChan <-chan os.Signal) error {
 	fmt.Fprintf(r.out, "TinySQL version %s (mimicking sqlite3)\n", versionString())
 	fmt.Fprintf(r.out, "Enter \".help\" for usage hints.\n")
 	if r.savePath == "" {
@@ -413,15 +426,11 @@ func (r *Repl) Run() error {
 		fmt.Fprintf(r.out, "Connected to: %s\n", r.savePath)
 	}
 
-	scanner := bufio.NewScanner(os.Stdin)
+	scanner := bufio.NewScanner(input)
 	scanner.Buffer(nil, 10<<20)
 
-	// A signal listener may cancel an active query, but it must never call
-	// os.Exit from its goroutine. A second channel lets the main REPL loop
-	// handle Ctrl+C while it is waiting for input or collecting a statement.
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sigChan)
+	// TERM cancels the session context. Ctrl+C cancels the active SQL query
+	// or lets the main loop handle an interrupt while it is waiting for input.
 	interrupts := make(chan struct{}, 1)
 	listenerDone := make(chan struct{})
 	defer close(listenerDone)
@@ -461,6 +470,8 @@ func (r *Repl) Run() error {
 	r.printPrompt()
 	for {
 		select {
+		case <-ctx.Done():
+			return nil
 		case <-interrupts:
 			if r.buf.Len() == 0 {
 				return nil
@@ -470,6 +481,9 @@ func (r *Repl) Run() error {
 			r.printPrompt()
 
 		case line, ok := <-lines:
+			if ctx.Err() != nil {
+				return nil
+			}
 			if !ok {
 				return <-scanErr
 			}
@@ -477,7 +491,11 @@ func (r *Repl) Run() error {
 
 			// Meta commands (only processed if buffer is empty)
 			if r.buf.Len() == 0 && strings.HasPrefix(trimmed, ".") {
-				if err := r.handleMeta(trimmed); err != nil {
+				err := r.handleMeta(ctx, trimmed)
+				if ctx.Err() != nil {
+					return nil
+				}
+				if err != nil {
 					if errors.Is(err, errREPLExit) {
 						return nil
 					}
@@ -492,7 +510,10 @@ func (r *Repl) Run() error {
 			}
 
 			if sqlText := r.buf.AppendLine(line); sqlText != "" {
-				dirty, err := r.execute(sqlText)
+				dirty, err := r.execute(ctx, sqlText)
+				if ctx.Err() != nil {
+					return nil
+				}
 				if err != nil {
 					if errors.Is(err, context.Canceled) {
 						fmt.Fprintln(r.out, "^C")
@@ -514,8 +535,8 @@ func (r *Repl) Run() error {
 // execute gives every interactive statement an independently cancellable
 // context. The signal listener only invokes this cancellation function, so
 // Ctrl+C aborts the current scan without terminating the process or the REPL.
-func (r *Repl) execute(sql string) (bool, error) {
-	ctx, cancel := context.WithCancel(context.Background())
+func (r *Repl) execute(parent context.Context, sql string) (bool, error) {
+	ctx, cancel := context.WithCancel(parent)
 	r.mu.Lock()
 	r.activeCancel = cancel
 	r.mu.Unlock()
@@ -547,7 +568,7 @@ func (r *Repl) printPrompt() {
 	}
 }
 
-func (r *Repl) handleMeta(line string) error {
+func (r *Repl) handleMeta(ctx context.Context, line string) error {
 	parts := strings.Fields(line)
 	if len(parts) == 0 {
 		return nil
@@ -625,7 +646,7 @@ func (r *Repl) handleMeta(line string) error {
 		if err != nil {
 			return err
 		}
-		_, err = r.execute(string(data))
+		_, err = r.execute(ctx, string(data))
 		return err
 	case ".save":
 		const usage = "usage: .save FILE [--compact]"
@@ -640,14 +661,14 @@ func (r *Repl) handleMeta(line string) error {
 		}
 		return tsql.SaveToFile(r.db, args[0])
 	case ".dump":
-		return dumpTables(r.out, r.db, r.cfg.Tenant, args)
+		return dumpTables(ctx, r.out, r.db, r.cfg.Tenant, args)
 	case ".import":
 		if len(args) < 1 {
 			return errors.New("usage: .import FILE [TABLE]")
 		}
-		return importFileCmd(r.db, r.cfg.Tenant, args, r.out)
+		return importFileCmd(ctx, r.db, r.cfg.Tenant, args, r.out)
 	case ".count":
-		return countTables(r.out, r.db, r.cfg.Tenant, args)
+		return countTables(ctx, r.out, r.db, r.cfg.Tenant, args)
 	case ".stats":
 		return showStats(r.out, r.db, r.cfg.Tenant)
 	default:
@@ -675,7 +696,7 @@ func printHelp(out io.Writer) {
 }
 
 // dumpTables outputs INSERT statements for specified tables (or all).
-func dumpTables(out io.Writer, db *tsql.DB, tenant string, args []string) error {
+func dumpTables(ctx context.Context, out io.Writer, db *tsql.DB, tenant string, args []string) error {
 	tables := db.ListTables(tenant)
 	names := make([]string, len(tables))
 	for i, t := range tables {
@@ -698,8 +719,10 @@ func dumpTables(out io.Writer, db *tsql.DB, tenant string, args []string) error 
 		names = filtered
 	}
 
-	ctx := context.Background()
 	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		tbl, err := db.Get(tenant, name)
 		if err != nil {
 			continue
@@ -742,14 +765,13 @@ func dumpTables(out io.Writer, db *tsql.DB, tenant string, args []string) error 
 // understood .csv/.tsv/.json even though ImportFile has long supported
 // .geojson/.topojson/.kml/.osm/.mbtiles/.shp/... too; delegating fixes both
 // that pre-existing gap and adds .topojson in one change.
-func importFileCmd(db *tsql.DB, tenant string, args []string, out io.Writer) error {
+func importFileCmd(ctx context.Context, db *tsql.DB, tenant string, args []string, out io.Writer) error {
 	filePath := args[0]
 	tableName := ""
 	if len(args) > 1 {
 		tableName = args[1]
 	}
 
-	ctx := context.Background()
 	result, err := tsql.ImportFile(ctx, db, tenant, tableName, filePath, nil)
 	if err != nil {
 		return err
@@ -764,7 +786,7 @@ func importFileCmd(db *tsql.DB, tenant string, args []string, out io.Writer) err
 }
 
 // countTables shows row counts for tables.
-func countTables(out io.Writer, db *tsql.DB, tenant string, args []string) error {
+func countTables(ctx context.Context, out io.Writer, db *tsql.DB, tenant string, args []string) error {
 	tables := db.ListTables(tenant)
 	names := make([]string, 0, len(tables))
 	for _, t := range tables {
@@ -787,12 +809,14 @@ func countTables(out io.Writer, db *tsql.DB, tenant string, args []string) error
 		names = filtered
 	}
 
-	ctx := context.Background()
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintf(w, "TABLE\tROWS\n")
 	fmt.Fprintf(w, "-----\t----\n")
 	total := 0
 	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		stmt, err := tsql.ParseSQL(fmt.Sprintf("SELECT COUNT(*) AS cnt FROM %s", name))
 		if err != nil {
 			continue

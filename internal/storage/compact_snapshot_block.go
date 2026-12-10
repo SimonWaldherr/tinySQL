@@ -43,6 +43,39 @@ type compactGobColumn struct {
 	Vectors [][]float64
 }
 
+// resetForDecode clears fields a GOB record can omit. Keep the previous
+// column buffers for the next block, but leave the decoded raw rows and the
+// underlying BLOB and vector values owned by their current rows.
+func (b *compactGobBlock) resetForDecode() {
+	b.RowCount = 0
+	b.Rows = nil
+	for i := range b.Columns {
+		column := &b.Columns[i]
+		next := compactGobColumn{Nulls: column.Nulls[:0]}
+		switch column.Kind {
+		case compactGobInt:
+			next.Ints = column.Ints[:0]
+		case compactGobInt64:
+			next.Int64s = column.Int64s[:0]
+		case compactGobFloat64:
+			next.Floats = column.Floats[:0]
+		case compactGobText:
+			clear(column.Text)
+			next.Text = column.Text[:0]
+		case compactGobBool:
+			next.Bools = column.Bools[:0]
+		case compactGobBytes:
+			clear(column.Bytes)
+			next.Bytes = column.Bytes[:0]
+		case compactGobVector:
+			clear(column.Vectors)
+			next.Vectors = column.Vectors[:0]
+		}
+		*column = next
+	}
+	b.Columns = b.Columns[:0]
+}
+
 type compactGobShape struct {
 	kind  uint8
 	count int

@@ -15,7 +15,6 @@ require (
 )
 
 require (
-	github.com/golang/snappy v1.0.0
 	github.com/google/uuid v1.6.0
 	github.com/robfig/cron/v3 v3.0.1
 	golang.org/x/crypto v0.59.0

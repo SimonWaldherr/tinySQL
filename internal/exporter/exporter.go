@@ -1,14 +1,17 @@
 package exporter
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/csv"
 	"encoding/gob"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -107,29 +110,46 @@ func manifestDefaultSQL(col storage.Column) string {
 
 func tableDataSHA256(rows [][]any) string {
 	h := sha256.New()
+	var encoded []byte
 	for _, row := range rows {
 		for _, cell := range row {
-			writeManifestCell(h, cell)
+			encoded = appendManifestCell(encoded[:0], cell)
+			h.Write(encoded)
 		}
 		h.Write([]byte{0xff}) // row boundary distinct from all cell encodings
 	}
-	return fmt.Sprintf("%x", h.Sum(nil))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
-func writeManifestCell(w io.Writer, v any) {
+func appendManifestCell(dst []byte, v any) []byte {
 	var kind, value string
 	switch x := v.(type) {
 	case nil:
 		kind = "null"
 	case []byte:
-		kind, value = "blob", base64.StdEncoding.EncodeToString(x)
+		dst = append(dst, "blob:"...)
+		dst = strconv.AppendInt(dst, int64(base64.StdEncoding.EncodedLen(len(x))), 10)
+		dst = append(dst, ':')
+		return append(base64.StdEncoding.AppendEncode(dst, x), 0)
 	case time.Time:
 		kind, value = "time", x.UTC().Format(time.RFC3339Nano)
+	case string:
+		kind, value = "string", x
+	case int:
+		kind, value = "int", strconv.Itoa(x)
+	case float64:
+		kind, value = "float64", strconv.FormatFloat(x, 'g', -1, 64)
+	case bool:
+		kind, value = "bool", strconv.FormatBool(x)
 	default:
 		kind, value = fmt.Sprintf("%T", v), fmt.Sprint(v)
 	}
-	_, _ = fmt.Fprintf(w, "%s:%d:%s", kind, len(value), value)
-	_, _ = w.Write([]byte{0})
+	dst = append(dst, kind...)
+	dst = append(dst, ':')
+	dst = strconv.AppendInt(dst, int64(len(value)), 10)
+	dst = append(dst, ':')
+	dst = append(dst, value...)
+	return append(dst, 0)
 }
 
 func valueToString(v any, binaryEncoding string) string {
@@ -168,13 +188,33 @@ func valueToString(v any, binaryEncoding string) string {
 	case time.Time:
 		return t.Format(time.RFC3339)
 	case []byte:
-		if strings.EqualFold(binaryEncoding, "hex") {
-			return "hex:" + fmt.Sprintf("%x", t)
-		}
-		return "base64:" + base64.StdEncoding.EncodeToString(t)
+		return blobToString(t, strings.EqualFold(binaryEncoding, "hex"))
 	default:
 		return fmt.Sprint(t)
 	}
+}
+
+func blobToString(blob []byte, asHex bool) string {
+	var text strings.Builder
+	var scratch [512]byte
+	if asHex {
+		text.Grow(len("hex:") + hex.EncodedLen(len(blob)))
+		text.WriteString("hex:")
+		for chunk := range slices.Chunk(blob, len(scratch)/2) {
+			n := hex.Encode(scratch[:], chunk)
+			text.Write(scratch[:n])
+		}
+	} else {
+		text.Grow(len("base64:") + base64.StdEncoding.EncodedLen(len(blob)))
+		text.WriteString("base64:")
+		// Make every non-final chunk divisible by three so padding only
+		// occurs at the end of the value.
+		for chunk := range slices.Chunk(blob, len(scratch)/4*3) {
+			base64.StdEncoding.Encode(scratch[:], chunk)
+			text.Write(scratch[:base64.StdEncoding.EncodedLen(len(chunk))])
+		}
+	}
+	return text.String()
 }
 
 // ExportCSV writes ResultSet rows as CSV to w. Column order is preserved.
@@ -211,9 +251,17 @@ func jsonRowMap(r engine.Row, cols []string, opts Options) map[string]any {
 }
 
 func resultColumnKeys(cols []string) []string {
-	keys := make([]string, len(cols))
+	keys := cols
+	copied := false
 	for i, col := range cols {
-		keys[i] = strings.ToLower(col)
+		key := strings.ToLower(col)
+		if key != col {
+			if !copied {
+				keys = slices.Clone(cols)
+				copied = true
+			}
+			keys[i] = key
+		}
 	}
 	return keys
 }
@@ -353,6 +401,8 @@ func ExportGeoJSON(w io.Writer, rs *engine.ResultSet, geomCol string, opts Optio
 		return fmt.Errorf("ExportGeoJSON: %w", err)
 	}
 	lowerGeomCol := strings.ToLower(geomCol)
+	columns := geometryPropertyColumns(rs.Cols, lowerGeomCol)
+	props := make(map[string]any, len(columns))
 
 	if _, err := io.WriteString(w, `{"type":"FeatureCollection","features":[`); err != nil {
 		return err
@@ -377,14 +427,7 @@ func ExportGeoJSON(w io.Writer, rs *engine.ResultSet, geomCol string, opts Optio
 		if _, err := io.WriteString(w, `,"properties":`); err != nil {
 			return err
 		}
-		props := make(map[string]any, len(rs.Cols))
-		for _, c := range rs.Cols {
-			lc := strings.ToLower(c)
-			if lc == lowerGeomCol || lc == "geometry_type" {
-				continue
-			}
-			props[c] = jsonValue(r[lc], opts)
-		}
+		fillGeometryProperties(props, r, columns, opts)
 		var b []byte
 		if opts.PrettyJSON {
 			b, err = json.MarshalIndent(props, "", "  ")
@@ -405,15 +448,40 @@ func ExportGeoJSON(w io.Writer, rs *engine.ResultSet, geomCol string, opts Optio
 	return err
 }
 
+type geometryPropertyColumn struct{ name, key string }
+
+func geometryPropertyColumns(cols []string, geomKey string) []geometryPropertyColumn {
+	properties := make([]geometryPropertyColumn, 0, len(cols))
+	for _, name := range cols {
+		key := strings.ToLower(name)
+		if key != geomKey && key != "geometry_type" {
+			properties = append(properties, geometryPropertyColumn{name, key})
+		}
+	}
+	return properties
+}
+
+func fillGeometryProperties(props map[string]any, row engine.Row, cols []geometryPropertyColumn, opts Options) {
+	for _, col := range cols {
+		props[col.name] = jsonValue(row[col.key], opts)
+	}
+}
+
+type jsonBlob struct {
+	Type string `json:"$tinysql"`
+	Data []byte `json:"base64"`
+}
+
 func jsonValue(v any, opts Options) any {
 	b, ok := v.([]byte)
 	if !ok || strings.EqualFold(opts.JSONBinaryMode, "legacy-string") {
 		return v
 	}
-	return map[string]string{
-		"$tinysql": "blob",
-		"base64":   base64.StdEncoding.EncodeToString(b),
+	if b == nil {
+		// The BLOB envelope has always encoded nil and empty BLOBs as "".
+		b = []byte{}
 	}
+	return jsonBlob{Type: "blob", Data: b}
 }
 
 // ExportSQL writes ResultSet rows as INSERT statements for tableName.
@@ -459,10 +527,30 @@ func appendSQLLiteral(dst []byte, v any) []byte {
 			dst = append(dst, hex[b>>4], hex[b&15])
 		}
 		return append(dst, '\'')
+	case bool:
+		return strconv.AppendBool(dst, t)
 	case int:
+		return strconv.AppendInt(dst, int64(t), 10)
+	case int8:
+		return strconv.AppendInt(dst, int64(t), 10)
+	case int16:
+		return strconv.AppendInt(dst, int64(t), 10)
+	case int32:
 		return strconv.AppendInt(dst, int64(t), 10)
 	case int64:
 		return strconv.AppendInt(dst, t, 10)
+	case uint:
+		return strconv.AppendUint(dst, uint64(t), 10)
+	case uint8:
+		return strconv.AppendUint(dst, uint64(t), 10)
+	case uint16:
+		return strconv.AppendUint(dst, uint64(t), 10)
+	case uint32:
+		return strconv.AppendUint(dst, uint64(t), 10)
+	case uint64:
+		return strconv.AppendUint(dst, t, 10)
+	case float32:
+		return strconv.AppendFloat(dst, float64(t), 'f', -1, 32)
 	case float64:
 		return strconv.AppendFloat(dst, t, 'f', -1, 64)
 	default:
@@ -483,41 +571,44 @@ func appendSQLText(dst []byte, value string) []byte {
 	}
 }
 
-type xmlField struct {
-	XMLName xml.Name
-	Value   string `xml:",chardata"`
-}
-
-type xmlRow struct {
-	Fields []xmlField `xml:",any"`
-}
-
 // ExportXML writes ResultSet as simple XML: <rows><row><col>value</col>...</row>...</rows>
 func ExportXML(w io.Writer, rs *engine.ResultSet) error {
-	enc := xml.NewEncoder(w)
-	enc.Indent("", "  ")
-	root := xml.StartElement{Name: xml.Name{Local: "rows"}}
-	if err := enc.EncodeToken(root); err != nil {
-		return err
-	}
+	out := bufio.NewWriter(w)
+	// bufio.Writer returns any buffered write error when a row is flushed.
+	write := func(s string) { _, _ = out.WriteString(s) }
+	write("<rows>")
 	keys := resultColumnKeys(rs.Cols)
-	row := xmlRow{Fields: make([]xmlField, len(keys))}
+	type fieldTags struct{ start, end string }
+	tags := make([]fieldTags, len(keys))
 	for i, col := range rs.Cols {
-		row.Fields[i].XMLName.Local = col
-	}
-	rowElement := xml.StartElement{Name: xml.Name{Local: "row"}}
-	for _, r := range rs.Rows {
-		for i, key := range keys {
-			row.Fields[i].Value = valueToString(r[key], "base64")
+		if col == "" {
+			// encoding/xml used the row field name when XMLName was empty.
+			col = "Fields"
 		}
-		if err := enc.EncodeElement(&row, rowElement); err != nil {
+		tags[i] = fieldTags{"\n    <" + col + ">", "</" + col + ">"}
+	}
+	for _, r := range rs.Rows {
+		write("\n  <row>")
+		for i, key := range keys {
+			write(tags[i].start)
+			if err := xml.EscapeText(out, []byte(valueToString(r[key], "base64"))); err != nil {
+				return err
+			}
+			write(tags[i].end)
+		}
+		if len(keys) > 0 {
+			write("\n  ")
+		}
+		write("</row>")
+		if err := out.Flush(); err != nil {
 			return err
 		}
 	}
-	if err := enc.EncodeToken(root.End()); err != nil {
-		return err
+	if len(rs.Rows) > 0 {
+		write("\n")
 	}
-	return enc.Flush()
+	write("</rows>")
+	return out.Flush()
 }
 
 // ExportGOB encodes the ResultSet.Rows using gob to w.
@@ -531,18 +622,20 @@ func ExportGOB(w io.Writer, rs *engine.ResultSet) error {
 		Cols: rs.Cols,
 		Rows: make([]map[string]any, len(rs.Rows)),
 	}
+	keys := resultColumnKeys(rs.Cols)
+	sameSpelling := slices.Equal(rs.Cols, keys)
 	for i, r := range rs.Rows {
 		// ResultSet rows normally already contain exactly the lower-case display
 		// columns. Reuse that map directly; GOB only reads it during this call.
 		// Aliased/qualified projections retain the compatibility path below,
 		// which rewrites keys to their display spelling and filters extras.
-		if gobRowMatchesColumns(r, rs.Cols) {
+		if sameSpelling && gobRowMatchesColumns(r, keys) {
 			wrapper.Rows[i] = map[string]any(r)
 			continue
 		}
 		m := make(map[string]any, len(rs.Cols))
-		for _, c := range rs.Cols {
-			m[c] = r[strings.ToLower(c)]
+		for i, c := range rs.Cols {
+			m[c] = r[keys[i]]
 		}
 		wrapper.Rows[i] = m
 	}
@@ -554,9 +647,6 @@ func gobRowMatchesColumns(row engine.Row, cols []string) bool {
 		return false
 	}
 	for _, col := range cols {
-		if col != strings.ToLower(col) {
-			return false
-		}
 		if _, ok := row[col]; !ok {
 			return false
 		}

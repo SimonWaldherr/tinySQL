@@ -93,15 +93,16 @@ type GeoPackageLayer = importer.GeoPackageLayer
 // Supported formats:
 //   - CSV (.csv) - Comma-separated values with auto-detected delimiters
 //   - TSV (.tsv, .tab) - Tab-separated values
-//   - JSON (.json) - Array of objects format: [{"id": 1, "name": "Alice"}, ...]
+//   - JSON (.json), JSON Lines (.jsonl, .ndjson)
 //   - YAML (.yaml, .yml) - Sequence of mappings or a single mapping
 //   - XML (.xml) - Simple row-based XML (limited support)
-//   - GeoJSON (.geojson), KML (.kml), Shapefile (.shp)
-//   - Shapefile ZIP archives (.zip)
+//   - Excel workbooks (.xlsx)
+//   - GeoJSON (.geojson), TopoJSON (.topojson), KML (.kml)
+//   - Shapefile (.shp) and Shapefile ZIP archives (.zip), with the shapefile build tag
 //   - OSM XML (.osm, .osm.xml)
-//   - OGC GeoPackage (.gpkg, .gpkx) and MBTiles (.mbtiles)
+//   - OGC GeoPackage (.gpkg, .gpkx, .geopackage) and MBTiles (.mbtiles), with the sqliteimport build tag
 //   - Routing graph (.rg, .routinggraph)
-//   - Compressed (.gz) - Transparent gzip decompression
+//   - Gzip-compressed CSV and TSV (.csv.gz, .tsv.gz, .tab.gz)
 //
 // Example:
 //

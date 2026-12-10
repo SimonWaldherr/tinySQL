@@ -5,8 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -18,7 +22,7 @@ import (
 // numeric cell styled (via its "s" attribute + styles.xml's custom date
 // number format) as a date, so ImportXLSX's serial-date conversion path can
 // be exercised without depending on a real Excel-produced fixture file.
-func buildMinimalXLSX(t *testing.T, dateCellValue string) []byte {
+func buildMinimalXLSX(t testing.TB, dateCellValue string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
@@ -89,6 +93,177 @@ func TestImportXLSXDateConversion(t *testing.T) {
 	}
 	if got.Year() != 2021 || got.Month() != time.March || got.Day() != 15 {
 		t.Fatalf("event_date = %v, want 2021-03-15", got)
+	}
+}
+
+func TestImportXLSXFileHonorsLimitAndCancellation(t *testing.T) {
+	data := buildMinimalXLSX(t, "1")
+	path := filepath.Join(t.TempDir(), "dates.xlsx")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	db := storage.NewDB()
+	defer db.Close()
+	opts := ImportOptions{HeaderMode: "present", MaxInputBytes: int64(len(data) - 1)}
+	if _, err := importXLSXFile(t.Context(), db, "default", "dates", file, &opts); !errors.Is(err, ErrInputTooLarge) {
+		t.Fatalf("expected the input byte limit error, got %v", err)
+	}
+	opts.MaxInputBytes++
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := importXLSXFile(ctx, db, "default", "dates", file, &opts); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected a canceled import, got %v", err)
+	}
+	result, err := importXLSXFile(t.Context(), db, "default", "dates", file, &opts)
+	if err != nil || result.RowsInserted != 1 {
+		t.Fatalf("expected one row at the exact limit, got %+v: %v", result, err)
+	}
+}
+
+func BenchmarkImportXLSXWithMedia(b *testing.B) {
+	data := buildMinimalXLSX(b, "1")
+	base, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		b.Fatal(err)
+	}
+	path := filepath.Join(b.TempDir(), "dates.xlsx")
+	file, err := os.Create(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	archive := zip.NewWriter(file)
+	for _, entry := range base.File {
+		if err := archive.Copy(entry); err != nil {
+			b.Fatal(err)
+		}
+	}
+	// An unrelated workbook part, such as an embedded image that is already
+	// compressed. The importer only needs the worksheet and its metadata.
+	entry, err := archive.CreateHeader(&zip.FileHeader{Name: "xl/media/image.bin", Method: zip.Store})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := entry.Write(make([]byte, 4<<20)); err != nil {
+		b.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
+		b.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		b.Fatal(err)
+	}
+	for _, method := range []string{"reader", "file"} {
+		b.Run(method, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				f, err := os.Open(path)
+				if err != nil {
+					b.Fatal(err)
+				}
+				db := storage.NewDB()
+				opts := &ImportOptions{HeaderMode: "present"}
+				var result *ImportResult
+				if method == "file" {
+					result, err = importXLSXFile(b.Context(), db, "default", "dates", f, opts)
+				} else {
+					result, err = ImportXLSX(b.Context(), db, "default", "dates", f, opts)
+				}
+				_ = f.Close()
+				_ = db.Close()
+				if err != nil || result.RowsInserted != 1 {
+					b.Fatalf("expected one row, got %+v: %v", result, err)
+				}
+			}
+		})
+	}
+}
+
+const testWorksheetPath = "xl/worksheets/sheet1.xml"
+
+func xlsxWorksheetArchive(t testing.TB, write func(io.Writer) error) *zip.Reader {
+	t.Helper()
+	var data bytes.Buffer
+	archive := zip.NewWriter(&data)
+	entry, err := archive.CreateHeader(&zip.FileHeader{Name: testWorksheetPath, Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := write(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := zip.NewReader(bytes.NewReader(data.Bytes()), int64(data.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reader
+}
+
+func TestReadXLSXSheetSparseAndOutOfOrderCells(t *testing.T) {
+	archive := xlsxWorksheetArchive(t, func(w io.Writer) error {
+		_, err := io.WriteString(w, `<worksheet><sheetData>`+
+			`<row><c r="A1" t="inlineStr"><is><t>header</t></is></c></row>`+
+			`<row><c r="C2" t="s"><v>0</v></c><c r="A2"><v>42</v></c><c><v>7</v></c><c r="A2"><v>1</v></c></row>`+
+			`<row/><row><c><v>9</v></c><c/></row>`+
+			`</sheetData></worksheet>`)
+		return err
+	})
+	rows, err := readXLSXSheet(archive, testWorksheetPath, []string{"shared"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{{"header", "", ""}, {"1", "7", "shared"}, {"", "", ""}, {"9", "", ""}}
+	if !reflect.DeepEqual(rows, want) {
+		t.Fatalf("worksheet rows = %#v, want %#v", rows, want)
+	}
+}
+
+func TestReadXLSXSheetRejectsMalformedTail(t *testing.T) {
+	archive := xlsxWorksheetArchive(t, func(w io.Writer) error {
+		_, err := io.WriteString(w, `<worksheet><sheetData><row><c r="A1"><v>1</v></c></row><row>`)
+		return err
+	})
+	if rows, err := readXLSXSheet(archive, testWorksheetPath, nil, nil); err == nil || rows != nil {
+		t.Fatalf("partially decoded worksheet = %v, %v; want an error and no rows", rows, err)
+	}
+}
+
+func BenchmarkReadXLSXWorksheet(b *testing.B) {
+	const rowCount, columnCount = 4096, 8
+	archive := xlsxWorksheetArchive(b, func(w io.Writer) error {
+		if _, err := io.WriteString(w, `<worksheet><sheetData>`); err != nil {
+			return err
+		}
+		for i := 1; i <= rowCount; i++ {
+			if _, err := io.WriteString(w, `<row>`); err != nil {
+				return err
+			}
+			for j := range columnCount {
+				if _, err := fmt.Fprintf(w, `<c r="%c%d"><v>%d</v></c>`, 'A'+j, i, i*columnCount+j); err != nil {
+					return err
+				}
+			}
+			if _, err := io.WriteString(w, `</row>`); err != nil {
+				return err
+			}
+		}
+		_, err := io.WriteString(w, `</sheetData></worksheet>`)
+		return err
+	})
+	b.ReportAllocs()
+	for b.Loop() {
+		rows, err := readXLSXSheet(archive, testWorksheetPath, nil, nil)
+		if err != nil || len(rows) != rowCount || len(rows[0]) != columnCount {
+			b.Fatalf("could not read worksheet: %v", err)
+		}
 	}
 }
 

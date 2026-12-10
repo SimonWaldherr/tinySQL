@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strconv"
 	"strings"
 
 	"github.com/SimonWaldherr/tinySQL/internal/engine"
@@ -323,14 +324,6 @@ func normalizedForward(pts [][2]float64, closed bool) [][2]float64 {
 	return out
 }
 
-func sequenceKey(pts [][2]float64) string {
-	var b strings.Builder
-	for _, p := range pts {
-		fmt.Fprintf(&b, "%.9g,%.9g;", p[0], p[1])
-	}
-	return b.String()
-}
-
 type arcAssignment struct {
 	arcIndex int
 	reversed bool
@@ -353,6 +346,7 @@ type topoArcBuilder struct {
 	arcs   [][][2]float64
 	dirSeq [][][2]float64
 	keyIdx map[string]int
+	keyBuf []byte
 }
 
 func newTopoArcBuilder() *topoArcBuilder {
@@ -370,9 +364,16 @@ func (b *topoArcBuilder) assign(ring rawRing) arcAssignment {
 	if ring.closed {
 		kind = 'R'
 	}
-	key := string(kind) + ":" + sequenceKey(canonical)
+	key := append(b.keyBuf[:0], kind, ':')
+	for _, p := range canonical {
+		key = strconv.AppendFloat(key, p[0], 'g', 9, 64)
+		key = append(key, ',')
+		key = strconv.AppendFloat(key, p[1], 'g', 9, 64)
+		key = append(key, ';')
+	}
+	b.keyBuf = key
 
-	if idx, ok := b.keyIdx[key]; ok {
+	if idx, ok := b.keyIdx[string(key)]; ok {
 		if seqEqual(fwd, b.dirSeq[idx]) {
 			return arcAssignment{arcIndex: idx, reversed: false}
 		}
@@ -381,7 +382,7 @@ func (b *topoArcBuilder) assign(ring rawRing) arcAssignment {
 	idx := len(b.arcs)
 	b.arcs = append(b.arcs, ring.coords)
 	b.dirSeq = append(b.dirSeq, fwd)
-	b.keyIdx[key] = idx
+	b.keyIdx[string(key)] = idx
 	return arcAssignment{arcIndex: idx, reversed: false}
 }
 
@@ -467,6 +468,7 @@ func ExportTopoJSON(w io.Writer, rs *engine.ResultSet, geomCol, objectName strin
 		objectName = "collection"
 	}
 	lowerGeomCol := strings.ToLower(geomCol)
+	columns := geometryPropertyColumns(rs.Cols, lowerGeomCol)
 
 	var rings []rawRing
 	nodes := make([]*topoNode, len(rs.Rows))
@@ -542,14 +544,8 @@ func ExportTopoJSON(w io.Writer, rs *engine.ResultSet, geomCol, objectName strin
 	geometries := make([]map[string]any, len(nodes))
 	for i, node := range nodes {
 		g := topoNodeToJSON(node, assignments, quantize)
-		props := make(map[string]any, len(rs.Cols))
-		for _, c := range rs.Cols {
-			lc := strings.ToLower(c)
-			if lc == lowerGeomCol || lc == "geometry_type" {
-				continue
-			}
-			props[c] = jsonValue(rs.Rows[i][lc], opts)
-		}
+		props := make(map[string]any, len(columns))
+		fillGeometryProperties(props, rs.Rows[i], columns, opts)
 		g["properties"] = props
 		geometries[i] = g
 	}

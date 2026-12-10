@@ -11,12 +11,10 @@ package exporter
 
 import (
 	"archive/zip"
+	"bytes"
 	"encoding/xml"
-	"fmt"
 	"io"
 	"strconv"
-	"strings"
-	"time"
 
 	"github.com/SimonWaldherr/tinySQL/internal/engine"
 )
@@ -44,9 +42,9 @@ const xlsxWorkbookRelsXML = `<?xml version="1.0" encoding="UTF-8" standalone="ye
 </Relationships>
 `
 
-const xlsxWorkbookXMLTemplate = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+const xlsxWorkbookXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets><sheet name="%s" sheetId="1" r:id="rId1"/></sheets>
+<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
 </workbook>
 `
 
@@ -84,7 +82,7 @@ func ExportXLSX(w io.Writer, rs *engine.ResultSet, opts Options) error {
 	if err := xlsxWriteRaw(zw, "xl/styles.xml", xlsxStylesXML); err != nil {
 		return err
 	}
-	if err := xlsxWriteRaw(zw, "xl/workbook.xml", fmt.Sprintf(xlsxWorkbookXMLTemplate, "Sheet1")); err != nil {
+	if err := xlsxWriteRaw(zw, "xl/workbook.xml", xlsxWorkbookXML); err != nil {
 		return err
 	}
 
@@ -114,20 +112,36 @@ func xlsxWriteSheet(w io.Writer, rs *engine.ResultSet, opts Options) error {
 		return err
 	}
 
-	if _, err := io.WriteString(w, xlsxHeaderRow(1, rs.Cols)); err != nil {
-		return err
+	keys := resultColumnKeys(rs.Cols)
+	columnRefs := make([]string, len(rs.Cols))
+	for i := range columnRefs {
+		columnRefs[i] = xlsxColumnRef(i)
 	}
 
-	for i, r := range rs.Rows {
-		rowNum := i + 2 // row 1 is the header
-		var b strings.Builder
-		fmt.Fprintf(&b, `<row r="%d">`, rowNum)
-		for ci, c := range rs.Cols {
-			ref := xlsxCellRef(ci, rowNum)
-			b.WriteString(xlsxWriteCell(ref, r[strings.ToLower(c)], opts.BinaryEncoding))
+	var row bytes.Buffer
+	var rowNumber [24]byte
+	writeRow := func(n int, values engine.Row) error {
+		row.Reset()
+		number := strconv.AppendInt(rowNumber[:0], int64(n), 10)
+		row.WriteString(`<row r="`)
+		row.Write(number)
+		row.WriteString(`">`)
+		for i, key := range keys {
+			if n == 1 {
+				xlsxAppendCell(&row, columnRefs[i], number, rs.Cols[i], opts.BinaryEncoding)
+			} else {
+				xlsxAppendCell(&row, columnRefs[i], number, values[key], opts.BinaryEncoding)
+			}
 		}
-		b.WriteString("</row>\n")
-		if _, err := io.WriteString(w, b.String()); err != nil {
+		row.WriteString("</row>\n")
+		_, err := w.Write(row.Bytes())
+		return err
+	}
+	if err := writeRow(1, nil); err != nil {
+		return err
+	}
+	for i, values := range rs.Rows {
+		if err := writeRow(i+2, values); err != nil {
 			return err
 		}
 	}
@@ -136,82 +150,71 @@ func xlsxWriteSheet(w io.Writer, rs *engine.ResultSet, opts Options) error {
 	return err
 }
 
-func xlsxHeaderRow(rowNum int, cols []string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, `<row r="%d">`, rowNum)
-	for i, c := range cols {
-		b.WriteString(xlsxInlineStringCell(xlsxCellRef(i, rowNum), c))
-	}
-	b.WriteString("</row>\n")
-	return b.String()
-}
-
-// xlsxWriteCell renders one data cell, choosing a native numeric/boolean
+// xlsxAppendCell renders one cell, choosing a native numeric or boolean
 // XLSX cell type when v's Go type allows it and an inline string otherwise.
-func xlsxWriteCell(ref string, v any, binaryEncoding string) string {
+func xlsxAppendCell(row *bytes.Buffer, column string, rowNumber []byte, v any, binaryEncoding string) {
 	if v == nil {
-		return ""
+		return
 	}
+	row.WriteString(`<c r="`)
+	row.WriteString(column)
+	row.Write(rowNumber)
+
+	var scratch [32]byte
+	var number []byte
 	switch t := v.(type) {
 	case bool:
-		val := "0"
+		row.WriteString(`" t="b"><v>`)
 		if t {
-			val = "1"
+			row.WriteByte('1')
+		} else {
+			row.WriteByte('0')
 		}
-		return fmt.Sprintf(`<c r="%s" t="b"><v>%s</v></c>`, ref, val)
+		row.WriteString(`</v></c>`)
+		return
 	case int:
-		return xlsxNumericCell(ref, strconv.FormatInt(int64(t), 10))
+		number = strconv.AppendInt(scratch[:0], int64(t), 10)
 	case int8:
-		return xlsxNumericCell(ref, strconv.FormatInt(int64(t), 10))
+		number = strconv.AppendInt(scratch[:0], int64(t), 10)
 	case int16:
-		return xlsxNumericCell(ref, strconv.FormatInt(int64(t), 10))
+		number = strconv.AppendInt(scratch[:0], int64(t), 10)
 	case int32:
-		return xlsxNumericCell(ref, strconv.FormatInt(int64(t), 10))
+		number = strconv.AppendInt(scratch[:0], int64(t), 10)
 	case int64:
-		return xlsxNumericCell(ref, strconv.FormatInt(t, 10))
+		number = strconv.AppendInt(scratch[:0], t, 10)
 	case uint:
-		return xlsxNumericCell(ref, strconv.FormatUint(uint64(t), 10))
+		number = strconv.AppendUint(scratch[:0], uint64(t), 10)
 	case uint8:
-		return xlsxNumericCell(ref, strconv.FormatUint(uint64(t), 10))
+		number = strconv.AppendUint(scratch[:0], uint64(t), 10)
 	case uint16:
-		return xlsxNumericCell(ref, strconv.FormatUint(uint64(t), 10))
+		number = strconv.AppendUint(scratch[:0], uint64(t), 10)
 	case uint32:
-		return xlsxNumericCell(ref, strconv.FormatUint(uint64(t), 10))
+		number = strconv.AppendUint(scratch[:0], uint64(t), 10)
 	case uint64:
-		return xlsxNumericCell(ref, strconv.FormatUint(t, 10))
+		number = strconv.AppendUint(scratch[:0], t, 10)
 	case float32:
-		return xlsxNumericCell(ref, strconv.FormatFloat(float64(t), 'g', -1, 32))
+		number = strconv.AppendFloat(scratch[:0], float64(t), 'g', -1, 32)
 	case float64:
-		return xlsxNumericCell(ref, strconv.FormatFloat(t, 'g', -1, 64))
-	case time.Time:
-		return xlsxInlineStringCell(ref, t.Format(time.RFC3339))
+		number = strconv.AppendFloat(scratch[:0], t, 'g', -1, 64)
 	default:
-		return xlsxInlineStringCell(ref, valueToString(v, binaryEncoding))
+		row.WriteString(`" t="inlineStr"><is><t xml:space="preserve">`)
+		_ = xml.EscapeText(row, []byte(valueToString(v, binaryEncoding)))
+		row.WriteString(`</t></is></c>`)
+		return
 	}
+	row.WriteString(`"><v>`)
+	row.Write(number)
+	row.WriteString(`</v></c>`)
 }
 
-func xlsxNumericCell(ref, num string) string {
-	return fmt.Sprintf(`<c r="%s"><v>%s</v></c>`, ref, num)
-}
-
-func xlsxInlineStringCell(ref, text string) string {
-	var buf strings.Builder
-	if err := xml.EscapeText(&buf, []byte(text)); err != nil {
-		buf.Reset()
-		buf.WriteString(text)
-	}
-	return fmt.Sprintf(`<c r="%s" t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>`, ref, buf.String())
-}
-
-// xlsxCellRef renders a 0-based (col, row) pair as an Excel cell reference
-// like "A1"/"AB37" — the inverse of the importer's xlsxColumnIndex.
-func xlsxCellRef(col, row int) string {
-	var letters string
-	n := col + 1
-	for n > 0 {
+// xlsxColumnRef renders a zero-based column as Excel's letter prefix.
+func xlsxColumnRef(col int) string {
+	var letters [16]byte
+	i := len(letters)
+	for n := col + 1; n > 0; n /= 26 {
 		n--
-		letters = string(rune('A'+n%26)) + letters
-		n /= 26
+		i--
+		letters[i] = byte('A' + n%26)
 	}
-	return fmt.Sprintf("%s%d", letters, row)
+	return string(letters[i:])
 }

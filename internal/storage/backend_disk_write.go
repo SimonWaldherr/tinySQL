@@ -93,7 +93,9 @@ func (c tableFileConfig) writeTemp(tmp string, dt diskTable) error {
 	if c.rowBlocks && c.encryptor == nil && c.format == diskFormatGob {
 		return c.writeRowBlocks(tmp, dt)
 	}
-	if c.format != diskFormatGob || hasDiskJSONColumns(dt.Cols) {
+	// Only SQL JSON columns need conversion to JSON text. ModeJSON's
+	// encoder already isolates row containers when a custom type needs it.
+	if hasDiskJSONColumns(dt.Cols) {
 		dt.Rows = diskRowsFromTable(dt.Cols, dt.Rows)
 	}
 	f, err := os.Create(tmp)

@@ -115,6 +115,7 @@ func importRoutingGraphCSV(ctx context.Context, db *storage.DB, tenant, tableNam
 	r := csv.NewReader(src)
 	r.FieldsPerRecord = -1
 	r.TrimLeadingSpace = true
+	r.ReuseRecord = true
 
 	header, err := r.Read()
 	if err != nil {
@@ -161,6 +162,15 @@ func importRoutingGraphCSV(ctx context.Context, db *storage.DB, tenant, tableNam
 	return insertRoutingEdges(ctx, db, tenant, tableName, edges, opts)
 }
 
+var routingNodeColumns = map[string]struct{}{
+	"id": {}, "node_id": {}, "lat": {}, "latitude": {}, "y": {}, "lon": {}, "lng": {}, "longitude": {}, "x": {}, "properties": {},
+}
+
+var routingEdgeColumns = map[string]struct{}{
+	"id": {}, "edge_id": {}, "source": {}, "from": {}, "source_id": {}, "target": {}, "to": {}, "target_id": {},
+	"cost": {}, "weight": {}, "distance": {}, "duration": {}, "mode": {}, "geometry": {}, "properties": {},
+}
+
 func insertRoutingNodes(ctx context.Context, db *storage.DB, tenant, tableName string, nodes []map[string]any, opts *ImportOptions) error {
 	colNames := []string{"node_id", "lat", "lon", "properties", "geometry_type", "geometry"}
 	colTypes := []storage.ColType{storage.TextType, storage.Float64Type, storage.Float64Type, storage.JsonType, storage.TextType, storage.GeometryType}
@@ -171,11 +181,11 @@ func insertRoutingNodes(ctx context.Context, db *storage.DB, tenant, tableName s
 		id := graphString(node, "id", "node_id")
 		lat := graphFloat(node, "lat", "latitude", "y")
 		lon := graphFloat(node, "lon", "lng", "longitude", "x")
-		props := graphProperties(node, "id", "node_id", "lat", "latitude", "y", "lon", "lng", "longitude", "x", "properties")
+		props := graphProperties(node, routingNodeColumns)
 		if p, ok := node["properties"]; ok {
 			props = mergeGraphProperties(props, p)
 		}
-		geom := map[string]any{"type": "Point", "coordinates": []float64{lon, lat}}
+		geom := geoCoordinates[[2]float64]{Coordinates: [2]float64{lon, lat}, Type: "Point"}
 		rows = append(rows, []any{id, lat, lon, marshalJSONValue(props), "Point", marshalJSONValue(geom)})
 	}
 
@@ -190,7 +200,7 @@ func insertRoutingEdges(ctx context.Context, db *storage.DB, tenant, tableName s
 	rows := make([][]any, 0, len(edges))
 	for _, edge := range edges {
 		geom, geomType := routingGeometry(edge["geometry"])
-		props := graphProperties(edge, "id", "edge_id", "source", "from", "source_id", "target", "to", "target_id", "cost", "weight", "distance", "duration", "mode", "geometry", "properties")
+		props := graphProperties(edge, routingEdgeColumns)
 		if p, ok := edge["properties"]; ok {
 			props = mergeGraphProperties(props, p)
 		}
@@ -237,11 +247,7 @@ func looksLikeRoutingGraphNDJSON(data []byte) bool {
 		if len(line) == 0 {
 			continue
 		}
-		if line[0] != '{' {
-			return false
-		}
-		var record map[string]any
-		if err := json.Unmarshal(line, &record); err != nil {
+		if line[0] != '{' || !json.Valid(line) {
 			return false
 		}
 		records++
@@ -291,7 +297,7 @@ func hasAnyGraphKey(record map[string]any, keys ...string) bool {
 func graphString(m map[string]any, keys ...string) string {
 	for _, key := range keys {
 		if v, ok := m[key]; ok && v != nil {
-			return fmt.Sprintf("%v", v)
+			return geoPropertyText(v)
 		}
 	}
 	return ""
@@ -325,14 +331,10 @@ func parseGraphFloat(s string) float64 {
 	return f
 }
 
-func graphProperties(m map[string]any, excluded ...string) map[string]any {
-	skip := make(map[string]bool, len(excluded))
-	for _, key := range excluded {
-		skip[key] = true
-	}
+func graphProperties(m map[string]any, excluded map[string]struct{}) map[string]any {
 	props := make(map[string]any)
 	for key, val := range m {
-		if !skip[key] {
+		if _, skip := excluded[key]; !skip {
 			props[key] = val
 		}
 	}

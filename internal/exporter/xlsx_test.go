@@ -4,6 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"fmt"
+	"io"
+	"strings"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/engine"
@@ -46,6 +49,42 @@ func TestExportXLSXStructure(t *testing.T) {
 		if !found {
 			t.Errorf("missing expected zip part %q", name)
 		}
+	}
+}
+
+func TestExportXLSXSheetLayout(t *testing.T) {
+	rs := &engine.ResultSet{Cols: make([]string, 27)}
+	for i := range rs.Cols {
+		rs.Cols[i] = fmt.Sprintf("Col%d", i)
+	}
+	rs.Rows = []engine.Row{
+		{"col0": int64(-2), "col1": true, "col2": "A&\n<", "col26": []byte{0xab, 0x27}},
+		{},
+	}
+	var buf bytes.Buffer
+	if err := exporter.ExportXLSX(&buf, rs, exporter.Options{BinaryEncoding: "hex"}); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sheet, err := archive.Open("xl/worksheets/sheet1.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sheet.Close()
+	data, err := io.ReadAll(sheet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := strings.Split(string(data), "\n")
+	if len(rows) != 7 || !strings.Contains(rows[2], `<c r="AA1" t="inlineStr"><is><t xml:space="preserve">Col26</t></is></c>`) {
+		t.Fatalf("unexpected worksheet header: %s", data)
+	}
+	const want = `<row r="2"><c r="A2"><v>-2</v></c><c r="B2" t="b"><v>1</v></c><c r="C2" t="inlineStr"><is><t xml:space="preserve">A&amp;&#xA;&lt;</t></is></c><c r="AA2" t="inlineStr"><is><t xml:space="preserve">hex:ab27</t></is></c></row>`
+	if rows[3] != want || rows[4] != `<row r="3"></row>` {
+		t.Fatalf("unexpected worksheet data: %s", data)
 	}
 }
 

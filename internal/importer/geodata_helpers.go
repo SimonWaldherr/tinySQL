@@ -8,6 +8,17 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
+type decodedGeometry interface {
+	geometryType() string
+}
+
+type geoCoordinates[T any] struct {
+	Coordinates T      `json:"coordinates"`
+	Type        string `json:"type"`
+}
+
+func (g geoCoordinates[T]) geometryType() string { return g.Type }
+
 func marshalJSONValue(v any) json.RawMessage {
 	if v == nil {
 		return nil

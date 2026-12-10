@@ -75,6 +75,68 @@ func TestShellAndReplSubcommandsRouteToMainCLI(t *testing.T) {
 	}
 }
 
+type continuationPromptWriter chan struct{}
+
+func (w continuationPromptWriter) Write(p []byte) (int, error) {
+	if string(p) == "   ...> " {
+		select {
+		case w <- struct{}{}:
+		default:
+		}
+	}
+	return len(p), nil
+}
+
+func TestReplTerminationSavesCommittedDataWithIncompleteInput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "repl.gob")
+	db, err := tsql.OpenDB(tsql.StorageConfig{Mode: tsql.ModeMemory, Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	input, writeInput := io.Pipe()
+	defer input.Close()
+	defer writeInput.Close()
+	prompt := make(continuationPromptWriter, 1)
+	r := NewRepl(db, &Config{Tenant: "default", Mode: ModeList}, "", prompt)
+	done := make(chan error, 1)
+	go func() {
+		err := r.run(ctx, input, nil)
+		done <- errors.Join(err, db.Close())
+	}()
+	go func() {
+		_, _ = io.WriteString(writeInput, "CREATE TABLE items (id INT);\nINSERT INTO items VALUES (7);\nSELECT\n")
+	}()
+
+	timeout := time.After(10 * time.Second)
+	select {
+	case <-prompt:
+	case err := <-done:
+		t.Fatalf("REPL stopped before the continuation prompt: %v", err)
+	case <-timeout:
+		t.Fatal("REPL did not reach the continuation prompt")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-timeout:
+		t.Fatal("termination left the REPL waiting on incomplete input")
+	}
+	reopened, err := tsql.OpenDB(tsql.StorageConfig{Mode: tsql.ModeMemory, Path: path, ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	table, err := reopened.Get("default", "items")
+	if err != nil || len(table.Rows) != 1 || table.Rows[0][0] != 7 {
+		t.Fatalf("saved items: %+v, error: %v", table, err)
+	}
+}
+
 func setupTestDB(t *testing.T) *tsql.DB {
 	t.Helper()
 	db := tsql.NewDB()
@@ -100,7 +162,7 @@ func setupTestDB(t *testing.T) *tsql.DB {
 func TestCountTables(t *testing.T) {
 	db := setupTestDB(t)
 	var buf bytes.Buffer
-	if err := countTables(&buf, db, "default", nil); err != nil {
+	if err := countTables(context.Background(), &buf, db, "default", nil); err != nil {
 		t.Fatalf("countTables: %v", err)
 	}
 	out := buf.String()
@@ -118,7 +180,7 @@ func TestCountTables(t *testing.T) {
 func TestCountTables_Filtered(t *testing.T) {
 	db := setupTestDB(t)
 	var buf bytes.Buffer
-	if err := countTables(&buf, db, "default", []string{"users"}); err != nil {
+	if err := countTables(context.Background(), &buf, db, "default", []string{"users"}); err != nil {
 		t.Fatalf("countTables: %v", err)
 	}
 	out := buf.String()
@@ -148,7 +210,7 @@ func TestShowStats(t *testing.T) {
 func TestDumpTables(t *testing.T) {
 	db := setupTestDB(t)
 	var buf bytes.Buffer
-	if err := dumpTables(&buf, db, "default", nil); err != nil {
+	if err := dumpTables(context.Background(), &buf, db, "default", nil); err != nil {
 		t.Fatalf("dumpTables: %v", err)
 	}
 	out := buf.String()
@@ -163,7 +225,7 @@ func TestDumpTables(t *testing.T) {
 func TestDumpTables_Filtered(t *testing.T) {
 	db := setupTestDB(t)
 	var buf bytes.Buffer
-	if err := dumpTables(&buf, db, "default", []string{"orders"}); err != nil {
+	if err := dumpTables(context.Background(), &buf, db, "default", []string{"orders"}); err != nil {
 		t.Fatalf("dumpTables: %v", err)
 	}
 	out := buf.String()
@@ -183,7 +245,7 @@ func TestImportFileCmd_CSV(t *testing.T) {
 	os.WriteFile(csvFile, []byte("name,age\nAlice,30\nBob,25\n"), 0644)
 
 	var buf bytes.Buffer
-	if err := importFileCmd(db, "default", []string{csvFile, "people"}, &buf); err != nil {
+	if err := importFileCmd(context.Background(), db, "default", []string{csvFile, "people"}, &buf); err != nil {
 		t.Fatalf("importFileCmd: %v", err)
 	}
 	out := buf.String()
@@ -210,7 +272,7 @@ func TestImportFileCmd_JSON(t *testing.T) {
 	os.WriteFile(jsonFile, []byte(`[{"x":"hello"},{"x":"world"}]`), 0644)
 
 	var buf bytes.Buffer
-	if err := importFileCmd(db, "default", []string{jsonFile, "items"}, &buf); err != nil {
+	if err := importFileCmd(context.Background(), db, "default", []string{jsonFile, "items"}, &buf); err != nil {
 		t.Fatalf("importFileCmd: %v", err)
 	}
 	out := buf.String()
@@ -227,7 +289,7 @@ func TestImportFileCmd_AutoTableName(t *testing.T) {
 
 	var buf bytes.Buffer
 	// Don't pass table name — should default to "products" from filename
-	if err := importFileCmd(db, "default", []string{csvFile}, &buf); err != nil {
+	if err := importFileCmd(context.Background(), db, "default", []string{csvFile}, &buf); err != nil {
 		t.Fatalf("importFileCmd: %v", err)
 	}
 	out := buf.String()
@@ -856,7 +918,7 @@ func TestReplHandleMeta_NewCommands(t *testing.T) {
 	commands := []string{".help", ".tables", ".schema", ".count", ".stats"}
 	for _, cmd := range commands {
 		buf.Reset()
-		if err := r.handleMeta(cmd); err != nil {
+		if err := r.handleMeta(context.Background(), cmd); err != nil {
 			t.Errorf("handleMeta(%q) error: %v", cmd, err)
 		}
 		if buf.Len() == 0 {
@@ -872,7 +934,7 @@ func TestReplHandleMeta_Mode(t *testing.T) {
 	r := NewRepl(db, cfg, "", &buf)
 
 	// Show current mode
-	if err := r.handleMeta(".mode"); err != nil {
+	if err := r.handleMeta(context.Background(), ".mode"); err != nil {
 		t.Fatalf("handleMeta(.mode): %v", err)
 	}
 	if !strings.Contains(buf.String(), "column") {
@@ -880,7 +942,7 @@ func TestReplHandleMeta_Mode(t *testing.T) {
 	}
 
 	// Change mode
-	if err := r.handleMeta(".mode json"); err != nil {
+	if err := r.handleMeta(context.Background(), ".mode json"); err != nil {
 		t.Fatalf("handleMeta(.mode json): %v", err)
 	}
 	if cfg.Mode != ModeJSON {
@@ -894,7 +956,7 @@ func TestReplHandleMeta_Timer(t *testing.T) {
 	var buf bytes.Buffer
 	r := NewRepl(db, cfg, "", &buf)
 
-	if err := r.handleMeta(".timer on"); err != nil {
+	if err := r.handleMeta(context.Background(), ".timer on"); err != nil {
 		t.Fatalf("handleMeta(.timer on): %v", err)
 	}
 	if !cfg.Timer {
@@ -902,21 +964,21 @@ func TestReplHandleMeta_Timer(t *testing.T) {
 	}
 
 	buf.Reset()
-	if err := r.handleMeta(".timer"); err != nil {
+	if err := r.handleMeta(context.Background(), ".timer"); err != nil {
 		t.Fatalf("handleMeta(.timer): %v", err)
 	}
 	if !strings.Contains(buf.String(), "on") {
 		t.Errorf("expected timer status, got:\n%s", buf.String())
 	}
 
-	if err := r.handleMeta(".timer profile"); err != nil || !cfg.Profile || cfg.Timer {
+	if err := r.handleMeta(context.Background(), ".timer profile"); err != nil || !cfg.Profile || cfg.Timer {
 		t.Fatalf("handleMeta(.timer profile): profile=%t timer=%t, err=%v", cfg.Profile, cfg.Timer, err)
 	}
 	buf.Reset()
-	if err := r.handleMeta(".timer"); err != nil || strings.TrimSpace(buf.String()) != "timer: profile" {
+	if err := r.handleMeta(context.Background(), ".timer"); err != nil || strings.TrimSpace(buf.String()) != "timer: profile" {
 		t.Fatalf("profile status: output=%q, err=%v", buf.String(), err)
 	}
-	if err := r.handleMeta(".timer off"); err != nil || cfg.Profile || cfg.Timer {
+	if err := r.handleMeta(context.Background(), ".timer off"); err != nil || cfg.Profile || cfg.Timer {
 		t.Fatalf("handleMeta(.timer off): profile=%t timer=%t, err=%v", cfg.Profile, cfg.Timer, err)
 	}
 }
@@ -927,7 +989,7 @@ func TestReplHandleMeta_Dump(t *testing.T) {
 	var buf bytes.Buffer
 	r := NewRepl(db, cfg, "", &buf)
 
-	if err := r.handleMeta(".dump users"); err != nil {
+	if err := r.handleMeta(context.Background(), ".dump users"); err != nil {
 		t.Fatalf("handleMeta(.dump users): %v", err)
 	}
 	out := buf.String()
@@ -956,7 +1018,7 @@ func TestReplHandleMetaSave(t *testing.T) {
 		".save", ".save --compact", ".save --unknown", ".save " + path + " --unknown",
 		".save " + path + " --compact --compact",
 	} {
-		if err := r.handleMeta(invalid); err == nil || !strings.Contains(err.Error(), ".save FILE [--compact]") {
+		if err := r.handleMeta(context.Background(), invalid); err == nil || !strings.Contains(err.Error(), ".save FILE [--compact]") {
 			t.Errorf("%q: want usage error, got %v", invalid, err)
 		}
 	}
@@ -972,7 +1034,7 @@ func TestReplHandleMetaSave(t *testing.T) {
 		option   string
 	}{{"legacy.gob", ""}, {"compact.gob", " --compact"}} {
 		path := variant.filename
-		if err := r.handleMeta(".save " + path + variant.option); err != nil {
+		if err := r.handleMeta(context.Background(), ".save "+path+variant.option); err != nil {
 			t.Fatal(err)
 		}
 		info, err := os.Stat(path)
@@ -1008,7 +1070,7 @@ func TestReplCompactSaveRejectsDiskStorage(t *testing.T) {
 	t.Chdir(t.TempDir())
 	const path = "snapshot.gob"
 	r := NewRepl(db, &Config{Tenant: "default"}, "", io.Discard)
-	if err := r.handleMeta(".save " + path + " --compact"); err == nil || !strings.Contains(err.Error(), "compact") {
+	if err := r.handleMeta(context.Background(), ".save "+path+" --compact"); err == nil || !strings.Contains(err.Error(), "compact") {
 		t.Fatalf("expected an unsupported compact snapshot error, got %v", err)
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
@@ -1022,7 +1084,7 @@ func TestReplHandleMeta_Unknown(t *testing.T) {
 	var buf bytes.Buffer
 	r := NewRepl(db, cfg, "", &buf)
 
-	err := r.handleMeta(".nonexistent")
+	err := r.handleMeta(context.Background(), ".nonexistent")
 	if err == nil {
 		t.Error("expected error for unknown meta command")
 	}

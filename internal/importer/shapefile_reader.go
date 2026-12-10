@@ -133,7 +133,7 @@ func readShapefileDBFHeader(source io.Reader, zipped bool) ([]shapefileField, []
 	return nil, nil, fmt.Errorf("missing DBF field descriptor terminator")
 }
 
-func readShapefileGeometry(body *io.LimitedReader) (any, error) {
+func readShapefileGeometry(body *io.LimitedReader) (decodedGeometry, error) {
 	var shapeType [4]byte
 	var xy [16]byte
 	if _, err := io.ReadFull(body, shapeType[:]); err != nil {
@@ -147,7 +147,7 @@ func readShapefileGeometry(body *io.LimitedReader) (any, error) {
 		if _, err := io.ReadFull(body, xy[:]); err != nil {
 			return nil, err
 		}
-		return map[string]any{"type": "Point", "coordinates": decodeShapefilePoint(xy[:])}, nil
+		return geoCoordinates[[2]float64]{Coordinates: decodeShapefilePoint(xy[:]), Type: "Point"}, nil
 	case 3, 5, 8, 13, 15, 18, 23, 25, 28:
 		// Multipart records share an XY bounding box and point count. Lines
 		// and polygons also carry the offsets of the parts in the point array.
@@ -190,7 +190,7 @@ func readShapefileGeometry(body *io.LimitedReader) (any, error) {
 		points = append(points, decodeShapefilePoint(xy[:]))
 	}
 	if multiPoint {
-		return map[string]any{"type": "MultiPoint", "coordinates": points}, nil
+		return geoCoordinates[[][2]float64]{Coordinates: points, Type: "MultiPoint"}, nil
 	}
 	lines := shapefileParts(parts, points)
 	if len(lines) == 0 {
@@ -198,18 +198,18 @@ func readShapefileGeometry(body *io.LimitedReader) (any, error) {
 	}
 	if kind == 5 || kind == 15 || kind == 25 {
 		if len(lines) == 1 {
-			return map[string]any{"type": "Polygon", "coordinates": lines}, nil
+			return geoCoordinates[[][][2]float64]{Coordinates: lines, Type: "Polygon"}, nil
 		}
 		polygons := make([][][][2]float64, len(lines))
 		for i, line := range lines {
 			polygons[i] = [][][2]float64{line}
 		}
-		return map[string]any{"type": "MultiPolygon", "coordinates": polygons}, nil
+		return geoCoordinates[[][][][2]float64]{Coordinates: polygons, Type: "MultiPolygon"}, nil
 	}
 	if len(lines) == 1 {
-		return map[string]any{"type": "LineString", "coordinates": lines[0]}, nil
+		return geoCoordinates[[][2]float64]{Coordinates: lines[0], Type: "LineString"}, nil
 	}
-	return map[string]any{"type": "MultiLineString", "coordinates": lines}, nil
+	return geoCoordinates[[][][2]float64]{Coordinates: lines, Type: "MultiLineString"}, nil
 }
 
 func decodeShapefilePoint(xy []byte) [2]float64 {

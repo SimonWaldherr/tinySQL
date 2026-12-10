@@ -181,6 +181,7 @@ func fuzzyInsertRows(db *storage.DB, tenant, tableName string, headers []string,
 	}
 	numCols := len(headers)
 	skippedRows := 0
+	nulls := fuzzyNullMatcher(opts)
 	for rowIdx, record := range dataRecords {
 		if len(record) != numCols {
 			skippedRows++
@@ -198,7 +199,7 @@ func fuzzyInsertRows(db *storage.DB, tenant, tableName string, headers []string,
 			if opts.TrimWhitespace {
 				value = strings.TrimSpace(value)
 			}
-			converted, err := fuzzyConvertValue(value, columnTypes[colIdx], opts)
+			converted, err := fuzzyConvertValue(value, columnTypes[colIdx], opts, nulls)
 			if err != nil {
 				if !opts.CoerceTypes {
 					hasError = true
@@ -433,10 +434,7 @@ func normalizeRecords(records [][]string, expectedCols int, opts *FuzzyImportOpt
 func fuzzyInferColumnTypes(sampleData [][]string, numCols int, opts *FuzzyImportOptions) []storage.ColType {
 	types := make([]storage.ColType, numCols)
 
-	nullLiterals := []string{}
-	if opts.ImportOptions != nil {
-		nullLiterals = opts.NullLiterals
-	}
+	nulls := fuzzyNullMatcher(opts)
 
 	for colIdx := 0; colIdx < numCols; colIdx++ {
 		typeVotes := make(map[storage.ColType]int)
@@ -448,7 +446,7 @@ func fuzzyInferColumnTypes(sampleData [][]string, numCols int, opts *FuzzyImport
 			}
 
 			value := strings.TrimSpace(row[colIdx])
-			if value == "" || isNullValue(value, nullLiterals) {
+			if value == "" || nulls.contains(value) {
 				continue
 			}
 
@@ -525,19 +523,21 @@ func fuzzyDetectType(value string, opts *FuzzyImportOptions) storage.ColType {
 	return storage.TextType
 }
 
+func fuzzyNullMatcher(opts *FuzzyImportOptions) nullMatcher {
+	if opts.ImportOptions == nil {
+		return nullMatcher{}
+	}
+	return newNullMatcher(opts.NullLiterals)
+}
+
 // fuzzyConvertValue converts a string value to the target type with lenient parsing
 //
 //nolint:gocyclo // Conversion supports diverse coercion fallbacks for malformed data.
-func fuzzyConvertValue(value string, targetType storage.ColType, opts *FuzzyImportOptions) (interface{}, error) {
+func fuzzyConvertValue(value string, targetType storage.ColType, opts *FuzzyImportOptions, nulls nullMatcher) (interface{}, error) {
 	value = strings.TrimSpace(value)
 
-	nullLiterals := []string{}
-	if opts.ImportOptions != nil {
-		nullLiterals = opts.NullLiterals
-	}
-
 	// Check for null
-	if value == "" || isNullValue(value, nullLiterals) {
+	if value == "" || nulls.contains(value) {
 		return nil, nil
 	}
 

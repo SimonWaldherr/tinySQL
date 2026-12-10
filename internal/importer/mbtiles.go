@@ -4,7 +4,6 @@ package importer
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"errors"
@@ -90,18 +89,17 @@ func ImportMBTiles(
 		return nil
 	}
 
+	var zoom, col, row int
+	var tile []byte
 	for sqlRows.Next() {
-		var zoom, col, row int
-		var tile []byte
 		if err := sqlRows.Scan(&zoom, &col, &row, &tile); err != nil {
 			return nil, fmt.Errorf("scan mbtiles tile: %w", err)
 		}
-		hash := sha256.Sum256(tile)
 		var preview any
 		if len(tile) <= mbtilesPreviewMaxBytes {
 			preview = base64.StdEncoding.EncodeToString(tile)
 		}
-		rows = append(rows, []any{zoom, col, row, tile, len(tile), fmt.Sprintf("%x", hash), preview})
+		rows = append(rows, []any{zoom, col, row, tile, len(tile), checksumBytes(tile), preview})
 		if len(rows) >= batchSize {
 			if err := flush(); err != nil {
 				return nil, err

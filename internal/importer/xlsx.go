@@ -15,6 +15,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -94,11 +95,65 @@ type xlsxCell struct {
 }
 
 type xlsxWorksheetXML struct {
-	SheetData struct {
-		Row []struct {
-			C []xlsxCell `xml:"c"`
-		} `xml:"row"`
-	} `xml:"sheetData"`
+	SheetData xlsxSheetData `xml:"sheetData"`
+}
+
+type xlsxSheetData struct {
+	sharedStrings []string
+	dateStyles    map[int]bool
+	rows          [][]string
+	width         int
+}
+
+func (s *xlsxSheetData) UnmarshalXML(dec *xml.Decoder, _ xml.StartElement) error {
+	var source struct {
+		Cells []xlsxCell `xml:"c"`
+	}
+	for {
+		token, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch token := token.(type) {
+		case xml.StartElement:
+			if token.Name.Local != "row" {
+				if err := dec.Skip(); err != nil {
+					return err
+				}
+				continue
+			}
+			// The decoder may reuse slice entries without clearing fields
+			// absent from this row, including a cell's type and style.
+			clear(source.Cells)
+			source.Cells = source.Cells[:0]
+			if err := dec.DecodeElement(&source, &token); err != nil {
+				return err
+			}
+			s.appendRow(source.Cells)
+		case xml.EndElement:
+			return nil
+		}
+	}
+}
+
+func (s *xlsxSheetData) appendRow(cells []xlsxCell) {
+	row := make([]string, len(cells))
+	width := 0
+	nextCol := 0
+	for _, cell := range cells {
+		col := nextCol
+		if parsed, ok := xlsxColumnIndex(cell.R); ok {
+			col = parsed
+		}
+		nextCol = col + 1
+		width = max(width, nextCol)
+		if width > len(row) {
+			row = append(row, make([]string, width-len(row))...)
+		}
+		row[col] = xlsxCellString(cell, s.sharedStrings, s.dateStyles)
+	}
+	s.rows = append(s.rows, row[:width])
+	s.width = max(s.width, width)
 }
 
 // ImportXLSX imports the first worksheet (or opts.XLSXSheet, if set) of an
@@ -118,6 +173,57 @@ func ImportXLSX(
 	src io.Reader,
 	opts *ImportOptions,
 ) (*ImportResult, error) {
+	return importXLSX(ctx, db, tenant, tableName, opts, func(opts *ImportOptions) (*zip.Reader, error) {
+		data, err := io.ReadAll(limitInput(ctx, src, opts))
+		if err != nil {
+			return nil, fmt.Errorf("read xlsx: %w", err)
+		}
+		return openXLSXArchive(bytes.NewReader(data), int64(len(data)))
+	})
+}
+
+func importXLSXFile(ctx context.Context, db *storage.DB, tenant, tableName string, file *os.File, opts *ImportOptions) (*ImportResult, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat xlsx: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return ImportXLSX(ctx, db, tenant, tableName, file, opts)
+	}
+	return importXLSX(ctx, db, tenant, tableName, opts, func(opts *ImportOptions) (*zip.Reader, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		size := info.Size()
+		if opts.MaxInputBytes > 0 && size > opts.MaxInputBytes {
+			return nil, fmt.Errorf("read xlsx: %w", ErrInputTooLarge)
+		}
+		r := io.NewSectionReader(xlsxReaderAt{ctx: ctx, r: file}, 0, size)
+		return openXLSXArchive(r, size)
+	})
+}
+
+type xlsxReaderAt struct {
+	ctx context.Context
+	r   io.ReaderAt
+}
+
+func (r xlsxReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.ReadAt(p, off)
+}
+
+func openXLSXArchive(r io.ReaderAt, size int64) (*zip.Reader, error) {
+	zr, err := zip.NewReader(r, size)
+	if err != nil {
+		return nil, fmt.Errorf("open xlsx: %w", err)
+	}
+	return zr, nil
+}
+
+func importXLSX(ctx context.Context, db *storage.DB, tenant, tableName string, opts *ImportOptions, openArchive func(*ImportOptions) (*zip.Reader, error)) (*ImportResult, error) {
 	if opts == nil {
 		opts = &ImportOptions{}
 	}
@@ -129,14 +235,9 @@ func ImportXLSX(
 		return nil, fmt.Errorf("table name is required")
 	}
 
-	limited := limitInput(ctx, src, opts)
-	data, err := io.ReadAll(limited)
+	zr, err := openArchive(opts)
 	if err != nil {
-		return nil, fmt.Errorf("read xlsx: %w", err)
-	}
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return nil, fmt.Errorf("open xlsx: %w", err)
+		return nil, err
 	}
 
 	sheetPath, err := resolveXLSXSheetPath(zr, opts.XLSXSheet)
@@ -320,50 +421,23 @@ func isXLSXDateFormatCode(code string) bool {
 	return false
 }
 
-// readXLSXSheet decodes one worksheet part into a rectangular [][]string
-// grid. Cells are stored sparsely in XLSX (only non-empty cells appear, each
-// naming its own column via its "r" reference like "C7"), so this collects
-// every row as a column-index-keyed sparse map first and only pads to a
-// common width once the widest row is known — a header that happens to be
-// narrower than some data row must not misalign the columns after it.
+// readXLSXSheet decodes worksheet rows into a rectangular grid. Cell
+// references such as "C7" give the column, and the final padding uses the
+// widest row, including when a data row extends past the header.
 func readXLSXSheet(zr *zip.Reader, sheetPath string, sst []string, dateStyles map[int]bool) ([][]string, error) {
 	f := findXLSXFile(zr, sheetPath)
 	if f == nil {
 		return nil, fmt.Errorf("worksheet part %q not found in workbook", sheetPath)
 	}
-	ws, err := readXLSXXMLFile[xlsxWorksheetXML](f)
-	if err != nil {
+	ws := xlsxWorksheetXML{SheetData: xlsxSheetData{sharedStrings: sst, dateStyles: dateStyles}}
+	if err := decodeXLSXXMLFile(f, &ws); err != nil {
 		return nil, fmt.Errorf("read worksheet %q: %w", sheetPath, err)
 	}
-
-	sparseRows := make([]map[int]string, len(ws.SheetData.Row))
-	width := 0
-	for ri, row := range ws.SheetData.Row {
-		cells := make(map[int]string, len(row.C))
-		nextCol := 0
-		for _, c := range row.C {
-			col := nextCol
-			if c.R != "" {
-				if parsed, ok := xlsxColumnIndex(c.R); ok {
-					col = parsed
-				}
-			}
-			nextCol = col + 1
-			if col+1 > width {
-				width = col + 1
-			}
-			cells[col] = xlsxCellString(c, sst, dateStyles)
+	grid, width := ws.SheetData.rows, ws.SheetData.width
+	for i, row := range grid {
+		if len(row) < width {
+			grid[i] = append(row, make([]string, width-len(row))...)
 		}
-		sparseRows[ri] = cells
-	}
-
-	grid := make([][]string, len(sparseRows))
-	for ri, cells := range sparseRows {
-		row := make([]string, width)
-		for col, val := range cells {
-			row[col] = val
-		}
-		grid[ri] = row
 	}
 	return grid, nil
 }
@@ -449,14 +523,18 @@ func readXLSXXML[T any](zr *zip.Reader, name string) (*T, error) {
 }
 
 func readXLSXXMLFile[T any](f *zip.File) (*T, error) {
-	rc, err := f.Open()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rc.Close() }()
 	var v T
-	if err := xml.NewDecoder(rc).Decode(&v); err != nil {
+	if err := decodeXLSXXMLFile(f, &v); err != nil {
 		return nil, err
 	}
 	return &v, nil
+}
+
+func decodeXLSXXMLFile(f *zip.File, dest any) error {
+	rc, err := f.Open()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rc.Close() }()
+	return xml.NewDecoder(rc).Decode(dest)
 }

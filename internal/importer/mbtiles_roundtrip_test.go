@@ -376,10 +376,12 @@ func TestOpenMBTilesInPlace(t *testing.T) {
 			}
 		}
 		sizeIdx, _ := table.ColIndex("tile_size")
+		hashIdx, _ := table.ColIndex("tile_sha256")
 		for _, row := range table.Rows {
-			if n, _ := row[sizeIdx].(int); n <= 0 {
-				t.Errorf("tile_size = %v, want the real byte length", row[sizeIdx])
-				break
+			key := fmt.Sprintf("%d/%d/%d", row[0], row[1], row[2])
+			payload, exists := want[key]
+			if !exists || row[sizeIdx] != len(payload) || row[hashIdx] != checksumBytes(payload) {
+				t.Errorf("tile %s has size %v and hash %v, want attributes for %q", key, row[sizeIdx], row[hashIdx], payload)
 			}
 		}
 	})

@@ -47,7 +47,8 @@ func TestConvertRow_StrictFallback(t *testing.T) {
 	opts := &ImportOptions{StrictTypes: false, DateTimeFormats: nil, NullLiterals: []string{""}}
 	colNames := []string{"a"}
 	colTypes := []storage.ColType{storage.IntType}
-	row, err := convertRow([]string{"notint"}, colNames, colTypes, opts)
+	nulls := newNullMatcher(opts.NullLiterals)
+	row, err := convertRow([]string{"notint"}, colNames, colTypes, opts, nulls)
 	if err != nil {
 		t.Fatalf("convertRow should not error in non-strict mode: %v", err)
 	}
@@ -57,7 +58,7 @@ func TestConvertRow_StrictFallback(t *testing.T) {
 
 	// strict mode should error
 	opts.StrictTypes = true
-	if _, err := convertRow([]string{"notint"}, colNames, colTypes, opts); err == nil {
+	if _, err := convertRow([]string{"notint"}, colNames, colTypes, opts, nulls); err == nil {
 		t.Fatalf("convertRow expected error in strict mode")
 	}
 }

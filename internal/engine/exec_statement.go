@@ -108,6 +108,10 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 	} else {
 		db.LockContentForWrite()
 		defer func() { db.UnlockContentForWriteTables(notifyTables) }()
+		if err := db.CheckOpenForWrite(); err != nil {
+			notifyTables = []storage.TableRef{}
+			return nil, err
+		}
 		if lockPhase != nil {
 			lockPhase.finish(0)
 			preparePhase = profile.start(rootID, "PREPARE", "write plan and rollback state")

@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -271,13 +272,14 @@ func (b *SQLiteBackend) LoadTable(tenant, name string) (*Table, error) {
 	}
 	defer func() { _ = rows.Close() }()
 
+	// __seq (first column) plus one destination per data column. Scan
+	// copies SQLite BLOB values into *any destinations before they escape.
+	raw := make([]any, len(cols)+1)
+	dest := make([]any, len(raw))
+	for i := range dest {
+		dest[i] = &raw[i]
+	}
 	for rows.Next() {
-		// __seq (first column) plus one destination per data column.
-		dest := make([]any, len(cols)+1)
-		raw := make([]any, len(cols)+1)
-		for i := range dest {
-			dest[i] = &raw[i]
-		}
 		if err := rows.Scan(dest...); err != nil {
 			return nil, fmt.Errorf("load table %s.%s: scan row: %w", tenant, name, err)
 		}
@@ -305,18 +307,15 @@ func (b *SQLiteBackend) SaveTable(tenant string, t *Table) error {
 		return ErrReadOnlyStorage
 	}
 
-	existing, err := b.loadMeta(tenant, t.Name)
+	// Replacing a table needs its physical name, not the decoded index or
+	// schema metadata that the transaction is about to replace.
+	var dataTable string
+	err := b.db.QueryRow(`SELECT data_table FROM "__tinysql_meta" WHERE tenant = ? AND name = ?`, tenant, t.Name).Scan(&dataTable)
+	if errors.Is(err, sql.ErrNoRows) {
+		dataTable, err = b.dataTableNameFor(tenant, t.Name)
+	}
 	if err != nil {
 		return err
-	}
-	dataTable := ""
-	if existing != nil {
-		dataTable = existing.DataTable
-	} else {
-		dataTable, err = b.dataTableNameFor(tenant, t.Name)
-		if err != nil {
-			return err
-		}
 	}
 
 	colsJSON, err := json.Marshal(diskColumnsOf(t.Cols))
@@ -377,41 +376,8 @@ func (b *SQLiteBackend) SaveTable(tenant string, t *Table) error {
 	}
 
 	if len(t.Rows) > 0 {
-		var ins strings.Builder
-		ins.WriteString("INSERT INTO ")
-		ins.WriteString(quoted)
-		ins.WriteString(` ("__seq"`)
-		for _, c := range t.Cols {
-			ins.WriteString(", ")
-			ins.WriteString(quoteIdent(c.Name))
-		}
-		ins.WriteString(") VALUES (?")
-		for range t.Cols {
-			ins.WriteString(", ?")
-		}
-		ins.WriteString(")")
-		stmt, err := tx.Prepare(ins.String())
-		if err != nil {
-			return fmt.Errorf("save table %s.%s: prepare insert: %w", tenant, t.Name, err)
-		}
-		defer func() { _ = stmt.Close() }()
-
-		args := make([]any, len(t.Cols)+1)
-		for seq, r := range t.Rows {
-			args[0] = seq
-			for i, c := range t.Cols {
-				if i < len(r) {
-					args[i+1], err = encodeSQLiteCell(c.Type, r[i])
-					if err != nil {
-						return fmt.Errorf("save table %s.%s: encode row %d col %s: %w", tenant, t.Name, seq, c.Name, err)
-					}
-				} else {
-					args[i+1] = nil
-				}
-			}
-			if _, err := stmt.Exec(args...); err != nil {
-				return fmt.Errorf("save table %s.%s: insert row %d: %w", tenant, t.Name, seq, err)
-			}
+		if err := insertSQLiteRows(tx, quoted, t); err != nil {
+			return fmt.Errorf("save table %s.%s: %w", tenant, t.Name, err)
 		}
 	}
 
@@ -439,6 +405,61 @@ func (b *SQLiteBackend) SaveTable(tenant string, t *Table) error {
 	}
 	committed = true
 	b.stats.SyncCount++
+	return nil
+}
+
+func insertSQLiteRows(tx *sql.Tx, quotedTable string, t *Table) error {
+	var prefix strings.Builder
+	prefix.WriteString("INSERT INTO ")
+	prefix.WriteString(quotedTable)
+	prefix.WriteString(` ("__seq"`)
+	for _, col := range t.Cols {
+		prefix.WriteString(", ")
+		prefix.WriteString(quoteIdent(col.Name))
+	}
+	prefix.WriteString(") VALUES ")
+
+	width := len(t.Cols) + 1
+	// Stay within the historical 999-variable limit when batching. A wide
+	// row still uses the single-row statement supported by this connection.
+	batchSize := min(len(t.Rows), 64, max(1, 999/width))
+	placeholders := "(?" + strings.Repeat(", ?", len(t.Cols)) + ")"
+	statement := func(n int) string {
+		return prefix.String() + placeholders + strings.Repeat(", "+placeholders, n-1)
+	}
+	stmt, err := tx.Prepare(statement(batchSize))
+	if err != nil {
+		return fmt.Errorf("prepare insert: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	args := make([]any, batchSize*width)
+	seq := 0
+	for batch := range slices.Chunk(t.Rows, batchSize) {
+		for i, row := range batch {
+			values := args[i*width : (i+1)*width]
+			values[0] = seq + i
+			for j, col := range t.Cols {
+				values[j+1] = nil
+				if j < len(row) {
+					value, err := encodeSQLiteCell(col.Type, row[j])
+					if err != nil {
+						return fmt.Errorf("encode row %d col %s: %w", seq+i, col.Name, err)
+					}
+					values[j+1] = value
+				}
+			}
+		}
+		if len(batch) == batchSize {
+			_, err = stmt.Exec(args...)
+		} else {
+			_, err = tx.Exec(statement(len(batch)), args[:len(batch)*width]...)
+		}
+		if err != nil {
+			return fmt.Errorf("insert batch starting at row %d: %w", seq, err)
+		}
+		seq += len(batch)
+	}
 	return nil
 }
 

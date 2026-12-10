@@ -117,8 +117,8 @@ func TestReadShapefileGeometryVariants(t *testing.T) {
 				}
 				continue
 			}
-			out, ok := geom.(map[string]any)
-			if !ok || out["type"] != tc.typ {
+			out, ok := geom.(decodedGeometry)
+			if !ok || out.geometryType() != tc.typ {
 				t.Fatalf("kind %d: want %s, got %v", kind, tc.typ, geom)
 			}
 		}

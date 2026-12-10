@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
+	"strconv"
 	"unicode/utf8"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -109,22 +111,6 @@ func buildGeoJSONColumns(features []map[string]any) []string {
 	return propKeys
 }
 
-// buildGeoJSONSampleData creates sample data for type inference
-func buildGeoJSONSampleData(features []map[string]any, propKeys []string) [][]string {
-	sampleData := make([][]string, 0, len(features))
-	for _, f := range features {
-		row := make([]string, len(propKeys))
-		props := extractFeatureProperties(f)
-		for i, k := range propKeys {
-			if v, ok := props[k]; ok && v != nil {
-				row[i] = geoPropertyText(v)
-			}
-		}
-		sampleData = append(sampleData, row)
-	}
-	return sampleData
-}
-
 // extractFeatureProperties extracts properties from a GeoJSON feature
 func extractFeatureProperties(f map[string]any) map[string]any {
 	if p, ok := f["properties"].(map[string]any); ok {
@@ -134,21 +120,27 @@ func extractFeatureProperties(f map[string]any) map[string]any {
 }
 
 func geoPropertyText(value any) string {
-	if text, ok := value.(string); ok {
-		return text
+	switch value := value.(type) {
+	case string:
+		return value
+	case float64:
+		return strconv.FormatFloat(value, 'g', -1, 64)
+	case bool:
+		return strconv.FormatBool(value)
+	default:
+		return fmt.Sprint(value)
 	}
-	return fmt.Sprint(value)
 }
 
 // buildGeoJSONRow builds a row from a feature
-func buildGeoJSONRow(f map[string]any, propKeys []string, colTypes []storage.ColType, opts *ImportOptions, rowIndex int, result *ImportResult) []any {
+func buildGeoJSONRow(f map[string]any, propKeys []string, colTypes []storage.ColType, opts *ImportOptions, nulls nullMatcher, rowIndex int, result *ImportResult) []any {
 	row := make([]any, len(propKeys)+2)
 	props := extractFeatureProperties(f)
 
 	for j, k := range propKeys {
 		if v, ok := props[k]; ok && v != nil {
 			s := geoPropertyText(v)
-			conv, err := convertValue(s, colTypes[j], opts.DateTimeFormats, opts.NullLiterals)
+			conv, err := convertValue(s, colTypes[j], opts.DateTimeFormats, nulls)
 			if err != nil && opts.StrictTypes {
 				result.Errors = append(result.Errors, fmt.Sprintf("row %d, col %s: %v", rowIndex+1, k, err))
 				result.RowsSkipped++
@@ -197,7 +189,12 @@ func importGeoFeatures(ctx context.Context, db *storage.DB, tenant, tableName st
 
 	var colTypes []storage.ColType
 	if opts.TypeInference {
-		colTypes = inferColumnTypes(buildGeoJSONSampleData(features, propKeys), len(propKeys), opts)
+		colTypes = inferColumnTypesBy(len(features), len(propKeys), func(row, col int) string {
+			if value := extractFeatureProperties(features[row])[propKeys[col]]; value != nil {
+				return geoPropertyText(value)
+			}
+			return ""
+		}, opts)
 	} else {
 		colTypes = make([]storage.ColType, len(propKeys))
 		for i := range colTypes {
@@ -224,8 +221,10 @@ func importGeoFeatures(ctx context.Context, db *storage.DB, tenant, tableName st
 		return nil, fmt.Errorf("get table: %w", err)
 	}
 
+	nulls := newNullMatcher(opts.NullLiterals)
+	tbl.Rows = slices.Grow(tbl.Rows, len(features))
 	for i, f := range features {
-		row := buildGeoJSONRow(f, propKeys, colTypes, opts, i, result)
+		row := buildGeoJSONRow(f, propKeys, colTypes, opts, nulls, i, result)
 		tbl.Rows = append(tbl.Rows, row)
 		result.RowsInserted++
 	}
@@ -274,13 +273,12 @@ func importDecodedGeoFeatures(ctx context.Context, db *storage.DB, tenant, table
 				return nil, err
 			}
 		}
-		if geom, ok := feature["geometry"].(map[string]any); ok {
+		if geom, ok := feature["geometry"].(decodedGeometry); ok {
 			data, err := json.Marshal(geom)
 			if err != nil {
 				return nil, fmt.Errorf("marshal featurecollection: %w", err)
 			}
-			kind, _ := geom["type"].(string)
-			feature["geometry"] = encodedGeoGeometry{kind: kind, data: data}
+			feature["geometry"] = encodedGeoGeometry{kind: geom.geometryType(), data: data}
 		}
 		// DBF text can contain non-UTF-8 bytes. Keep JSON's replacement and
 		// duplicate-key rules for those property maps.

@@ -26,7 +26,7 @@ type gpkgFixtureLayer struct {
 	x, y float64
 }
 
-func createGeoPackageFixture(t *testing.T, layers ...gpkgFixtureLayer) string {
+func createGeoPackageFixture(t testing.TB, layers ...gpkgFixtureLayer) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "fixture.gpkg")
 	db, err := sql.Open("sqlite", path)
@@ -81,6 +81,56 @@ func createGeoPackageFixture(t *testing.T, layers ...gpkgFixtureLayer) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func BenchmarkImportSQLiteGeospatial(b *testing.B) {
+	const points = 4096
+	b.Run("GeoPackageNative", func(b *testing.B) {
+		path := createGeoPackageFixture(b, gpkgFixtureLayer{name: "places", srid: 4326, x: 11.5, y: 48.25})
+		source, err := sql.Open("sqlite", path)
+		if err != nil {
+			b.Fatal(err)
+		}
+		_, err = source.Exec(`ALTER TABLE places ADD COLUMN data BLOB;
+			WITH RECURSIVE ids(id) AS (VALUES(2) UNION ALL SELECT id+1 FROM ids WHERE id < ?)
+			INSERT INTO places (fid,name,active,geom,data) SELECT id,'place',1,(SELECT geom FROM places WHERE fid=1),zeroblob(512) FROM ids`, points)
+		closeErr := source.Close()
+		if err != nil || closeErr != nil {
+			b.Fatalf("seed GeoPackage: %v, close: %v", err, closeErr)
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			db := storage.NewDB()
+			result, err := ImportGeoPackage(b.Context(), db, "default", "places", path, &ImportOptions{GeoPackageGeometryMode: "native"})
+			_ = db.Close()
+			if err != nil {
+				b.Fatal(err)
+			}
+			if result.RowsInserted != points {
+				b.Fatalf("imported %d points, want %d", result.RowsInserted, points)
+			}
+		}
+	})
+	b.Run("MBTilesIndex", func(b *testing.B) {
+		payload := bytes.Repeat([]byte{7}, 4096)
+		fixture := make(tileRangeFixture, points)
+		for i := range fixture {
+			fixture[i] = TileArtifactTile{Z: 12, X: 0, Y: i, Data: payload}
+		}
+		path := seedFlatMBTiles(b, fixture)
+		b.ReportAllocs()
+		for b.Loop() {
+			db := storage.NewDB()
+			result, err := OpenMBTiles(b.Context(), db, "default", path, &OpenMBTilesOptions{WithoutTileData: true})
+			_ = db.Close()
+			if err != nil {
+				b.Fatal(err)
+			}
+			if result.TilesExposed != points {
+				b.Fatalf("exposed %d tiles, want %d", result.TilesExposed, points)
+			}
+		}
+	})
 }
 
 func fixtureGeoPackagePoint(srid int32, x, y float64) []byte {
@@ -146,6 +196,46 @@ func TestInspectAndImportGeoPackageWGS84(t *testing.T) {
 	}
 	if values["format"] != "OGC GeoPackage" || values["geometry_encoding"] != "geojson" || values["srs_id"] != "4326" {
 		t.Fatalf("metadata = %#v", values)
+	}
+}
+
+func TestImportGeoPackageKeepsOwnedBlobsAcrossScans(t *testing.T) {
+	ctx := t.Context()
+	path := createGeoPackageFixture(t, gpkgFixtureLayer{name: "places", srid: 4326, x: 11.5, y: 48.25})
+	source, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := fixtureGeoPackagePoint(4326, 11.5, 48.25)
+	second := fixtureGeoPackagePoint(4326, 13.25, 52.75)
+	_, err = source.ExecContext(ctx, `ALTER TABLE places ADD COLUMN data BLOB;
+		UPDATE places SET data=X'ABCD';
+		INSERT INTO places (fid,name,active,geom,data) VALUES (2,'beta',0,?,X'4321')`, second)
+	closeErr := source.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("seed GeoPackage: %v, close: %v", err, closeErr)
+	}
+	for _, mode := range []string{"native", "wkb"} {
+		t.Run(mode, func(t *testing.T) {
+			db := storage.NewDB()
+			t.Cleanup(func() { _ = db.Close() })
+			if _, err := ImportGeoPackage(ctx, db, "default", "places", path, &ImportOptions{GeoPackageGeometryMode: mode, BatchSize: 1}); err != nil {
+				t.Fatal(err)
+			}
+			table, err := db.Get("default", "places")
+			if err != nil || len(table.Rows) != 2 {
+				t.Fatalf("read imported rows: %v", err)
+			}
+			for i, row := range table.Rows {
+				geometry := [][]byte{first, second}[i]
+				if mode == "wkb" {
+					geometry = geometry[40:]
+				}
+				if !bytes.Equal(row[3].([]byte), geometry) || !bytes.Equal(row[4].([]byte), [][]byte{{0xab, 0xcd}, {0x43, 0x21}}[i]) {
+					t.Fatalf("row %d does not own its geometry and attribute data: %v", i, row)
+				}
+			}
+		})
 	}
 }
 

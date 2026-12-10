@@ -122,6 +122,10 @@ recovery from skipping newly committed changes as if they were already
 checkpointed. The file format is unchanged. This is the pager's WAL protocol;
 the `wal` and `advanced_wal` storage modes have separate recovery paths.
 
+The pager reads and writes the same Snappy page blocks in version 2 WAL files
+using Go code built into tinySQL. Existing compressed logs can be reopened
+directly.
+
 Regression tests simulate commits followed by a crash without checkpointing,
 including the sequence close, reopen, commit, crash, reopen:
 
@@ -413,6 +417,44 @@ in the same table, the same lossy-to-string convention `ModeJSON` already
 uses for those types. Views, RBAC, and other catalog state are persisted to
 a `<path>.catalog.gob` sidecar file next to the `.sqlite` file, the same
 mechanism `ModeDisk`/`ModeJSON` use.
+
+## In-memory shutdown
+
+Open `ModeMemory` with a `Path` to save a snapshot on `DB.Close`. Check the
+returned error so the application can report a failed save or retry. Close
+waits for an active SQL writer before taking the snapshot and rejects later
+SQL writes and transaction commits. The CLI also follows this shutdown path
+on `SIGTERM` when started with `-storage memory` and a database path.
+
+New files use compact GOB row blocks. If a database opened an existing legacy
+or compact file, Close keeps that encoding. A `.gz` suffix enables gzip in
+either case. Close reads rows directly from the database while SQL writers
+are excluded. The compact writer normalizes JSON one block at a time. Close
+writes and syncs a temporary file, renames it over the destination, and syncs
+the directory where supported. An interrupted encode leaves any previous
+snapshot in place. A process killed before a successful close can lose writes
+made since the last snapshot.
+
+`BenchmarkMemoryClose` measures the full close, including file sync, and
+verifies that the file reopens. These are medians from six runs per variant on
+an Apple M2 Max using Go 1.27.5. Go allocation is per close.
+
+| Workload | Close time before → after | Go allocation before → after | File size before → after |
+| --- | --- | --- | --- |
+| New file, 1,024 rows | 12.22 → 10.32 ms | 444 → 191 kB | 79 → 27 kB |
+| New file, 131,072 rows | 161.32 → 26.15 ms | 56.65 → 1.32 MB | 9.66 → 2.92 MB |
+| New gzip file, 16,384 rows | 30.41 → 13.02 ms | 7.36 → 1.35 MB | 130 → 96 kB |
+| Existing legacy file, 65,536 rows | Variable | 28.76 → 27.18 MB | 4.81 MB in both runs |
+
+During normal operation, the row change log stores its first pending event
+inline. For `BenchmarkPointCRUD` with one table, this reduces allocations
+from 6,609 to 4,272 bytes per operation. The inline slot costs 32 bytes per
+table on 64-bit systems.
+
+```sh
+GOMAXPROCS=2 go test ./internal/storage -run '^$' -bench '^BenchmarkMemoryClose$' -benchmem -benchtime=400ms -count=6
+GOMAXPROCS=2 go test ./internal/engine -run '^$' -bench '^BenchmarkPointCRUD$' -benchmem -benchtime=250ms -count=4
+```
 
 ## Read-only serving
 

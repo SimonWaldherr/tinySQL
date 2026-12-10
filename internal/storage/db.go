@@ -180,8 +180,8 @@ type DB struct {
 	// Configuration used to open this database (may be nil).
 	config *StorageConfig
 
-	closing      bool
-	closed       bool
+	closeMu      sync.Mutex
+	closeState   atomic.Uint32
 	lastSyncAt   time.Time
 	lastCloseAt  time.Time
 	lastRecovery RecoveryStatus
@@ -218,6 +218,16 @@ type DB struct {
 	// a ROLLBACK from unnecessarily forcing healthy replicas to re-bootstrap.
 	advancedWALMetadataDirty atomic.Bool
 }
+
+const (
+	dbOpen uint32 = iota
+	dbClosing
+	dbClosed
+)
+
+// ErrDatabaseClosing is returned when a write can't begin during shutdown or
+// after the database has closed.
+var ErrDatabaseClosing = errors.New("database is closed or closing")
 
 // ErrAmbientWALRollbackOnly requires the caller to retry the whole transaction.
 var ErrAmbientWALRollbackOnly = errors.New("advanced WAL transaction requires rollback after a failed row write")
@@ -418,12 +428,16 @@ func (db *DB) IsShadow() bool {
 // driver uses it to let the connection pool discard connections whose database
 // went away underneath them, rather than returning errors from each one.
 func (db *DB) IsClosed() bool {
-	if db == nil {
-		return true
+	return db == nil || db.closeState.Load() == dbClosed
+}
+
+// CheckOpenForWrite is called with the content write lock held, before
+// mutating a table or publishing a driver's transaction.
+func (db *DB) CheckOpenForWrite() error {
+	if db.closeState.Load() != dbOpen {
+		return ErrDatabaseClosing
 	}
-	db.mu.RLock()
-	defer db.mu.RUnlock()
-	return db.closed
+	return nil
 }
 
 // StatementWAL returns the WALManager that a statement executing against db

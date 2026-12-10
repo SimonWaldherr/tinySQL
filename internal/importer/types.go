@@ -2,9 +2,11 @@ package importer
 
 import (
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -18,16 +20,24 @@ import (
 // inferColumnTypes analyzes sample data to determine the best tinySQL column type
 // for each column. It tries in order: BOOL → INT → FLOAT → TIME → TEXT.
 func inferColumnTypes(sampleData [][]string, numCols int, opts *ImportOptions) []storage.ColType {
+	return inferColumnTypesBy(len(sampleData), numCols, func(row, col int) string {
+		if col < len(sampleData[row]) {
+			return sampleData[row][col]
+		}
+		return ""
+	}, opts)
+}
+
+// inferColumnTypesBy reads sample cells directly from column-addressable data.
+func inferColumnTypesBy(numRows, numCols int, valueAt func(row, col int) string, opts *ImportOptions) []storage.ColType {
 	types := make([]storage.ColType, numCols)
+	nulls := newNullMatcher(opts.NullLiterals)
 
 	for colIdx := range types {
 		votes := make(map[storage.ColType]int)
-		for _, row := range sampleData {
-			var val string
-			if colIdx < len(row) {
-				val = strings.TrimSpace(row[colIdx])
-			}
-			if isNullValue(val, opts.NullLiterals) {
+		for rowIdx := range numRows {
+			val := strings.TrimSpace(valueAt(rowIdx, colIdx))
+			if nulls.contains(val) {
 				continue
 			}
 			kind := detectValueType(val, opts.DateTimeFormats)
@@ -35,7 +45,7 @@ func inferColumnTypes(sampleData [][]string, numCols int, opts *ImportOptions) [
 			// Once over one fifth of the entire sample is TEXT, no other
 			// type can reach 80% of the non-NULL values, even if all the
 			// remaining rows agree. At exactly one fifth it still can.
-			if kind == storage.TextType && votes[kind] > len(sampleData)/5 {
+			if kind == storage.TextType && votes[kind] > numRows/5 {
 				break
 			}
 		}
@@ -115,7 +125,22 @@ func isFloatLike(val string) bool {
 
 // Helper: isTimeLike attempts to parse the value against provided layouts.
 func isTimeLike(val string, layouts []string) bool {
+	var first byte
+	if val != "" {
+		first = val[0]
+	}
+	startsWithDigit := first >= '0' && first <= '9'
+	startsWithWeekday := strings.ContainsRune("mtwfs", rune(first|0x20))
 	for _, l := range layouts {
+		// A numeric token or literal needs an ASCII digit. A Mon/Monday
+		// token starts with a weekday initial, including M if Mon is literal.
+		// Leave all other layout prefixes to time.Parse.
+		if !startsWithDigit && l != "" && l[0] >= '0' && l[0] <= '9' {
+			continue
+		}
+		if !startsWithWeekday && strings.HasPrefix(l, "Mon") {
+			continue
+		}
 		if _, err := time.Parse(l, val); err == nil {
 			return true
 		}
@@ -175,23 +200,37 @@ func determineColumnType(votes map[storage.ColType]int) storage.ColType {
 	return storage.TextType
 }
 
-// isNullValue checks if a value should be treated as NULL.
-func isNullValue(val string, nullLiterals []string) bool {
-	trimmed := strings.ToLower(strings.TrimSpace(val))
-	for _, nl := range nullLiterals {
-		if trimmed == strings.ToLower(strings.TrimSpace(nl)) {
-			return true
-		}
+type nullMatcher struct {
+	literals []string
+	maxBytes int
+}
+
+func newNullMatcher(literals []string) nullMatcher {
+	if len(literals) == 0 {
+		return nullMatcher{}
 	}
-	return false
+	m := nullMatcher{literals: make([]string, len(literals))}
+	for i, literal := range literals {
+		literal = strings.ToLower(strings.TrimSpace(literal))
+		m.literals[i] = literal
+		// Lowercasing preserves the rune count, even when it changes the
+		// byte length (for example, on the Kelvin sign).
+		m.maxBytes = max(m.maxBytes, utf8.UTFMax*utf8.RuneCountInString(literal))
+	}
+	return m
+}
+
+// contains matches a trimmed value against the prepared NULL literals.
+func (m nullMatcher) contains(value string) bool {
+	return len(value) <= m.maxBytes && slices.Contains(m.literals, strings.ToLower(value))
 }
 
 // convertValue converts a string value to the appropriate Go type based on the column type.
-func convertValue(val string, colType storage.ColType, dateFormats []string, nullLiterals []string) (any, error) {
+func convertValue(val string, colType storage.ColType, dateFormats []string, nulls nullMatcher) (any, error) {
 	val = strings.TrimSpace(val)
 
 	// Handle NULL values
-	if isNullValue(val, nullLiterals) {
+	if nulls.contains(val) {
 		return nil, nil
 	}
 

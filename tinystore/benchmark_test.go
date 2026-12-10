@@ -78,6 +78,43 @@ func BenchmarkSnapshot(b *testing.B) {
 	}
 }
 
+func BenchmarkSnapshotNullableNumeric(b *testing.B) {
+	const rowCount = 100_000
+	table := tsql.NewTable("readings", []tsql.Column{
+		{Name: "sequence", Type: tsql.IntType},
+		{Name: "measurement", Type: tsql.FloatType},
+	}, false)
+	table.Rows = make([][]any, rowCount)
+	for i := range rowCount {
+		if i%7 == 0 {
+			table.Rows[i] = []any{nil, nil}
+		} else {
+			table.Rows[i] = []any{i, float64(i) / 3}
+		}
+	}
+	dir := b.TempDir()
+	path := filepath.Join(dir, FileName(table.Name))
+	if _, err := Write(dir, table); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("write", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := Write(dir, table); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("read", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := Read(path); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
 // BenchmarkEncodeColumn isolates CPU and allocation costs from filesystem sync.
 func BenchmarkEncodeColumn(b *testing.B) {
 	const count = 100000

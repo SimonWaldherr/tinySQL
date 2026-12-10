@@ -20,7 +20,6 @@ package importer
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"fmt"
 	"net/url"
@@ -121,20 +120,31 @@ func OpenMBTiles(
 		return nil
 	}
 
+	var zoom, col, row int
+	var tile []byte
+	var borrowed sql.RawBytes
+	var tileDest any = &tile
+	if opts.WithoutTileData {
+		tileDest = &borrowed
+	}
 	for sqlRows.Next() {
 		if opts.MaxTiles > 0 && result.TilesExposed >= opts.MaxTiles {
 			result.Truncated = true
 			break
 		}
-		var zoom, col, row int
-		var tile []byte
-		if err := sqlRows.Scan(&zoom, &col, &row, &tile); err != nil {
+		if err := sqlRows.Scan(&zoom, &col, &row, tileDest); err != nil {
 			return nil, fmt.Errorf("open mbtiles: scan tile: %w", err)
 		}
-		hash := sha256.Sum256(tile)
-		out := []any{zoom, col, row, len(tile), fmt.Sprintf("%x", hash)}
+		data := tile
+		if opts.WithoutTileData {
+			// Use SQLite's bytes while the current row is valid. The
+			// destination keeps the length and hash, never this slice.
+			data = borrowed
+		}
+		out := make([]any, len(colNames))
+		out[0], out[1], out[2], out[3], out[4] = zoom, col, row, len(data), checksumBytes(data)
 		if !opts.WithoutTileData {
-			out = append(out, tile)
+			out[5] = tile
 		}
 		rows = append(rows, out)
 

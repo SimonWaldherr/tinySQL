@@ -75,7 +75,7 @@ func writeJSONStream(w io.Writer, rs *engine.ResultSet, opts Options) error {
 func jsonStreamSimpleRow(row map[string]any) bool {
 	for _, value := range row {
 		switch v := value.(type) {
-		case nil, bool, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr, []byte, map[string]string:
+		case nil, bool, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr, []byte, map[string]string, jsonBlob:
 		case float64:
 			if math.IsNaN(v) || math.IsInf(v, 0) {
 				return false

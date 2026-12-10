@@ -42,6 +42,25 @@ func checkHistoryTestData(t *testing.T, history *rowUpdateHistory, model []rowUp
 	}
 }
 
+func TestRowUpdateHistoryDefersBlockUntilSecondPendingEvent(t *testing.T) {
+	history, model := makeHistoryTestData(rowUpdateChunk)
+	removal := &rowRemoval{positions: []int32{0, 3}}
+	first := rowUpdateDelta{structVersion: 1000, row: -1, removed: removal}
+	history.add(first)
+	if history.open != nil || history.removedTotal != len(removal.positions) {
+		t.Fatal("first event after a sealed block should require no new block")
+	}
+	model = append(model, first)
+	frozen := history.clone()
+	second := rowUpdateDelta{structVersion: 1001, row: 3, cols: 2}
+	history.add(second)
+	if history.open == nil || history.first.removed != nil {
+		t.Fatal("the second pending event should move the first into the block")
+	}
+	checkHistoryTestData(t, &frozen, model)
+	checkHistoryTestData(t, &history, append(model, second))
+}
+
 func TestRowUpdateHistoryCloneBranchesStayIndependent(t *testing.T) {
 	for _, count := range []int{0, 1, 63, 64, 65, 4095, 4096, 4097} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {

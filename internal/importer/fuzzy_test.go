@@ -59,19 +59,20 @@ func TestFuzzyTypeAndConvert(t *testing.T) {
 	}
 
 	// fuzzyConvertValue int
-	if v, err := fuzzyConvertValue("42", storage.IntType, opts); err != nil || v.(int) != 42 {
+	nulls := fuzzyNullMatcher(opts)
+	if v, err := fuzzyConvertValue("42", storage.IntType, opts, nulls); err != nil || v.(int) != 42 {
 		t.Fatalf("fuzzyConvertValue int failed: %v %v", v, err)
 	}
 	// float
-	if v, err := fuzzyConvertValue("3.5", storage.Float64Type, opts); err != nil || v.(float64) != 3.5 {
+	if v, err := fuzzyConvertValue("3.5", storage.Float64Type, opts, nulls); err != nil || v.(float64) != 3.5 {
 		t.Fatalf("fuzzyConvertValue float failed: %v %v", v, err)
 	}
 	// bool
-	if v, err := fuzzyConvertValue("yes", storage.BoolType, opts); err != nil || v.(bool) != true {
+	if v, err := fuzzyConvertValue("yes", storage.BoolType, opts, nulls); err != nil || v.(bool) != true {
 		t.Fatalf("fuzzyConvertValue bool failed: %v %v", v, err)
 	}
 	// json (fixCommonJSONIssues should convert single quotes)
-	if v, err := fuzzyConvertValue("{'x':1}", storage.JsonType, opts); err != nil || v == nil {
+	if v, err := fuzzyConvertValue("{'x':1}", storage.JsonType, opts, nulls); err != nil || v == nil {
 		t.Fatalf("fuzzyConvertValue json failed: %v %v", v, err)
 	}
 }

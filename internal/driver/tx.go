@@ -134,6 +134,9 @@ func (c *conn) commitTxApply(ctx context.Context, oldDB, newDB *storage.DB) (wal
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
+	if err := oldDB.CheckOpenForWrite(); err != nil {
+		return nil, false, err
+	}
 	changes := c.txBase.Changes(newDB)
 	// The transaction's catalog work — CREATE VIEW/TRIGGER/JOB, GRANT, and the
 	// materialized-view staleness marks DML leaves behind — lives on the

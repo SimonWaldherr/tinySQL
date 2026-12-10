@@ -93,6 +93,53 @@ func TestCompactSnapshotSizeAndRoundTrip(t *testing.T) {
 	}
 }
 
+func TestCompactSnapshotDecoderReuseKeepsBlockValuesIndependent(t *testing.T) {
+	const width = 4
+	blocks := [][][]any{
+		{{nil, "first", []byte{1, 2}, []float64{1, 2}}, {23, nil, nil, []float64{3}}},
+		{{40, "second", []byte{4, 5}, []float64{4, 5}}},
+		{{int64(99), "changed type", []byte{6}, nil}},
+		{{true, "first fallback", []byte{7}, nil}, {12, nil, nil, []float64{8}}},
+		{{false, "second fallback", []byte{9}, nil}, {34, nil, nil, []float64{10}}},
+		{{nil, nil, nil, nil}},
+		{{56, "last", []byte{11}, []float64{11}}},
+	}
+	var want [][]any
+	for _, block := range blocks {
+		want = append(want, block...)
+	}
+	var wire bytes.Buffer
+	enc := gob.NewEncoder(&wire)
+	if err := enc.Encode(1); err != nil {
+		t.Fatal(err)
+	}
+	header := compactSnapshotTable{
+		Table: diskTable{Name: "test", Cols: make([]diskColumn, width)},
+		Rows:  len(want), Blocks: len(blocks),
+	}
+	if err := enc.Encode(header); err != nil {
+		t.Fatal(err)
+	}
+	var packer compactGobPacker
+	for _, rows := range blocks {
+		if err := enc.Encode(packer.pack(rows, width)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dec := gob.NewDecoder(bytes.NewReader(wire.Bytes()))
+	tables, err := readSnapshotTables(dec, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tables) != 1 || !reflect.DeepEqual(tables[0].Rows, want) {
+		t.Fatalf("decoded tables: %#v; want rows %#v", tables, want)
+	}
+	dec = gob.NewDecoder(bytes.NewReader(wire.Bytes()))
+	if _, err := readSnapshotTables(dec, true, true); err != nil {
+		t.Fatalf("skip compact snapshot tables: %v", err)
+	}
+}
+
 func TestCompactSnapshotPreservesFileFormatAndCheckpointFields(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "checkpoint.gob.gz")
 	db := NewDB()
@@ -149,7 +196,7 @@ func TestCompactSnapshotPreservesFileFormatAndCheckpointFields(t *testing.T) {
 
 func TestCompactSnapshotRequiresSupportingReader(t *testing.T) {
 	var out bytes.Buffer
-	if err := encodeSnapshot(&out, nil, diskCatalog{}, true, nil); err != nil {
+	if err := encodeSnapshot(&out, nil, diskCatalog{}, true, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	data := out.Bytes()

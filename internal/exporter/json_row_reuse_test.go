@@ -2,6 +2,7 @@ package exporter
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -19,7 +20,7 @@ func TestJSONExportsMatchIndependentRows(t *testing.T) {
 		Rows: []engine.Row{
 			{"id": 1, "näme": "<Alice> & \"Bob\"", "payload": []byte{0, 255}, "meta": map[string]any{"nested": true}, "items": []any{1, nil, "x"}},
 			{"id": 2, "näme": nil, "payload": []byte{}, "items": json.RawMessage(`[false,{"x":1}]`)},
-			{"id": 3, "näme": "\xffUnicode 日本語"},
+			{"id": 3, "näme": "\xffUnicode 日本語", "payload": []byte(nil)},
 			nil,
 		},
 	}
@@ -34,7 +35,11 @@ func TestJSONExportsMatchIndependentRows(t *testing.T) {
 			for i, source := range result.Rows {
 				row := make(map[string]any, len(result.Cols))
 				for _, column := range result.Cols {
-					row[column] = jsonValue(source[strings.ToLower(column)], opts)
+					value := source[strings.ToLower(column)]
+					if blob, ok := value.([]byte); ok && binaryMode != "legacy-string" {
+						value = map[string]string{"$tinysql": "blob", "base64": base64.StdEncoding.EncodeToString(blob)}
+					}
+					row[column] = value
 				}
 				rows[i] = row
 			}

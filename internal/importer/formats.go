@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -43,7 +44,7 @@ func ImportFile(
 	opts *ImportOptions,
 ) (*ImportResult, error) {
 	lowerPath := strings.ToLower(filePath)
-	ext := strings.ToLower(filepath.Ext(lowerPath))
+	ext := filepath.Ext(lowerPath)
 
 	// If table name not provided, derive from filename
 	if tableName == "" {
@@ -52,11 +53,11 @@ func ImportFile(
 		tableName = sanitizeTableName(tableName)
 	}
 
-	// Remove .gz extension if present for format detection
+	// CSV and TSV readers recognize gzip by its header. Dispatch them using
+	// the inner extension even when the file name uses uppercase suffixes.
 	if ext == ".gz" {
-		base := strings.TrimSuffix(filePath, ".gz")
-		ext = strings.ToLower(filepath.Ext(base))
-		lowerPath = strings.ToLower(base)
+		lowerPath = strings.TrimSuffix(lowerPath, ".gz")
+		ext = filepath.Ext(lowerPath)
 	}
 	isRoutingGraphJSON := strings.HasSuffix(lowerPath, ".graph.json") ||
 		strings.HasSuffix(lowerPath, ".routinggraph.json") ||
@@ -122,7 +123,7 @@ func ImportFile(
 		return ImportCSV(ctx, db, tenant, tableName, f, opts)
 
 	case ".xlsx":
-		return ImportXLSX(ctx, db, tenant, tableName, f, opts)
+		return importXLSXFile(ctx, db, tenant, tableName, f, opts)
 
 	case ".json":
 		if isRoutingGraphJSON {
@@ -158,36 +159,22 @@ func importByContent(
 	db *storage.DB,
 	tenant string,
 	tableName string,
-	f *os.File,
+	src io.Reader,
 	opts *ImportOptions,
 ) (*ImportResult, error) {
-	// Peek at first bytes
-	br := bufio.NewReader(f)
+	// Pass the buffered reader on so the parser consumes the probe bytes
+	// without seeking and reading them again.
+	br := bufio.NewReader(src)
 	peek, _ := br.Peek(512)
-
-	// Check for JSON
-	trimmed := strings.TrimSpace(string(peek))
-	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
-		// Seek back to start
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return nil, fmt.Errorf("rewind JSON input: %w", err)
+	if text := bytes.TrimSpace(peek); len(text) > 0 {
+		switch text[0] {
+		case '{', '[':
+			return ImportJSON(ctx, db, tenant, tableName, br, opts)
+		case '<':
+			return ImportXML(ctx, db, tenant, tableName, br, opts)
 		}
-		return ImportJSON(ctx, db, tenant, tableName, f, opts)
 	}
-
-	// Check for XML
-	if strings.HasPrefix(trimmed, "<?xml") || strings.HasPrefix(trimmed, "<") {
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return nil, fmt.Errorf("rewind XML input: %w", err)
-		}
-		return ImportXML(ctx, db, tenant, tableName, f, opts)
-	}
-
-	// Default to CSV with auto-detection
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("rewind CSV input: %w", err)
-	}
-	return ImportCSV(ctx, db, tenant, tableName, f, opts)
+	return ImportCSV(ctx, db, tenant, tableName, br, opts)
 }
 
 // ImportYAML provides basic YAML -> table import. It supports a YAML list
@@ -229,16 +216,18 @@ func ImportYAML(
 	}
 	sanitizeColumnNames(colNames)
 
-	// Convert to strings for type inference
-	sampleData := make([][]string, 0, len(records))
-	for _, rec := range records {
-		row := make([]string, len(colNames))
-		for i, col := range colNames {
-			if v, ok := rec[col]; ok && v != nil {
-				row[i] = fmt.Sprintf("%v", v)
+	var sampleData [][]string
+	if opts.TypeInference {
+		sampleData = make([][]string, 0, len(records))
+		for _, rec := range records {
+			row := make([]string, len(colNames))
+			for i, col := range colNames {
+				if v := rec[col]; v != nil {
+					row[i] = scalarImportText(v)
+				}
 			}
+			sampleData = append(sampleData, row)
 		}
-		sampleData = append(sampleData, row)
 	}
 
 	colTypes := inferOrDefaultColumnTypes(sampleData, len(colNames), opts)
@@ -261,11 +250,18 @@ func ImportYAML(
 		return nil, fmt.Errorf("get table: %w", err)
 	}
 
+	nulls := newNullMatcher(opts.NullLiterals)
 	for i, rec := range records {
 		row := make([]any, len(colNames))
 		for j, col := range colNames {
 			if val, ok := rec[col]; ok {
-				converted, err := convertValue(fmt.Sprintf("%v", val), colTypes[j], opts.DateTimeFormats, opts.NullLiterals)
+				var text string
+				if sampleData != nil && val != nil {
+					text = sampleData[i][j]
+				} else {
+					text = scalarImportText(val)
+				}
+				converted, err := convertValue(text, colTypes[j], opts.DateTimeFormats, nulls)
 				if err != nil && opts.StrictTypes {
 					result.Errors = append(result.Errors, fmt.Sprintf("row %d, col %s: %v", i+1, col, err))
 					result.RowsSkipped++
@@ -356,11 +352,7 @@ func streamJSONRecords(src io.Reader, result *ImportResult, maxRecordBytes int) 
 	if strings.HasPrefix(trimmed, "{") {
 		scanner := bufio.NewScanner(br)
 		if maxRecordBytes > 0 {
-			initialBuffer := maxRecordBytes
-			if initialBuffer > 64*1024 {
-				initialBuffer = 64 * 1024
-			}
-			scanner.Buffer(make([]byte, initialBuffer), maxRecordBytes)
+			scanner.Buffer(nil, maxRecordBytes)
 		}
 		return func() (map[string]any, error) {
 			for scanner.Scan() {
@@ -400,16 +392,35 @@ func buildJSONSampleData(records []map[string]any, colNames []string) [][]string
 }
 
 func jsonImportValue(val any) string {
-	switch value := val.(type) {
-	case string:
-		return value
+	switch val.(type) {
 	case map[string]any, []any:
 		body, err := json.Marshal(val)
 		if err == nil {
 			return string(body)
 		}
 	}
-	return fmt.Sprintf("%v", val)
+	return scalarImportText(val)
+}
+
+// scalarImportText preserves fmt's default representation for decoded values
+// while keeping common JSON, YAML and XML scalars out of the formatter.
+func scalarImportText(val any) string {
+	switch v := val.(type) {
+	case string:
+		return v
+	case bool:
+		return strconv.FormatBool(v)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case uint64:
+		return strconv.FormatUint(v, 10)
+	case float64:
+		return strconv.FormatFloat(v, 'g', -1, 64)
+	default:
+		return fmt.Sprint(v)
+	}
 }
 
 func jsonCompositeColumn(records []map[string]any, column string) bool {
@@ -475,7 +486,10 @@ func ImportJSON(
 	sanitizeColumnNames(colNames)
 	result.ColumnNames = colNames
 
-	sampleData := buildJSONSampleData(sampleRecords, colNames)
+	var sampleData [][]string
+	if opts.TypeInference {
+		sampleData = buildJSONSampleData(sampleRecords, colNames)
+	}
 
 	// Infer types
 	colTypes := inferOrDefaultColumnTypes(sampleData, len(colNames), opts)
@@ -511,7 +525,8 @@ func ImportJSON(
 		return nil
 	}
 	recordNumber := 0
-	convertAndQueue := func(rec map[string]any) error {
+	nulls := newNullMatcher(opts.NullLiterals)
+	convertAndQueue := func(rec map[string]any, sampleRow []string) error {
 		recordNumber++
 		if err := ctx.Err(); err != nil {
 			return err
@@ -520,8 +535,13 @@ func ImportJSON(
 		valid := true
 		for j, col := range colNames {
 			if val, ok := rec[col]; ok && val != nil {
-				converted, err := convertValue(jsonImportValue(val), colTypes[j],
-					opts.DateTimeFormats, opts.NullLiterals)
+				var text string
+				if sampleRow == nil {
+					text = jsonImportValue(val)
+				} else {
+					text = sampleRow[j]
+				}
+				converted, err := convertValue(text, colTypes[j], opts.DateTimeFormats, nulls)
 				if err != nil && opts.StrictTypes {
 					result.Errors = append(result.Errors,
 						fmt.Sprintf("row %d, col %s: %v", recordNumber, col, err))
@@ -552,8 +572,12 @@ func ImportJSON(
 		}
 		return nil
 	}
-	for _, rec := range sampleRecords {
-		if err := convertAndQueue(rec); err != nil {
+	for i, rec := range sampleRecords {
+		var sampleRow []string
+		if sampleData != nil {
+			sampleRow = sampleData[i]
+		}
+		if err := convertAndQueue(rec, sampleRow); err != nil {
 			return nil, err
 		}
 	}
@@ -565,7 +589,7 @@ func ImportJSON(
 		if err != nil {
 			return nil, err
 		}
-		if err := convertAndQueue(rec); err != nil {
+		if err := convertAndQueue(rec, nil); err != nil {
 			return nil, err
 		}
 	}
@@ -645,7 +669,10 @@ func ImportXML(
 	sanitizeColumnNames(colNames)
 	result.ColumnNames = colNames
 
-	sampleData := buildJSONSampleData(records, colNames)
+	var sampleData [][]string
+	if opts.TypeInference {
+		sampleData = buildJSONSampleData(records, colNames)
+	}
 	colTypes := inferOrDefaultColumnTypes(sampleData, len(colNames), opts)
 	result.ColumnTypes = colTypes
 
@@ -665,6 +692,7 @@ func ImportXML(
 		return nil, fmt.Errorf("get table: %w", err)
 	}
 
+	nulls := newNullMatcher(opts.NullLiterals)
 	for i, rec := range records {
 		select {
 		case <-ctx.Done():
@@ -675,8 +703,7 @@ func ImportXML(
 		row := make([]any, len(colNames))
 		for j, col := range colNames {
 			if val, ok := rec[col]; ok {
-				converted, err := convertValue(fmt.Sprintf("%v", val), colTypes[j],
-					opts.DateTimeFormats, opts.NullLiterals)
+				converted, err := convertValue(scalarImportText(val), colTypes[j], opts.DateTimeFormats, nulls)
 				if err != nil && opts.StrictTypes {
 					result.Errors = append(result.Errors,
 						fmt.Sprintf("row %d, col %s: %v", i+1, col, err))
@@ -765,7 +792,7 @@ func uniqueXMLFieldName(record map[string]any, base string) string {
 // OpenFile - Convenience function to open and query files directly
 // ============================================================================
 
-// OpenFile opens a data file (CSV, TSV, JSON, XML) and returns a DB with the data loaded.
+// OpenFile loads a file supported by ImportFile into a new in-memory database.
 // The table name is derived from the filename unless specified in options.
 //
 // This is a convenience function for quick data exploration:
