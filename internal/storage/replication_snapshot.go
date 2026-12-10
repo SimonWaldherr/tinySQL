@@ -6,9 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 )
 
 const replicationSnapshotRows = 256
+
+// Copy scalar cell slots into bounded arenas spanning several wire batches.
+// Each arena can be released as soon as its last batch is encoded.
+const replicationScalarBlockRows = 4096
 
 type replicationSnapshotHeader struct {
 	Version int
@@ -19,6 +24,11 @@ type replicationSnapshotHeader struct {
 type replicationTableHeader struct {
 	Table diskTable
 	Rows  int
+}
+
+type replicationTableImage struct {
+	header replicationTableHeader
+	blocks [][][]any
 }
 
 // WriteReplicationSnapshot writes a versioned, batched bootstrap image. Unlike
@@ -39,21 +49,20 @@ func WriteReplicationSnapshot(ctx context.Context, db *DB, wal *AdvancedWAL, w i
 			return 0, 0, err
 		}
 		table := dump[i]
-		rows := table.Rows
-		table.Rows = nil
-		dump[i] = diskTable{}
-		if err := enc.Encode(replicationTableHeader{Table: table, Rows: len(rows)}); err != nil {
+		dump[i] = replicationTableImage{}
+		if err := enc.Encode(table.header); err != nil {
 			return 0, 0, err
 		}
-		for start := 0; start < len(rows); start += replicationSnapshotRows {
-			if err := ctx.Err(); err != nil {
-				return 0, 0, err
+		for j, rows := range table.blocks {
+			for batch := range slices.Chunk(rows, replicationSnapshotRows) {
+				if err := ctx.Err(); err != nil {
+					return 0, 0, err
+				}
+				if err := enc.Encode(batch); err != nil {
+					return 0, 0, err
+				}
 			}
-			end := min(start+replicationSnapshotRows, len(rows))
-			if err := enc.Encode(rows[start:end]); err != nil {
-				return 0, 0, err
-			}
-			clear(rows[start:end]) // encoded rows need not remain live until EOF
+			table.blocks[j] = nil // release the row headers and cells together
 		}
 	}
 	if err := enc.Encode("tinySQL snapshot complete"); err != nil {
@@ -64,7 +73,7 @@ func WriteReplicationSnapshot(ctx context.Context, db *DB, wal *AdvancedWAL, w i
 
 // Capture data and its resume position under the same lock order as Checkpoint.
 // Release both locks before encoding or waiting on network flow control.
-func captureReplicationSnapshot(ctx context.Context, db *DB, wal *AdvancedWAL) ([]diskTable, diskCatalog, uint64, uint64, error) {
+func captureReplicationSnapshot(ctx context.Context, db *DB, wal *AdvancedWAL) ([]replicationTableImage, diskCatalog, uint64, uint64, error) {
 	if db == nil || wal == nil {
 		return nil, diskCatalog{}, 0, 0, errors.New("nil database or advanced WAL")
 	}
@@ -85,25 +94,40 @@ func captureReplicationSnapshot(ctx context.Context, db *DB, wal *AdvancedWAL) (
 	for _, tenant := range db.tenants {
 		count += len(tenant.tables)
 	}
-	dump := make([]diskTable, 0, count)
+	dump := make([]replicationTableImage, 0, count)
 	for name, tenant := range db.tenants {
 		for _, table := range tenant.tables {
 			if err := ctx.Err(); err != nil {
 				return nil, diskCatalog{}, 0, 0, err
 			}
-			image := tableToDiskRangeIndexed(name, table, 0, 0, true)
-			image.Rows = make([][]any, len(table.Rows))
-			for i, row := range table.Rows {
-				if i&255 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, diskCatalog{}, 0, 0, err
-					}
-				}
-				image.Rows[i] = diskRowFromTable(image.Cols, row)
-				cloneMutableCells(image.Rows[i], nil)
+			metadata := tableToDiskMetadata(name, table, true, true)
+			detachDiskColumnReferences(metadata.Cols)
+			rowCount := len(table.Rows)
+			blockRows := replicationSnapshotRows
+			if table.onlyScalarColumns() {
+				blockRows = replicationScalarBlockRows
 			}
-			for j := range image.Cols {
-				image.Cols[j].DefaultValue = cloneCell(image.Cols[j].DefaultValue)
+			image := replicationTableImage{
+				header: replicationTableHeader{Table: metadata, Rows: rowCount},
+				blocks: make([][][]any, 0, (rowCount+blockRows-1)/blockRows),
+			}
+			hasJSON := hasDiskJSONColumns(metadata.Cols)
+			for rows := range slices.Chunk(table.Rows, blockRows) {
+				if err := ctx.Err(); err != nil {
+					return nil, diskCatalog{}, 0, 0, err
+				}
+				var block [][]any
+				if hasJSON {
+					block = diskRowsFromTable(metadata.Cols, rows)
+					for _, row := range block {
+						cloneMutableCells(row, nil)
+					}
+				} else {
+					// A bounded arena keeps rows detached without one allocation
+					// per row or a whole-table arena.
+					block = cloneRows(rows)
+				}
+				image.blocks = append(image.blocks, block)
 			}
 			dump = append(dump, image)
 		}

@@ -325,6 +325,69 @@ func TestAdvancedWALRecovery(t *testing.T) {
 	}
 }
 
+func TestAdvancedWALRecoveryReusesCompletedOperations(t *testing.T) {
+	cfg := AdvancedWALConfig{Path: filepath.Join(t.TempDir(), "recover.wal"), SyncMode: WALSyncNormal}
+	wal, err := OpenAdvancedWAL(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = wal.Close() })
+	cols := []Column{{Name: "id", Type: IntType}}
+	insert := func(txID TxID, id int) {
+		t.Helper()
+		if _, err := wal.LogInsert(txID, "default", "events", int64(id), []any{id}, cols); err != nil {
+			t.Fatal(err)
+		}
+	}
+	begin := func(txID TxID, id int) {
+		t.Helper()
+		if _, err := wal.LogBegin(txID); err != nil {
+			t.Fatal(err)
+		}
+		insert(txID, id)
+	}
+	commit := func(txID TxID) {
+		t.Helper()
+		if _, err := wal.LogCommit(txID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	begin(1, 10)
+	begin(2, 20)
+	commit(1)
+	begin(3, 30) // Reuse the first transaction's buffer while transaction 2 is pending.
+	if _, err := wal.LogAbort(3); err != nil {
+		t.Fatal(err)
+	}
+	begin(4, 40) // Reuse the aborted transaction's buffer and append a second operation.
+	insert(4, 41)
+	commit(4)
+	commit(2)
+	begin(5, 50) // The final transaction has no commit and must never be applied.
+	if err := wal.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := OpenAdvancedWAL(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	db := NewDB()
+	n, err := reopened.Recover(db)
+	if err != nil || n != 4 {
+		t.Fatalf("recovered %d operations: %v", n, err)
+	}
+	table, err := db.Get("default", "events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := [][]any{{10}, {40}, {41}, {20}}; !reflect.DeepEqual(table.Rows, want) {
+		t.Fatalf("rows = %v, want %v", table.Rows, want)
+	}
+}
+
 func TestAdvancedWALCheckpoint(t *testing.T) {
 	tmpDir := t.TempDir()
 	walPath := filepath.Join(tmpDir, "checkpoint.wal")

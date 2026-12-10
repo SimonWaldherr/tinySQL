@@ -47,6 +47,36 @@ func TestDiskCompressionReuseAfterFailure(t *testing.T) {
 	}
 }
 
+func TestDiskDecompressionReuseAfterFailure(t *testing.T) {
+	broken, err := encodeFramePayload("broken", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken[len(broken)-8] ^= 1
+	valid, err := encodeFramePayload("fresh", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		payload []byte
+		want    error
+	}{
+		{make([]byte, 10), gzip.ErrHeader},
+		{broken, gzip.ErrChecksum},
+	} {
+		var decoded string
+		if err := decodeFramePayload(tt.payload, true, &decoded); !errors.Is(err, tt.want) {
+			t.Fatalf("bad gzip input: got %v, want %v", err, tt.want)
+		}
+		if err := decodeFramePayload(valid, true, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if decoded != "fresh" {
+			t.Fatalf("decoded = %q, want fresh", decoded)
+		}
+	}
+}
+
 func TestDiskIOPoolOwnership(t *testing.T) {
 	for _, compressed := range []bool{false, true} {
 		for _, jsonFormat := range []bool{false, true} {

@@ -1,0 +1,141 @@
+package storage
+
+import (
+	"bufio"
+	"encoding/gob"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+)
+
+// 0xf7 would specify a nine-byte GOB length, which legacy decoders reject.
+// The GOB records after it are a table count, one header and a bounded
+// sequence of row blocks per table, the catalog, and optional WAL fields.
+const compactSnapshotMagic = "\xf7TSQLGS1"
+
+const compactSnapshotBlockBytes = 4 << 20
+
+type compactSnapshotTable struct {
+	Table  diskTable
+	Rows   int
+	Blocks int
+}
+
+func snapshotDecoder(r io.Reader) (*gob.Decoder, bool, error) {
+	br := bufio.NewReaderSize(r, serializationBufferSize)
+	first, err := br.Peek(1)
+	if err != nil {
+		if !errors.Is(err, io.EOF) {
+			return nil, false, err
+		}
+		return gob.NewDecoder(br), false, nil
+	}
+	if first[0] != compactSnapshotMagic[0] {
+		return gob.NewDecoder(br), false, nil
+	}
+	magic, err := br.Peek(len(compactSnapshotMagic))
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, true, fmt.Errorf("read compact GOB snapshot header: %w", err)
+	}
+	if string(magic) != compactSnapshotMagic {
+		return nil, true, fmt.Errorf("unsupported GOB snapshot header %q", magic)
+	}
+	_, _ = br.Discard(len(compactSnapshotMagic))
+	return gob.NewDecoder(br), true, nil
+}
+
+func writeCompactSnapshotTables(enc *gob.Encoder, dump []diskTable) error {
+	if err := enc.Encode(len(dump)); err != nil {
+		return err
+	}
+	for i := range dump {
+		table := dump[i]
+		rows := table.Rows
+		table.Rows = nil
+		dump[i] = diskTable{}
+
+		spans := splitRowBlocksBounded(rows, compactSnapshotBlockBytes, compactGobMaxBlockRows)
+		header := compactSnapshotTable{Table: table, Rows: len(rows), Blocks: len(spans)}
+		if err := enc.Encode(header); err != nil {
+			return fmt.Errorf("encode table %q: %w", table.Name, err)
+		}
+		var packer compactGobPacker
+		for i, span := range spans {
+			block := packer.pack(rows[span.start:span.end], len(table.Cols))
+			if err := enc.Encode(block); err != nil {
+				return fmt.Errorf("encode table %q block %d: %w", table.Name, i, err)
+			}
+			clear(rows[span.start:span.end])
+		}
+	}
+	return nil
+}
+
+// skip reads structurally valid compact tables without reconstructing rows.
+// Metadata readers use this to reach the trailing fields without restoring rows.
+func readSnapshotTables(dec *gob.Decoder, compact, skip bool) ([]diskTable, error) {
+	var dump []diskTable
+	if !compact {
+		err := dec.Decode(&dump)
+		return dump, err
+	}
+	var tables int
+	if err := dec.Decode(&tables); err != nil {
+		return nil, fmt.Errorf("decode compact GOB table count: %w", err)
+	}
+	if tables < 0 {
+		return nil, fmt.Errorf("invalid compact GOB table count %d", tables)
+	}
+	for i := 0; i < tables; i++ {
+		var header compactSnapshotTable
+		if err := dec.Decode(&header); err != nil {
+			return nil, fmt.Errorf("decode compact GOB table %d: %w", i, err)
+		}
+		if header.Table.Rows != nil || header.Rows < 0 || header.Blocks < 0 ||
+			header.Blocks > header.Rows || (header.Rows > 0) != (header.Blocks > 0) {
+			return nil, fmt.Errorf("invalid compact GOB table header for %q", header.Table.Name)
+		}
+		table := header.Table
+		remaining := header.Rows
+		var rowBlocks [][][]any
+		for j := 0; j < header.Blocks; j++ {
+			var block compactGobBlock
+			if err := dec.Decode(&block); err != nil {
+				return nil, fmt.Errorf("decode table %q block %d: %w", table.Name, j, err)
+			}
+			if block.RowCount <= 0 || block.RowCount > min(remaining, compactGobMaxBlockRows) {
+				return nil, fmt.Errorf("invalid row count in table %q block %d", table.Name, j)
+			}
+			remaining -= block.RowCount
+			if skip {
+				if err := block.validate(len(table.Cols)); err != nil {
+					return nil, fmt.Errorf("decode table %q block %d: %w", table.Name, j, err)
+				}
+			} else {
+				rows, err := block.unpack(len(table.Cols))
+				if err != nil {
+					return nil, fmt.Errorf("decode table %q block %d: %w", table.Name, j, err)
+				}
+				rowBlocks = append(rowBlocks, rows)
+			}
+		}
+		if remaining != 0 {
+			return nil, fmt.Errorf("incomplete compact GOB table %q", table.Name)
+		}
+		if !skip {
+			// Use only validated blocks to size the row directory. A corrupt
+			// header can claim any total without providing the matching rows.
+			if len(rowBlocks) == 1 {
+				table.Rows = rowBlocks[0]
+			} else {
+				table.Rows = slices.Concat(rowBlocks...)
+			}
+			dump = append(dump, table)
+		}
+	}
+	return dump, nil
+}

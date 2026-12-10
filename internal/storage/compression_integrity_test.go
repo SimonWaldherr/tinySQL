@@ -83,7 +83,7 @@ func TestCompressedCheckpointRejectsCorruptTrailer(t *testing.T) {
 	}
 	loaded := NewDB()
 	defer loaded.Close()
-	if _, err := loadGOBInto(loaded, path); !errors.Is(err, gzip.ErrChecksum) {
+	if _, err := loadGOBInto(loaded, path, nil); !errors.Is(err, gzip.ErrChecksum) {
 		t.Fatalf("corrupted snapshot into DB: got %v, want gzip checksum error", err)
 	}
 	if _, err := loaded.Get("default", "events"); !errors.Is(err, ErrTableNotFound) {
@@ -100,6 +100,21 @@ func BenchmarkCompressedRowBlockFrame(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		if _, err := encodeFramePayload(payload, true); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDecodeCompressedRowBlockFrame(b *testing.B) {
+	payload, err := encodeFramePayload(make([]byte, 64<<10), true)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(64 << 10)
+	b.ReportAllocs()
+	for b.Loop() {
+		var decoded []byte
+		if err := decodeFramePayload(payload, true, &decoded); err != nil {
 			b.Fatal(err)
 		}
 	}

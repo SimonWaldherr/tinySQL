@@ -308,6 +308,10 @@ var ErrAdvancedWALCheckpointActiveTransactions = errors.New("advanced WAL checkp
 
 // OpenAdvancedWAL creates or opens a WAL with full ACID semantics.
 func OpenAdvancedWAL(config AdvancedWALConfig) (*AdvancedWAL, error) {
+	return openAdvancedWAL(config, nil)
+}
+
+func openAdvancedWAL(config AdvancedWALConfig, checkpoint *checkpointMetadata) (*AdvancedWAL, error) {
 	if config.Path == "" {
 		return nil, fmt.Errorf("WAL path required")
 	}
@@ -353,38 +357,24 @@ func OpenAdvancedWAL(config AdvancedWALConfig) (*AdvancedWAL, error) {
 	cw := &countingWriter{w: file, n: walSize}
 	writer := bufio.NewWriterSize(cw, config.BufferSize)
 
-	var checkpointWatermark LSN
-	var checkpointDataWatermark LSN
-	var epoch uint64
-	if config.CheckpointPath != "" {
-		w, err := ReadCheckpointWatermark(config.CheckpointPath)
+	var metadata checkpointMetadata
+	if checkpoint != nil {
+		metadata = *checkpoint
+	} else if config.CheckpointPath != "" {
+		metadata, err = readCheckpointMetadata(config.CheckpointPath)
 		if err != nil {
 			_ = file.Close()
-			return nil, fmt.Errorf("read checkpoint watermark: %w", err)
+			return nil, fmt.Errorf("read checkpoint metadata: %w", err)
 		}
-		checkpointWatermark = LSN(w)
-
-		dataWatermark, hasDataWatermark, err := readCheckpointDataWatermark(config.CheckpointPath)
-		if err != nil {
-			_ = file.Close()
-			return nil, fmt.Errorf("read checkpoint data watermark: %w", err)
-		}
-		checkpointDataWatermark = LSN(dataWatermark)
-		if !hasDataWatermark && checkpointWatermark != 0 {
-			// A pre-data-watermark checkpoint cannot tell us its final real
-			// commit. Its marker is a conservative resume point: it may be
-			// one LSN later than the final commit, but it can never make a
-			// replica ask for already-truncated history.
-			checkpointDataWatermark = checkpointWatermark
-		}
-
-		e, err := ReadCheckpointEpoch(config.CheckpointPath)
-		if err != nil {
-			_ = file.Close()
-			return nil, fmt.Errorf("read checkpoint epoch: %w", err)
-		}
-		epoch = e
 	}
+	checkpointWatermark := LSN(metadata.watermark)
+	checkpointDataWatermark := LSN(metadata.dataWatermark)
+	if !metadata.hasDataWatermark {
+		// A pre-data-watermark checkpoint's marker is a conservative
+		// resume point that cannot request already-truncated history.
+		checkpointDataWatermark = checkpointWatermark
+	}
+	epoch := metadata.epoch
 	if !walFileExisted {
 		// A genuinely fresh WAL: mint a new epoch now, regardless of
 		// whatever a stale/mismatched checkpoint file happened to carry.
@@ -962,6 +952,18 @@ func (w *AdvancedWAL) Recover(db *DB) (int, error) {
 	// Track pending transactions
 	pending := make(map[TxID][]*WALRecord)
 	completed := make(map[TxID]struct{})
+	// Autocommit transactions usually buffer one operation at a time. Keep
+	// one small buffer and its first record for reuse after commit or abort.
+	// Clear the record and other pointers so it never pins past row images.
+	var spare []*WALRecord
+	recycle := func(ops []*WALRecord) {
+		const maxReusedOperations = 32
+		if spare == nil && len(ops) > 0 && cap(ops) <= maxReusedOperations {
+			*ops[0] = WALRecord{}
+			clear(ops[1:])
+			spare = ops[:1]
+		}
+	}
 
 	recovered := 0
 	// Tables touched by at least one replayed operation. Rebuilding secondary
@@ -1037,8 +1039,13 @@ func (w *AdvancedWAL) Recover(db *DB) (int, error) {
 
 		case WALOpInsert, WALOpUpdate, WALOpDelete:
 			if ops, exists := pending[record.TxID]; exists {
-				op := record
-				pending[record.TxID] = append(ops, &op)
+				if len(ops) == 0 && spare != nil {
+					*spare[0] = record
+					pending[record.TxID], spare = spare, nil
+				} else {
+					op := record
+					pending[record.TxID] = append(ops, &op)
+				}
 			}
 
 		case WALOpCommit:
@@ -1059,12 +1066,15 @@ func (w *AdvancedWAL) Recover(db *DB) (int, error) {
 					w.noteReplicaCommit(maxCommittedLSN, record.LSN, walRowBounds{first: ops[0].LSN, last: ops[len(ops)-1].LSN})
 				}
 				delete(pending, record.TxID)
+				recycle(ops)
 			}
 			maxCommittedLSN = max(maxCommittedLSN, record.LSN)
 
 		case WALOpAbort:
 			completed[record.TxID] = struct{}{}
+			ops := pending[record.TxID]
 			delete(pending, record.TxID)
+			recycle(ops)
 
 		case WALOpCheckpoint:
 			// Checkpoint marker - clear old pending transactions

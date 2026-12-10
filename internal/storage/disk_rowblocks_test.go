@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -123,6 +125,47 @@ func BenchmarkRowBlockReadFrame(b *testing.B) {
 			}
 		})
 	}
+}
+
+func BenchmarkRowBlockLargeTable(b *testing.B) {
+	const rowCount, blobBytes = 1 << 16, 2 << 10
+	// About 16 payload blocks per read or write. Two workers keep the
+	// benchmark comparable across machines.
+	setRowBlockTuning(b, 8<<20, 2)
+	backend, err := NewDiskBackend(b.TempDir(), false)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer backend.Close()
+	backend.SetRowBlockFiles(true)
+	table := NewTable("blobs", []Column{{Name: "id", Type: IntType}, {Name: "data", Type: BlobType}}, false)
+	blob := bytes.Repeat([]byte{0x42}, blobBytes)
+	table.Rows = make([][]any, rowCount)
+	for i := range table.Rows {
+		table.Rows[i] = []any{i, blob}
+	}
+	if err := backend.SaveTable("default", table); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("Load", func(b *testing.B) {
+		b.SetBytes(rowCount * blobBytes)
+		b.ReportAllocs()
+		for b.Loop() {
+			loaded, err := backend.LoadTable("default", table.Name)
+			if err != nil || loaded == nil || len(loaded.Rows) != rowCount {
+				b.Fatalf("load %s: %v", table.Name, err)
+			}
+		}
+	})
+	b.Run("Save", func(b *testing.B) {
+		b.SetBytes(rowCount * blobBytes)
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := backend.SaveTable("default", table); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func BenchmarkRowBlockSaveJSONMetadata(b *testing.B) {
@@ -337,6 +380,9 @@ func TestRowBlockFilesDetectTruncationAndCorruption(t *testing.T) {
 		}
 		if _, err := b.LoadTable("default", "t"); err != nil {
 			t.Fatalf("intact file: %v", err)
+		}
+		if _, err := decodeRowBlockFile(io.MultiReader(bytes.NewReader(raw), iotest.ErrReader(io.ErrClosedPipe))); !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("read error after last block: %v", err)
 		}
 		hdr := readHeaderOf(t, path)
 
@@ -761,7 +807,7 @@ func TestRowBlockParallelErrorPathsDoNotLeakGoroutines(t *testing.T) {
 	// An encode that fails in the middle.
 	var sink bytes.Buffer
 	prepare := func(int) [][]any { return nil }
-	err := writeBlocksParallel(&sink, 0, 40, 4, prepare, func(i int, _ [][]any) ([]byte, error) {
+	err := writeBlocksParallel(&sink, 0, 40, 4, prepare, func(i int, _ [][]any, _ []byte) ([]byte, error) {
 		if i == 13 {
 			return nil, fmt.Errorf("encode boom")
 		}
@@ -774,7 +820,7 @@ func TestRowBlockParallelErrorPathsDoNotLeakGoroutines(t *testing.T) {
 
 	// A write that fails in the middle.
 	fw := &failingWriter{w: &sink, left: 100}
-	err = writeBlocksParallel(fw, 0, 60, 4, prepare, func(int, [][]any) ([]byte, error) { return bytes.Repeat([]byte{1}, 30), nil })
+	err = writeBlocksParallel(fw, 0, 60, 4, prepare, func(int, [][]any, []byte) ([]byte, error) { return bytes.Repeat([]byte{1}, 30), nil })
 	if err == nil {
 		t.Fatal("a write error was swallowed")
 	}

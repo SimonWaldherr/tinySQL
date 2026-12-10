@@ -127,8 +127,13 @@ func TestReplicationSnapshotRejectsTruncatedLargeRowCount(t *testing.T) {
 
 func TestReplicationSnapshotReleasesLocksBeforeOutput(t *testing.T) {
 	db := replicationFixture(t)
-	mutable := NewTable("mutable", []Column{{Name: "blob", Type: BlobType, HasDefault: true, DefaultValue: []byte{7}}, {Name: "vector", Type: VectorType}}, false)
-	mutable.Rows = [][]any{{[]byte{1}, []float64{2}}}
+	mutable := NewTable("mutable", []Column{
+		{Name: "blob", Type: BlobType, HasDefault: true, DefaultValue: []byte{7}},
+		{Name: "vector", Type: VectorType},
+		{Name: "json", Type: JsonType},
+		{Name: "foreign", Type: IntType, ForeignKey: &ForeignKeyRef{Table: "load_rows", Column: "id"}},
+	}, false)
+	mutable.Rows = [][]any{{[]byte{1}, []float64{2}, map[string]any{"value": 3.0}, 0}}
 	if err := db.Put("default", mutable); err != nil {
 		t.Fatal(err)
 	}
@@ -146,9 +151,12 @@ func TestReplicationSnapshotReleasesLocksBeforeOutput(t *testing.T) {
 		db.LockContentForWrite()
 		table, _ := db.Get("default", "load_rows")
 		table.Rows[0][0] = -1
+		table.Rows[replicationScalarBlockRows][0] = -1
 		mutable.Rows[0][0].([]byte)[0] = 9
 		mutable.Rows[0][1].([]float64)[0] = 9
+		mutable.Rows[0][2].(map[string]any)["value"] = 9.0
 		mutable.Cols[0].DefaultValue.([]byte)[0] = 9
+		mutable.Cols[3].ForeignKey.Column = "renamed"
 		db.UnlockContentForWrite()
 		close(mutated)
 	}()
@@ -169,11 +177,15 @@ func TestReplicationSnapshotReleasesLocksBeforeOutput(t *testing.T) {
 	}
 	defer loaded.Close()
 	table, _ := loaded.Get("default", "load_rows")
-	if table.Rows[0][0] != 0 {
+	if table.Rows[0][0] != 0 || table.Rows[replicationScalarBlockRows][0] != replicationScalarBlockRows {
 		t.Fatal("post-capture mutation leaked into the snapshot")
 	}
 	image, err := loaded.Get("default", "mutable")
-	if err != nil || image.Rows[0][0].([]byte)[0] != 1 || image.Rows[0][1].([]float64)[0] != 2 || image.Cols[0].DefaultValue.([]byte)[0] != 7 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if image.Rows[0][0].([]byte)[0] != 1 || image.Rows[0][1].([]float64)[0] != 2 || image.Rows[0][2].(map[string]any)["value"] != 3.0 ||
+		image.Cols[0].DefaultValue.([]byte)[0] != 7 || image.Cols[3].ForeignKey.Column != "id" {
 		t.Fatal("mutable values changed after capture", image, err)
 	}
 }
@@ -193,6 +205,26 @@ func BenchmarkStreamedReplicationSnapshot(b *testing.B) {
 		r.CloseWithError(err)
 		if writeErr := <-done; err != nil || writeErr != nil || loaded == nil {
 			b.Fatal(err, writeErr)
+		}
+	}
+}
+
+func BenchmarkCaptureLargeReplicationSnapshot(b *testing.B) {
+	const rowCount = 256 << 10
+	db := NewDB()
+	wal := &AdvancedWAL{}
+	table := NewTable("log", []Column{{Name: "id", Type: IntType}, {Name: "label", Type: TextType}}, false)
+	table.Rows = make([][]any, rowCount)
+	for i := range table.Rows {
+		table.Rows[i] = []any{i, "replication fixture"}
+	}
+	if err := db.Put("default", table); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, _, _, err := captureReplicationSnapshot(b.Context(), db, wal); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

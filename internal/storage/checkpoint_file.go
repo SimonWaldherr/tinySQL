@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -38,11 +39,18 @@ const serializationBufferSize = 64 << 10
 // after — letting a caller persist small auxiliary state (e.g. a WAL
 // checkpoint's last-applied LSN/Seq watermark, see
 // AdvancedWAL.Checkpoint/WALManager.Checkpoint) atomically with the
-// snapshot itself, via the same temp-file-then-rename step, rather than a
-// separate file whose write could complete independently of this one and
-// leave the two inconsistent after a crash. Existing callers that pass no
-// extra values are unaffected; the file format is unchanged for them.
+// snapshot itself, via the same temp-file-then-rename step. File saves keep
+// the compact encoding when the database was opened from a compact snapshot.
 func SaveToFile(db *DB, filename string, extra ...any) error {
+	return saveSnapshotFile(db, filename, false, extra...)
+}
+
+// SaveCompactToFile exports a resident database in compact GOB blocks.
+func SaveCompactToFile(db *DB, filename string) error {
+	return saveSnapshotFile(db, filename, true)
+}
+
+func saveSnapshotFile(db *DB, filename string, explicitCompact bool, extra ...any) error {
 	// Checked (and must be checked) before this function's own db.mu.RLock
 	// below: db.WAL()/db.AdvancedWAL() take that same RLock themselves, and a
 	// second RLock from the same call stack while a writer is queued in
@@ -53,10 +61,28 @@ func SaveToFile(db *DB, filename string, extra ...any) error {
 		}
 	}
 
+	dump, catalog, compact, err := func() ([]diskTable, diskCatalog, bool, error) {
+		if explicitCompact {
+			db.LockContentForRead()
+			defer db.UnlockContentForRead()
+		}
+		db.mu.RLock()
+		defer db.mu.RUnlock()
+		// Only these modes keep every table in the tenant directory.
+		mode := db.storageMode
+		resident := mode == ModeMemory || mode == ModeWAL || mode == ModeAdvancedWAL
+		if explicitCompact && !resident {
+			return nil, diskCatalog{}, false, fmt.Errorf("compact snapshot export requires memory, wal, or advanced_wal storage, got %s", mode)
+		}
+		dump, catalog := snapshotForCheckpointLocked(db)
+		return dump, catalog, resident && (explicitCompact || db.compactFileSnapshots), nil
+	}()
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(filename), 0o755); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	dump, catalog := snapshotForCheckpoint(db)
 	// A unique temporary name, not a fixed "<filename>.tmp". Two saves of the
 	// same database can overlap — driver autosave on one connection while
 	// another checkpoints, or two goroutines calling Sync — and a shared
@@ -83,17 +109,8 @@ func SaveToFile(db *DB, filename string, extra ...any) error {
 		defer releaseDiskGzipWriter(gz)
 		w = gz
 	}
-	enc := gob.NewEncoder(w)
-	if err := enc.Encode(dump); err != nil {
+	if err := encodeSnapshot(w, dump, catalog, compact, extra); err != nil {
 		return fail(err)
-	}
-	if err := enc.Encode(catalog); err != nil {
-		return fail(err)
-	}
-	for _, v := range extra {
-		if err := enc.Encode(v); err != nil {
-			return fail(err)
-		}
 	}
 	if gz != nil {
 		if err := gz.Close(); err != nil {
@@ -121,55 +138,62 @@ func SaveToFile(db *DB, filename string, extra ...any) error {
 // LoadFromFile loads a database snapshot from a file. It auto-detects gzip
 // compression based on the .gz suffix and attaches a WAL if a path is given.
 func LoadFromFile(filename string) (*DB, error) {
-	f, err := os.Open(filename)
+	var checkpoint checkpointMetadata
+	snapshot, err := readSnapshotFile(filename, &checkpoint)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return NewDB(), nil
 		}
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
-	var dump []diskTable
-	var r io.Reader = bufio.NewReaderSize(f, serializationBufferSize)
-	if strings.HasSuffix(strings.ToLower(filename), ".gz") {
-		gr, gzErr := gzip.NewReader(r)
-		if gzErr != nil {
-			return nil, gzErr
-		}
-		defer func() { _ = gr.Close() }()
-		r = gr
-	}
-	dec := gob.NewDecoder(r)
-	if err := dec.Decode(&dump); err != nil {
-		if errors.Is(err, io.EOF) {
-			return NewDB(), nil
-		}
-		return nil, err
-	}
-	var dc diskCatalog
-	catalogErr := dec.Decode(&dc)
-	if catalogErr != nil && !errors.Is(catalogErr, io.EOF) {
-		return nil, catalogErr
-	}
-	if err := finishCompressedRead(r); err != nil {
-		return nil, fmt.Errorf("verify compressed checkpoint %s: %w", filename, err)
-	}
 	db := NewDB()
-	for _, dt := range dump {
-		_ = db.Put(dt.Tenant, diskToTableOwned(dt))
-	}
-	if catalogErr == nil {
-		db.setCatalog(diskToCatalog(dc))
-	}
-	if filename != "" {
+	snapshot.restore(db)
+	if snapshot.present && filename != "" {
 		cfg := WALConfig{Path: filename}
-		wal, err := OpenWAL(db, cfg)
+		wal, err := openWAL(db, cfg, &checkpoint.watermark)
 		if err != nil {
 			return nil, err
 		}
 		db.attachWAL(wal)
 	}
 	return db, nil
+}
+
+func readSnapshotFile(filename string, checkpoint *checkpointMetadata) (gobSnapshot, error) {
+	var snapshot gobSnapshot
+	err := withSnapshotFile(filename, func(r io.Reader) (err error) {
+		snapshot, err = readSnapshot(r, nil, checkpoint)
+		return err
+	})
+	return snapshot, err
+}
+
+// withSnapshotFile keeps gzip trailer verification in one place. The
+// callback reads the decompressed snapshot, including any trailing fields.
+func withSnapshotFile(filename string, read func(io.Reader) error) error {
+	f, err := os.Open(filename)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	br := borrowDiskReader(f)
+	defer releaseDiskReader(br)
+	var r io.Reader = br
+	if strings.HasSuffix(strings.ToLower(filename), ".gz") {
+		gr, err := borrowDiskGzipReader(br)
+		if err != nil {
+			return err
+		}
+		defer releaseDiskGzipReader(gr)
+		r = &gr.Reader
+	}
+	if err := read(r); err != nil {
+		return err
+	}
+	if err := finishCompressedRead(r); err != nil {
+		return fmt.Errorf("verify compressed checkpoint %s: %w", filename, err)
+	}
+	return nil
 }
 
 // SaveToWriter writes a snapshot of the database to an arbitrary writer.
@@ -184,8 +208,24 @@ func LoadFromFile(filename string) (*DB, error) {
 func SaveToWriter(db *DB, w io.Writer, extra ...any) error {
 	dump, catalog := snapshotForCheckpoint(db)
 	bw := bufio.NewWriterSize(w, serializationBufferSize)
-	enc := gob.NewEncoder(bw)
-	if err := enc.Encode(dump); err != nil {
+	if err := encodeSnapshot(bw, dump, catalog, false, extra); err != nil {
+		return err
+	}
+	return bw.Flush()
+}
+
+func encodeSnapshot(w io.Writer, dump []diskTable, catalog diskCatalog, compact bool, extra []any) error {
+	if compact {
+		if _, err := io.WriteString(w, compactSnapshotMagic); err != nil {
+			return err
+		}
+	}
+	enc := gob.NewEncoder(w)
+	if compact {
+		if err := writeCompactSnapshotTables(enc, dump); err != nil {
+			return err
+		}
+	} else if err := enc.Encode(dump); err != nil {
 		return err
 	}
 	if err := enc.Encode(catalog); err != nil {
@@ -196,16 +236,19 @@ func SaveToWriter(db *DB, w io.Writer, extra ...any) error {
 			return err
 		}
 	}
-	return bw.Flush()
+	return nil
 }
 
-// snapshotForCheckpoint copies the complete serializable state while holding
-// the database read lock. Encoding, compression and file I/O then operate on
-// that detached image, so a slow backup destination does not stall writers.
+// snapshotForCheckpoint captures the table directory under db.mu. The
+// serializer uses its own row headers and normalized JSON values, then
+// encodes and writes without holding the directory lock.
 func snapshotForCheckpoint(db *DB) ([]diskTable, diskCatalog) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
+	return snapshotForCheckpointLocked(db)
+}
 
+func snapshotForCheckpointLocked(db *DB) ([]diskTable, diskCatalog) {
 	var totalTables int
 	for _, tdb := range db.tenants {
 		totalTables += len(tdb.tables)
@@ -213,10 +256,30 @@ func snapshotForCheckpoint(db *DB) ([]diskTable, diskCatalog) {
 	dump := make([]diskTable, 0, totalTables)
 	for tn, tdb := range db.tenants {
 		for _, t := range tdb.tables {
-			dump = append(dump, tableToDisk(tn, t))
+			table := tableToDiskMetadata(tn, t, true, true)
+			detachDiskColumnReferences(table.Cols)
+			if hasDiskJSONColumns(table.Cols) {
+				table.Rows = diskRowsFromTable(table.Cols, t.Rows)
+			} else {
+				// Stored rows are immutable. Copy the row headers so later
+				// statements can replace rows while this image is encoded.
+				table.Rows = slices.Clone(t.Rows)
+			}
+			dump = append(dump, table)
 		}
 	}
 	return dump, catalogToDisk(db.Catalog())
+}
+
+func detachDiskColumnReferences(cols []diskColumn) {
+	for i := range cols {
+		// RENAME COLUMN can rewrite a foreign key on another table in place.
+		if key := cols[i].ForeignKey; key != nil {
+			ref := *key
+			cols[i].ForeignKey = &ref
+		}
+		cols[i].DefaultValue = cloneCell(cols[i].DefaultValue)
+	}
 }
 
 // LoadFromReader loads a database snapshot from an arbitrary reader.
@@ -231,33 +294,128 @@ func snapshotForCheckpoint(db *DB) ([]diskTable, diskCatalog) {
 // ReadCheckpointWatermark's "predates this field: nothing to fill in"
 // behavior rather than erroring.
 func LoadFromReader(r io.Reader, extra ...any) (*DB, error) {
-	dec := gob.NewDecoder(bufio.NewReaderSize(r, serializationBufferSize))
-	var dump []diskTable
-	if err := dec.Decode(&dump); err != nil {
-		if errors.Is(err, io.EOF) {
-			return NewDB(), nil
-		}
+	snapshot, err := readSnapshot(r, extra, nil)
+	if err != nil {
 		return nil, err
 	}
 	db := NewDB()
-	for _, dt := range dump {
+	snapshot.restore(db)
+	return db, nil
+}
+
+type gobSnapshot struct {
+	tables  []diskTable
+	catalog *diskCatalog
+	present bool
+	compact bool
+}
+
+func (s gobSnapshot) restore(db *DB) {
+	db.compactFileSnapshots = s.compact
+	for _, dt := range s.tables {
 		_ = db.Put(dt.Tenant, diskToTableOwned(dt))
 	}
+	if s.catalog != nil {
+		db.setCatalog(diskToCatalog(*s.catalog))
+	}
+}
+
+func readSnapshot(r io.Reader, extra []any, checkpoint *checkpointMetadata) (gobSnapshot, error) {
+	dec, compact, err := snapshotDecoder(r)
+	if err != nil {
+		return gobSnapshot{}, err
+	}
+	tables, err := readSnapshotTables(dec, compact, false)
+	if err != nil {
+		if !compact && errors.Is(err, io.EOF) {
+			return gobSnapshot{}, nil
+		}
+		return gobSnapshot{}, err
+	}
+	image := gobSnapshot{tables: tables, present: true, compact: compact}
 	var dc diskCatalog
 	if err := dec.Decode(&dc); err == nil {
-		db.setCatalog(diskToCatalog(dc))
-	} else if !errors.Is(err, io.EOF) {
-		return nil, err
+		image.catalog = &dc
+		if checkpoint != nil {
+			*checkpoint = decodeCheckpointMetadata(dec)
+		}
+	} else if compact || !errors.Is(err, io.EOF) {
+		return gobSnapshot{}, err
 	}
 	for _, v := range extra {
 		if err := dec.Decode(v); err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return nil, err
+			return gobSnapshot{}, err
 		}
 	}
-	return db, nil
+	return image, nil
+}
+
+type checkpointMetadata struct {
+	watermark        uint64
+	epoch            uint64
+	dataWatermark    uint64
+	hasDataWatermark bool
+}
+
+func decodeCheckpointMetadata(dec *gob.Decoder) checkpointMetadata {
+	var m checkpointMetadata
+	m.hasDataWatermark = decodeCheckpointFields(dec, &m.watermark, &m.epoch, &m.dataWatermark) == 3
+	return m
+}
+
+// readCheckpointMetadata is for a WAL opened without loading its snapshot in
+// the same call. Read all three optional fields from one pass over the file.
+func readCheckpointMetadata(filename string) (checkpointMetadata, error) {
+	var m checkpointMetadata
+	count, err := readCheckpointFields(filename, &m.watermark, &m.epoch, &m.dataWatermark)
+	m.hasDataWatermark = count == 3
+	return m, err
+}
+
+// readCheckpointFields tolerates legacy snapshots with missing extra fields.
+// The main loader validates the table and catalog before recovery uses these.
+func readCheckpointFields(filename string, fields ...any) (int, error) {
+	count := 0
+	err := withSnapshotFile(filename, func(r io.Reader) error {
+		dec, compact, err := snapshotDecoder(r)
+		if err != nil {
+			if compact {
+				return err
+			}
+			return nil
+		}
+		if _, err := readSnapshotTables(dec, compact, true); err != nil {
+			if compact {
+				return err
+			}
+			return nil
+		}
+		var catalog diskCatalog
+		if err := dec.Decode(&catalog); err != nil {
+			if compact {
+				return err
+			}
+			return nil
+		}
+		count = decodeCheckpointFields(dec, fields...)
+		return nil
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	return count, err
+}
+
+func decodeCheckpointFields(dec *gob.Decoder, fields ...any) int {
+	for i, field := range fields {
+		if err := dec.Decode(field); err != nil {
+			return i
+		}
+	}
+	return len(fields)
 }
 
 // SaveToBytes serializes the database snapshot to a byte slice. extra is

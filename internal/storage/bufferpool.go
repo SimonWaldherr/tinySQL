@@ -304,6 +304,12 @@ func (bp *BufferPool) putSized(tenant, name string, table *Table, tableSize int6
 	// particular, syncing a table that takes up most of the budget must
 	// not evict or save the table again merely to update its accounting.
 	if limit := bp.policy.MaxMemoryBytes; limit > 0 && !pinned && growth > 0 {
+		// Even an empty pool cannot fit this table. Keep the resident
+		// working set instead of making its next accesses reload from disk.
+		if tableSize > limit {
+			bp.recordAdmissionReject(tableSize)
+			return fmt.Errorf("memory limit exceeded: table requires %d bytes, pool limit is %d", tableSize, limit)
+		}
 		currentMem := bp.currentMemory.Load()
 		threshold := int64(float64(limit) * bp.policy.EvictionThreshold)
 		if !snapshotMirror && currentMem+growth > threshold {

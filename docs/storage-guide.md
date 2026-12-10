@@ -181,10 +181,38 @@ image; GOB encoding, optional gzip compression, filesystem flushes, and a slow
 temporary sibling, fsyncs it, renames it over the destination, and syncs the
 directory, so concurrent backup calls cannot share a partial temporary file.
 
-For a database with an attached WAL, checkpoint through the WAL manager (or
-`DB.Close`) when writing its own checkpoint path. This records the replay
+For a database with an attached WAL, checkpoint through the WAL manager
+when writing its own checkpoint path. This records the replay
 watermark together with the snapshot. `SaveToFile` remains suitable for a
 separate backup destination.
+
+#### Compact GOB snapshots
+
+For `memory`, `wal`, and `advanced_wal`, use
+`tinysql.SaveCompactToFile(db, "backup.gob")` or run
+`.save backup.gob --compact` in the tinySQL REPL. The snapshot stores
+homogeneous columns as typed GOB slices in bounded row blocks. Blocks with
+mixed or custom values use ordinary GOB rows. The snapshot carries all
+resident tables, their persisted indexes and the catalog.
+
+The reader detects the format on open. Files already saved as compact
+snapshots retain that format on later file saves and checkpoints. Use a
+reader with compact snapshot support to reopen them. A `.gob.gz` destination
+also applies gzip compression.
+
+For large tables, the writer reuses typed column buffers across blocks. The
+loader builds each table's row directory from decoded blocks once the row
+count has been verified. See [large-table benchmarks](./cpu-storage-mode-performance.md#large-tables-and-database-snapshots)
+for the measured cost of loading and saving.
+
+In a test with 32,768 readings containing integer IDs and timestamps,
+nullable labels, and booleans, the compact GOB file shrank from 1,601,022
+to 501,012 bytes (68.7%). With gzip, it shrank from 189,015 to 161,936 bytes
+(14.3%). Results depend on the column types and values.
+
+```sh
+go test ./internal/storage -run '^TestCompactSnapshotSizeAndRoundTrip$' -v
+```
 
 ### Reference table
 
@@ -199,6 +227,9 @@ separate backup destination.
 | `ModeHybrid` | `hybrid` | Bounded (`max_memory_bytes`) | One durable file per table | Mixed/unpredictable workloads bigger than you want fully resident | LRU eviction — a working set that thrashes the budget re-decodes often |
 | `ModePagedIndex` | `paged_index` | Bounded page cache | Durable paged files | Read-mostly data far larger than RAM, including tile artifacts | Indexed equality seeks avoid a full decode |
 | `ModeSQLite` | `sqlite` | Tables loaded on demand | Durable `.sqlite` file | Interop with other SQLite tooling | Requires the `sqliteimport` build tag and stores some types as JSON text |
+
+See [storage-mode benchmarks](./cpu-storage-mode-performance.md#snapshot-reopen-and-cache-admission)
+for measured snapshot, reopen, and cache-miss costs.
 
 ### Orthogonal settings (not modes)
 
@@ -413,6 +444,7 @@ prebuilds ANN indexes at startup instead of on the first query.
 
 For `disk`, `json`, `index`, and `hybrid`, a read-only open requires an existing
 directory and never creates a manifest, table file, checkpoint, or WAL file.
+In `memory` mode, closing a read-only database skips the snapshot write.
 The disk backend independently rejects direct persistence calls too. `wal` and
 `advanced_wal` are intentionally rejected in read-only mode at present because
 their recovery code opens and can repair/truncate WAL sidecars; use a published
@@ -423,8 +455,10 @@ checkpointed artifact for serving instead.
 On reopen, `ModeIndex` and `ModeHybrid` do not put backend-loaded tables in the
 DB tenant catalog. Their only long-lived owner is the bounded buffer pool; an
 oversized table is returned for the current statement but is not admitted to
-that pool. This keeps memory from growing with every *different* table looked
-up and makes `max_memory_bytes` a hard pool-admission bound.
+that pool. If the table exceeds the entire budget, the pool refuses it before
+evicting anything, preserving the existing working set. This keeps memory from
+growing with every *different* table looked up and makes `max_memory_bytes` a
+hard pool-admission bound.
 
 The legacy table-file codec still decodes one complete table for a cache miss,
 so `max_memory_bytes` bounds retained cache residency, not the temporary
@@ -462,9 +496,10 @@ Two caveats when reading the numbers. The size is `EstimateTableSize`, which
 extrapolates from the table's first row, so a table with widely varying row
 widths (long `TEXT` values in some rows only) can be mis-estimated in either
 direction — treat `LargestRejectedBytes` as a starting point, then confirm
-`AdmissionRejects` stops climbing. And admission is checked against the space
-left *after* eviction, which cannot touch `PinnedTables`: a table comfortably
-below the total budget can still be refused when pinned tables hold most of it.
+`AdmissionRejects` stops climbing. For tables that fit within the total budget,
+admission also checks how much space remains after evicting eligible tables.
+A table comfortably below the total budget can still be refused when pinned
+tables hold most of it.
 The `EvictionThreshold` (0.85) only decides when eviction kicks in; with
 eviction enabled, as `ModeHybrid`/`ModeIndex` always have it, the full
 `MaxMemoryBytes` remains usable.

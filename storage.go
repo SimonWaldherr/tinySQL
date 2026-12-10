@@ -304,6 +304,13 @@ func SaveToFile(db *DB, filename string) error {
 	return storage.SaveToFile(db, filename)
 }
 
+// SaveCompactToFile writes a compact GOB snapshot of a database in ModeMemory,
+// ModeWAL, or ModeAdvancedWAL. The file requires a reader supporting compact snapshots.
+// Like SaveToFile, it writes atomically and gzip-compresses a .gz destination.
+func SaveCompactToFile(db *DB, filename string) error {
+	return storage.SaveCompactToFile(db, filename)
+}
+
 // SaveToWriter serializes a consistent database snapshot to w. It is useful
 // for embedded targets, HTTP responses, and callers that own their storage.
 func SaveToWriter(db *DB, w io.Writer) error {

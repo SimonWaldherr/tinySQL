@@ -97,3 +97,100 @@ The FTS scan equivalence test now checks the serial worker count at
 GOMAXPROCS=1 and a bounded parallel worker count above 1, instead of rejecting
 the correct single-worker setting. Its comparison with the serial reference is
 retained at both settings.
+
+## Snapshot, reopen, and cache admission
+
+Snapshot capture copies row headers for tables without JSON columns. The
+encoder can use the captured rows while later statements replace rows in the
+live table. JSON columns still go through their on-disk normalization.
+
+WAL and Advanced WAL read the recovery fields together with the tables on
+open. The fields describe the same checkpoint image that was restored.
+Advanced WAL opened on its own also reads its three recovery fields in one
+pass. Both the classic and compact GOB layouts are supported.
+
+Compressed table files, row-block frames, and checkpoints reuse gzip reader
+state. The readers still verify the gzip trailer before returning data.
+Hybrid, Index, and the Paged Index table cache reject entries larger than the
+entire table-cache budget before considering eviction.
+
+Local runs on Apple M2 Max, Go 1.27.5, `GOMAXPROCS=2`. Memory figures are
+allocated bytes per operation as reported by Go's benchmarks. WAL fixtures
+contain a checkpoint and an empty log. File reads use the OS page cache.
+
+| Workload | Median time before → after | Allocated before → after |
+| --- | ---: | ---: |
+| Memory snapshot capture, 50,000 rows | 1.40 → 0.40 ms | 2.81 → 1.21 MB |
+| Memory snapshot capture and GOB encode, 50,000 rows | 24.28 → 19.23 ms | 19.68 → 18.08 MB |
+| Disk gzip table load, 10 rows | — | 90.7 → 49.5 KB |
+| Disk gzip table load, 1,000 rows | — | 381.8 → 341.1 KB |
+| Gzip row-block decode, 64 KiB payload | — | 185.9 → 144.8 KB |
+| Hybrid read of one oversized and four cacheable tables | 11.45 → 6.89 ms | 5.96 → 3.24 MB |
+| WAL reopen, 32,768 rows | 45.63 → 19.16 ms | 19.32 → 9.65 MB |
+| Advanced WAL reopen, 32,768 rows | 86.09 → 18.94 ms | 38.57 → 9.64 MB |
+| Advanced WAL reopen with gzip, 32,768 rows | 92.30 → 25.87 ms | 39.36 → 9.80 MB |
+
+In the Hybrid benchmark, each pass previously decoded all five tables. It now
+decodes the oversized table and serves the four smaller tables from the cache.
+
+```sh
+GOMAXPROCS=2 go test ./internal/storage -run '^$' -bench '^Benchmark(MemorySnapshot|HybridOversizedRead|OpenWALCheckpoint|DecodeCompressedRowBlockFrame)$' -benchmem -count=3
+GOMAXPROCS=2 go test ./internal/storage -run '^$' -bench '^BenchmarkLoadTable$/^DiskGzip$/^rows=(10|1000)$' -benchmem -count=3
+```
+
+## WAL replay
+
+Basic WAL replay transfers decoded rows into the table. Append and update
+deltas use the stored column types to restore values without building a
+temporary table. Advanced WAL reuses one small transaction buffer after
+commit or abort and clears its row references before reuse.
+
+Medians over five runs on Apple M2 Max, Go 1.27.5, `GOMAXPROCS=2`.
+The benchmarks replay existing logs and exclude log writing and fsync.
+
+| Workload | Median time before → after | Allocated before → after |
+| --- | ---: | ---: |
+| WAL, 4,096 alternating single-row append and update transactions | 8.31 → 7.15 ms | 11.82 → 4.89 MB |
+| Advanced WAL, 8,192 single-row transactions | 11.65 → 11.51 ms | 5.93 → 4.43 MB |
+
+```sh
+GOMAXPROCS=2 go test ./internal/storage -run '^$' -bench '^Benchmark(WALReplayRowDeltas|AdvancedWALRecoverAutocommit)$' -benchmem -benchtime=300ms -count=5
+```
+
+## Large tables and database snapshots
+
+Compact GOB saves reuse typed column buffers within each table. Compact GOB
+loads assemble the final row directory from validated blocks. For decoded
+tables with no JSON or vector columns, the loader can adopt the row values
+without visiting each cell again.
+
+Table files written with `RowBlockFiles` reuse frame payload storage within
+each load or save. Each decoder worker owns its input until the frame is
+fully decoded. Paged Index table scans reuse a scratch buffer for overflow
+values up to 256 KiB. Larger values get per-record storage. Sorted index
+builds reuse one buffer for the encoded row IDs.
+
+Replication snapshots capture scalar rows in groups with a shared allocation
+for their cells. The writer emits the existing 256-row wire batches and
+releases each group after encoding. Capture of 262,144 rows dropped from
+262,161 to 145 allocations and from 7.05 to 5.13 ms. This measurement excludes
+encoding and transport.
+
+Local runs on Apple M2 Max, Go 1.27.5, `GOMAXPROCS=2`. The allocation column
+reports Go's total allocated bytes per operation. File reads use the OS page
+cache and file saves include their normal durability barriers.
+
+| Workload | Median time before → after | Allocated before → after |
+| --- | ---: | ---: |
+| Compact GOB save, 262,144 rows | 28.11 → 25.98 ms | 17.55 → 7.82 MB |
+| Compact GOB load, 262,144 rows | 40.20 → 31.24 ms | 84.02 → 60.81 MB |
+| Row-block save, 128 MiB of BLOBs | — | 809.9 → 707.5 MB |
+| Row-block load, 128 MiB of BLOBs | — | 425.0 → 356.3 MB |
+| Paged Index load, 4,096 × 768-dimensional vectors | 5.58 → 4.28 ms | 52.27 → 25.54 MB |
+| Paged Index save, 40,000 rows with one sorted secondary index | 34.63 → 29.62 ms | 4.77 → 4.17 MB |
+
+```sh
+GOMAXPROCS=2 go test ./internal/storage -run '^$' -bench '^Benchmark(LargeCompactSnapshot|RowBlockLargeTable)$' -benchmem -benchtime=300ms -count=3
+GOMAXPROCS=2 go test ./internal/storage/pager -run '^$' -bench '^BenchmarkPageBackend(LoadLargeVectors|SaveLargeIndexedTable)$' -benchmem -benchtime=250ms -count=4
+GOMAXPROCS=2 go test ./internal/storage -run '^$' -bench '^BenchmarkCaptureLargeReplicationSnapshot$' -benchmem -benchtime=250ms -count=5
+```

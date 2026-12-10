@@ -76,8 +76,12 @@ type WALManager struct {
 	checkpointWatermark uint64
 }
 
-// ready-to-use manager. It attaches no WAL when Path is empty.
+// OpenWAL returns a ready-to-use manager. It attaches no WAL when Path is empty.
 func OpenWAL(db *DB, cfg WALConfig) (*WALManager, error) {
+	return openWAL(db, cfg, nil)
+}
+
+func openWAL(db *DB, cfg WALConfig, checkpointWatermark *uint64) (*WALManager, error) {
 	if cfg.Path == "" {
 		return nil, nil
 	}
@@ -98,9 +102,15 @@ func OpenWAL(db *DB, cfg WALConfig) (*WALManager, error) {
 	// The checkpoint that OpenDB has already loaded into db records how far it
 	// reflects the log. Records at or below that mark are already in db; applying
 	// them again would duplicate rows appended by an append-rows delta.
-	watermark, err := ReadCheckpointWatermark(cfg.Path)
-	if err != nil {
-		return nil, err
+	var watermark uint64
+	if checkpointWatermark == nil {
+		var err error
+		watermark, err = ReadCheckpointWatermark(cfg.Path)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		watermark = *checkpointWatermark
 	}
 	nextSeq, nextTxID, committed, truncated, err := replayWAL(db, walPath, watermark)
 	if err != nil {
@@ -357,8 +367,11 @@ func replayWAL(db *DB, walPath string, watermark uint64) (nextSeq, nextTxID, com
 	var lastTx uint64
 	var lastGood int64
 	lastSeq = watermark
+	var rec walRecord
 	for {
-		var rec walRecord
+		// Reuse the record shell but give gob fresh fields every time. Pending
+		// operations and applied rows own the preceding records' decoded data.
+		rec = walRecord{}
 		if err := dec.Decode(&rec); err != nil {
 			// A clean end of file: everything in the log decoded and was applied.
 			//
@@ -426,14 +439,12 @@ func handleWalRecord(db *DB, rec walRecord, pending map[uint64][]walOperation, c
 		if rec.Table == nil {
 			return
 		}
-		dt := *rec.Table
-		pending[rec.TxID] = append(pending[rec.TxID], walOperation{tenant: rec.Tenant, name: dt.Name, table: &dt})
+		pending[rec.TxID] = append(pending[rec.TxID], walOperation{tenant: rec.Tenant, name: rec.Table.Name, table: rec.Table})
 	case walRecordAppendRows:
 		if rec.Table == nil {
 			return
 		}
-		dt := *rec.Table
-		pending[rec.TxID] = append(pending[rec.TxID], walOperation{tenant: rec.Tenant, name: dt.Name, table: &dt, appendOnly: true})
+		pending[rec.TxID] = append(pending[rec.TxID], walOperation{tenant: rec.Tenant, name: rec.Table.Name, table: rec.Table, appendOnly: true})
 	case walRecordUpdateRows:
 		if rec.Table == nil || len(rec.RowIndexes) != len(rec.Table.Rows) {
 			// A record whose positions do not line up with its rows cannot be
@@ -444,12 +455,15 @@ func handleWalRecord(db *DB, rec walRecord, pending map[uint64][]walOperation, c
 			delete(pending, rec.TxID)
 			return
 		}
-		dt := *rec.Table
+		indexes := rec.RowIndexes
+		if len(indexes) == 0 {
+			indexes = nil
+		}
 		pending[rec.TxID] = append(pending[rec.TxID], walOperation{
 			tenant:     rec.Tenant,
-			name:       dt.Name,
-			table:      &dt,
-			rowIndexes: append([]int(nil), rec.RowIndexes...),
+			name:       rec.Table.Name,
+			table:      rec.Table,
+			rowIndexes: indexes,
 		})
 	case walRecordDropTable:
 		pending[rec.TxID] = append(pending[rec.TxID], walOperation{tenant: rec.Tenant, name: rec.TableName, drop: true})
@@ -464,9 +478,9 @@ func handleWalRecord(db *DB, rec walRecord, pending map[uint64][]walOperation, c
 				// Delta replay: append rows to existing table.
 				existing, _ := db.Get(op.tenant, op.name)
 				if existing != nil {
-					delta := diskToTable(*op.table)
-					existing.Rows = append(existing.Rows, delta.Rows...)
-					existing.Version = delta.Version
+					rows := restoreDiskRows(op.table.Cols, op.table.Rows, true)
+					existing.Rows = append(existing.Rows, rows...)
+					existing.Version = op.table.Version
 					// WAL deltas carry rows, while the existing table owns the
 					// durable index definitions. Index row IDs and table rows must
 					// end up atomically consistent, but rebuilding here would redo
@@ -482,15 +496,15 @@ func handleWalRecord(db *DB, rec walRecord, pending map[uint64][]walOperation, c
 				// Delta replay: put each logged row back at its own position.
 				existing, _ := db.Get(op.tenant, op.name)
 				if existing != nil && rowIndexesFit(op.rowIndexes, len(existing.Rows)) {
-					delta := diskToTable(*op.table)
+					rows := restoreDiskRows(op.table.Cols, op.table.Rows, true)
 					// Replaces rows without changing the row count, so
 					// executor state derived from them cannot detect the
 					// change by itself and has to be dropped here.
 					existing.dropDerived()
 					for i, idx := range op.rowIndexes {
-						existing.Rows[idx] = delta.Rows[i]
+						existing.Rows[idx] = rows[i]
 					}
-					existing.Version = delta.Version
+					existing.Version = op.table.Version
 					// Replaces existing rows in place, so anything keyed on
 					// "only appends happened since I last looked" (see
 					// Table.noteStructuralChange) must not treat this table
@@ -505,7 +519,7 @@ func handleWalRecord(db *DB, rec walRecord, pending map[uint64][]walOperation, c
 				// holds only the updated rows.
 				continue
 			}
-			db.upsertTable(op.tenant, diskToTable(*op.table))
+			db.upsertTable(op.tenant, diskToTableOwned(*op.table))
 		}
 		delete(pending, rec.TxID)
 		*committed++

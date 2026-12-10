@@ -195,8 +195,7 @@ func diskToTable(dt diskTable) *Table {
 }
 
 // Fresh decoders own their rows, indexes and statistics. Transfer them instead
-// of allocating a second image; WAL callers that retain records keep using
-// diskToTable's copying behavior. The caller must not use dt after this call.
+// of allocating a second image. The caller must not use dt after this call.
 func diskToTableOwned(dt diskTable) *Table {
 	return restoreDiskTable(dt, true)
 }
@@ -242,12 +241,31 @@ func restoreDiskTable(dt diskTable, owned bool) *Table {
 		t.VectorIndexes = cloneVectorIndexes(dt.VectorIndexes)
 		t.Stats = cloneTableStats(dt.Stats)
 	}
-	if owned && dt.Rows != nil {
-		t.Rows = dt.Rows[:len(dt.Rows):len(dt.Rows)]
-	} else {
-		t.Rows = make([][]any, len(dt.Rows))
+	t.Rows = restoreDiskRows(dt.Cols, dt.Rows, owned)
+	return t
+}
+
+// restoreDiskRows normalizes row values using their stored schema. WAL deltas
+// can use it without constructing a temporary Table for rows they will move.
+func restoreDiskRows(cols []diskColumn, rows [][]any, owned bool) [][]any {
+	// An owned row already has the right values except where its storage
+	// representation needs decoding, or when excess cells must be cleared.
+	normalize := !owned
+	if owned {
+		for _, col := range cols {
+			if col.Type == JsonType || col.Type == VectorType {
+				normalize = true
+				break
+			}
+		}
 	}
-	for ri, r := range dt.Rows {
+	var restored [][]any
+	if owned && rows != nil {
+		restored = rows[:len(rows):len(rows)]
+	} else {
+		restored = make([][]any, len(rows))
+	}
+	for ri, r := range rows {
 		var row []any
 		if owned && r != nil {
 			row = r[:len(r):len(r)]
@@ -256,6 +274,10 @@ func restoreDiskTable(dt diskTable, owned bool) *Table {
 			}
 		} else {
 			row = make([]any, len(r))
+		}
+		restored[ri] = row
+		if !normalize {
+			continue
 		}
 		for ci, v := range r {
 			if ci >= len(cols) {
@@ -289,9 +311,8 @@ func restoreDiskTable(dt diskTable, owned bool) *Table {
 				row[ci] = v
 			}
 		}
-		t.Rows[ri] = row
 	}
-	return t
+	return restored
 }
 
 func normalizeDecodedSecondaryIndex(index *SecondaryIndex) {

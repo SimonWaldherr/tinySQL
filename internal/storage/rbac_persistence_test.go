@@ -67,7 +67,7 @@ func TestGOBCheckpointPersistsRBAC(t *testing.T) {
 	}
 
 	reopened := NewDB()
-	if _, err := loadGOBInto(reopened, path); err != nil {
+	if _, err := loadGOBInto(reopened, path, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := reopened.Catalog().GetView("main", "v"); !ok {

@@ -43,7 +43,6 @@ package storage
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/binary"
 	"encoding/gob"
 	"errors"
@@ -59,6 +58,11 @@ import (
 var rowBlockMagic = [8]byte{0, 'T', 'S', 'Q', 'L', 'R', 'B', '1'}
 
 const rowBlockFlagGzip = 1
+
+// Reuse ordinary payloads within one file operation. An unusually large
+// frame (for example one wide BLOB row) must not grow the working buffers
+// for all the remaining blocks.
+const maxReusableFrameBytes = 64 << 20
 
 // rowBlockTargetBytes is the estimated size of the rows of one block, and
 // rowBlockWorkers the number of encode/decode workers. Variables so that tests
@@ -137,11 +141,15 @@ type rowSpan struct{ start, end int }
 // splitRowBlocks cuts rows into runs of about target estimated bytes, at least
 // one row and at most rowBlockMaxRows rows each.
 func splitRowBlocks(rows [][]any, target int) []rowSpan {
+	return splitRowBlocksBounded(rows, target, rowBlockMaxRows)
+}
+
+func splitRowBlocksBounded(rows [][]any, target, maxRows int) []rowSpan {
 	var spans []rowSpan
 	start, acc := 0, 0
 	for i, r := range rows {
 		acc += estimateRowBytes(r)
-		if acc >= target || i+1-start >= rowBlockMaxRows {
+		if acc >= target || i+1-start >= maxRows {
 			spans = append(spans, rowSpan{start, i + 1})
 			start, acc = i+1, 0
 		}
@@ -154,14 +162,18 @@ func splitRowBlocks(rows [][]any, target int) []rowSpan {
 
 // encodeFramePayload gob-encodes v, gzip-compressed when asked.
 func encodeFramePayload(v any, compress bool) ([]byte, error) {
-	var buf bytes.Buffer
+	return encodeFramePayloadInto(v, compress, nil)
+}
+
+func encodeFramePayloadInto(v any, compress bool, reuse []byte) ([]byte, error) {
+	buf := bytes.NewBuffer(reuse[:0])
 	if !compress {
-		if err := gob.NewEncoder(&buf).Encode(v); err != nil {
+		if err := gob.NewEncoder(buf).Encode(v); err != nil {
 			return nil, err
 		}
 		return buf.Bytes(), nil
 	}
-	gz := borrowDiskGzipWriter(&buf)
+	gz := borrowDiskGzipWriter(buf)
 	defer releaseDiskGzipWriter(gz)
 	if err := gob.NewEncoder(gz).Encode(v); err != nil {
 		_ = gz.Close()
@@ -171,6 +183,13 @@ func encodeFramePayload(v any, compress bool) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+func reusableFramePayload(payload []byte) []byte {
+	if cap(payload) > maxReusableFrameBytes {
+		return nil
+	}
+	return payload[:0]
 }
 
 // frameChecksum is the CRC-32C of binding followed by payload.
@@ -255,19 +274,21 @@ func (c tableFileConfig) writeRowBlocks(tmp string, dt diskTable) error {
 		}
 		return block
 	}
-	encodeBlock := func(_ int, block [][]any) ([]byte, error) {
-		return encodeFramePayload(diskRowBlock{Rows: block}, c.gzip)
+	encodeBlock := func(_ int, block [][]any, buffer []byte) ([]byte, error) {
+		return encodeFramePayloadInto(diskRowBlock{Rows: block}, c.gzip, buffer)
 	}
 	workers := min(rowBlockWorkers(), len(spans))
 	if workers <= 1 {
+		var buffer []byte
 		for i := range spans {
-			p, e := encodeBlock(i, prepareBlock(i))
+			p, e := encodeBlock(i, prepareBlock(i), buffer)
 			if e != nil {
 				return fmt.Errorf("encode row block %d: %w", i, e)
 			}
 			if _, err = writeFrame(bw, blockBinding(headerCRC, i), p); err != nil {
 				return err
 			}
+			buffer = reusableFramePayload(p)
 		}
 	} else if err = writeBlocksParallel(bw, headerCRC, len(spans), workers, prepareBlock, encodeBlock); err != nil {
 		return err
@@ -294,13 +315,15 @@ type blockResult struct {
 // writeBlocksParallel prepares and writes blocks in order on the caller's
 // goroutine, keeping custom JSON marshaling and its panics there. Workers
 // encode at most 2*workers blocks ahead and finish before the call unwinds.
-func writeBlocksParallel(w io.Writer, headerCRC uint32, n, workers int, prepare func(int) [][]any, encode func(int, [][]any) ([]byte, error)) error {
+func writeBlocksParallel(w io.Writer, headerCRC uint32, n, workers int, prepare func(int) [][]any, encode func(int, [][]any, []byte) ([]byte, error)) error {
 	type encodeJob struct {
-		idx  int
-		rows [][]any
+		idx    int
+		rows   [][]any
+		buffer []byte
 	}
 	window := min(n, 2*workers)
 	results := make([]chan blockResult, window)
+	buffers := make([][]byte, window)
 	for i := range results {
 		results[i] = make(chan blockResult, 1)
 	}
@@ -311,7 +334,7 @@ func writeBlocksParallel(w io.Writer, headerCRC uint32, n, workers int, prepare 
 		go func() {
 			defer wg.Done()
 			for job := range jobs {
-				p, err := encode(job.idx, job.rows)
+				p, err := encode(job.idx, job.rows, job.buffer)
 				results[job.idx%window] <- blockResult{p, err}
 			}
 		}()
@@ -328,7 +351,9 @@ func writeBlocksParallel(w io.Writer, headerCRC uint32, n, workers int, prepare 
 		var result <-chan blockResult
 		if next < n && next-written < window {
 			if !prepared {
-				pending = encodeJob{idx: next, rows: prepare(next)}
+				slot := next % window
+				pending = encodeJob{idx: next, rows: prepare(next), buffer: buffers[slot]}
+				buffers[slot] = nil
 				prepared = true
 			}
 			submit = jobs
@@ -348,6 +373,7 @@ func writeBlocksParallel(w io.Writer, headerCRC uint32, n, workers int, prepare 
 			if _, err := writeFrame(w, blockBinding(headerCRC, written), res.payload); err != nil {
 				return err
 			}
+			buffers[written%window] = reusableFramePayload(res.payload)
 			written++
 		}
 	}
@@ -363,13 +389,14 @@ func hasRowBlockMagic(b []byte) bool {
 	return len(b) >= len(rowBlockMagic) && bytes.Equal(b[:len(rowBlockMagic)], rowBlockMagic[:])
 }
 
-// readFrame reads one frame and verifies its checksum against binding (see
-// frameChecksum). It returns the payload and the checksum. The payload buffer
-// is exact-sized for ordinary blocks and grows with the bytes that actually
-// arrive for larger frames, so a corrupt length cannot make a short file
-// allocate gigabytes.
+// readFrame reads one frame and verifies its checksum against binding.
 func readFrame(r io.Reader, binding []byte) ([]byte, uint32, error) {
-	const directFrameBytes = 64 << 20
+	return readFrameInto(r, binding, nil)
+}
+
+// readFrameInto can reuse the previous payload buffer. Larger frames grow as
+// bytes arrive so a corrupt length cannot make a short file allocate gigabytes.
+func readFrameInto(r io.Reader, binding, reuse []byte) ([]byte, uint32, error) {
 	var head [12]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -383,9 +410,13 @@ func readFrame(r io.Reader, binding []byte) ([]byte, uint32, error) {
 		return nil, 0, fmt.Errorf("%w: implausible frame length %d", errRowBlockCorrupt, n)
 	}
 	var payload []byte
-	if n <= directFrameBytes {
+	if n <= maxReusableFrameBytes {
 		// Buffer.ReadFrom can grow a filled buffer before the final EOF probe.
-		payload = make([]byte, int(n))
+		if n <= uint64(cap(reuse)) {
+			payload = reuse[:int(n)]
+		} else {
+			payload = make([]byte, int(n))
+		}
 		if read, err := io.ReadFull(r, payload); err != nil {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				return nil, 0, fmt.Errorf("%w: frame cut short (%d of %d bytes)", errRowBlockCorrupt, read, n)
@@ -394,7 +425,7 @@ func readFrame(r io.Reader, binding []byte) ([]byte, uint32, error) {
 		}
 	} else {
 		var buf bytes.Buffer
-		buf.Grow(directFrameBytes)
+		buf.Grow(maxReusableFrameBytes)
 		if _, err := buf.ReadFrom(io.LimitReader(r, int64(n))); err != nil {
 			return nil, 0, err
 		}
@@ -410,14 +441,15 @@ func readFrame(r io.Reader, binding []byte) ([]byte, uint32, error) {
 }
 
 func decodeFramePayload(payload []byte, compressed bool, v any) error {
-	var r io.Reader = bytes.NewReader(payload)
+	source := bytes.NewReader(payload)
+	var r io.Reader = source
 	if compressed {
-		gr, err := gzip.NewReader(r)
+		gr, err := borrowDiskGzipReader(source)
 		if err != nil {
 			return err
 		}
-		defer gr.Close()
-		r = gr
+		defer releaseDiskGzipReader(gr)
+		r = &gr.Reader
 	}
 	if err := gob.NewDecoder(r).Decode(v); err != nil {
 		return err
@@ -447,10 +479,13 @@ func decodeRowBlockFile(r io.Reader) (diskTable, error) {
 	if err := decodeFramePayload(payload, compressed, &hdr); err != nil {
 		return diskTable{}, fmt.Errorf("%w: header: %v", errRowBlockCorrupt, err)
 	}
+	if len(hdr.Table.Rows) != 0 {
+		return diskTable{}, fmt.Errorf("%w: table header contains rows", errRowBlockCorrupt)
+	}
 	payload = nil
 	offsets := make([]int, len(hdr.BlockRows)+1)
 	for i, n := range hdr.BlockRows {
-		if n < 0 || offsets[i]+n < offsets[i] {
+		if n <= 0 || offsets[i]+n < offsets[i] {
 			return diskTable{}, fmt.Errorf("%w: bad block row count", errRowBlockCorrupt)
 		}
 		offsets[i+1] = offsets[i] + n
@@ -470,7 +505,7 @@ func decodeRowBlockFile(r io.Reader) (diskTable, error) {
 	var (
 		wg       sync.WaitGroup
 		failed   atomic.Pointer[error]
-		window   = make(chan struct{}, 2*workers)
+		buffers  = make(chan []byte, min(workers+1, len(hdr.BlockRows)))
 		jobs     = make(chan blockJob)
 		fail     = func(err error) { failed.CompareAndSwap(nil, &err) }
 		decodeAt = func(idx int, data []byte) error {
@@ -485,6 +520,11 @@ func decodeRowBlockFile(r io.Reader) (diskTable, error) {
 			return nil
 		}
 	)
+	// Each worker owns its payload through decoding, with one spare for the
+	// reader to fill while workers are busy. Decoded rows own their values.
+	for i := 0; i < cap(buffers); i++ {
+		buffers <- nil
+	}
 	for k := 0; k < workers; k++ {
 		wg.Add(1)
 		go func() {
@@ -495,7 +535,7 @@ func decodeRowBlockFile(r io.Reader) (diskTable, error) {
 						fail(err)
 					}
 				}
-				<-window
+				buffers <- reusableFramePayload(j.data)
 			}
 		}()
 	}
@@ -504,12 +544,11 @@ func decodeRowBlockFile(r io.Reader) (diskTable, error) {
 		if failed.Load() != nil {
 			break
 		}
-		data, _, err := readFrame(r, blockBinding(headerCRC, i))
+		data, _, err := readFrameInto(r, blockBinding(headerCRC, i), <-buffers)
 		if err != nil {
 			readErr = fmt.Errorf("block %d of %d: %w", i, len(hdr.BlockRows), err)
 			break
 		}
-		window <- struct{}{}
 		jobs <- blockJob{idx: i, data: data}
 	}
 	close(jobs)
@@ -521,8 +560,10 @@ func decodeRowBlockFile(r io.Reader) (diskTable, error) {
 		return diskTable{}, *e
 	}
 	var extra [1]byte
-	if n, _ := r.Read(extra[:]); n != 0 {
+	if _, err := io.ReadFull(r, extra[:]); err == nil {
 		return diskTable{}, fmt.Errorf("%w: data after the last block", errRowBlockCorrupt)
+	} else if err != io.EOF {
+		return diskTable{}, fmt.Errorf("check end of row-block file: %w", err)
 	}
 	dt := hdr.Table
 	dt.Rows = rows

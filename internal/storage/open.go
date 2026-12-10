@@ -5,14 +5,9 @@
 package storage
 
 import (
-	"bufio"
-	"compress/gzip"
-	"encoding/gob"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage/pager"
@@ -142,11 +137,8 @@ func openDB(cfg StorageConfig, artifactPageSize int) (*DB, error) {
 		db.backend = mb
 		// If a path is given, try loading an existing GOB file.
 		if cfg.Path != "" {
-			if loaded, err := loadGOBInto(db, cfg.Path); err != nil {
+			if _, err := loadGOBInto(db, cfg.Path, nil); err != nil {
 				return nil, fmt.Errorf("open memory db: %w", err)
-			} else if loaded {
-				// Update the back-pointer after loading
-				mb.setDB(db)
 			}
 		}
 
@@ -155,7 +147,8 @@ func openDB(cfg StorageConfig, artifactPageSize int) (*DB, error) {
 			return nil, fmt.Errorf("ModeWAL requires a Path")
 		}
 		// Load checkpoint if exists
-		checkpointLoaded, err := loadGOBInto(db, cfg.Path)
+		var checkpoint checkpointMetadata
+		checkpointLoaded, err := loadGOBInto(db, cfg.Path, &checkpoint)
 		if err != nil {
 			return nil, fmt.Errorf("open wal db: %w", err)
 		}
@@ -167,7 +160,7 @@ func openDB(cfg StorageConfig, artifactPageSize int) (*DB, error) {
 			CheckpointMaxBytes: cfg.CheckpointMaxBytes,
 			SyncMode:           cfg.WALSync,
 		}
-		wal, err := OpenWAL(db, walCfg)
+		wal, err := openWAL(db, walCfg, &checkpoint.watermark)
 		if err != nil {
 			return nil, fmt.Errorf("open wal: %w", err)
 		}
@@ -195,7 +188,8 @@ func openDB(cfg StorageConfig, artifactPageSize int) (*DB, error) {
 		if cfg.CompressFiles {
 			checkpointPath += ".gz"
 		}
-		checkpointLoaded, err := loadGOBInto(db, checkpointPath)
+		var checkpoint checkpointMetadata
+		checkpointLoaded, err := loadGOBInto(db, checkpointPath, &checkpoint)
 		if err != nil {
 			return nil, fmt.Errorf("open advanced wal checkpoint: %w", err)
 		}
@@ -208,7 +202,7 @@ func openDB(cfg StorageConfig, artifactPageSize int) (*DB, error) {
 			BufferSize:         64 * 1024,
 			SyncMode:           cfg.WALSync,
 		}
-		wal, err := OpenAdvancedWAL(walCfg)
+		wal, err := openAdvancedWAL(walCfg, &checkpoint)
 		if err != nil {
 			return nil, fmt.Errorf("open advanced wal: %w", err)
 		}
@@ -339,50 +333,16 @@ func openDB(cfg StorageConfig, artifactPageSize int) (*DB, error) {
 
 // loadGOBInto loads a GOB checkpoint file into an existing DB. It returns
 // true if data was actually loaded (file existed and was non-empty).
-func loadGOBInto(db *DB, filename string) (bool, error) {
-	f, err := os.Open(filename)
+func loadGOBInto(db *DB, filename string, checkpoint *checkpointMetadata) (bool, error) {
+	snapshot, err := readSnapshotFile(filename, checkpoint)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
 		return false, err
 	}
-	defer func() { _ = f.Close() }()
-
-	var dump []diskTable
-	var r io.Reader = bufio.NewReader(f)
-	if strings.HasSuffix(strings.ToLower(filename), ".gz") {
-		gr, gzErr := gzip.NewReader(r)
-		if gzErr != nil {
-			return false, gzErr
-		}
-		defer func() { _ = gr.Close() }()
-		r = gr
-	}
-	dec := gob.NewDecoder(r)
-	if err := dec.Decode(&dump); err != nil {
-		if errors.Is(err, io.EOF) {
-			return false, nil
-		}
-		return false, err
-	}
-	loadedCatalog := false
-	var dc diskCatalog
-	if err := dec.Decode(&dc); err == nil {
-		loadedCatalog = true
-	} else if !errors.Is(err, io.EOF) {
-		return false, err
-	}
-	if err := finishCompressedRead(r); err != nil {
-		return false, fmt.Errorf("verify compressed checkpoint %s: %w", filename, err)
-	}
-	for _, dt := range dump {
-		_ = db.Put(dt.Tenant, diskToTableOwned(dt))
-	}
-	if loadedCatalog {
-		db.setCatalog(diskToCatalog(dc))
-	}
-	return len(dump) > 0 || loadedCatalog, nil
+	snapshot.restore(db)
+	return len(snapshot.tables) > 0 || snapshot.catalog != nil, nil
 }
 
 // ReadCheckpointWatermark reads the trailing uint64 a checkpoint file may
@@ -394,38 +354,8 @@ func loadGOBInto(db *DB, filename string) (bool, error) {
 // simply predates this watermark (an older checkpoint format) — all of
 // which mean "nothing to skip," the safe default.
 func ReadCheckpointWatermark(filename string) (uint64, error) {
-	f, err := os.Open(filename)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	defer func() { _ = f.Close() }()
-
-	var r io.Reader = bufio.NewReader(f)
-	if strings.HasSuffix(strings.ToLower(filename), ".gz") {
-		gr, gzErr := gzip.NewReader(r)
-		if gzErr != nil {
-			return 0, gzErr
-		}
-		defer func() { _ = gr.Close() }()
-		r = gr
-	}
-	dec := gob.NewDecoder(r)
-	var dump []diskTable
-	if err := dec.Decode(&dump); err != nil {
-		return 0, finishCompressedRead(r) // unreadable snapshot: nothing to skip
-	}
-	var dc diskCatalog
-	if err := dec.Decode(&dc); err != nil {
-		return 0, finishCompressedRead(r) // legacy checkpoint without a catalog
-	}
 	var watermark uint64
-	if err := dec.Decode(&watermark); err != nil {
-		return 0, finishCompressedRead(r) // legacy checkpoint without a watermark
-	}
-	if err := finishCompressedRead(r); err != nil {
+	if count, err := readCheckpointFields(filename, &watermark); err != nil || count != 1 {
 		return 0, err
 	}
 	return watermark, nil
@@ -441,42 +371,8 @@ func ReadCheckpointWatermark(filename string) (uint64, error) {
 // recorded," the reserved sentinel OpenAdvancedWAL treats as "nothing to
 // compare against, do not manufacture epoch churn for a plain restart."
 func ReadCheckpointEpoch(filename string) (uint64, error) {
-	f, err := os.Open(filename)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	defer func() { _ = f.Close() }()
-
-	var r io.Reader = bufio.NewReader(f)
-	if strings.HasSuffix(strings.ToLower(filename), ".gz") {
-		gr, gzErr := gzip.NewReader(r)
-		if gzErr != nil {
-			return 0, gzErr
-		}
-		defer func() { _ = gr.Close() }()
-		r = gr
-	}
-	dec := gob.NewDecoder(r)
-	var dump []diskTable
-	if err := dec.Decode(&dump); err != nil {
-		return 0, finishCompressedRead(r) // unreadable snapshot: nothing to skip
-	}
-	var dc diskCatalog
-	if err := dec.Decode(&dc); err != nil {
-		return 0, finishCompressedRead(r) // legacy checkpoint without a catalog
-	}
-	var watermark uint64
-	if err := dec.Decode(&watermark); err != nil {
-		return 0, finishCompressedRead(r) // legacy checkpoint without a watermark
-	}
-	var epoch uint64
-	if err := dec.Decode(&epoch); err != nil {
-		return 0, finishCompressedRead(r) // legacy checkpoint without an epoch
-	}
-	if err := finishCompressedRead(r); err != nil {
+	var watermark, epoch uint64
+	if count, err := readCheckpointFields(filename, &watermark, &epoch); err != nil || count != 2 {
 		return 0, err
 	}
 	return epoch, nil
@@ -492,57 +388,9 @@ func ReadCheckpointEpoch(filename string) (uint64, error) {
 // checkpoints have no fourth trailing field and return zero; OpenAdvancedWAL
 // then falls back conservatively to the marker.
 func ReadCheckpointDataWatermark(filename string) (uint64, error) {
-	watermark, _, err := readCheckpointDataWatermark(filename)
-	return watermark, err
-}
-
-// readCheckpointDataWatermark is ReadCheckpointDataWatermark's internal form
-// that distinguishes a legitimate zero (an empty database checkpoint) from a
-// legacy checkpoint that simply has no trailing field. OpenAdvancedWAL needs
-// that distinction to decide whether its conservative marker fallback is
-// necessary; the exported read API retains the compact (uint64, error) shape.
-func readCheckpointDataWatermark(filename string) (uint64, bool, error) {
-	f, err := os.Open(filename)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return 0, false, nil
-		}
-		return 0, false, err
+	var marker, epoch, watermark uint64
+	if count, err := readCheckpointFields(filename, &marker, &epoch, &watermark); err != nil || count != 3 {
+		return 0, err
 	}
-	defer func() { _ = f.Close() }()
-
-	var r io.Reader = bufio.NewReader(f)
-	if strings.HasSuffix(strings.ToLower(filename), ".gz") {
-		gr, gzErr := gzip.NewReader(r)
-		if gzErr != nil {
-			return 0, false, gzErr
-		}
-		defer func() { _ = gr.Close() }()
-		r = gr
-	}
-	dec := gob.NewDecoder(r)
-	var dump []diskTable
-	if err := dec.Decode(&dump); err != nil {
-		return 0, false, finishCompressedRead(r)
-	}
-	var dc diskCatalog
-	if err := dec.Decode(&dc); err != nil {
-		return 0, false, finishCompressedRead(r)
-	}
-	var marker uint64
-	if err := dec.Decode(&marker); err != nil {
-		return 0, false, finishCompressedRead(r)
-	}
-	var epoch uint64
-	if err := dec.Decode(&epoch); err != nil {
-		return 0, false, finishCompressedRead(r)
-	}
-	var dataWatermark uint64
-	if err := dec.Decode(&dataWatermark); err != nil {
-		return 0, false, finishCompressedRead(r)
-	}
-	if err := finishCompressedRead(r); err != nil {
-		return 0, false, err
-	}
-	return dataWatermark, true, nil
+	return watermark, nil
 }

@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"encoding/gob"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -233,5 +235,50 @@ func BenchmarkAdvancedWALRecoverManySmallTx(b *testing.B) {
 		b.StopTimer()
 		_ = wal.Close()
 		b.StartTimer()
+	}
+}
+
+func BenchmarkAdvancedWALRecoverAutocommit(b *testing.B) {
+	const transactions = 8192
+	path := filepath.Join(b.TempDir(), "recover.wal")
+	file, err := os.Create(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	// Build the fixture with the normal record encoder and checksum. The
+	// benchmark measures replay and does not need a sync per fixture commit.
+	writer := AdvancedWAL{encoder: gob.NewEncoder(file)}
+	for i := range transactions {
+		txID, start := TxID(i+1), LSN(3*i+1)
+		insert := WALRecord{LSN: start + 1, TxID: txID, OpType: WALOpInsert, Tenant: "default", Table: "bench", RowID: int64(i), AfterImage: benchWALRow(i)}
+		if i == 0 {
+			insert.Columns = benchWALCols
+		}
+		for _, record := range []WALRecord{
+			{LSN: start, TxID: txID, OpType: WALOpBegin},
+			insert,
+			{LSN: start + 2, TxID: txID, OpType: WALOpCommit},
+		} {
+			if err := writer.writeRecord(record); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	if err := file.Close(); err != nil {
+		b.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(info.Size())
+	b.ReportAllocs()
+	for b.Loop() {
+		db := NewDB()
+		wal := AdvancedWAL{path: path, bytes: &countingWriter{n: info.Size()}}
+		recovered, err := wal.Recover(db)
+		if err != nil || recovered != transactions {
+			b.Fatalf("recovered %d operations: %v", recovered, err)
+		}
 	}
 }

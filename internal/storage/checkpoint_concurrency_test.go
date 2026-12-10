@@ -37,11 +37,12 @@ func TestSaveToWriterDoesNotHoldDBLockDuringOutput(t *testing.T) {
 	for i := range rows {
 		rows[i] = []any{i, "enough data to fill the checkpoint buffer"}
 	}
-	if err := db.Put("default", &Table{
+	source := &Table{
 		Name: "source",
 		Cols: []Column{{Name: "id", Type: IntType}, {Name: "value", Type: TextType}},
 		Rows: rows,
-	}); err != nil {
+	}
+	if err := db.Put("default", source); err != nil {
 		t.Fatalf("Put source: %v", err)
 	}
 
@@ -57,6 +58,9 @@ func TestSaveToWriterDoesNotHoldDBLockDuringOutput(t *testing.T) {
 
 	putDone := make(chan error, 1)
 	go func() {
+		db.LockContentForWrite()
+		defer db.UnlockContentForWrite()
+		source.Rows[0] = []any{-1, "updated while the old snapshot was being written"}
 		putDone <- db.Put("default", &Table{Name: "concurrent", Cols: []Column{{Name: "id", Type: IntType}}})
 	}()
 	select {
@@ -77,10 +81,36 @@ func TestSaveToWriterDoesNotHoldDBLockDuringOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFromBytes: %v", err)
 	}
-	if _, err := restored.Get("default", "source"); err != nil {
+	old, err := restored.Get("default", "source")
+	if err != nil {
 		t.Fatalf("snapshot missing source table: %v", err)
+	}
+	if old.Rows[0][0] != 0 {
+		t.Fatalf("snapshot contains a row replaced after capture: %v", old.Rows[0])
 	}
 	if _, err := restored.Get("default", "concurrent"); err == nil {
 		t.Fatal("snapshot unexpectedly included table written after capture")
+	}
+}
+
+func TestCheckpointSnapshotDetachesColumnReferences(t *testing.T) {
+	db := NewDB()
+	key := &ForeignKeyRef{Table: "parent", Column: "id"}
+	value := []byte{1, 2, 3}
+	table := NewTable("child", []Column{
+		{Name: "parent_id", Type: IntType, Constraint: ForeignKey, ForeignKey: key},
+		{Name: "data", Type: BlobType, HasDefault: true, DefaultValue: value},
+	}, false)
+	if err := db.Put("default", table); err != nil {
+		t.Fatal(err)
+	}
+	dump, _ := snapshotForCheckpoint(db)
+	key.Column = "new_id"
+	value[0] = 4
+	if got := dump[0].Cols[0].ForeignKey.Column; got != "id" {
+		t.Fatalf("captured foreign key changed to %q", got)
+	}
+	if got := dump[0].Cols[1].DefaultValue.([]byte); !bytes.Equal(got, []byte{1, 2, 3}) {
+		t.Fatalf("captured default changed to %v", got)
 	}
 }

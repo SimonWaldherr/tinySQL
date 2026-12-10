@@ -76,6 +76,8 @@ type DB struct {
 	mu      sync.RWMutex
 	tenants map[string]*tenantDB
 	wal     *WALManager
+	// Set at snapshot load so subsequent saves keep the selected file format.
+	compactFileSnapshots bool
 	// Staging tables are private to the live database. They are never part of
 	// the SQL catalog, transaction shadows or persisted snapshots.
 	stagedInserts map[TableRef]map[string]*Table
@@ -354,6 +356,7 @@ func (db *DB) copyRuntimeState(out *DB, isolateCatalog bool) {
 	}
 	db.mu.RLock()
 	out.wal = db.wal
+	out.compactFileSnapshots = db.compactFileSnapshots
 	out.advancedWAL = db.advancedWAL
 	out.auditLog = db.auditLog
 	out.mvcc = db.mvcc

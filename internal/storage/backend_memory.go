@@ -13,7 +13,7 @@ type MemoryBackend struct {
 }
 
 // NewMemoryBackend creates a MemoryBackend. If savePath is non-empty, Close
-// performs a final SaveToFile to that path.
+// saves a final snapshot of a writable database to that path.
 func NewMemoryBackend(savePath string) *MemoryBackend {
 	return &MemoryBackend{savePath: savePath}
 }
@@ -39,7 +39,7 @@ func (m *MemoryBackend) TableExists(_, _ string) bool { return false }
 func (m *MemoryBackend) Sync() error { return nil }
 
 func (m *MemoryBackend) Close() error {
-	if m.savePath != "" && m.db != nil {
+	if m.savePath != "" && m.db != nil && !m.db.IsReadOnly() {
 		return SaveToFile(m.db, m.savePath)
 	}
 	return nil

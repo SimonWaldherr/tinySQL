@@ -2,7 +2,7 @@ package storage
 
 import (
 	"bytes"
-	"compress/gzip"
+	"compress/flate"
 	"encoding/base64"
 	"encoding/gob"
 	"encoding/json"
@@ -756,14 +756,7 @@ func init() {
 }
 
 func (b *DiskBackend) readTableFile(path string) (*Table, error) {
-	var r io.Reader
-	var closers []io.Closer
-	defer func() {
-		for i := len(closers) - 1; i >= 0; i-- {
-			_ = closers[i].Close()
-		}
-	}()
-
+	var source flate.Reader
 	if b.encryptor != nil {
 		// GCM authenticates the whole ciphertext as one unit, so the file
 		// must be read in full before any of it can be decrypted — no
@@ -777,16 +770,16 @@ func (b *DiskBackend) readTableFile(path string) (*Table, error) {
 		if err != nil {
 			return nil, fmt.Errorf("decrypt table file %s: %w", path, err)
 		}
-		r = bytes.NewReader(plaintext)
+		source = bytes.NewReader(plaintext)
 	} else {
 		f, err := os.Open(path)
 		if err != nil {
 			return nil, err
 		}
-		closers = append(closers, f)
+		defer f.Close()
 		reader := borrowDiskReader(f)
 		defer releaseDiskReader(reader)
-		r = reader
+		source = reader
 	}
 
 	// A row-block file (see disk_rowblocks.go) is recognised by its magic,
@@ -794,7 +787,7 @@ func (b *DiskBackend) readTableFile(path string) (*Table, error) {
 	// is per block. No classic gob stream starts with that byte sequence.
 	if b.format != diskFormatJSON {
 		var head []byte
-		switch src := r.(type) {
+		switch src := source.(type) {
 		case *bytes.Reader: // decrypted plaintext
 			head = make([]byte, len(rowBlockMagic))
 			if n, _ := src.ReadAt(head, 0); n < len(head) {
@@ -804,7 +797,7 @@ func (b *DiskBackend) readTableFile(path string) (*Table, error) {
 			head, _ = src.Peek(len(rowBlockMagic))
 		}
 		if hasRowBlockMagic(head) {
-			dt, err := decodeRowBlockFile(r)
+			dt, err := decodeRowBlockFile(source)
 			if err != nil {
 				return nil, err
 			}
@@ -812,13 +805,14 @@ func (b *DiskBackend) readTableFile(path string) (*Table, error) {
 		}
 	}
 
+	var r io.Reader = source
 	if strings.HasSuffix(strings.ToLower(path), ".gz") {
-		gr, err := gzip.NewReader(r)
+		gr, err := borrowDiskGzipReader(source)
 		if err != nil {
 			return nil, err
 		}
-		closers = append(closers, gr)
-		r = gr
+		defer releaseDiskGzipReader(gr)
+		r = &gr.Reader
 	}
 
 	var dt diskTable

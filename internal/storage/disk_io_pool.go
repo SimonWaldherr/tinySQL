@@ -2,6 +2,8 @@ package storage
 
 import (
 	"bufio"
+	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"io"
 	"sync"
@@ -13,6 +15,7 @@ import (
 // under GC and do not change flush, fsync or atomic rename ordering.
 var diskReaderPool = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, 64*1024) }}
 var diskWriterPool = sync.Pool{New: func() any { return bufio.NewWriterSize(io.Discard, 64*1024) }}
+var diskGzipReaderPool = sync.Pool{New: func() any { return new(diskGzipReader) }}
 var diskGzipWriterPool = sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
 
 func borrowDiskReader(source io.Reader) *bufio.Reader {
@@ -33,6 +36,36 @@ func releaseDiskWriter(writer *bufio.Writer) {
 	writer.Reset(io.Discard)
 	diskWriterPool.Put(writer)
 }
+
+type diskGzipReader struct {
+	gzip.Reader
+	idle bytes.Reader
+}
+
+var emptyGzipMember = [...]byte{
+	0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255, // gzip header
+	3, 0, // empty DEFLATE block
+	0, 0, 0, 0, 0, 0, 0, 0, // CRC32 and uncompressed size
+}
+
+func borrowDiskGzipReader(source flate.Reader) (*diskGzipReader, error) {
+	reader := diskGzipReaderPool.Get().(*diskGzipReader)
+	if err := reader.Reset(source); err != nil {
+		return nil, err
+	}
+	return reader, nil
+}
+
+func releaseDiskGzipReader(reader *diskGzipReader) {
+	_ = reader.Close()
+	// Reset detaches both gzip and flate from the file or compressed
+	// frame while retaining the decompressor's reusable buffers.
+	reader.idle.Reset(emptyGzipMember[:])
+	if err := reader.Reset(&reader.idle); err == nil {
+		diskGzipReaderPool.Put(reader)
+	}
+}
+
 func borrowDiskGzipWriter(target io.Writer) *gzip.Writer {
 	writer := diskGzipWriterPool.Get().(*gzip.Writer)
 	writer.Reset(target)
