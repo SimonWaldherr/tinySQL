@@ -56,6 +56,15 @@ the one-time Pages setup and the compatible branch-publication targets.
 - includes GIS, routing, full-text, vector, hybrid-search, RAG, analytics,
   stored-procedure, SQL-planning, and text-to-columns examples.
 
+The SQL editor starts without loading the external Pivot & Charts libraries.
+The charts button loads them on first use and can retry a failed load. Large
+example tables generate their rows on demand. Loading the 5,000-row sales
+example by itself skips the dependent logistics and web-events examples.
+
+The WASM worker starts the compressed module request while it loads Go's
+runtime helper. If it needs the raw module, it can read the original response
+as a buffer when the host serves a generic content type.
+
 Single-statement queries stream result batches when possible. The displayed
 preview is limited to 10,000 rows or 16 MiB and is clearly marked as a prefix;
 refine the query or add LIMIT before exporting a complete result. Blocking
@@ -196,8 +205,13 @@ go run -tags=sqliteimport ./cmd/mbtilesdemo
 ```
 
 tiles-demo-bavaria.html is the separate MapLibre page for its published
-same-origin Bavaria snapshot. The full app, map pages, and generator are
-included in the gh-pages build inputs.
+same-origin Bavaria snapshot. It downloads the snapshot while WASM starts and
+gives the map a frame before querying the sidebar's zoom histogram.
+
+The synthetic generator precomputes the palette indices and reuses the PNG
+encoder's scratch buffers. Across five alternating runs on an Apple M2 Max
+with Go 1.27.5, the median render time for the 341 tiles dropped from 2.82 s
+to 2.27 s. PNG payloads and MBTiles metadata matched across both builds.
 
 ## Keyboard shortcuts
 

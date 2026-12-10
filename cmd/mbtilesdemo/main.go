@@ -132,6 +132,7 @@ func buildSourceTileset() (*storage.DB, int, error) {
 	}, false)
 
 	pal := buildPalette()
+	encoder := newTilePNGEncoder()
 	count := 0
 	totalPNGBytes := 0
 	for z := 0; z <= maxZoom; z++ {
@@ -139,7 +140,7 @@ func buildSourceTileset() (*storage.DB, int, error) {
 		for y := 0; y < n; y++ {
 			for x := 0; x < n; x++ {
 				img := renderTile(z, x, y, pal)
-				png, err := encodePNG(img)
+				png, err := encodePNG(&encoder, img)
 				if err != nil {
 					return nil, 0, fmt.Errorf("encode tile %d/%d/%d: %w", z, x, y, err)
 				}

@@ -81,15 +81,48 @@ test('local sort preserves numeric, text, null and stable tie ordering', () => {
     }
 });
 
-test('pivot grid cannot change the cached view or its source rows', () => {
-    const start = source.indexOf('function openInVanillaGrid()');
+test('pivot grid cannot change the cached view or its source rows', async () => {
+    const start = source.indexOf('async function openInVanillaGrid()');
     const end = source.indexOf('// Reuse the derived view', start);
     assert.ok(start >= 0 && end > start);
-    const rows = [{name: 'original'}, {name: 'second'}];
+    const rows = [{name: 'first'}, {name: 'second'}, {name: 'third'}, {name: 'fourth'}];
+    const button = { disabled: false, textContent: 'Pivot & Charts' };
+    let received;
     const gridSandbox = {
+        document: { getElementById: () => button },
+        currentResults: { serverPaged: false },
+        resultViewState: { page: 2, pageSize: 2 },
+        loadVanillaGrid: async () => {},
         getVisibleResults: () => ({columns: ['name'], rows}),
-        window: { renderVanillaGrid(result) { result.rows[0].name = 'changed'; result.rows.reverse(); } },
+        window: { renderVanillaGrid(result) {
+            received = Array.from(result.rows, row => row.name);
+            result.rows[0].name = 'changed';
+            result.rows.reverse();
+        } },
     };
-    vm.runInNewContext(`${source.slice(start, end)}\nopenInVanillaGrid();`, gridSandbox);
-    assert.deepEqual(rows.map(row => row.name), ['original', 'second']);
+    await vm.runInNewContext(`${source.slice(start, end)}\nopenInVanillaGrid();`, gridSandbox);
+    assert.deepEqual(received, ['first', 'second', 'third', 'fourth']);
+    assert.deepEqual(rows.map(row => row.name), ['first', 'second', 'third', 'fourth']);
+    assert.deepEqual(button, { disabled: false, textContent: 'Pivot & Charts' });
+});
+
+test('a pending chart load never opens the earlier query result', async () => {
+    const start = source.indexOf('async function openInVanillaGrid()');
+    const end = source.indexOf('// Reuse the derived view', start);
+    const button = { disabled: false, textContent: 'Pivot & Charts' };
+    let finish;
+    const gridSandbox = {
+        document: { getElementById: () => button },
+        currentResults: {},
+        resultViewState: { page: 1, pageSize: 2 },
+        loadVanillaGrid: () => new Promise(resolve => { finish = resolve; }),
+        getVisibleResults: () => ({ columns: ['name'], rows: [{name: 'stale'}] }),
+        window: { renderVanillaGrid() { assert.fail('opened a stale result'); } },
+    };
+    const opening = vm.runInNewContext(`${source.slice(start, end)}\nopenInVanillaGrid();`, gridSandbox);
+    assert.equal(button.disabled, true);
+    gridSandbox.currentResults = {};
+    finish();
+    await opening;
+    assert.equal(button.disabled, false);
 });

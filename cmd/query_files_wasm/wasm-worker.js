@@ -79,32 +79,25 @@
         });
     };
 
-    async function instantiateWasm(go, wasmURL, preferCompressed) {
-        if (preferCompressed && typeof DecompressionStream !== 'undefined') {
-            try {
-                const compressed = await fetch(`${wasmURL}.gz`);
-                if (!compressed.ok || !compressed.body) {
-                    throw new Error(`compressed WASM unavailable (${compressed.status})`);
-                }
-                const stream = compressed.body.pipeThrough(new DecompressionStream('gzip'));
-                return await WebAssembly.instantiateStreaming(
-                    new Response(stream, { headers: { 'Content-Type': 'application/wasm' } }),
-                    go.importObject
-                );
-            } catch (error) {
-                console.info('Compressed WASM unavailable in worker, using standard loader:', error);
-            }
-        }
-        if (WebAssembly.instantiateStreaming) {
-            try {
-                return await WebAssembly.instantiateStreaming(fetch(wasmURL), go.importObject);
-            } catch (error) {
-                console.warn('Worker instantiateStreaming failed, falling back to ArrayBuffer:', error);
-            }
-        }
-        const response = await fetch(wasmURL);
+    function compressedWasmURL(wasmURL) {
+        const url = new URL(wasmURL, scope.location.href);
+        url.pathname += '.gz';
+        return url;
+    }
+
+    async function instantiateWasm(go, response, compressed = false) {
         if (!response.ok) {
-            throw new Error(`WASM request failed (${response.status})`);
+            throw new Error(`${compressed ? 'Compressed WASM' : 'WASM'} request failed (${response.status})`);
+        }
+        if (compressed) {
+            const stream = response.body.pipeThrough(new DecompressionStream('gzip'));
+            response = new Response(stream, { headers: { 'Content-Type': 'application/wasm' } });
+        }
+        // Streaming rejects an incorrect MIME type before compiling. Check
+        // it here so a static host with generic MIME headers sends only once.
+        if (typeof WebAssembly.instantiateStreaming === 'function'
+            && response.headers.get('Content-Type') === 'application/wasm') {
+            return WebAssembly.instantiateStreaming(response, go.importObject);
         }
         return WebAssembly.instantiate(await response.arrayBuffer(), go.importObject);
     }
@@ -134,12 +127,25 @@
         initialization = (async () => {
             const wasmExecURL = config.wasmExecUrl || 'wasm_exec.js';
             const wasmURL = config.wasmUrl || 'query_files.wasm';
+            const compressed = config.preferCompressed !== false && typeof DecompressionStream === 'function';
+            // Start the payload request before the synchronous helper load.
+            // The download can progress while importScripts evaluates Go's glue.
+            const request = fetch(compressed ? compressedWasmURL(wasmURL) : wasmURL);
+            // Observe rejection even if loading the helper fails first.
+            request.catch(() => {});
             importScripts(wasmExecURL);
             if (typeof scope.Go !== 'function') {
                 throw new Error('wasm_exec.js did not expose Go in the worker');
             }
             const go = new scope.Go();
-            const result = await instantiateWasm(go, wasmURL, config.preferCompressed !== false);
+            let result;
+            try {
+                result = await instantiateWasm(go, await request, compressed);
+            } catch (error) {
+                if (!compressed) throw error;
+                console.info('Compressed WASM unavailable in worker, using standard loader:', error);
+                result = await instantiateWasm(go, await fetch(wasmURL));
+            }
             // `run` remains pending for the lifetime of the Go program. Start
             // it without awaiting, then wait until main() publishes its JS API.
             Promise.resolve(go.run(result.instance || result)).then(() => {

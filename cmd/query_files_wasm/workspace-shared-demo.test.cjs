@@ -10,6 +10,25 @@ function section(start, end) {
     return source.slice(a, b);
 }
 
+test('generated demo tables build only requested data and share the sales rows used for joins', () => {
+    const calls = [];
+    const sales = [{ order_id: 1 }];
+    const sandbox = {
+        generateLargeSalesData: () => { calls.push('sales'); return sales; },
+        generateLargeLogisticsData: (rows) => { calls.push('logistics'); assert.equal(rows, sales); return []; },
+        generateLargeWebEventsData: (rows) => { calls.push('events'); assert.equal(rows, sales); return []; },
+    };
+    vm.runInNewContext(`${section('function cacheDemoRows(', 'const DEMO_GEOJSON')}
+        Object.assign(globalThis, { largeSalesRows, largeLogisticsRows, largeWebEventRows });`, sandbox);
+    assert.deepEqual(calls, []);
+    const events = sandbox.largeWebEventRows();
+    assert.deepEqual(calls, ['sales', 'events']);
+    assert.equal(sandbox.largeSalesRows(), sales);
+    assert.equal(sandbox.largeWebEventRows(), events);
+    sandbox.largeLogisticsRows();
+    assert.deepEqual(calls, ['sales', 'events', 'logistics']);
+});
+
 function fixture({storage = true, failure = '', blocked = false, pending = false} = {}) {
     const saved = [], events = [], timers = new Map();
     let timerId = 0, releaseClear;

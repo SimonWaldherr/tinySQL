@@ -76,12 +76,7 @@ func fbm(u, v float64, seed uint32, startCells, octaves int) float64 {
 	return sum / total
 }
 
-// quantize snaps t into one of levels evenly spaced steps across [0,1],
-// turning a continuous field into flat bands.
-func quantize(t float64, levels int) float64 {
-	if levels <= 1 {
-		return t
-	}
-	step := math.Round(t * float64(levels-1))
-	return step / float64(levels-1)
+// quantizeIndex gives the index of the closest level across [0,1].
+func quantizeIndex(t float64, levels int) int {
+	return int(math.Round(t * float64(levels-1)))
 }

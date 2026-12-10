@@ -131,8 +131,8 @@ function loadMetadata() {
     const res = window.executeQuery('SELECT name, value FROM tiles_metadata ORDER BY name');
     const body = document.querySelector('#metaTable tbody');
     body.innerHTML = '';
-    if (!res || !res.success || !res.rows) return;
-    for (const row of res.rows) {
+    const rows = res && res.success && res.rows ? res.rows : [];
+    for (const row of rows) {
         const tr = document.createElement('tr');
         const k = document.createElement('td');
         k.textContent = row.name;
@@ -142,6 +142,7 @@ function loadMetadata() {
         tr.appendChild(v);
         body.appendChild(tr);
     }
+    return rows;
 }
 
 // loadZoomHistogram runs a real GROUP BY aggregate over the tiles table and
@@ -170,13 +171,11 @@ function loadZoomHistogram() {
         container.appendChild(rowEl);
     }
 
-    const totalRes = runSQL('SELECT COUNT(*) AS total FROM tiles', { kind: 'meta' });
     const possibleRes = runSQL('SELECT TILE_COUNT(' + maxZoom + ') AS possible', { kind: 'meta' });
     const note = document.getElementById('zoomCoverageNote');
     if (!note) return;
-    if (totalRes && totalRes.success && totalRes.rows && totalRes.rows.length &&
-        possibleRes && possibleRes.success && possibleRes.rows && possibleRes.rows.length) {
-        const total = Number(totalRes.rows[0].total);
+    if (possibleRes && possibleRes.success && possibleRes.rows && possibleRes.rows.length) {
+        const total = counts.reduce((sum, row) => sum + row.n, 0);
         const possible = Number(possibleRes.rows[0].possible);
         note.textContent =
             total.toLocaleString() + ' tiles stored across every zoom level. TILE_COUNT(' + maxZoom + ') says a ' +
@@ -190,16 +189,13 @@ function loadZoomHistogram() {
 // scripts/build-bavaria-tiles.sh) computes maxzoom from actual data density,
 // so a hardcoded value here would drift from what was really built the next
 // time the monthly CI job regenerates the tileset from fresher OSM data.
-function readZoomRange() {
-    const res = window.executeQuery("SELECT name, value FROM tiles_metadata WHERE name IN ('minzoom', 'maxzoom')");
+function readZoomRange(rows) {
     let minZoom = FALLBACK_MIN_ZOOM, maxZoom = FALLBACK_MAX_ZOOM;
-    if (res && res.success && res.rows) {
-        for (const row of res.rows) {
-            const n = Number(row.value);
-            if (!Number.isFinite(n)) continue;
-            if (row.name === 'minzoom') minZoom = n;
-            if (row.name === 'maxzoom') maxZoom = n;
-        }
+    for (const row of rows) {
+        const n = Number(row.value);
+        if (!Number.isFinite(n)) continue;
+        if (row.name === 'minzoom') minZoom = n;
+        if (row.name === 'maxzoom') maxZoom = n;
     }
     if (maxZoom < minZoom) maxZoom = minZoom;
     return { minZoom, maxZoom };
@@ -939,23 +935,27 @@ async function main() {
     registerTinySQLProtocol();
 
     const go = new Go();
+    const snapshotController = new AbortController();
+    // Both downloads can proceed while WASM compiles. Capture the snapshot
+    // error immediately, even if it arrives before the engine is ready.
+    const snapshot = fetch(SNAPSHOT_URL, { signal: snapshotController.signal })
+        .then(async (response) => {
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            return (await response.text()).trim();
+        })
+        .then((text) => ({ text }), (error) => ({ error }));
     try {
         const result = await instantiateWasm(go);
         go.run(result.instance || result);
     } catch (error) {
+        snapshotController.abort();
         setStatus('Failed to load WASM: ' + error.message, 'error');
         return;
     }
 
     setStatus('Fetching tileset snapshot…', null);
-    let snapshotText;
-    try {
-        const response = await fetch(SNAPSHOT_URL);
-        if (!response.ok) {
-            throw new Error('HTTP ' + response.status);
-        }
-        snapshotText = (await response.text()).trim();
-    } catch (error) {
+    const { text: snapshotText, error } = await snapshot;
+    if (error) {
         setStatus(
             'Failed to fetch the same-origin tileset snapshot (' + error.message + '). ' +
             'It is published by a monthly GitHub Actions job and may not exist yet on a fresh fork — see .github/workflows/bavaria-mbtiles.yml.',
@@ -974,10 +974,10 @@ async function main() {
         return;
     }
 
-    loadMetadata();
-    initMap(readZoomRange());
-    loadZoomHistogram();
+    initMap(readZoomRange(loadMetadata()));
     setStatus('Ready — pan and zoom the map', 'ready');
+    // Give the map a frame before running the sidebar's full scan.
+    requestAnimationFrame(() => requestAnimationFrame(loadZoomHistogram));
 }
 
 main().catch((error) => {

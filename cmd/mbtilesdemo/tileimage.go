@@ -93,9 +93,12 @@ func moistureTint(t, moist, r, g, b float64) (float64, float64, float64) {
 // built from, so the whole tileset (and each individual PNG) stays an
 // indexed image instead of 24-bit RGB.
 type tilePalette struct {
-	index map[color.RGBA]uint8
-	table color.Palette
+	index   map[color.RGBA]uint8
+	table   color.Palette
+	indices [elevationLevels][moistureLevels]tileColorIndices
 }
+
+type tileColorIndices struct{ fill, border uint8 }
 
 func newTilePalette() *tilePalette {
 	return &tilePalette{index: make(map[color.RGBA]uint8, 256)}
@@ -124,23 +127,20 @@ func renderTile(z, x, y int, pal *tilePalette) *image.Paletted {
 	img := image.NewPaletted(image.Rect(0, 0, tileSize, tileSize), pal.table)
 	for py := 0; py < tileSize; py++ {
 		v := (float64(y) + (float64(py)+0.5)/tileSize) / n
+		row := img.Pix[py*img.Stride : py*img.Stride+tileSize]
 		for px := 0; px < tileSize; px++ {
 			u := (float64(x) + (float64(px)+0.5)/tileSize) / n
 
-			elev := quantize(fbm(u, v, 1, 4, 3), elevationLevels)
-			moist := quantize(fbm(u, v, 4201, 3, 2), moistureLevels)
-
-			r, g, b := gradientColor(elev)
-			r, g, b = moistureTint(elev, moist, r, g, b)
-
-			c := color.RGBA{R: clamp8(r), G: clamp8(g), B: clamp8(b), A: 255}
+			elev := quantizeIndex(fbm(u, v, 1, 4, 3), elevationLevels)
+			moist := quantizeIndex(fbm(u, v, 4201, 3, 2), moistureLevels)
+			colors := pal.indices[elev][moist]
 			if isBorderPixel(px, py) {
-				c = darken(c, 0.86)
+				row[px] = colors.border
+			} else {
+				row[px] = colors.fill
 			}
-			img.SetColorIndex(px, py, pal.indexFor(c))
 		}
 	}
-	img.Palette = pal.table
 	return img
 }
 
@@ -148,8 +148,6 @@ func isBorderPixel(x, y int) bool {
 	return x == 0 || y == 0 || x == tileSize-1 || y == tileSize-1
 }
 
-// darken is used both while painting the border ring and to precompute the
-// palette, so the border's darkened colors are counted up front.
 func darken(c color.RGBA, shade float64) color.RGBA {
 	return color.RGBA{
 		R: uint8(float64(c.R) * shade),
@@ -185,17 +183,29 @@ func buildPalette() *tilePalette {
 			r, g, b := gradientColor(elev)
 			r, g, b = moistureTint(elev, moist, r, g, b)
 			c := color.RGBA{R: clamp8(r), G: clamp8(g), B: clamp8(b), A: 255}
-			pal.indexFor(c)
-			pal.indexFor(darken(c, 0.86))
+			pal.indices[ei][mi] = tileColorIndices{fill: pal.indexFor(c), border: pal.indexFor(darken(c, 0.86))}
 		}
 	}
 	return pal
 }
 
-// encodePNG renders to compressed PNG bytes.
-func encodePNG(img *image.Paletted) ([]byte, error) {
+// tilePNGBuffer reuses PNG scratch space across the generator's tile loop.
+type tilePNGBuffer struct{ buffer *png.EncoderBuffer }
+
+func (p *tilePNGBuffer) Get() *png.EncoderBuffer {
+	buffer := p.buffer
+	p.buffer = nil
+	return buffer
+}
+
+func (p *tilePNGBuffer) Put(buffer *png.EncoderBuffer) { p.buffer = buffer }
+
+func newTilePNGEncoder() png.Encoder {
+	return png.Encoder{CompressionLevel: png.BestCompression, BufferPool: new(tilePNGBuffer)}
+}
+
+func encodePNG(enc *png.Encoder, img *image.Paletted) ([]byte, error) {
 	var buf bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.BestCompression}
 	if err := enc.Encode(&buf, img); err != nil {
 		return nil, err
 	}

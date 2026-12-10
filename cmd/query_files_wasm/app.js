@@ -1351,22 +1351,14 @@ function generateLargeWebEventsData(salesRows, rowCount) {
     return rows;
 }
 
-let generatedDemoTables = null;
-
-function getGeneratedDemoTables() {
-    if (generatedDemoTables) {
-        return generatedDemoTables;
-    }
-
-    const salesLarge = generateLargeSalesData(5000);
-    generatedDemoTables = {
-        sales_large: salesLarge,
-        logistics_large: generateLargeLogisticsData(salesLarge),
-        web_events_large: generateLargeWebEventsData(salesLarge, 10000)
-    };
-
-    return generatedDemoTables;
+function cacheDemoRows(generate) {
+    let rows;
+    return () => rows ??= generate();
 }
+
+const largeSalesRows = cacheDemoRows(() => generateLargeSalesData(5000));
+const largeLogisticsRows = cacheDemoRows(() => generateLargeLogisticsData(largeSalesRows()));
+const largeWebEventRows = cacheDemoRows(() => generateLargeWebEventsData(largeSalesRows(), 10000));
 
 const DEMO_GEOJSON = {
     type: 'FeatureCollection',
@@ -2224,15 +2216,15 @@ const DEMO_TABLES = {
     },
     sales_large: {
         name: 'sales_large',
-        getData: () => getGeneratedDemoTables().sales_large
+        getData: largeSalesRows
     },
     logistics_large: {
         name: 'logistics_large',
-        getData: () => getGeneratedDemoTables().logistics_large
+        getData: largeLogisticsRows
     },
     web_events_large: {
         name: 'web_events_large',
-        getData: () => getGeneratedDemoTables().web_events_large
+        getData: largeWebEventRows
     },
     places_geo: {
         name: 'places_geo',
@@ -2283,8 +2275,7 @@ async function loadDemoTable(tableName) {
 
     const demo = DEMO_TABLES[tableName];
     const rows = typeof demo.getData === 'function' ? demo.getData() : demo.data;
-    const jsonContent = JSON.stringify(rows);
-    const fileContent = typeof rows === 'string' ? rows : jsonContent;
+    const fileContent = typeof rows === 'string' ? rows : JSON.stringify(rows);
     const fileName = demo.fileName || `${tableName}.json`;
     const suggestedQuery = getDemoDefaultQuery(tableName);
     
@@ -4486,7 +4477,61 @@ function setOpenVanillaGridEnabled(enabled) {
     }
 }
 
-function openInVanillaGrid() {
+const vanillaGridAssetBase = 'https://simonwaldherr.github.io/vanillagrid.js/';
+const vanillaGridAssets = new Map();
+
+function loadVanillaGridAsset(file, validate = () => true) {
+    const pending = vanillaGridAssets.get(file);
+    if (pending) return pending;
+
+    const loading = new Promise((resolve, reject) => {
+        const stylesheet = file.endsWith('.css');
+        const asset = document.createElement(stylesheet ? 'link' : 'script');
+        if (stylesheet) {
+            asset.rel = 'stylesheet';
+            asset.href = vanillaGridAssetBase + file;
+        } else {
+            asset.src = vanillaGridAssetBase + file;
+        }
+        const finish = (loaded) => {
+            clearTimeout(timeout);
+            asset.onload = asset.onerror = null;
+            if (loaded && validate()) {
+                resolve();
+            } else {
+                asset.remove();
+                reject(new Error(`Could not load ${file}`));
+            }
+        };
+        const timeout = setTimeout(() => finish(false), 15000);
+        asset.onload = () => finish(true);
+        asset.onerror = () => finish(false);
+        if (stylesheet) {
+            // Keep the playground's own theme overrides last.
+            document.head.insertBefore(asset, document.head.querySelector('style'));
+        } else {
+            document.head.appendChild(asset);
+        }
+    }).catch((error) => {
+        vanillaGridAssets.delete(file);
+        throw error;
+    });
+    vanillaGridAssets.set(file, loading);
+    return loading;
+}
+
+function loadVanillaGrid() {
+    return Promise.all([
+        loadVanillaGridAsset('vanillagrid.css'),
+        loadVanillaGridAsset('vg-pivot-d3.css'),
+        loadVanillaGridAsset('vanillagrid.js', () => typeof window.VanillaGrid === 'function')
+            .then(() => loadVanillaGridAsset('vg-pivot-d3.js')),
+    ]);
+}
+
+async function openInVanillaGrid() {
+    const button = document.getElementById('openVanillaGridBtn');
+    if (!button || button.disabled) return;
     const visible = getVisibleResults();
     if (!visible || !Array.isArray(visible.rows) || visible.rows.length === 0) {
         alert('No results to visualize yet. Execute a query with rows first.');
@@ -4496,9 +4541,34 @@ function openInVanillaGrid() {
         showToast('Pivot Grid is unavailable. The table view and exports still work.', 'error');
         return;
     }
-    // The grid is third-party code: isolate both the array and row records so
-    // grid edits cannot change the result or invalidate a cached view.
-    window.renderVanillaGrid?.({ ...visible, rows: visible.rows.map((row) => ({ ...row })) });
+    const result = currentResults;
+    const { page, pageSize, filterText, sortColumn, sortDirection } = resultViewState;
+    const label = button.textContent;
+    button.disabled = true;
+    button.textContent = 'Loading charts…';
+    // Paging, a new query or a workspace switch can replace this button
+    // while the optional libraries are still loading.
+    const sameButton = () => button === document.getElementById('openVanillaGridBtn');
+    const stillCurrent = () => sameButton() && currentResults === result &&
+        resultViewState.page === page && resultViewState.pageSize === pageSize &&
+        resultViewState.filterText === filterText && resultViewState.sortColumn === sortColumn &&
+        resultViewState.sortDirection === sortDirection;
+    try {
+        await loadVanillaGrid();
+        if (stillCurrent()) {
+            // The grid can edit its input. Give it copies of the visible rows.
+            window.renderVanillaGrid({ ...visible, rows: visible.rows.map((row) => ({ ...row })) });
+        }
+    } catch (error) {
+        if (stillCurrent()) {
+            showToast('Pivot Grid is unavailable. The table view and exports still work.', 'error');
+        }
+    } finally {
+        if (sameButton()) {
+            button.disabled = false;
+            button.textContent = label;
+        }
+    }
 }
 
 // Reuse the derived view while only the page changes. Stream chunks append to

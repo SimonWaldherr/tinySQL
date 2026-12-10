@@ -145,6 +145,47 @@ test('loads file parsers only when needed and retries a failed load', async ({ p
     expect(requests).toEqual(['excel', 'excel', 'shapefile']);
 });
 
+test('starts without chart assets and retries a failed Pivot & Charts load', async ({ page }) => {
+    const requests = [];
+    let gridRequests = 0;
+    await page.route('https://simonwaldherr.github.io/vanillagrid.js/*', route => {
+        const file = new URL(route.request().url()).pathname.split('/').pop();
+        requests.push(file);
+        if (file.endsWith('.css')) return route.fulfill({ contentType: 'text/css', body: '/* test stylesheet */' });
+        if (file === 'vg-pivot-d3.js') {
+            return route.fulfill({ contentType: 'text/javascript', body: 'window.testChartGridReady = typeof window.VanillaGrid === "function";' });
+        }
+        if (++gridRequests === 1) return route.abort();
+        return route.fulfill({ contentType: 'text/javascript', body: `
+            window.VanillaGrid = class {
+                constructor(selector, options) {
+                    document.querySelector(selector).textContent = options.data.map(row => row.ready).join(',');
+                }
+            };
+        ` });
+    });
+
+    await page.reload();
+    await ready(page);
+    await query(page, 'SELECT 42 AS ready', [['42']]);
+    expect(requests).toEqual([]);
+
+    const pivot = page.getByRole('button', { name: 'Pivot & Charts', exact: true });
+    await pivot.click();
+    await expect(page.getByText('Pivot Grid is unavailable.', { exact: false })).toBeVisible();
+    await expect(page.locator('#resultsContainer')).toBeVisible();
+    await pivot.click();
+    await expect(page.locator('#vanillaGrid')).toHaveText('42');
+    expect(await page.evaluate(() => window.testChartGridReady)).toBe(true);
+    const expected = ['vanillagrid.css', 'vanillagrid.js', 'vanillagrid.js', 'vg-pivot-d3.css', 'vg-pivot-d3.js'].sort();
+    expect(requests.slice().sort()).toEqual(expected);
+
+    await page.getByRole('button', { name: 'Show Table', exact: true }).click();
+    await pivot.click();
+    await expect(page.locator('#vanillaGrid')).toHaveText('42');
+    expect(requests.slice().sort()).toEqual(expected);
+});
+
 test('analyzes one selected read-only query without editing the script', async ({ page }) => {
     await importFiles(page, [['people.csv', 'id,name\n1,Alice\n2,Bob\n']]);
     const editor = page.getByRole('textbox', { name: 'SQL query editor' });
