@@ -564,6 +564,12 @@ versioned spatial grid is shared with `GEO_SEARCH`, coalesces concurrent
 cold builds, and caches the final combined row set by table version and filter
 JSON. Invalid spatial input is rejected before a cold grid build.
 
+For a broad region and a small set of authorized IDs, tinySQL can check
+the cached geometry of each allowed row directly. Otherwise it can
+intersect grid candidates with the authorized IDs before computing
+distances or testing polygon membership. A geometry spanning both sides
+of the date line appears only once. See the [spatial filter measurements](rag-serving-performance.md#regional-spatial-filters).
+
 For administrative districts and other irregular regions, use a GeoJSON
 `Polygon` or `MultiPolygon` as `spatial.polygon`:
 
@@ -983,16 +989,13 @@ every column, including vectors and metadata.
 `FTS_SEARCH` builds a term-postings index alongside its tokenized-document
 cache, per searched column set, invalidated by the table version. Repeated
 queries also reuse their corpus-bound wildcard expansion, candidate set, and
-BM25 term weights until that version changes. A filtered request rebinds only
-the small prepared query tree to its authorized BM25 statistics, so its scores
-remain ACL-local. Queries whose
-terms are selective — exact identifiers, error codes, product names, the cases
-the lexical branch exists for — only score the documents that can match, and
-wildcards resolve against the corpus term dictionary once per query instead of
-against every token of every document. A term that appears in most of the corpus
-cannot be narrowed, so it still costs a full BM25 pass; that is a property of the
-query, not a tuning knob. Measure representative selective and common-term
-queries before changing candidate sizes or cache policy.
+BM25 term weights until that version changes. Filtered requests bind literal
+terms and lists of terms joined by `OR` directly to the authorized corpus.
+Other queries reuse the prepared tree and replace its weights with
+filter-local statistics. Wildcards resolve against the corpus dictionary
+once per query. Selective terms such as error codes can skip most documents.
+Measure both rare and common terms before changing candidate sizes or cache
+policy.
 
 Both caches are built lazily on first search. Use `FTS_WARM` during startup for
 each exact searched column set, alongside `VEC_WARM`, to move that work out of

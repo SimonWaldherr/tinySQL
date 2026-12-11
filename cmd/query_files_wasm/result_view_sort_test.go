@@ -100,3 +100,51 @@ func BenchmarkResultSortColumnKeys(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkResultViewMixedColumns(b *testing.B) {
+	result := &tinysql.ResultSet{Cols: []string{"id", "amount", "city"}, Rows: make([]tinysql.Row, 10000)}
+	cities := []string{"Berlin", "Augsburg", "London", "Zürich"}
+	for i := range result.Rows {
+		result.Rows[i] = tinysql.Row{"id": int64(i), "amount": float64(i%97) / 10, "city": cities[i%len(cities)]}
+	}
+	for _, tc := range []struct{ name, filter, column string }{
+		{"number", "", "amount"}, {"text", "", "city"}, {"filter", "london", ""}, {"rare", "9999", "amount"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				buildResultRowIndexes(result, tc.filter, tc.column, "asc")
+			}
+		})
+	}
+}
+
+func TestResultNumericSortAndMixedFallback(t *testing.T) {
+	result := &tinysql.ResultSet{Cols: []string{"v"}, Rows: []tinysql.Row{
+		{"v": int64(4)}, {"v": float64(2)}, {"v": 4}, {"v": int32(-1)},
+	}}
+	for _, tc := range []struct {
+		direction string
+		want      []int
+	}{{"asc", []int{3, 1, 0, 2}}, {"desc", []int{0, 2, 1, 3}}} {
+		if got := buildResultRowIndexes(result, "", "v", tc.direction); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s numeric order = %v, want %v", tc.direction, got, tc.want)
+		}
+	}
+	result.Rows = append(result.Rows, tinysql.Row{"v": "10"}, tinysql.Row{"v": "apple"}, tinysql.Row{})
+	if got := buildResultRowIndexes(result, "", "v", "asc"); !reflect.DeepEqual(got, []int{3, 1, 0, 2, 4, 5, 6}) {
+		t.Errorf("mixed order = %v", got)
+	}
+}
+
+func TestResultFilterUsesDisplayedNumberText(t *testing.T) {
+	for _, value := range []any{1, -22, int64(-9223372036854775808), 3.125, 1e-10, 1e20, true, []byte{2, 3}} {
+		want := fmt.Sprint(value)
+		if got := resultCellText(value); got != want {
+			t.Errorf("text of %v = %q, want %q", value, got, want)
+		}
+		if !resultRowContains(tinysql.Row{"v": value}, []string{"v"}, strings.ToLower(want)) {
+			t.Errorf("filter missed %q", want)
+		}
+	}
+}

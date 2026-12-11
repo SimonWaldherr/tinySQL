@@ -1,6 +1,9 @@
 package importer
 
 import (
+	"context"
+	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -90,11 +93,71 @@ func TestRemoveNonNumericAndFixJSON(t *testing.T) {
 func TestParseLineDelimitedJSON(t *testing.T) {
 	opts := &FuzzyImportOptions{ImportOptions: &ImportOptions{}, FuzzyJSON: true, SkipInvalidRows: true}
 	data := "{\"id\":1}\n{invalid}\n{\"id\":2}\n"
-	recs, err := parseLineDelimitedJSON(data, opts)
+	recs, err := parseLineDelimitedJSON([]byte(data), opts)
 	if err != nil {
 		t.Fatalf("parseLineDelimitedJSON error: %v", err)
 	}
 	if len(recs) != 2 {
 		t.Fatalf("expected 2 parsed records, got %d", len(recs))
+	}
+}
+
+func TestFuzzyCSVLimitsAndCleanup(t *testing.T) {
+	const input = "\ufeffid,name \t\r\n20,Be\xffrlin\t\r21,München  \n22,London \t"
+	read := func(ctx context.Context, limit int64) error {
+		opts := &FuzzyImportOptions{ImportOptions: &ImportOptions{CreateTable: true, HeaderMode: "present", MaxInputBytes: limit}}
+		db := storage.NewDB()
+		defer db.Close()
+		result, err := FuzzyImportCSV(ctx, db, "default", "cities", strings.NewReader(input), opts)
+		if err == nil && result.RowsInserted != 3 {
+			t.Fatalf("imported %d rows", result.RowsInserted)
+		}
+		return err
+	}
+	cleaned, err := cleanInputData(strings.NewReader(input), &FuzzyImportOptions{RemoveInvalidChars: true})
+	if err != nil || cleaned != "id,name\n20,Berlin\n21,München\n22,London" {
+		t.Fatalf("cleaned = %q, err = %v", cleaned, err)
+	}
+	if err := read(t.Context(), int64(len(input))); err != nil {
+		t.Fatal(err)
+	}
+	if err := read(t.Context(), int64(len(input)-1)); !errors.Is(err, ErrInputTooLarge) {
+		t.Fatalf("input size error = %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := read(ctx, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled import error = %v", err)
+	}
+}
+
+func TestFuzzyJSONInferenceThreshold(t *testing.T) {
+	const input = `[{"a":"text","b":"text","c":null},{"a":10,"b":10},{"a":11,"b":11},
+		{"a":12,"b":12,"c":true},{"a":13,"b":"other","c":false}]`
+	db := storage.NewDB()
+	defer db.Close()
+	opts := &FuzzyImportOptions{ImportOptions: &ImportOptions{CreateTable: true, TypeInference: true}}
+	result, err := FuzzyImportJSON(t.Context(), db, "default", "items", strings.NewReader(input), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]storage.ColType{"a": storage.IntType, "b": storage.TextType, "c": storage.BoolType}
+	if len(result.ColumnNames) != len(want) {
+		t.Fatalf("columns = %v", result.ColumnNames)
+	}
+	for i, name := range result.ColumnNames {
+		if result.ColumnTypes[i] != want[name] {
+			t.Errorf("%s inferred as %v, want %v", name, result.ColumnTypes[i], want[name])
+		}
+	}
+}
+
+func TestNumericDetectionMatchesStrconv(t *testing.T) {
+	for _, value := range []string{"", "1", "+2", "-3", ".5", "1e10", "0x1p2", "NaN", "inf", "INFINITY", "-Inf", "x", "1 2", "π", "99a"} {
+		_, intErr := strconv.ParseInt(value, 10, 64)
+		_, floatErr := strconv.ParseFloat(value, 64)
+		if isIntLike(value) != (intErr == nil) || isFloatLike(value) != (floatErr == nil) {
+			t.Errorf("numeric detection for %q disagrees with strconv", value)
+		}
 	}
 }

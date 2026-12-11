@@ -20,22 +20,15 @@ package storage
 
 import (
 	"bytes"
-	"math/rand"
+	"math/bits"
+	"math/rand/v2"
 	"slices"
 	"sort"
 	"sync/atomic"
 )
 
-const (
-	// skipListMaxLevel caps tower height. log2(N) for N=100,000,000 is under
-	// 27, so 32 levels leaves headroom far beyond any realistic table size
-	// while keeping the head node's forward slice small.
-	skipListMaxLevel = 32
-	// skipListP is the level-growth probability. p=0.5 is the standard
-	// choice from Pugh's original skip list paper, balancing expected search
-	// cost against expected pointer overhead per node.
-	skipListP = 0.5
-)
+// At p=0.5, 32 levels leaves headroom for hundreds of millions of keys.
+const skipListMaxLevel = 32
 
 // skipListNode is one key's entry. RowIDs is kept sorted and deduplicated,
 // matching insertSecondaryIndexRowID/removeSecondaryIndexRowID's existing
@@ -82,7 +75,6 @@ type SkipList struct {
 	head   *skipListNode
 	level  int // number of levels currently in use, always >= 1
 	length int // number of distinct keys
-	rng    *rand.Rand
 	// journal lists the mutations applied since startJournal, so that a second
 	// list that was equal at that point can be brought up to date instead of
 	// being rebuilt (see index_twin.go). journaling is false when no journal
@@ -149,13 +141,6 @@ func NewSkipList() *SkipList {
 	return &SkipList{
 		head:  &skipListNode{forward: make([]*skipListNode, skipListMaxLevel)},
 		level: 1,
-		// Seeded from the package-level source once at construction (cheap,
-		// and safe for concurrent callers per math/rand's documented
-		// top-level guarantees), then used unlocked for every later level
-		// draw on this instance -- avoiding global-source contention on
-		// every insert. Mirrors the rand.New(rand.NewSource(rand.Int63()))
-		// pattern already used in internal/engine/vector_functions.go.
-		rng: rand.New(rand.NewSource(rand.Int63())),
 	}
 }
 
@@ -183,7 +168,7 @@ func newSkipListFromEntries(entries []IndexEntry) *SkipList {
 			}
 			break
 		}
-		height := list.randomLevel()
+		height := randomSkipListLevel()
 		var node *skipListNode
 		if len(entry.RowIDs) == 1 {
 			node = newSinglePostingNode(entry.Key, entry.RowIDs[0], height)
@@ -214,14 +199,9 @@ func (s *SkipList) appendBuildNode(last *[skipListMaxLevel]*skipListNode, node *
 	s.mutations += uint64(postings)
 }
 
-// randomLevel draws a tower height via repeated coin flips at p=0.5, capped
-// at skipListMaxLevel. This is the classic Pugh skip-list level draw.
-func (s *SkipList) randomLevel() int {
-	level := 1
-	for level < skipListMaxLevel && s.rng.Float64() < skipListP {
-		level++
-	}
-	return level
+// Each trailing zero is another successful coin flip for a taller tower.
+func randomSkipListLevel() int {
+	return min(1+bits.TrailingZeros32(rand.Uint32()), skipListMaxLevel)
 }
 
 // Len returns the number of distinct keys currently stored.
@@ -299,7 +279,7 @@ func (s *SkipList) insert(key []byte, rowID int, unique bool) bool {
 		return true
 	}
 
-	newLevel := s.randomLevel()
+	newLevel := randomSkipListLevel()
 	if newLevel > s.level {
 		for i := s.level; i < newLevel; i++ {
 			update[i] = s.head
@@ -412,11 +392,9 @@ func (s *SkipList) seekGE(key []byte) *skipListNode {
 func (s *SkipList) All() []IndexEntry {
 	out := make([]IndexEntry, 0, s.length)
 	for x := s.head.forward[0]; x != nil; x = x.forward[0] {
-		out = append(out, IndexEntry{
-			Key:    append([]byte(nil), x.key...),
-			RowIDs: append([]int(nil), x.rowIDs...),
-		})
+		out = append(out, IndexEntry{Key: x.key, RowIDs: x.rowIDs})
 	}
+	copyIndexEntries(out, out)
 	return out
 }
 
@@ -425,7 +403,7 @@ func (s *SkipList) All() []IndexEntry {
 // clone never affects the original, or vice versa.
 //
 // This is O(n), not O(n log n): rather than re-inserting every key (which
-// would re-run randomLevel and a fresh search per key), it walks the
+// would draw a new height and perform a fresh search per key), it walks the
 // original once in ascending order while keeping a "last node seen at each
 // level" cursor, exactly as Insert's own update[] array would look after
 // seeking to the end of the list. Reusing each source node's existing
@@ -437,7 +415,6 @@ func (s *SkipList) Clone() *SkipList {
 		head:   &skipListNode{forward: make([]*skipListNode, skipListMaxLevel)},
 		level:  s.level,
 		length: s.length,
-		rng:    rand.New(rand.NewSource(rand.Int63())),
 	}
 	last := make([]*skipListNode, skipListMaxLevel)
 	for i := range last {

@@ -1,4 +1,4 @@
-// Load the production editor highlighter in a small DOM-like harness. The
+// Load the production editor helpers in a small DOM-like harness. The
 // benchmark accepts an older app.js path so it can compare working revisions.
 const fs = require('node:fs');
 const path = require('node:path');
@@ -29,16 +29,20 @@ function createHarness(appPath = path.join(__dirname, 'app.js')) {
         };
     }
     const elements = { queryEditor: editor, sqlHighlight: newHighlight(), editorLineCount: { textContent: '' } };
-    const sandbox = { document: { getElementById: id => elements[id] }, scheduleEditorStateSave() {} };
+    const sandbox = {
+        document: { getElementById: id => elements[id] }, scheduleEditorStateSave() {},
+        window: {}, currentTables: [], pendingClientTables: {},
+    };
     const src = [
         slice('const SQL_KEYWORDS = [', '// Safe references to WASM-exported functions'),
+        slice('let autocompleteState = {', 'let resultViewState = {'),
         slice('function escapeRegex(', 'function loadHistory()'),
         slice('function escapeHtml(', '// Escape XML special chars'),
-        slice('function setupEditorSyntaxHighlighting()', 'function setupSqlAutocomplete()'),
+        slice('function setupEditorSyntaxHighlighting()', '// Handle file upload'),
         'globalThis.setup = setupEditorSyntaxHighlighting; globalThis.sync = syncEditorHighlight; globalThis.lineCount = updateEditorLineCount;',
     ].join('\n');
     vm.runInNewContext(src, sandbox);
-    return { editor, elements, newHighlight, setup: sandbox.setup, sync: sandbox.sync, lineCount: sandbox.lineCount,
+    return { editor, elements, sandbox, newHighlight, setup: sandbox.setup, sync: sandbox.sync, lineCount: sandbox.lineCount,
         emit(type) { for (const handler of handlers.get(type) || []) handler(); } };
 }
 

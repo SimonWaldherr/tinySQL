@@ -89,6 +89,44 @@ test('imports CSV and JSONL through the file input and queries their values', as
     await query(page, 'SELECT id, note FROM events ORDER BY id', [['1', "it's {color:blue}"], ['2', 'Grüße']]);
 });
 
+test('accepts a keyboard suggestion at an empty caret', async ({ page }) => {
+    const editor = page.getByRole('textbox', { name: 'SQL query editor' });
+    await editor.fill('');
+    await editor.press('Control+Space');
+    const active = page.locator('#autocompletePanel [aria-selected="true"] strong');
+    await expect(active).toHaveText('SELECT');
+    await editor.press('ArrowDown');
+    await expect(active).toHaveText('FROM');
+    await editor.press('Enter');
+    await expect(editor).toHaveValue('FROM');
+    await expect(page.locator('#autocompletePanel')).toBeHidden();
+    await expect(page.locator('#sqlHighlight .keyword')).toHaveText('FROM');
+});
+
+test('exports all streamed rows and sorts and filters across pages', async ({ page }) => {
+    const records = Array.from({ length: 270 }, (_, i) => ({ id: 270 - i, label: `Reihe <&> ${i}` }));
+    await importFiles(page, [['items.json', JSON.stringify(records)]]);
+    await page.locator('#queryEditor').fill('SELECT id, label FROM items');
+    await page.locator('#executeBtn').click();
+    const first = page.locator('.result-table tbody tr:first-child td:not(.row-num-col)');
+    await expect(first).toHaveText(['270', 'Reihe <&> 0']);
+    await expect(page.locator('#resultsContainer')).toHaveAttribute('aria-busy', 'false');
+    await page.locator('#resultsExportTrigger').click();
+    const download = page.waitForEvent('download');
+    await page.getByRole('menuitem', { name: 'JSON', exact: true }).click();
+    const file = await (await download).path();
+    const data = await require('node:fs/promises').readFile(file, 'utf8');
+    expect(JSON.parse(data)).toEqual(records);
+
+    await page.locator('.column-sort-button[data-col="id"]').click();
+    await expect(first).toHaveText(['1', 'Reihe <&> 269']);
+    await page.locator('.result-pagination').getByText('Next').click();
+    await expect(first).toHaveText(['101', 'Reihe <&> 169']);
+    await page.locator('#resultFilterInput').fill('REIHE <&> 120');
+    await expect(first).toHaveText(['150', 'Reihe <&> 120']);
+    await expect(page.locator('.result-table tbody tr')).toHaveCount(1);
+});
+
 test('loads file parsers only when needed and retries a failed load', async ({ page }) => {
     const requests = [];
     const parserRequests = () => page.evaluate(() => performance.getEntriesByType('resource')

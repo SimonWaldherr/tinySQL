@@ -169,6 +169,45 @@ func BenchmarkJoinGroupByWithSum(b *testing.B) {
 	runBench(b, db, `SELECT l.id, COUNT(*) AS n, SUM(r.id) AS total FROM l JOIN r ON l.id = r.id GROUP BY l.id`)
 }
 
+// The playground's sales and logistics query groups on one column per table.
+func BenchmarkJoinGroupByOrderedPair(b *testing.B) {
+	db := storage.NewDB()
+	b.Cleanup(func() { _ = db.Close() })
+	for _, spec := range []struct {
+		table, dimension, metric string
+		distinct                 int
+	}{
+		{"sales", "region", "order_total", 6},
+		{"logistics", "carrier", "shipping_cost", 5},
+	} {
+		table := storage.NewTable(spec.table, []storage.Column{
+			{Name: "order_id", Type: storage.IntType},
+			{Name: spec.dimension, Type: storage.TextType},
+			{Name: spec.metric, Type: storage.Float64Type},
+		}, false)
+		for i := range 5000 {
+			table.Rows = append(table.Rows, []any{i, fmt.Sprintf("group-%d", i%spec.distinct), float64(i) / 3})
+		}
+		if err := db.Put("default", table); err != nil {
+			b.Fatal(err)
+		}
+	}
+	const query = `SELECT s.region, l.carrier, COUNT(*) AS orders,
+		SUM(s.order_total) AS total_revenue, AVG(l.shipping_cost) AS avg_shipping_cost
+		FROM sales s JOIN logistics l ON s.order_id = l.order_id
+		GROUP BY s.region, l.carrier ORDER BY total_revenue DESC`
+	b.Run("OneShot", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			rs, err := Execute(b.Context(), db, "default", mustParse(query))
+			if err != nil || len(rs.Rows) != 30 {
+				b.Fatalf("expected 30 groups, got %v, err=%v", rs, err)
+			}
+		}
+	})
+	b.Run("Prepared", func(b *testing.B) { runBench(b, db, query) })
+}
+
 // ─────────────────────────── Row scan / allocation ─────────────────────────
 
 // BenchmarkSelectStarFullScan measures the cost of materializing every row

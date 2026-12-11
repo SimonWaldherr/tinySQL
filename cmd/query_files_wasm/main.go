@@ -193,25 +193,23 @@ func resultColumnKeys(columns []string) []string {
 	return keys
 }
 
-// resultRowToJS normalizes a result row to values that can cross the
-// syscall/js boundary predictably. Streaming queries reuse it both for their
-// preview payload and for byte-limit accounting.
 func resultRowToJS(columns, keys []string, row tinysql.Row) map[string]interface{} {
-	outRow := make(map[string]interface{}, len(columns))
+	out := make(map[string]interface{}, len(columns))
 	for i, col := range columns {
-		val, ok := row[keys[i]]
-		if !ok || val == nil {
-			outRow[col] = nil
-			continue
-		}
-		switch v := val.(type) {
-		case string, int, int32, int64, float32, float64, bool:
-			outRow[col] = v
-		default:
-			outRow[col] = fmt.Sprintf("%v", v)
-		}
+		out[col] = resultValueForJS(row[keys[i]])
 	}
-	return outRow
+	return out
+}
+
+// Keep pagination, streamed previews and the byte limit on the same set of
+// JS-compatible values. In particular, BLOBs have a textual preview.
+func resultValueForJS(value any) any {
+	switch value.(type) {
+	case nil, string, int, int32, int64, float32, float64, bool:
+		return value
+	default:
+		return fmt.Sprint(value)
+	}
 }
 
 func successResultPayload(result *tinysql.ResultSet, statementsRun int) map[string]interface{} {
@@ -370,8 +368,11 @@ func importFileRequest(this js.Value, args []js.Value) interface{} {
 		if xmlErr != nil {
 			return jsErr("XML parse error: " + xmlErr.Error())
 		}
-		jsonBytes, _ := json.Marshal(xmlRows)
-		impResult, err = tinysql.FuzzyImportJSON(ctx, db, tenant, tableName, strings.NewReader(string(jsonBytes)), opts)
+		jsonBytes, encodeErr := json.Marshal(xmlRows)
+		if encodeErr != nil {
+			return jsErr("XML conversion failed: " + encodeErr.Error())
+		}
+		impResult, err = tinysql.FuzzyImportJSON(ctx, db, tenant, tableName, bytes.NewReader(jsonBytes), opts)
 	default:
 		return jsErr("Unsupported file format: " + ext + ". Supported: .csv, .tsv, .txt, .json, .jsonl, .ndjson, .yaml, .xml, .geojson, .topojson, .kml, .osm, .rg")
 	}
@@ -849,53 +850,49 @@ func exportResultsRequest(this js.Value, args []js.Value) interface{} {
 		return jsErr("No results to export")
 	}
 
-	var buf bytes.Buffer
+	var buf strings.Builder
 	var mimeType, ext string
 
 	switch format {
 	case "csv":
 		mimeType, ext = "text/csv", "csv"
 		w := csv.NewWriter(&buf)
+		keys := resultColumnKeys(lastResult.Cols)
+		rec := make([]string, len(keys))
 		_ = w.Write(lastResult.Cols)
 		for _, row := range lastResult.Rows {
-			rec := make([]string, len(lastResult.Cols))
-			for i, c := range lastResult.Cols {
-				if v, ok := tinysql.GetVal(row, c); ok && v != nil {
-					rec[i] = fmt.Sprintf("%v", v)
-				}
+			for i, key := range keys {
+				rec[i] = resultCellText(row[key])
 			}
 			_ = w.Write(rec)
 		}
 		w.Flush()
+		if err := w.Error(); err != nil {
+			return jsErr("CSV export failed: " + err.Error())
+		}
 	case "json":
 		mimeType, ext = "application/json", "json"
-		out := make([]map[string]interface{}, len(lastResult.Rows))
-		for i, row := range lastResult.Rows {
-			m := make(map[string]interface{}, len(lastResult.Cols))
-			for _, c := range lastResult.Cols {
-				v, _ := tinysql.GetVal(row, c)
-				m[c] = v
-			}
-			out[i] = m
+		// Browser downloads have always used encoding/json's base64 strings for BLOBs.
+		opts := exporter.Options{PrettyJSON: true, JSONBinaryMode: "legacy-string"}
+		if err := exporter.ExportJSON(&buf, lastResult, opts); err != nil {
+			return jsErr("JSON export failed: " + err.Error())
 		}
-		enc := json.NewEncoder(&buf)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(out)
 	case "xml":
 		mimeType, ext = "application/xml", "xml"
+		keys := resultColumnKeys(lastResult.Cols)
+		type field struct{ start, end string }
+		tags := make([]field, len(keys))
+		for i, column := range lastResult.Cols {
+			tag := xmlTagName(column)
+			tags[i] = field{"    <" + tag + ">", "</" + tag + ">\n"}
+		}
 		buf.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rows>\n")
 		for _, row := range lastResult.Rows {
 			buf.WriteString("  <row>\n")
-			for _, c := range lastResult.Cols {
-				tag := xmlTagName(c)
-				v, _ := tinysql.GetVal(row, c)
-				text := ""
-				if v != nil {
-					text = fmt.Sprintf("%v", v)
-				}
-				buf.WriteString("    <" + tag + ">")
-				xml.EscapeText(&buf, []byte(text))
-				buf.WriteString("</" + tag + ">\n")
+			for i, key := range keys {
+				buf.WriteString(tags[i].start)
+				xml.EscapeText(&buf, []byte(resultCellText(row[key])))
+				buf.WriteString(tags[i].end)
 			}
 			buf.WriteString("  </row>\n")
 		}

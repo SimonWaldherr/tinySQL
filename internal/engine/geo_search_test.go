@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -49,6 +50,68 @@ func TestGeoSearchNearestMatchesRadiusOrder(t *testing.T) {
 			delete(got, "_geo_rank")
 			if !reflect.DeepEqual(got, reference.Rows[i]) {
 				t.Fatalf("case %+v rank %d: got %v, radius returned %v", tc, i+1, got, reference.Rows[i])
+			}
+		}
+	}
+}
+
+func TestGeoSearchNearestMatchesFullScan(t *testing.T) {
+	db := storage.NewDB()
+	defer db.Close()
+	table := storage.NewTable("nearest_grid", []storage.Column{
+		{Name: "id", Type: storage.IntType}, {Name: "geom", Type: storage.GeometryType},
+	}, false)
+	var points []geoPoint
+	for lat := -88; lat <= 88; lat += 4 {
+		for lon := -180; lon <= 180; lon += 4 {
+			// Leave a wide empty region for queries that must expand the search.
+			if lat > -40 && lat < 40 && lon > -40 && lon < 40 {
+				continue
+			}
+			p := geoPoint{Lon: float64(lon), Lat: float64(lat)}
+			geom, _ := geoPointJSON(p.Lon, p.Lat, nil)
+			table.Rows = append(table.Rows, []any{len(points), geom})
+			points = append(points, p)
+		}
+	}
+	if err := db.Put("default", table); err != nil {
+		t.Fatal(err)
+	}
+	defer purgeGeoGridCachesFor("default", table.Name)
+
+	for _, q := range []struct {
+		lon, lat, radius float64
+		k                int
+	}{
+		{100, 40, 20_000_000, 6}, // equal-distance points at the cutoff
+		{179.5, 0, 7_000_000, 12},
+		{-179.5, 0, 7_000_000, 12},
+		{0, 90, 2_000_000, 10},
+		{26, 0, 7_000_000, 4}, // nearby cells contain points outside the probe
+		{0, 0, 7_000_000, 4},  // center of the empty region
+		{0, 0, haversineMeters(0, 0, 0, 40), 10},
+		{0, 0, 2_000_000, 4},
+	} {
+		type hit struct {
+			id     int
+			meters float64
+		}
+		var want []hit
+		for id, p := range points {
+			if d := haversineMeters(q.lat, q.lon, p.Lat, p.Lon); d <= q.radius {
+				want = append(want, hit{id, d})
+			}
+		}
+		sort.SliceStable(want, func(i, j int) bool { return want[i].meters < want[j].meters })
+		want = want[:min(q.k, len(want))]
+		got := execSQL(t, db, fmt.Sprintf(`SELECT id, _geo_distance_m AS meters FROM
+			GEO_SEARCH('nearest_grid','geom','nearest',%v,%v,%v,%d) ORDER BY _geo_rank`, q.lon, q.lat, q.radius, q.k))
+		if len(got.Rows) != len(want) {
+			t.Fatalf("%+v: got %d rows, want %d", q, len(got.Rows), len(want))
+		}
+		for i, row := range got.Rows {
+			if row["id"] != want[i].id || row["meters"] != want[i].meters {
+				t.Fatalf("%+v: rank %d got %v, want %+v", q, i+1, row, want[i])
 			}
 		}
 	}
@@ -220,6 +283,10 @@ func BenchmarkGeoSearchNearest(b *testing.B) {
 			FROM GEO_SEARCH('search_points','geom','radius',11.3,49.1,125000) ORDER BY meters,id LIMIT 20`},
 		{"nearest", `SELECT id, _geo_distance_m AS meters
 			FROM GEO_SEARCH('search_points','geom','nearest',11.3,49.1,125000,20) ORDER BY _geo_rank`},
+		{"nearest-small-radius", `SELECT id, _geo_distance_m AS meters
+			FROM GEO_SEARCH('search_points','geom','nearest',11.3,49.1,10000,20) ORDER BY _geo_rank`},
+		{"nearest-outside-layer", `SELECT id, _geo_distance_m AS meters
+			FROM GEO_SEARCH('search_points','geom','nearest',8,49.1,125000,20) ORDER BY _geo_rank`},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			stmt := mustParse(tc.sql)

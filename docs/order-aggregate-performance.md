@@ -364,15 +364,29 @@ GOMAXPROCS=1 go test ./internal/engine -run '^$' \
 
 ## Ranked JOIN aggregate pages
 
-The executor can aggregate matching pairs directly from two stored tables
-and materialize only the requested page. The path accepts an unfiltered
-inner equi-join with qualified columns, one grouping column, direct
-aggregate arguments and ordering by projected values with a positive
-`LIMIT`. It applies when the left input exceeds 500 rows and is larger than
-the right, which preserves the generic hash join's probe order, duplicate
-match order and native scalar key equality. The page retains aggregate
-evaluation order, NULL placement and stable ties. Other shapes and
-unsupported key representations fall back to the generic executor.
+The executor can group matching pairs directly from two stored tables.
+An ordered result can group by one or more qualified columns from either
+input, with or without a positive `LIMIT`. This path requires an unfiltered
+inner equi-join, direct aggregate arguments and ordering by projected
+values. Other shapes and unsupported key representations fall back to
+the generic executor.
+
+When the larger input exceeds 500 rows, the executor indexes the smaller
+input and scans the larger one. On equal sizes it scans the SQL right input.
+This follows the generic hash join's encounter order for duplicate matches,
+floating-point accumulation and tied groups. The executor sorts the groups
+and can select a bounded page before projecting the result.
+
+`BenchmarkJoinGroupByOrderedPair` models the playground's sales and
+logistics query. Two 5,000-row inputs produce 30 region and carrier groups.
+On an Apple M2 Max with Go 1.27.5 and one Go worker, allocations per query
+fell from 7.27 MB to 244 KB including parsing and index construction, and
+from 7.26 MB to 22 KB when reusing the parsed statement and join index.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkJoinGroupByOrderedPair$' -benchmem -count=3
+```
 
 `BenchmarkParityJoinAggregatePage` joins 10,000 fact rows to 64 dimension
 rows, groups by dimension label, and verifies the returned counts and sums
@@ -394,13 +408,13 @@ GOMAXPROCS=1 go test -p 1 ./benchmarks -run '^$' \
   -benchmem -benchtime=250ms -count=3
 ```
 
-### Text groups on the right join input
+### Text groups on the indexed join input
 
-For a ranked `GROUP BY` on a text column of a right input with up to 256
-rows, the versioned join index stores a one-byte group identifier per right
+For a ranked `GROUP BY` on a single text column of an indexed input with
+up to 256 rows, the versioned join index stores a one-byte group identifier per
 row. Each query creates aggregate state only when a row matches. Equal text
 values share a state, NULL and empty text remain separate, and the first
-match determines the order of tied groups. Larger right inputs and other
+match determines the order of tied groups. Larger indexed inputs and other
 group value types use the ordinary group lookup.
 
 On the same ranked join fixture, three matched 250 ms samples against

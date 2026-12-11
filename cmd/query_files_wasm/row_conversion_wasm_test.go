@@ -8,6 +8,7 @@ import (
 	"math"
 	"reflect"
 	"strings"
+	"syscall/js"
 	"testing"
 
 	tinysql "github.com/SimonWaldherr/tinySQL"
@@ -21,12 +22,12 @@ func TestResultRowsToJSNormalization(t *testing.T) {
 	if len(got) != 1 || !reflect.DeepEqual(got[0], want) {
 		t.Fatalf("rows = %#v, want %#v", got, want)
 	}
-	encoded, size, err := streamJSRow(columns, resultColumnKeys(columns), rows[0])
+	encoded, err := newStreamFields(columns).appendRow(nil, rows[0])
 	expected, marshalErr := json.Marshal(want)
-	if err != nil || marshalErr != nil || string(encoded) != string(expected) || size != int64(len(expected)+1) {
-		t.Fatalf("stream row = %s (%d), error = %v; want %s", encoded, size, err, expected)
+	if err != nil || marshalErr != nil || string(encoded) != "["+string(expected) {
+		t.Fatalf("stream row = %s, error = %v; want [%s", encoded, err, expected)
 	}
-	if _, _, err := streamJSRow([]string{"VALUE"}, []string{"value"}, tinysql.Row{"value": math.NaN()}); err == nil {
+	if _, err := newStreamFields([]string{"VALUE"}).appendRow(nil, tinysql.Row{"value": math.NaN()}); err == nil {
 		t.Fatal("expected NaN encoding error")
 	}
 	if got := resultRowsToJS(columns, nil); len(got) != 0 || got == nil {
@@ -112,7 +113,7 @@ func BenchmarkResultConversion(b *testing.B) {
 		b.Run(casing, func(b *testing.B) {
 			for _, mode := range []string{"legacy_page", "page", "legacy_stream", "stream"} {
 				b.Run(mode, func(b *testing.B) {
-					keys := resultColumnKeys(cols)
+					fields := newStreamFields(cols)
 					b.ReportAllocs()
 					b.ResetTimer()
 					for i := 0; i < b.N; i++ {
@@ -136,19 +137,109 @@ func BenchmarkResultConversion(b *testing.B) {
 							}
 							benchmarkStreamBytes = size
 						case "stream":
-							var size int64
+							var batch []byte
 							for _, row := range rows {
-								_, n, err := streamJSRow(cols, keys, row)
+								var err error
+								batch, err = fields.appendRow(batch, row)
 								if err != nil {
 									b.Fatal(err)
 								}
-								size += n
 							}
-							benchmarkStreamBytes = size
+							benchmarkStreamBytes = int64(len(batch))
 						}
 					}
 				})
 			}
 		})
+	}
+}
+
+func BenchmarkBrowserExport(b *testing.B) {
+	columns, rows := benchmarkRows()
+	previous := lastResult
+	b.Cleanup(func() { lastResult = previous })
+	lastResult = &tinysql.ResultSet{Cols: columns, Rows: rows}
+	for _, format := range []string{"csv", "json", "xml"} {
+		b.Run(format, func(b *testing.B) {
+			args := []js.Value{js.ValueOf(format)}
+			b.ReportAllocs()
+			for b.Loop() {
+				if response := exportResultsRequest(js.Undefined(), args).(map[string]any); response["success"] != true {
+					b.Fatal(response["error"])
+				}
+			}
+		})
+	}
+}
+
+func TestStreamBatchMatchesPageJSON(t *testing.T) {
+	cols := []string{"<A>", "b", "B", "b", "Ü\"\n", "nil", "x", "missing"}
+	rows := []tinysql.Row{
+		{"<a>": "a\xffb", "b": int32(-5), "ü\"\n": "<>&", "x": float32(0.1)},
+		{"<a>": false, "b": math.MaxInt64, "ü\"\n": []byte{2, 4}, "x": 1.5e-14},
+		{"<a>": true, "b": -2, "x": int64(math.MinInt64)},
+	}
+	for _, columns := range [][]string{cols, nil} {
+		fields := newStreamFields(columns)
+		var data []byte
+		for i, row := range rows {
+			before := len(data)
+			var err error
+			data, err = fields.appendRow(data, row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := json.Marshal(resultRowsToJS(columns, rows[i:i+1])[0])
+			if err != nil || len(data)-before != len(encoded)+1 {
+				t.Fatalf("row %d: size = %d, want %d, err = %v", i, len(data)-before, len(encoded)+1, err)
+			}
+		}
+		want, err := json.Marshal(resultRowsToJS(columns, rows))
+		if err != nil || string(data)+"]" != string(want) {
+			t.Fatalf("batch = %s], want %s, err = %v", data, want, err)
+		}
+	}
+}
+
+func TestBrowserExportValues(t *testing.T) {
+	previous := lastResult
+	t.Cleanup(func() { lastResult = previous })
+	lastResult = &tinysql.ResultSet{Cols: []string{"ID", "A B", "Blob"}, Rows: []tinysql.Row{
+		{"id": 1, "a b": "<&>,", "blob": []byte{1, 2}},
+		{"id": int64(2), "a b": nil},
+	}}
+	wantJSON, err := json.MarshalIndent([]map[string]any{
+		{"ID": 1, "A B": "<&>,", "Blob": []byte{1, 2}},
+		{"ID": 2, "A B": nil, "Blob": nil},
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for format, want := range map[string]string{
+		"csv":  "ID,A B,Blob\n1,\"<&>,\",[1 2]\n2,,\n",
+		"json": string(wantJSON) + "\n",
+		"xml": `<?xml version="1.0" encoding="UTF-8"?>
+<rows>
+  <row>
+    <ID>1</ID>
+    <A_B>&lt;&amp;&gt;,</A_B>
+    <Blob>[1 2]</Blob>
+  </row>
+  <row>
+    <ID>2</ID>
+    <A_B></A_B>
+    <Blob></Blob>
+  </row>
+</rows>
+`,
+	} {
+		out := exportResultsRequest(js.Undefined(), []js.Value{js.ValueOf(format)}).(map[string]any)
+		if out["data"] != want {
+			t.Errorf("%s export = %#v, want %q", format, out, want)
+		}
+	}
+	lastResult.Rows[1]["id"] = math.Inf(1)
+	if out := exportResultsRequest(js.Undefined(), []js.Value{js.ValueOf("json")}).(map[string]any); out["success"] != false {
+		t.Fatalf("invalid JSON export = %#v", out)
 	}
 }

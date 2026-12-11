@@ -115,7 +115,7 @@ func (f *GeoSearchTableFunc) execute(ctx context.Context, args []Expr, env ExecE
 	var residual func(idx *geoGridIndex, rowIdx int32) bool
 	var nearestLimit int
 	var radiusMeters float64
-	var radiusDistance func(geoGridCentroid) float64
+	var center geoGridCentroid
 	switch mode {
 	case "bbox", "bbox_intersects":
 		if len(args) != 7 {
@@ -212,19 +212,12 @@ func (f *GeoSearchTableFunc) execute(ctx context.Context, args []Expr, env ExecE
 		if mode == "nearest" && (math.Abs(centerLon) > 180 || math.Abs(centerLat) > 90) {
 			return nil, fmt.Errorf("GEO_SEARCH: nearest requires a WGS84 center")
 		}
+		center = geoGridCentroid{Lon: centerLon, Lat: centerLat, cosLat: math.Cos(centerLat * math.Pi / 180)}
 		selectCandidates = func(idx *geoGridIndex) []int32 {
 			return idx.candidatesRadius(centerLon, centerLat, radiusMeters)
 		}
-		// cos(centerLat) is loop-invariant across every candidate this
-		// residual check re-verifies, so it is computed once here instead
-		// of once per candidate inside haversineMeters — see
-		// haversineMetersFromOrigin.
-		cosCenterLat := math.Cos(centerLat * math.Pi / 180)
-		radiusDistance = func(p geoGridCentroid) float64 {
-			return p.distanceFrom(centerLat, cosCenterLat, centerLon)
-		}
 		residual = func(idx *geoGridIndex, rowIdx int32) bool {
-			return radiusDistance(idx.centroids[rowIdx]) <= radiusMeters
+			return idx.centroids[rowIdx].distanceFrom(center.Lat, center.cosLat, center.Lon) <= radiusMeters
 		}
 	default:
 		return nil, fmt.Errorf("GEO_SEARCH: unknown mode %q (supported: bbox, bbox_intersects, radius, nearest)", modeStr)
@@ -243,9 +236,8 @@ func (f *GeoSearchTableFunc) execute(ctx context.Context, args []Expr, env ExecE
 	if err != nil {
 		return nil, fmt.Errorf("GEO_SEARCH: %w", err)
 	}
-	candidates := selectCandidates(idx)
 	if nearestLimit > 0 {
-		nearest, err := geoSearchTopK(searchCtx, idx, candidates, nearestLimit, radiusMeters, radiusDistance)
+		nearest, err := geoSearchNearest(searchCtx, idx, center, nearestLimit, radiusMeters)
 		if err != nil {
 			return nil, err
 		}
@@ -266,6 +258,7 @@ func (f *GeoSearchTableFunc) execute(ctx context.Context, args []Expr, env ExecE
 	}
 
 	// Candidates are query-local; compact matches into the same allocation.
+	candidates := selectCandidates(idx)
 	matched := candidates[:0]
 	for i, rowIdx := range candidates {
 		if i&255 == 0 {
@@ -341,7 +334,28 @@ func projectGeoSearchRows(table *storage.Table, s *Select, matched []int32, near
 	return rows
 }
 
-func geoSearchTopK(ctx context.Context, idx *geoGridIndex, candidates []int32, k int, radiusMeters float64, distance func(geoGridCentroid) float64) ([]vecScoredRow, error) {
+func geoSearchNearest(ctx context.Context, idx *geoGridIndex, center geoGridCentroid, k int, radiusMeters float64) ([]vecScoredRow, error) {
+	// For small k on a point grid, try a circle sized from the target cell
+	// density. Only exact hits count. Once k fall inside the smaller circle,
+	// every omitted point is strictly farther, including at the tie boundary.
+	if idx.uniqueCells && len(idx.overflow) == 0 && k <= idx.validCount/16 {
+		cellMeters := max(idx.cellSizeLat, idx.cellSizeLon*center.cosLat) * (math.Pi / 180 * geoEarthRadiusMeters)
+		probe := cellMeters * math.Sqrt(float64(k)/geoGridTargetRowsPerCell)
+		if probe < radiusMeters/2 {
+			local := idx.candidatesRadius(center.Lon, center.Lat, probe)
+			if len(local) >= k {
+				hits, err := geoSearchTopK(ctx, idx, local, k, probe, center)
+				if err != nil || len(hits) == k {
+					return hits, err
+				}
+			}
+		}
+	}
+	candidates := idx.candidatesRadius(center.Lon, center.Lat, radiusMeters)
+	return geoSearchTopK(ctx, idx, candidates, k, radiusMeters, center)
+}
+
+func geoSearchTopK(ctx context.Context, idx *geoGridIndex, candidates []int32, k int, radiusMeters float64, center geoGridCentroid) ([]vecScoredRow, error) {
 	heap := newScoredHeap(k, len(candidates))
 	for i, rowID := range candidates {
 		if i&255 == 0 {
@@ -353,7 +367,7 @@ func geoSearchTopK(ctx context.Context, idx *geoGridIndex, candidates []int32, k
 		if !p.isWGS84() {
 			continue
 		}
-		if meters := distance(p); meters <= radiusMeters {
+		if meters := p.distanceFrom(center.Lat, center.cosLat, center.Lon); meters <= radiusMeters {
 			pushTopK(heap, int(rowID), meters, k)
 		}
 	}

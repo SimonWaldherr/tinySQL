@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -99,16 +100,18 @@ func buildResultRowIndexes(result *tinysql.ResultSet, filterNeedle, sortColumn, 
 		// the larger keys on every swap. Preserve that fast path for broad or
 		// absent filters.
 		if len(rowIndexes) >= len(result.Rows)/2 {
-			sortValues := make([]resultViewSortValue, len(result.Rows))
-			for index, row := range result.Rows {
-				sortValues[index] = newResultViewSortValue(row[sortKey])
+			if sortNumericRows(result.Rows, rowIndexes, sortKey, descending) {
+				return rowIndexes
 			}
-			sort.SliceStable(rowIndexes, func(i, j int) bool {
-				comparison := compareResultViewSortValues(sortValues[rowIndexes[i]], sortValues[rowIndexes[j]])
+			sortValues := make([]resultViewSortValue, len(result.Rows))
+			for _, index := range rowIndexes {
+				sortValues[index] = newResultViewSortValue(result.Rows[index][sortKey])
+			}
+			slices.SortStableFunc(rowIndexes, func(i, j int) int {
 				if descending {
-					return comparison > 0
+					i, j = j, i
 				}
-				return comparison < 0
+				return compareResultViewSortValues(sortValues[i], sortValues[j])
 			})
 			return rowIndexes
 		}
@@ -122,6 +125,33 @@ func buildResultRowIndexes(result *tinysql.ResultSet, filterNeedle, sortColumn, 
 		sort.Stable(resultViewSorter{indexes: rowIndexes, values: sortValues, descending: descending})
 	}
 	return rowIndexes
+}
+
+// A numeric column needs no text keys. Fall back before reordering any
+// indexes if a NULL, a string or another type needs mixed comparisons.
+func sortNumericRows(rows []tinysql.Row, indexes []int, key string, descending bool) bool {
+	var numbers []float64
+	for _, index := range indexes {
+		value := rows[index][key]
+		if _, text := value.(string); text {
+			return false
+		}
+		n, ok := resultViewNumber(value)
+		if !ok {
+			return false
+		}
+		if numbers == nil {
+			numbers = make([]float64, len(rows))
+		}
+		numbers[index] = n
+	}
+	slices.SortStableFunc(indexes, func(i, j int) int {
+		if descending {
+			i, j = j, i
+		}
+		return compareResultNumbers(numbers[i], numbers[j])
+	})
+	return true
 }
 
 // Keep sort keys aligned with their row indexes without copying row maps.
@@ -156,14 +186,10 @@ func newResultViewSortValue(value any) resultViewSortValue {
 		return resultViewSortValue{isNil: true}
 	}
 	number, isNumber := resultViewNumber(value)
-	text, isString := value.(string)
-	if !isString {
-		text = fmt.Sprint(value)
-	}
 	return resultViewSortValue{
 		isNumber: isNumber,
 		number:   number,
-		text:     strings.ToLower(text),
+		text:     strings.ToLower(resultCellText(value)),
 	}
 }
 
@@ -178,16 +204,20 @@ func compareResultViewSortValues(left, right resultViewSortValue) int {
 		return -1
 	}
 	if left.isNumber && right.isNumber {
-		switch {
-		case left.number < right.number:
-			return -1
-		case left.number > right.number:
-			return 1
-		default:
-			return 0
-		}
+		return compareResultNumbers(left.number, right.number)
 	}
 	return strings.Compare(left.text, right.text)
+}
+
+func compareResultNumbers(left, right float64) int {
+	switch {
+	case left < right:
+		return -1
+	case left > right:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func sliceResultPage(result *tinysql.ResultSet, rowIndexes []int, offset, limit int) resultPage {
@@ -233,24 +263,43 @@ func sliceResultPage(result *tinysql.ResultSet, rowIndexes []int, offset, limit 
 	}
 }
 
+// Match the browser's %v formatting, with empty fields for missing values.
+func resultCellText(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return ""
+	case string:
+		return v
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case float64:
+		return strconv.FormatFloat(v, 'g', -1, 64)
+	case bool:
+		return strconv.FormatBool(v)
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
 // columns are normalized lower-case result-row keys.
 func resultRowContains(row tinysql.Row, columns []string, needle string) bool {
+	var scratch [32]byte
 	for _, column := range columns {
-		value, ok := row[column]
-		if !ok || value == nil {
+		// Form numeric text on the stack, only for the duration of this search.
+		var text string
+		switch v := row[column].(type) {
+		case nil:
 			continue
-		}
-		// The filter scans every visible cell of every row (debounced in the
-		// UI precisely because it's expensive), and text columns are the
-		// common case. fmt.Sprint's default formatting of a bare string is
-		// the string itself unchanged, so bypassing its reflection-based
-		// dispatch for the already-a-string case is byte-for-byte identical
-		// to what it would have produced, just without the interface-type
-		// switch and formatter machinery. Other types still go through
-		// fmt.Sprint, unchanged.
-		text, isString := value.(string)
-		if !isString {
-			text = fmt.Sprint(value)
+		case int:
+			text = string(strconv.AppendInt(scratch[:0], int64(v), 10))
+		case int64:
+			text = string(strconv.AppendInt(scratch[:0], v, 10))
+		case float64:
+			text = string(strconv.AppendFloat(scratch[:0], v, 'g', -1, 64))
+		default:
+			text = resultCellText(v)
 		}
 		if resultContainsFolded(text, needle) {
 			return true
@@ -347,7 +396,17 @@ func resultViewNumber(value any) (float64, bool) {
 	case float64:
 		return number, true
 	case string:
-		parsed, err := strconv.ParseFloat(strings.TrimSpace(number), 64)
+		number = strings.TrimSpace(number)
+		if number == "" {
+			return 0, false
+		}
+		// Avoid parsing ordinary labels as numbers. ParseFloat also accepts
+		// signed values, leading decimal points, Inf, Infinity and NaN.
+		c := number[0]
+		if (c < '0' || c > '9') && !strings.ContainsRune("+-.IiNn", rune(c)) {
+			return 0, false
+		}
+		parsed, err := strconv.ParseFloat(number, 64)
 		return parsed, err == nil
 	default:
 		return 0, false

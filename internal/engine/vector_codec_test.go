@@ -36,6 +36,10 @@ func TestVectorJSONCompatibility(t *testing.T) {
 		`[]`, `[ ]`, `null`, ` [1, -2, 0.125, 4e20, 5E-10] `,
 		"\n[\t-0, null, 1.7976931348623157e308, 5e-324, 1e-400]\r",
 		`[9007199254740993, -9007199254740993]`, `[1e309]`, `[-1e309]`,
+		`[-0.000, 999999999999999, -9999999999999999, 0.0000000000001]`,
+		`[0.09007199254740991, -0.09007199254740992, 0.09007199254740993]`,
+		`[0.00000000000000001, -0.000000000000000001, 9999999999999999999]`,
+		`[18446744073709551616, -18446744073709551617.125, 0.123456789012345678901234]`,
 		`["1"]`, `[true]`, `[false]`, `[{}]`, `[[1,2]]`, `["1,2"]`,
 		`["\u0031"]`, `[1,null,"bad"]`, ``, `true`, `3`, `{}`, `"[]"`,
 		`[01]`, `[+1]`, `[1.]`, `[.1]`, `[NaN]`, `[Infinity]`, `[0x1]`,
@@ -69,6 +73,30 @@ func TestVectorJSONCompatibility(t *testing.T) {
 		if val != string(encoded) {
 			t.Fatalf("VEC_TO_JSON = %q, want %q", val, encoded)
 		}
+	}
+}
+
+func TestVectorJSONFixedPointRounding(t *testing.T) {
+	rng := rand.New(rand.NewSource(27))
+	for decimals := 0; decimals <= 18; decimals++ {
+		var input strings.Builder
+		input.WriteByte('[')
+		for i := range 128 {
+			if i > 0 {
+				input.WriteByte(',')
+			}
+			fmt.Fprintf(&input, "%.*f", decimals, rng.NormFloat64())
+		}
+		input.WriteByte(']')
+		var want []float64
+		if err := json.Unmarshal([]byte(input.String()), &want); err != nil {
+			t.Fatal(err)
+		}
+		got, err := parseVectorJSON(input.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertVectorCodecBits(t, got, want)
 	}
 }
 

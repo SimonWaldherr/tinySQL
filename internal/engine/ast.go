@@ -420,8 +420,7 @@ type Select struct {
 	// source-table identities to validate.
 	simpleJoinPlanCache *simpleJoinPlanCache
 	// simpleJoinAggregatePlanCache stores the immutable shape of the two-table
-	// join-and-single-group fast path. It is separate from simpleJoinPlanCache
-	// because aggregate projections and the grouping column are compiled too.
+	// grouped join. It also binds aggregate projections and grouping columns.
 	simpleJoinAggregatePlanCache *simpleJoinAggregatePlanCache
 }
 

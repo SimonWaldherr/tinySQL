@@ -16,6 +16,10 @@ func canRankSimpleJoin(env ExecEnv, join *simpleJoinPlan) (bool, error) {
 	if len(join.left.Rows) <= hashJoinThreshold || len(join.left.Rows) <= len(join.right.Rows) {
 		return false, nil
 	}
+	return nativeSimpleJoinKeys(env, join)
+}
+
+func nativeSimpleJoinKeys(env ExecEnv, join *simpleJoinPlan) (bool, error) {
 	ok, err := nativeHashJoinKeys(env, join.left.Rows, join.leftKey)
 	if !ok || err != nil {
 		return ok, err

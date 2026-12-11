@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall/js"
 	"time"
@@ -34,14 +37,15 @@ type streamQueryOperation struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	stream     *tinysql.ResultStream
-	columns    []string
-	columnKeys []string
-	rows       []tinysql.Row
-	resultB    int64
-	truncated  bool
-	reason     string
-	settled    bool
+	stream    *tinysql.ResultStream
+	columns   []string
+	fields    streamFields
+	batch     []byte
+	rows      []tinysql.Row
+	resultB   int64
+	truncated bool
+	reason    string
+	settled   bool
 
 	resolve js.Value
 	pump    js.Func
@@ -166,11 +170,8 @@ func (op *streamQueryOperation) run(_ js.Value, _ []js.Value) interface{} {
 	}
 
 	deadline := time.Now().Add(streamPumpBudget)
-	// A batch crosses the syscall/js boundary once. batch holds each row's
-	// already-encoded JSON (see streamJSRow) so byte accounting does not
-	// normalize or re-encode a row a second time immediately before emitting
-	// it to JavaScript.
-	batch := make([]json.RawMessage, 0, streamPumpRows)
+	// Reuse the JSON buffer once the previous batch has crossed into JS.
+	op.batch = op.batch[:0]
 	for rowCount := 0; rowCount < streamPumpRows; rowCount++ {
 		if err := op.ctx.Err(); err != nil {
 			_ = op.stream.Close()
@@ -178,7 +179,7 @@ func (op *streamQueryOperation) run(_ js.Value, _ []js.Value) interface{} {
 			return nil
 		}
 		if !op.stream.Next() {
-			op.emitChunk(batch)
+			op.emitChunk(op.batch)
 			if err := op.stream.Err(); err != nil {
 				op.finishError(err)
 			} else {
@@ -187,27 +188,28 @@ func (op *streamQueryOperation) run(_ js.Value, _ []js.Value) interface{} {
 			return nil
 		}
 
-		row := op.stream.Row()
-		jsRow, rowBytes, err := streamJSRow(op.columns, op.columnKeys, row)
-		if err != nil {
-			_ = op.stream.Close()
-			op.finishError(fmt.Errorf("encode streamed row: %w", err))
-			return nil
-		}
 		// Consume one extra row at the row cap. That distinguishes a result
 		// with exactly the cap from one that really was truncated.
 		if len(op.rows) >= streamPreviewMaxRows {
-			op.emitChunk(batch)
+			op.emitChunk(op.batch)
 			op.finishTruncated("row limit")
 			return nil
 		}
+		row := op.stream.Row()
+		before := len(op.batch)
+		batch, err := op.fields.appendRow(op.batch, row)
+		if err != nil {
+			op.finishError(fmt.Errorf("encode streamed row: %w", err))
+			return nil
+		}
+		rowBytes := int64(len(batch) - before)
 		if op.resultB+rowBytes > streamPreviewMaxBytes {
-			op.emitChunk(batch)
+			op.emitChunk(op.batch)
 			op.finishTruncated("byte limit")
 			return nil
 		}
 		op.rows = append(op.rows, row)
-		batch = append(batch, jsRow)
+		op.batch = batch
 		op.resultB += rowBytes
 
 		// Reading the clock for every row is surprisingly expensive in Go/WASM.
@@ -217,7 +219,7 @@ func (op *streamQueryOperation) run(_ js.Value, _ []js.Value) interface{} {
 			break
 		}
 	}
-	op.emitChunk(batch)
+	op.emitChunk(op.batch)
 	op.emit("progress", nil)
 	op.schedule()
 	return nil
@@ -243,32 +245,69 @@ func (op *streamQueryOperation) start() error {
 	}
 	op.stream = stream
 	op.columns = stream.Columns()
-	op.columnKeys = resultColumnKeys(op.columns)
+	op.fields = newStreamFields(op.columns)
 	op.emit("started", map[string]interface{}{
 		"columns": stringsToInterfaces(op.columns),
 	})
 	return nil
 }
 
-func streamJSRow(columns, keys []string, row tinysql.Row) (json.RawMessage, int64, error) {
-	jsRow := resultRowToJS(columns, keys, row)
-	encoded, err := json.Marshal(jsRow)
-	if err != nil {
-		return nil, 0, err
-	}
-	// The chunk emitter reuses these encoded bytes without re-encoding the
-	// fields, and byte accounting uses precisely the same representation.
-	//
-	// Include one JSON separator/newline byte, matching the server's streaming
-	// response limiter closely enough to make the browser budget predictable.
-	return json.RawMessage(encoded), int64(len(encoded)) + 1, nil
+// The display names and their JSON spelling are fixed for the query.
+// Sorting and deduplicating once matches json.Marshal on the page's row maps.
+type streamFields []struct {
+	key    string
+	prefix []byte
 }
 
-// streamRowBytes is also used by the materialized multi-statement safeguard.
-// Streaming calls streamJSRow directly so that conversion is not duplicated.
-func streamRowBytes(columns, keys []string, row tinysql.Row) (int64, error) {
-	_, bytes, err := streamJSRow(columns, keys, row)
-	return bytes, err
+func newStreamFields(columns []string) streamFields {
+	names := slices.Clone(columns)
+	slices.Sort(names)
+	names = slices.Compact(names)
+	fields := make(streamFields, len(names))
+	for i, name := range names {
+		quoted, _ := json.Marshal(name) // strings always encode
+		fields[i].key = strings.ToLower(name)
+		fields[i].prefix = append(quoted, ':')
+	}
+	return fields
+}
+
+// Include one separator byte per row in the preview budget. The first
+// separator opens the array. Only emitChunk appends the closing bracket.
+func (fields streamFields) appendRow(dst []byte, row tinysql.Row) ([]byte, error) {
+	if len(dst) == 0 {
+		dst = append(dst, '[')
+	} else {
+		dst = append(dst, ',')
+	}
+	dst = append(dst, '{')
+	for i, field := range fields {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, field.prefix...)
+		switch v := resultValueForJS(row[field.key]).(type) {
+		case nil:
+			dst = append(dst, "null"...)
+		case bool:
+			dst = strconv.AppendBool(dst, v)
+		case int:
+			dst = strconv.AppendInt(dst, int64(v), 10)
+		case int32:
+			dst = strconv.AppendInt(dst, int64(v), 10)
+		case int64:
+			dst = strconv.AppendInt(dst, v, 10)
+		default:
+			// Leave string escaping, float formatting and non-finite
+			// number errors to the same encoder as the page payload.
+			data, err := json.Marshal(v)
+			if err != nil {
+				return nil, err
+			}
+			dst = append(dst, data...)
+		}
+	}
+	return append(dst, '}'), nil
 }
 
 func (op *streamQueryOperation) finishTruncated(reason string) {
@@ -281,7 +320,7 @@ func (op *streamQueryOperation) finishTruncated(reason string) {
 	op.finishSuccess()
 }
 
-func (op *streamQueryOperation) emitChunk(rows []json.RawMessage) {
+func (op *streamQueryOperation) emitChunk(rows []byte) {
 	if len(rows) == 0 {
 		return
 	}
@@ -289,31 +328,11 @@ func (op *streamQueryOperation) emitChunk(rows []json.RawMessage) {
 	if reporter.Type() != js.TypeFunction {
 		return
 	}
-	// Rows were already validated and encoded by streamJSRow. Send them
-	// directly to JSON.parse rather than asking encoding/json to scan and
-	// compact every RawMessage a second time when packaging the event.
 	payload := streamJSValue(op.eventPayload("chunk", map[string]interface{}{
 		"columns": stringsToInterfaces(op.columns),
 	}))
-	payload.Set("rows", streamRowsJSValue(rows))
+	payload.Set("rows", js.Global().Get("JSON").Call("parse", string(append(rows, ']'))))
 	reporter.Invoke(op.requestID, payload)
-}
-
-func streamRowsJSValue(rows []json.RawMessage) js.Value {
-	size := 2
-	for _, row := range rows {
-		size += len(row) + 1
-	}
-	data := make([]byte, 0, size)
-	data = append(data, '[')
-	for i, row := range rows {
-		if i != 0 {
-			data = append(data, ',')
-		}
-		data = append(data, row...)
-	}
-	data = append(data, ']')
-	return js.Global().Get("JSON").Call("parse", string(data))
 }
 
 func (op *streamQueryOperation) finishSuccess() {
@@ -327,7 +346,7 @@ func (op *streamQueryOperation) finishSuccess() {
 	// so the UI marks it as preview-only and disables full-result export.
 	lastResult = &tinysql.ResultSet{
 		Cols: append([]string(nil), op.columns...),
-		Rows: append([]tinysql.Row(nil), op.rows...),
+		Rows: op.rows,
 	}
 	lastResultPager.reset()
 	page := lastResultPager.page(lastResult, 0, defaultResultPageSize, "", "", "asc")

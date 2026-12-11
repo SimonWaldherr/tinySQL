@@ -64,16 +64,15 @@ func parseVectorJSON(s string) ([]float64, error) {
 		for range dimensions {
 			var part string
 			part, body, _ = strings.Cut(body, ",")
-			part = strings.Trim(part, " \t\r\n")
+			if len(part) > 0 && (part[0] <= ' ' || part[len(part)-1] <= ' ') {
+				part = strings.Trim(part, " \t\r\n")
+			}
 			if part == "null" {
 				out = append(out, 0)
 				continue
 			}
-			if !isVectorJSONNumber(part) {
-				goto fallback
-			}
-			f, err := strconv.ParseFloat(part, 64)
-			if err != nil {
+			f, ok := parseVectorJSONNumber(part)
+			if !ok {
 				goto fallback
 			}
 			out = append(out, f)
@@ -87,35 +86,54 @@ fallback:
 	return out, err
 }
 
-// ParseFloat accepts Go forms (leading +, hexadecimal, NaN, underscores) that
-// JSON does not. Check JSON's number grammar before using it on a token.
-func isVectorJSONNumber(s string) bool {
+// Accumulate short fixed-point embeddings while validating JSON's stricter
+// number grammar. Long mantissas and exponents use ParseFloat on the token.
+func parseVectorJSONNumber(s string) (float64, bool) {
 	i := 0
 	if i < len(s) && s[i] == '-' {
 		i++
 	}
 	if i >= len(s) {
-		return false
+		return 0, false
 	}
+	start := i
+	var mantissa uint64
 	if s[i] == '0' {
 		i++
 	} else {
 		if s[i] < '1' || s[i] > '9' {
-			return false
+			return 0, false
 		}
 		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			mantissa = mantissa*10 + uint64(s[i]-'0')
 			i++
 		}
 	}
+	fraction := 0
 	if i < len(s) && s[i] == '.' {
 		i++
-		start := i
+		point := i
 		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			mantissa = mantissa*10 + uint64(s[i]-'0')
 			i++
 		}
-		if i == start {
-			return false
+		fraction = i - point
+		if fraction == 0 {
+			return 0, false
 		}
+	}
+	// Up to 19 unsigned characters cannot overflow uint64. The largest
+	// denominator is then 10^17, exactly representable in float64. Keep the
+	// numerator exact too, so only the division rounds. Negate last for -0.
+	if i == len(s) && i-start <= 19 && mantissa <= 1<<53 {
+		f := float64(mantissa)
+		if fraction != 0 {
+			f /= math.Pow10(fraction)
+		}
+		if start != 0 {
+			f = -f
+		}
+		return f, true
 	}
 	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
 		i++
@@ -127,10 +145,14 @@ func isVectorJSONNumber(s string) bool {
 			i++
 		}
 		if i == start {
-			return false
+			return 0, false
 		}
 	}
-	return i == len(s)
+	if i != len(s) {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	return f, err == nil
 }
 
 func evalVecFromJSON(env ExecEnv, ex *FuncCall, row Row) (any, error) {

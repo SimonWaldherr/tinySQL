@@ -89,6 +89,12 @@ or geometry centroid. Equal distances follow the source row order.
 The spatial grid narrows the candidates and a bounded heap keeps the
 closest matches, so result rows are built only for the winners.
 
+For small limits on layers where each geometry occupies one cell, the
+engine first tries a smaller circle based on the grid resolution and the
+requested count. It accepts this result only if the circle contains enough
+exact distance matches. All omitted points are then farther away. Sparse
+areas fall back to the full requested radius.
+
 `BenchmarkGeoSearchNearest` uses 20,000 points and requests the 20 closest
 within 125 km. The warm query allocated 64 KB with `nearest` versus
 7.16 MB for `radius` followed by `ORDER BY GEO_DISTANCE(...)` and `LIMIT`.
@@ -103,6 +109,12 @@ using the same nearest benchmark, allocations fell from 161 to 120 per
 query and allocated bytes from 64,171 to 57,292. For a viewport returning
 9,821 points, `BenchmarkGeoSearchWarm` fell from 10.26 to 6.88 MB per query.
 The cold point build retained 7,701 allocations.
+
+With the smaller initial circle, the same 125 km query went from 56,673
+to 16,608 allocated bytes and from 340 to 21 µs per call. These are medians
+of seven alternating runs on an M2 Max with Go 1.27.5, `-cpu=1` and
+`-benchtime=500ms`. Timings varied with host load. The 10 km and
+outside-layer controls retained their allocation counts.
 
 ### Cold grid builds from text columns
 

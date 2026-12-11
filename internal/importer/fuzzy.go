@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -86,9 +87,9 @@ func FuzzyImportCSV(
 	// Core pipeline split into helpers for readability and lower complexity
 	result := &ImportResult{Errors: make([]string, 0)}
 
-	cleanedData, err := cleanInputData(src, opts)
+	cleanedData, err := cleanInputData(limitInput(ctx, src, opts.ImportOptions), opts)
 	if err != nil {
-		return nil, fmt.Errorf("failed to clean input data: %v", err)
+		return nil, fmt.Errorf("failed to clean input data: %w", err)
 	}
 
 	delimiter, records, err := fuzzyParseCSV(cleanedData, opts)
@@ -104,7 +105,9 @@ func FuzzyImportCSV(
 	numCols := len(headers)
 	dataRecords = normalizeRecords(dataRecords, numCols, opts)
 
-	columnTypes := fuzzyPrepareColumnTypes(dataRecords, numCols, opts)
+	columnTypes := fuzzyPrepareColumnTypes(len(dataRecords), numCols, opts, func(row, col int) string {
+		return dataRecords[row][col]
+	})
 	result.ColumnNames = headers
 	result.ColumnTypes = columnTypes
 
@@ -131,22 +134,6 @@ func fuzzyPrepareHeaders(records [][]string, opts *FuzzyImportOptions) ([]string
 	}
 	numCols := len(records[0])
 	return generateColumnNames(numCols), records
-}
-
-// Helper: infer or default column types
-func fuzzyPrepareColumnTypes(dataRecords [][]string, numCols int, opts *FuzzyImportOptions) []storage.ColType {
-	typeInference := true
-	if opts.ImportOptions != nil {
-		typeInference = opts.TypeInference
-	}
-	if typeInference {
-		return fuzzyInferColumnTypes(dataRecords, numCols, opts)
-	}
-	out := make([]storage.ColType, numCols)
-	for i := range out {
-		out[i] = storage.TextType
-	}
-	return out
 }
 
 // Helper: create table if requested
@@ -182,6 +169,7 @@ func fuzzyInsertRows(db *storage.DB, tenant, tableName string, headers []string,
 	numCols := len(headers)
 	skippedRows := 0
 	nulls := fuzzyNullMatcher(opts)
+	table.Rows = slices.Grow(table.Rows, len(dataRecords))
 	for rowIdx, record := range dataRecords {
 		if len(record) != numCols {
 			skippedRows++
@@ -304,14 +292,23 @@ func cleanInputData(src io.Reader, opts *FuzzyImportOptions) (string, error) {
 	str = strings.ReplaceAll(str, "\r\n", "\n")
 	str = strings.ReplaceAll(str, "\r", "\n")
 
-	// Remove trailing whitespace from lines
-	lines := strings.Split(str, "\n")
-	for i, line := range lines {
-		lines[i] = strings.TrimRight(line, " \t")
+	// Keep the original string for clean files. Trim the last line too,
+	// even when the file has no final newline.
+	str = strings.TrimRight(str, " \t")
+	if !strings.Contains(str, " \n") && !strings.Contains(str, "\t\n") {
+		return str, nil
 	}
-	str = strings.Join(lines, "\n")
-
-	return str, nil
+	var out strings.Builder
+	out.Grow(len(str))
+	for {
+		line, rest, more := strings.Cut(str, "\n")
+		out.WriteString(strings.TrimRight(line, " \t"))
+		if !more {
+			return out.String(), nil
+		}
+		out.WriteByte('\n')
+		str = rest
+	}
 }
 
 // fuzzyParseCSV attempts to parse CSV data with various strategies
@@ -402,16 +399,14 @@ func tryParseWithDelimiter(data string, delim rune, opts *FuzzyImportOptions) ([
 
 // normalizeRecords ensures all records have the same number of columns
 func normalizeRecords(records [][]string, expectedCols int, opts *FuzzyImportOptions) [][]string {
-	normalized := make([][]string, 0, len(records))
+	// The parser owns the records, so compact their headers in place.
+	normalized := records[:0]
 
 	for _, record := range records {
 		// Pad short records
 		if len(record) < expectedCols {
 			padded := make([]string, expectedCols)
 			copy(padded, record)
-			for i := len(record); i < expectedCols; i++ {
-				padded[i] = ""
-			}
 			normalized = append(normalized, padded)
 		} else if len(record) > expectedCols {
 			// Truncate long records or skip
@@ -427,12 +422,20 @@ func normalizeRecords(records [][]string, expectedCols int, opts *FuzzyImportOpt
 		}
 	}
 
+	clear(records[len(normalized):])
 	return normalized
 }
 
-// fuzzyInferColumnTypes infers types with more lenient rules
-func fuzzyInferColumnTypes(sampleData [][]string, numCols int, opts *FuzzyImportOptions) []storage.ColType {
+// Read each cell as needed so JSON inference does not retain a second,
+// stringified copy of the input alongside the decoded records.
+func fuzzyPrepareColumnTypes(numRows, numCols int, opts *FuzzyImportOptions, cell func(row, col int) string) []storage.ColType {
 	types := make([]storage.ColType, numCols)
+	if opts.ImportOptions != nil && !opts.TypeInference {
+		for i := range types {
+			types[i] = storage.TextType
+		}
+		return types
+	}
 
 	nulls := fuzzyNullMatcher(opts)
 
@@ -440,12 +443,8 @@ func fuzzyInferColumnTypes(sampleData [][]string, numCols int, opts *FuzzyImport
 		typeVotes := make(map[storage.ColType]int)
 		totalValues := 0
 
-		for _, row := range sampleData {
-			if colIdx >= len(row) {
-				continue
-			}
-
-			value := strings.TrimSpace(row[colIdx])
+		for row := range numRows {
+			value := strings.TrimSpace(cell(row, colIdx))
 			if value == "" || nulls.contains(value) {
 				continue
 			}
@@ -453,6 +452,11 @@ func fuzzyInferColumnTypes(sampleData [][]string, numCols int, opts *FuzzyImport
 			totalValues++
 			detectedType := fuzzyDetectType(value, opts)
 			typeVotes[detectedType]++
+			// More than 20% TEXT makes an 80% majority for any other
+			// type impossible, even if every remaining row agrees.
+			if opts.AllowMixedTypes && detectedType == storage.TextType && typeVotes[detectedType] > numRows/5 {
+				break
+			}
 		}
 
 		// Determine the dominant type
@@ -502,12 +506,12 @@ func fuzzyDetectType(value string, opts *FuzzyImportOptions) storage.ColType {
 	}
 
 	// Try integer
-	if _, err := strconv.ParseInt(cleanValue, 10, 64); err == nil {
+	if isIntLike(cleanValue) {
 		return storage.IntType
 	}
 
 	// Try float
-	if _, err := strconv.ParseFloat(cleanValue, 64); err == nil {
+	if isFloatLike(cleanValue) {
 		return storage.Float64Type
 	}
 
@@ -654,26 +658,24 @@ func fixCommonJSONIssues(s string) string {
 	return s
 }
 
-// FuzzyImportJSON attempts to parse malformed JSON data
-//
-// fuzzyParseJSONInput parses the input string as a JSON array, single object,
+// fuzzyParseJSONInput parses the input as a JSON array, single object,
 // or newline-delimited JSON, applying fuzzy fixes when enabled.
 //
 //nolint:gocyclo // Fuzzy JSON import applies numerous fallback parsing strategies.
-func fuzzyParseJSONInput(dataStr string, opts *FuzzyImportOptions) ([]map[string]interface{}, error) {
-	if hasJSONLinesPrefix(dataStr) {
-		records, err := parseLineDelimitedJSON(dataStr, opts)
+func fuzzyParseJSONInput(data []byte, opts *FuzzyImportOptions) ([]map[string]interface{}, error) {
+	if hasJSONLinesPrefix(data) {
+		records, err := parseLineDelimitedJSON(data, opts)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse JSON: %v", err)
 		}
 		return records, nil
 	}
 	var records []map[string]interface{}
-	if err := json.Unmarshal([]byte(dataStr), &records); err == nil {
+	if err := json.Unmarshal(data, &records); err == nil {
 		return records, nil
 	}
 	var single map[string]interface{}
-	if err := json.Unmarshal([]byte(dataStr), &single); err == nil {
+	if err := json.Unmarshal(data, &single); err == nil {
 		return []map[string]interface{}{single}, nil
 	}
 	if opts.FuzzyJSON {
@@ -682,15 +684,15 @@ func fuzzyParseJSONInput(dataStr string, opts *FuzzyImportOptions) ([]map[string
 		// inside perfectly valid string values. Try a whole-document repair
 		// only for malformed arrays or objects, then fall back to parsing
 		// JSONL one line at a time so valid records are never rewritten.
-		fixed := fixCommonJSONIssues(dataStr)
-		if err := json.Unmarshal([]byte(fixed), &records); err == nil {
+		fixed := []byte(fixCommonJSONIssues(string(data)))
+		if err := json.Unmarshal(fixed, &records); err == nil {
 			return records, nil
 		}
-		if err := json.Unmarshal([]byte(fixed), &single); err == nil {
+		if err := json.Unmarshal(fixed, &single); err == nil {
 			return []map[string]interface{}{single}, nil
 		}
 	}
-	recs, err := parseLineDelimitedJSON(dataStr, opts)
+	recs, err := parseLineDelimitedJSON(data, opts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse JSON: %v", err)
 	}
@@ -699,13 +701,13 @@ func fuzzyParseJSONInput(dataStr string, opts *FuzzyImportOptions) ([]map[string
 
 // A complete object on the first nonblank line followed by more content cannot
 // be one JSON document. Pretty-printed documents retain whole-document parsing.
-func hasJSONLinesPrefix(data string) bool {
-	data = strings.TrimSpace(data)
-	if !strings.HasPrefix(data, "{") {
+func hasJSONLinesPrefix(data []byte) bool {
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || data[0] != '{' {
 		return false
 	}
-	end := strings.IndexAny(data, "\r\n")
-	return end >= 0 && json.Valid([]byte(strings.TrimSpace(data[:end])))
+	end := bytes.IndexAny(data, "\r\n")
+	return end >= 0 && json.Valid(bytes.TrimSpace(data[:end]))
 }
 
 // fuzzyJSONColumnNames extracts all unique keys from a slice of records.
@@ -721,25 +723,6 @@ func fuzzyJSONColumnNames(records []map[string]interface{}) []string {
 		names = append(names, name)
 	}
 	return names
-}
-
-// fuzzyBuildJSONSampleData converts JSON records to a string matrix for type inference.
-func fuzzyBuildJSONSampleData(records []map[string]interface{}, columnNames []string) [][]string {
-	sampleData := make([][]string, len(records))
-	for ri, rec := range records {
-		row := make([]string, len(columnNames))
-		for ci, colName := range columnNames {
-			if v, ok := rec[colName]; ok && v != nil {
-				if text, ok := v.(string); ok {
-					row[ci] = text
-				} else {
-					row[ci] = fmt.Sprint(v)
-				}
-			}
-		}
-		sampleData[ri] = row
-	}
-	return sampleData
 }
 
 // fuzzyCoerceJSONValue converts a JSON-unmarshalled value to the target storage type.
@@ -794,7 +777,7 @@ func FuzzyImportJSON(
 		return nil, err
 	}
 
-	records, err := fuzzyParseJSONInput(string(data), opts)
+	records, err := fuzzyParseJSONInput(data, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -805,11 +788,20 @@ func FuzzyImportJSON(
 
 	columnNames := fuzzyJSONColumnNames(records)
 	numCols := len(columnNames)
-	var sampleData [][]string
-	if opts.TypeInference {
-		sampleData = fuzzyBuildJSONSampleData(records, columnNames)
-	}
-	colTypes := fuzzyPrepareColumnTypes(sampleData, numCols, opts)
+	colTypes := fuzzyPrepareColumnTypes(len(records), numCols, opts, func(row, col int) string {
+		switch v := records[row][columnNames[col]].(type) {
+		case nil:
+			return ""
+		case string:
+			return v
+		case float64:
+			return strconv.FormatFloat(v, 'g', -1, 64)
+		case bool:
+			return strconv.FormatBool(v)
+		default:
+			return fmt.Sprint(v)
+		}
+	})
 
 	columns := make([]storage.Column, numCols)
 	for i, name := range columnNames {
@@ -834,6 +826,7 @@ func FuzzyImportJSON(
 		return nil, err
 	}
 
+	table.Rows = slices.Grow(table.Rows, len(records))
 	for _, record := range records {
 		row := make([]interface{}, numCols)
 		for i, colName := range columnNames {
@@ -851,14 +844,18 @@ func FuzzyImportJSON(
 }
 
 // parseLineDelimitedJSON parses newline-delimited JSON (NDJSON)
-func parseLineDelimitedJSON(data string, opts *FuzzyImportOptions) ([]map[string]interface{}, error) {
+func parseLineDelimitedJSON(data []byte, opts *FuzzyImportOptions) ([]map[string]interface{}, error) {
 	var records []map[string]interface{}
 
 	// Accept CRLF and legacy CR-only line endings as well as LF. Raw line
 	// breaks are invalid inside JSON strings; escaped breaks are unchanged.
-	data = strings.ReplaceAll(data, "\r\n", "\n")
-	data = strings.ReplaceAll(data, "\r", "\n")
-	scanner := bufio.NewScanner(strings.NewReader(data))
+	if bytes.Contains(data, []byte("\r\n")) {
+		data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+	}
+	if bytes.IndexByte(data, '\r') >= 0 {
+		data = bytes.ReplaceAll(data, []byte("\r"), []byte("\n"))
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	if opts.ImportOptions != nil && opts.MaxRecordBytes > 0 {
 		initialBuffer := opts.MaxRecordBytes
 		if initialBuffer > 64*1024 {

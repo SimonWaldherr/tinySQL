@@ -57,7 +57,7 @@ func BenchmarkRemoveNonNumeric(b *testing.B) {
 }
 
 func BenchmarkFuzzyParseJSONLinesRepair(b *testing.B) {
-	input := strings.Repeat("{id: 1, name: 'Ada'}\n", 1000)
+	input := []byte(strings.Repeat("{id: 1, name: 'Ada'}\n", 1000))
 	opts := &FuzzyImportOptions{FuzzyJSON: true}
 	b.SetBytes(int64(len(input)))
 	b.ReportAllocs()

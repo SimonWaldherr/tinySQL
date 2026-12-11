@@ -167,7 +167,7 @@ func TestFuzzyJSONDocumentClassification(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// MaxRecordBytes bounds JSONL records, not a complete JSON document.
 			opts := &FuzzyImportOptions{ImportOptions: &ImportOptions{MaxRecordBytes: 8}, FuzzyJSON: true}
-			got, err := fuzzyParseJSONInput(tc.input, opts)
+			got, err := fuzzyParseJSONInput([]byte(tc.input), opts)
 			if err != nil || !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("records=%#v, error=%v; want %#v", got, err, tc.want)
 			}
@@ -186,7 +186,7 @@ func TestFuzzyJSONLinesPreserveValidRowsBeforeRepair(t *testing.T) {
 			{"name": "O'Reilly", "example": "{color:blue}", "escaped": "one\ntwo"},
 			{"name": "Ada", "example": "plain"},
 		}
-		got, err := fuzzyParseJSONInput(input, &FuzzyImportOptions{FuzzyJSON: true})
+		got, err := fuzzyParseJSONInput([]byte(input), &FuzzyImportOptions{FuzzyJSON: true})
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("separator=%q: records=%#v error=%v; want %#v", separator, got, err, want)
 		}
@@ -198,7 +198,7 @@ func TestFuzzyJSONLinesInvalidRowPolicyAndLineNumber(t *testing.T) {
 		input := strings.Join([]string{"", " ", `{"id":1}`, "not JSON", `{"id":2}`, ""}, separator)
 		for _, skip := range []bool{false, true} {
 			opts := &FuzzyImportOptions{FuzzyJSON: true, SkipInvalidRows: skip}
-			got, err := fuzzyParseJSONInput(input, opts)
+			got, err := fuzzyParseJSONInput([]byte(input), opts)
 			if !skip {
 				if err == nil || !strings.Contains(err.Error(), "line 4:") {
 					t.Fatalf("separator=%q skip=false: error=%v, want invalid JSON on line 4", separator, err)
@@ -226,12 +226,12 @@ func TestFuzzyJSONLinesRecordLimit(t *testing.T) {
 			input := strings.Join(lines, separator) + separator
 			for _, skip := range []bool{false, true} {
 				opts := &FuzzyImportOptions{ImportOptions: &ImportOptions{MaxRecordBytes: 64 * 1024}, FuzzyJSON: true, SkipInvalidRows: skip}
-				if _, err := fuzzyParseJSONInput(input, opts); err == nil {
+				if _, err := fuzzyParseJSONInput([]byte(input), opts); err == nil {
 					t.Fatalf("separator=%q longFirst=%v skip=%v: oversized JSONL record accepted", separator, longFirst, skip)
 				}
 			}
 			opts := &FuzzyImportOptions{ImportOptions: &ImportOptions{MaxRecordBytes: 128 * 1024}, FuzzyJSON: true}
-			got, err := fuzzyParseJSONInput(input, opts)
+			got, err := fuzzyParseJSONInput([]byte(input), opts)
 			want := []map[string]any{{"text": "short"}, {"text": longText}}
 			if longFirst {
 				want[0], want[1] = want[1], want[0]

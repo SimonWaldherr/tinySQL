@@ -30,6 +30,12 @@ validation and the former conversion diagnostics. JSON `null`, empty arrays and
 null array elements retain their previous behavior. VEC_TO_JSON still uses
 encoding/json.
 
+For short fixed-point JSON numbers, the parser collects the digits while
+checking the number syntax. It divides only when both the mantissa and
+power of ten are exactly representable in float64. Applying the sign last
+preserves negative zero. Exponents and longer tokens use `strconv.ParseFloat`.
+This also applies to JSON embeddings supplied to the RAG functions.
+
 VEC_TO_BYTES continues to return lowercase HEX text containing little-endian
 float32 values. It writes that text directly. VEC_FROM_BYTES decodes HEX directly
 into its float64 result; native binary input also yields an owned vector.

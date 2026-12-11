@@ -80,12 +80,13 @@ func detectValueType(val string, dateFormats []string) storage.ColType {
 	}
 
 	// Integer detection (including negative)
-	if isIntLike(val) {
+	number := strings.TrimSpace(val)
+	if isIntLike(number) {
 		return storage.IntType
 	}
 
 	// Float detection
-	if isFloatLike(val) {
+	if isFloatLike(number) {
 		return storage.Float64Type
 	}
 
@@ -111,15 +112,29 @@ func isBoolLike(val string) bool {
 	}
 }
 
+func startsDecimal(c byte) bool {
+	return c >= '0' && c <= '9' || c == '+' || c == '-'
+}
+
 // Helper: isIntLike returns true if the value parses as an integer.
 func isIntLike(val string) bool {
-	_, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64)
+	if val == "" || !startsDecimal(val[0]) {
+		return false
+	}
+	_, err := strconv.ParseInt(val, 10, 64)
 	return err == nil
 }
 
 // Helper: isFloatLike returns true if the value parses as a float.
 func isFloatLike(val string) bool {
-	_, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+	if val == "" {
+		return false
+	}
+	// Avoid allocating a strconv.NumError for every ordinary text cell.
+	if !startsDecimal(val[0]) && val[0] != '.' {
+		return strings.EqualFold(val, "NaN") || strings.EqualFold(val, "Inf") || strings.EqualFold(val, "Infinity")
+	}
+	_, err := strconv.ParseFloat(val, 64)
 	return err == nil
 }
 

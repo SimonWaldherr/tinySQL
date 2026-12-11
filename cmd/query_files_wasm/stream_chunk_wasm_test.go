@@ -33,14 +33,14 @@ func TestStreamChunkPayloadPreservesValues(t *testing.T) {
 		{"id": int64(42), "text": "<p>😊 & \"quote\"\n", "value": nil},
 		{"id": int64(43), "text": "東京", "value": true},
 	}
-	rows := make([]json.RawMessage, 0, len(inputs))
-	keys := resultColumnKeys(columns)
+	fields := newStreamFields(columns)
+	var rows []byte
 	for _, row := range inputs {
-		encoded, size, err := streamJSRow(columns, keys, row)
-		if err != nil || size != int64(len(encoded)+1) {
-			t.Fatalf("encoded row = %s, size = %d, err = %v", encoded, size, err)
+		var err error
+		rows, err = fields.appendRow(rows, row)
+		if err != nil {
+			t.Fatal(err)
 		}
-		rows = append(rows, encoded)
 	}
 	var got map[string]interface{}
 	var gotID int
@@ -64,7 +64,7 @@ func TestStreamChunkPayloadPreservesValues(t *testing.T) {
 		t.Fatalf("request = %d payload = %#v", gotID, got)
 	}
 	var wantRows interface{}
-	encoded, _ := json.Marshal(rows)
+	encoded, _ := json.Marshal(resultRowsToJS(columns, inputs))
 	if err := json.Unmarshal(encoded, &wantRows); err != nil {
 		t.Fatal(err)
 	}
@@ -178,10 +178,14 @@ func BenchmarkStreamChunkEmission(b *testing.B) {
 			op.emit("chunk", map[string]interface{}{"columns": stringsToInterfaces(op.columns), "rows": legacyRows})
 		}
 	})
+	batch, err := json.Marshal(rows)
+	if err != nil {
+		b.Fatal(err)
+	}
 	b.Run("direct", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			op.emitChunk(rows)
+			op.emitChunk(batch[:len(batch)-1])
 		}
 	})
 }

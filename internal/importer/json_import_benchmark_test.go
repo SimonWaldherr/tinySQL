@@ -45,12 +45,11 @@ func BenchmarkJSONRecordParsing(b *testing.B) {
 		}
 	})
 	b.Run("FuzzyJSONL", func(b *testing.B) {
-		text := string(data)
 		opts := &FuzzyImportOptions{FuzzyJSON: true}
 		b.SetBytes(int64(len(data)))
 		b.ReportAllocs()
 		for b.Loop() {
-			records, err := fuzzyParseJSONInput(text, opts)
+			records, err := fuzzyParseJSONInput(data, opts)
 			if err != nil || len(records) != 2000 {
 				b.Fatalf("records=%d error=%v", len(records), err)
 			}

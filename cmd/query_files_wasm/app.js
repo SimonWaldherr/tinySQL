@@ -2894,95 +2894,81 @@ function getKnownTableNames() {
     return [...names];
 }
 
-function getKnownColumnNames() {
-    const names = new Set();
+// Stop walking the schema as soon as the suggestion panel is full.
+function* getKnownColumnNames(qualifier = '') {
     for (const table of currentTables) {
         if (!table) continue;
+        if (qualifier && String(table.name).toUpperCase() !== qualifier) continue;
         for (const column of table.columns || []) {
             if (column) {
-                names.add(String(column));
-                names.add(`${table.name}.${column}`);
+                if (!qualifier) yield String(column);
+                yield `${table.name}.${column}`;
             }
         }
     }
     for (const [tableName, rows] of Object.entries(pendingClientTables)) {
+        if (qualifier && tableName.toUpperCase() !== qualifier) continue;
         if (!Array.isArray(rows) || rows.length === 0) continue;
         for (const column of Object.keys(rows[0])) {
-            names.add(String(column));
-            names.add(`${tableName}.${column}`);
+            if (!qualifier) yield column;
+            yield `${tableName}.${column}`;
         }
     }
-    return [...names];
 }
 
 function getAutocompleteContext(editor) {
     const cursor = editor.selectionStart ?? 0;
-    const before = editor.value.slice(0, cursor);
-    const match = before.match(/([A-Za-z0-9_.$"]+)$/);
-    const token = match ? match[1] : '';
+    const text = editor.value;
+    let start = cursor;
+    while (start > 0 && /[A-Za-z0-9_.$"]/.test(text[start - 1])) start--;
     return {
-        token,
-        rangeStart: cursor - token.length,
+        token: text.slice(start, cursor),
+        rangeStart: start,
         rangeEnd: cursor,
     };
 }
 
-function buildAutocompleteSuggestions(token, includeAll = false) {
-    const raw = String(token || '').replace(/"/g, '').trim();
-    const items = [];
-    const addItem = (label, detail, insertText = label) => {
-        const key = `${label}||${detail}`.toLowerCase();
-        if (!items.some(item => `${item.label}||${item.detail}`.toLowerCase() === key)) {
-            items.push({ label, detail, insertText });
-        }
-    };
-
-    if (!raw) {
-        if (includeAll) {
-            for (const keyword of SQL_KEYWORDS) {
-                addItem(keyword, 'SQL keyword');
-            }
-            for (const tableName of getKnownTableNames()) {
-                addItem(tableName, 'table');
-            }
-        }
-        return items.slice(0, 20);
-    }
-
+function* autocompleteCandidates(raw) {
     const upper = raw.toUpperCase();
     const dotIndex = raw.lastIndexOf('.');
-
-    if (dotIndex > 0 && dotIndex < raw.length) {
-        const tablePrefix = raw.slice(0, dotIndex).replace(/"/g, '').trim();
-        const columnPrefix = raw.slice(dotIndex + 1).replace(/"/g, '').trim().toUpperCase();
-        for (const columnName of getKnownColumnNames()) {
-            const [tableName, column] = columnName.split('.');
-            if (tableName === tablePrefix && column && column.toUpperCase().startsWith(columnPrefix)) {
-                addItem(columnName, 'table.column');
-            }
+    if (dotIndex > 0) {
+        const qualifier = raw.slice(0, dotIndex).toUpperCase();
+        for (const columnName of getKnownColumnNames(qualifier)) {
+            if (columnName.toUpperCase().startsWith(upper)) yield [columnName, 'table.column'];
         }
-        return items.slice(0, 20);
+        return;
     }
 
     for (const keyword of SQL_KEYWORDS) {
-        if (keyword.startsWith(upper)) {
-            addItem(keyword, 'SQL keyword');
-        }
+        if (keyword.startsWith(upper)) yield [keyword, 'SQL keyword'];
     }
 
     for (const tableName of getKnownTableNames()) {
-        if (tableName.toUpperCase().startsWith(upper)) {
-            addItem(tableName, 'table');
-        }
+        if (tableName.toUpperCase().startsWith(upper)) yield [tableName, 'table'];
     }
 
+    if (!raw) return;
     for (const columnName of getKnownColumnNames()) {
         if (columnName.toUpperCase().startsWith(upper)) {
-            addItem(columnName, columnName.includes('.') ? 'table.column' : 'column');
+            yield [columnName, columnName.includes('.') ? 'table.column' : 'column'];
         }
     }
+}
 
-    return items.slice(0, 20);
+function buildAutocompleteSuggestions(token, includeAll = false) {
+    const raw = String(token || '').replace(/"/g, '').trim();
+    if (!raw && !includeAll) return [];
+
+    const items = [];
+    const seen = new Set();
+    for (const [label, detail] of autocompleteCandidates(raw)) {
+        const key = `${label}||${detail}`.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        items.push({ label, detail, insertText: label });
+        if (items.length === 20) break;
+    }
+    return items;
 }
 
 function updateAutocompleteSuggestions(includeAll = false) {
@@ -3054,6 +3040,8 @@ function acceptAutocompleteSuggestion(index) {
     editor.value = `${before}${item.insertText}${after}`;
     const nextCursor = before.length + item.insertText.length;
     editor.selectionStart = editor.selectionEnd = nextCursor;
+    syncEditorHighlight();
+    scheduleEditorStateSave();
     hideAutocompletePanel();
     editor.focus();
 }
@@ -3062,9 +3050,24 @@ function moveAutocompleteSelection(delta) {
     if (!autocompleteState.visible || !autocompleteState.items.length) {
         return;
     }
+    const editor = document.getElementById('queryEditor');
+    const panel = document.getElementById('autocompletePanel');
+    if (!editor || !panel) return;
+    if (editor.selectionStart !== autocompleteState.rangeEnd) {
+        updateAutocompleteSuggestions();
+        return;
+    }
+
+    // Keep the existing options, including Ctrl+Space suggestions at an empty token.
     const nextIndex = (autocompleteState.activeIndex + delta + autocompleteState.items.length) % autocompleteState.items.length;
+    const previous = panel.children[autocompleteState.activeIndex];
+    const next = panel.children[nextIndex];
+    previous.classList.remove('active');
+    previous.setAttribute('aria-selected', 'false');
+    next.classList.add('active');
+    next.setAttribute('aria-selected', 'true');
+    next.scrollIntoView({ block: 'nearest' });
     autocompleteState.activeIndex = nextIndex;
-    updateAutocompleteSuggestions();
 }
 
 // Handle file upload

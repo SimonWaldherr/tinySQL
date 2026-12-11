@@ -7,6 +7,34 @@ import (
 	"testing"
 )
 
+func TestSecondaryIndexSnapshotBlocks(t *testing.T) {
+	// Cross the entry limit, then put an oversized posting and key between
+	// ordinary entries so the copy has to start new blocks on both sides.
+	entries := materializationBenchmarkEntries(600, 1)
+	entries[301].RowIDs = make([]int, 5000)
+	for i := range entries[301].RowIDs {
+		entries[301].RowIDs[i] = i
+	}
+	entries[302].Key = append(entries[302].Key, make([]byte, 40<<10)...)
+	list := newSkipListFromEntries(entries)
+
+	for _, snapshot := range [][]IndexEntry{cloneIndexEntries(entries), list.All()} {
+		if !reflect.DeepEqual(snapshot, entries) {
+			t.Fatal("snapshot changed keys or postings across block boundaries")
+		}
+		for i, entry := range snapshot {
+			if cap(entry.Key) != len(entry.Key) || cap(entry.RowIDs) != len(entry.RowIDs) {
+				t.Fatalf("entry %d can grow into its neighbor", i)
+			}
+			entry.Key[0]++
+			entry.RowIDs[0]++
+		}
+		if !reflect.DeepEqual(list.All(), entries) {
+			t.Fatal("snapshot mutation changed source entries")
+		}
+	}
+}
+
 func TestSecondaryIndexEncodeSnapshotIndependent(t *testing.T) {
 	for _, warm := range []bool{false, true} {
 		name := "cold"

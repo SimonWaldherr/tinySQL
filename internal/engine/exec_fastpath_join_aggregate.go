@@ -1,6 +1,6 @@
-// Accumulate single-column groups over a two-table equi-join directly from
-// stored rows. Ranked pages can use the same path when the probe order and
-// key equality agree with the materialized hash join.
+// Accumulate groups over a two-table equi-join directly from stored rows.
+// Ordered results require the same probe order and key equality as the
+// materialized hash join.
 package engine
 
 import (
@@ -10,15 +10,15 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-// simpleJoinAggregatePlan combines a two-table equi-join plan with a single
-// group-by column (resolved to a side+index, exactly like a direct-column
-// simpleProjection) and the aggregate projections to accumulate per group.
+type joinGroupColumn struct {
+	side, column int
+}
+
 type simpleJoinAggregatePlan struct {
 	join               *simpleJoinPlan
 	leftStructVersion  int
 	rightStructVersion int
-	groupSide          int // 0 = left table column, 1 = right table column
-	groupCol           int // column index within that side
+	groupBy            []joinGroupColumn
 	projs              []simpleAggregateProjection
 	outputCols         []string
 }
@@ -30,7 +30,10 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select, columns *Columna
 	}
 	ranked := len(s.OrderBy) > 0
 	if ranked {
-		ok, err := canRankSimpleJoin(env, plan.join)
+		if len(plan.join.left.Rows) <= hashJoinThreshold {
+			return nil, false, nil
+		}
+		ok, err := nativeSimpleJoinKeys(env, plan.join)
 		if !ok || err != nil {
 			return nil, ok, err
 		}
@@ -55,8 +58,19 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select, columns *Columna
 		_, probePhase = startQueryPhase(env, "JOIN PROBE/FILTER/AGGREGATE", "raw equi-join accumulation")
 		defer probePhase.finish(-1)
 	}
-	groups := newAggregateGroups(plan.projs, 1)
-	groupCols := [1]int{plan.groupCol}
+	groups := newAggregateGroups(plan.projs, len(plan.groupBy))
+	groupCols := make([]int, len(plan.groupBy))
+	var groupValues []any
+	if len(plan.groupBy) == 1 {
+		groupCols[0] = plan.groupBy[0].column
+	} else {
+		// Only the key crosses the join. New groups copy these values, so
+		// every match can reuse the same scratch row.
+		groupValues = make([]any, len(plan.groupBy))
+		for i := range groupCols {
+			groupCols[i] = i
+		}
+	}
 	// Slots refer to one-based encounter positions in groups.order. A
 	// dimension group without a match keeps the zero value and needs no state.
 	var groupPositions [maxRightJoinTextRows]uint16
@@ -92,18 +106,24 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select, columns *Columna
 
 			var state *simpleAggregateState
 			switch {
+			case groupValues != nil:
+				sides := [2][]any{left, right}
+				for i, col := range plan.groupBy {
+					groupValues[i] = sides[col.side][col.column]
+				}
+				state = groups.state(groupValues, groupCols)
 			case rightByKey.groupSlots != nil:
 				slot := rightByKey.groupSlots[rowID-1]
 				if position := groupPositions[slot]; position != 0 {
 					state = groups.order[position-1]
 				} else {
-					state = newSlottedJoinAggregateState(&groups, right, groupCols[:], len(rightByKey.groupSlots))
+					state = newSlottedJoinAggregateState(&groups, right, groupCols, len(rightByKey.groupSlots))
 					groupPositions[slot] = uint16(len(groups.order))
 				}
-			case plan.groupSide == 1:
-				state = groups.state(right, groupCols[:])
+			case plan.groupBy[0].side == 1:
+				state = groups.state(right, groupCols)
 			default:
-				state = groups.state(left, groupCols[:])
+				state = groups.state(left, groupCols)
 			}
 			if err := accumulateSimpleJoinAggregateState(plan.join, left, right, state, plan.projs); err != nil {
 				return nil, true, err
@@ -228,7 +248,8 @@ func executeSimpleJoinCountStarFastPath(env ExecEnv, plan *simpleJoinAggregatePl
 	}
 	// A left group is constant across the bucket. Side filters have already
 	// been applied, so a join with no residual needs only its match count.
-	countWholeBucket := plan.groupSide == 0 && plan.join.where == nil
+	group := plan.groupBy[0]
+	countWholeBucket := group.side == 0 && plan.join.where == nil
 	for i, left := range plan.join.left.Rows {
 		if i&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
@@ -255,7 +276,7 @@ func executeSimpleJoinCountStarFastPath(env ExecEnv, plan *simpleJoinAggregatePl
 				for rowID = rightByKey.after(rowID); rowID != 0; rowID = rightByKey.after(rowID) {
 					count++
 				}
-				addCount(left[plan.groupCol], count)
+				addCount(left[group.column], count)
 			}
 			continue
 		}
@@ -269,10 +290,10 @@ func executeSimpleJoinCountStarFastPath(env ExecEnv, plan *simpleJoinAggregatePl
 				continue
 			}
 			var groupValue any
-			if plan.groupSide == 0 {
-				groupValue = left[plan.groupCol]
+			if group.side == 0 {
+				groupValue = left[group.column]
 			} else {
-				groupValue = right[plan.groupCol]
+				groupValue = right[group.column]
 			}
 			addCount(groupValue, 1)
 		}
@@ -356,17 +377,20 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 	if anyWindowInSelect(s.Projs) || !isSimpleRawPredicate(s.Where) {
 		return nil, false, nil
 	}
-	groupRef, ok := s.GroupBy[0].(*VarRef)
-	if !ok {
-		return nil, false, nil
-	}
-
 	left, right, err := loadSimpleJoinTables(env, s)
 	if err != nil {
 		if ranked {
 			return nil, false, nil
 		}
 		return nil, true, err
+	}
+	leftAlias, rightAlias := aliasOr(s.From), aliasOr(s.Joins[0].Right)
+	// The generic hash join probes the larger input, choosing the SQL right
+	// side on ties. Bind that input as our probe before checking the cache so
+	// a change in relative table sizes also rebinds the plan.
+	if ranked && len(left.Rows) <= len(right.Rows) {
+		left, right = right, left
+		leftAlias, rightAlias = rightAlias, leftAlias
 	}
 	cache := s.simpleJoinAggregatePlanCache
 	// A bound parameter can be stored in an expression node while the parsed
@@ -383,7 +407,6 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 		}
 	}
 
-	leftAlias, rightAlias := aliasOr(s.From), aliasOr(s.Joins[0].Right)
 	var leftIndex, rightIndex map[string]int
 	if ranked {
 		leftIndex, rightIndex = rankedJoinColumnIndexes(left, right, leftAlias, rightAlias)
@@ -402,12 +425,16 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 		return nil, false, nil
 	}
 
-	groupSide, groupCol := resolveSimpleJoinProjectionRef(groupRef, leftIndex, rightIndex)
-	if groupCol < 0 {
-		return nil, false, nil
+	groupBy := make([]joinGroupColumn, len(s.GroupBy))
+	for i, expr := range s.GroupBy {
+		side, column := resolveSimpleJoinProjectionRef(expr, leftIndex, rightIndex)
+		if column < 0 {
+			return nil, false, nil
+		}
+		groupBy[i] = joinGroupColumn{side, column}
 	}
 
-	projs, outputCols, hasAgg, eligible := buildSimpleJoinAggregateProjections(s.Projs, leftIndex, rightIndex, groupSide, groupCol)
+	projs, outputCols, hasAgg, eligible := buildSimpleJoinAggregateProjections(s.Projs, leftIndex, rightIndex, groupBy)
 	if !eligible || !hasAgg {
 		return nil, false, nil
 	}
@@ -424,8 +451,8 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 		rightKey:   rightKey,
 		where:      s.Where,
 	}
-	if ranked && groupSide == 1 && right.Cols[groupCol].Type == storage.TextType {
-		joinPlan.rightTextGroupColumn = groupCol + 1
+	if ranked && len(groupBy) == 1 && groupBy[0].side == 1 && right.Cols[groupBy[0].column].Type == storage.TextType {
+		joinPlan.rightTextGroupColumn = groupBy[0].column + 1
 	}
 	joinPlan.leftFilter, joinPlan.rightFilter, joinPlan.where = buildSimpleJoinFilters(s.Where, leftIndex, rightIndex)
 
@@ -433,8 +460,7 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 		join:               joinPlan,
 		leftStructVersion:  left.StructVersion(),
 		rightStructVersion: right.StructVersion(),
-		groupSide:          groupSide,
-		groupCol:           groupCol,
+		groupBy:            groupBy,
 		projs:              projs,
 		outputCols:         outputCols,
 	}
@@ -473,25 +499,24 @@ func rankedJoinAggregateProjections(order []OrderItem, projs []simpleAggregatePr
 }
 
 func simpleJoinAggregateEligibleSelect(s *Select) bool {
-	unpaged := len(s.OrderBy) == 0 && s.Limit == nil && s.Offset == nil
-	ranked := len(s.OrderBy) > 0 && s.Limit != nil && *s.Limit > 0 && s.Where == nil
+	unpaged := len(s.OrderBy) == 0 && s.Limit == nil && s.Offset == nil && len(s.GroupBy) == 1
+	ranked := len(s.OrderBy) > 0 && (s.Limit == nil || *s.Limit > 0) && s.Where == nil && len(s.GroupBy) > 0
 	return !s.Distinct && len(s.DistinctOn) <= 0 && len(s.CTEs) <= 0 &&
 		s.Having == nil && s.Union == nil && (unpaged || ranked) &&
 		s.From.Table != "" && s.From.Subquery == nil && s.From.TableFunc == nil && len(s.Joins) == 1 &&
 		s.Joins[0].Type == JoinInner && s.Joins[0].Right.Table != "" && s.Pivot == nil &&
 		s.Joins[0].Right.Subquery == nil && s.Joins[0].Right.TableFunc == nil &&
-		!isSQLiteSchemaTable(s.From.Table) && !isSQLiteSchemaTable(s.Joins[0].Right.Table) &&
-		len(s.GroupBy) == 1
+		!isSQLiteSchemaTable(s.From.Table) && !isSQLiteSchemaTable(s.Joins[0].Right.Table)
 }
 
-// buildSimpleJoinAggregateProjections accepts only a bare reference to the
-// (single) GROUP BY column, or a supported aggregate function over a
+// buildSimpleJoinAggregateProjections accepts only a bare reference to a
+// GROUP BY column, or a supported aggregate function over a
 // join-resolvable argument -- the same restriction buildSimpleAggregateProjection
 // applies for the no-join case. Anything else (a differently-named bare
 // column, a non-aggregate expression, COUNT(DISTINCT ...), a window
 // function, ...) reports ineligible so the caller falls through to the
 // generic path unchanged.
-func buildSimpleJoinAggregateProjections(items []SelectItem, leftIndex, rightIndex map[string]int, groupSide, groupCol int) ([]simpleAggregateProjection, []string, bool, bool) {
+func buildSimpleJoinAggregateProjections(items []SelectItem, leftIndex, rightIndex map[string]int, groupBy []joinGroupColumn) ([]simpleAggregateProjection, []string, bool, bool) {
 	projs := make([]simpleAggregateProjection, 0, len(items))
 	outputCols := make([]string, 0, len(items))
 	hasAgg := false
@@ -504,10 +529,11 @@ func buildSimpleJoinAggregateProjections(items []SelectItem, leftIndex, rightInd
 
 		if ref, ok := it.Expr.(*VarRef); ok {
 			side, colIdx := resolveSimpleJoinProjectionRef(ref, leftIndex, rightIndex)
-			if colIdx < 0 || side != groupSide || colIdx != groupCol {
+			groupIndex := slices.Index(groupBy, joinGroupColumn{side, colIdx})
+			if groupIndex < 0 {
 				return nil, nil, false, false
 			}
-			projs = append(projs, simpleAggregateProjection{name: name, kind: aggGroupCol, groupIndex: 0})
+			projs = append(projs, simpleAggregateProjection{name: name, kind: aggGroupCol, groupIndex: groupIndex})
 			outputCols = append(outputCols, name)
 			continue
 		}

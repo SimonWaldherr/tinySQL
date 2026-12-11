@@ -61,6 +61,11 @@ The charts button loads them on first use and can retry a failed load. Large
 example tables generate their rows on demand. Loading the 5,000-row sales
 example by itself skips the dependent logistics and web-events examples.
 
+Press Ctrl+Space or Cmd+Space for suggestions, use the arrows to select
+an entry and press Enter or Tab to insert it. The editor stops searching
+the schema once it has 20 distinct suggestions. Typing `sales.or` matches
+`Sales.OrderID` without reading columns from other tables.
+
 The WASM worker starts the compressed module request while it loads Go's
 runtime helper. If it needs the raw module, it can read the original response
 as a buffer when the host serves a generic content type.
@@ -70,6 +75,11 @@ preview is limited to 10,000 rows or 16 MiB and is clearly marked as a prefix;
 refine the query or add LIMIT before exporting a complete result. Blocking
 shapes such as joins, ORDER BY, aggregates, DISTINCT, and CTEs materialize
 before producing their first row.
+
+The worker encodes each batch into a reusable buffer. The same bytes count
+toward the preview limit. Filtering and stable sorting run in the worker
+after streaming finishes. A JSON download of an unfiltered, unsorted result
+includes every page and keeps BLOBs as base64 strings.
 
 **Analyze query** runs `EXPLAIN ANALYZE` for one SELECT in the editor or the
 current selection. It leaves the editor intact and displays the measured
@@ -106,6 +116,7 @@ make test-query-files-wasm GO_TEST_FLAGS=-count=1
 node cmd/query_files_wasm/result-view.bench.cjs
 node cmd/query_files_wasm/export-xlsx.bench.cjs
 node cmd/query_files_wasm/editor-highlight.bench.cjs
+node cmd/query_files_wasm/editor-autocomplete.bench.cjs
 node cmd/query_files_wasm/editor-position.bench.cjs
 node cmd/query_files_wasm/result-cells.bench.cjs
 node cmd/query_files_wasm/workspace-panel.bench.cjs
@@ -113,7 +124,7 @@ node cmd/query_files_wasm/sql-mutation.bench.cjs
 ```
 
 The JavaScript benchmarks measure local sort, result-cell formatting, XLSX
-preparation, editor highlighting and positioning, workspace panel refreshes,
+preparation, editor highlighting, autocomplete and positioning, workspace panel refreshes,
 and SQL mutation detection without browser rendering or XLSX serialization.
 Pass a prior `app.js` path as an argument to compare versions. To run the Go
 filter, sorting, row-conversion, streaming and SQL splitting benchmarks in
@@ -123,12 +134,16 @@ Node's WASM runtime:
 cd cmd/query_files_wasm
 GOOS=js GOARCH=wasm go test -tags no_http \
   -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec" \
-  -run '^$' -bench '^Benchmark(ResultFirstPage|BuildResultRowIndexesFilteredSort|ResultSortColumnKeys|ResultFilterUppercaseColumns|ResultViewCaseInsensitiveFilter|ResultConversion|StreamChunkEmission|SplitStatements)$' -benchmem
+  -run '^$' -bench '^Benchmark(ResultFirstPage|BuildResultRowIndexesFilteredSort|ResultSortColumnKeys|ResultViewMixedColumns|ResultFilterUppercaseColumns|ResultViewCaseInsensitiveFilter|ResultConversion|StreamChunkEmission|BrowserExport|SplitStatements)$' -benchmem
 ```
 
 `BenchmarkResultFirstPage` measures paging an already materialized result,
 excluding SQL execution, JavaScript conversion, and rendering. Sizes above
 10,000 rows are scaling controls beyond the default browser preview limit.
+`BenchmarkResultViewMixedColumns` filters or sorts 10,000 rows with two
+numeric columns and a city name. `BenchmarkResultConversion` and
+`BenchmarkBrowserExport` use 128 rows of 20 integers. They measure Go work
+before the browser renders a page or writes a download.
 
 The shared CSV importer can also be measured as a complete WASM import from
 the repository root:

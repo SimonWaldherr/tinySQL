@@ -28,35 +28,37 @@ func limitResultForBrowser(result *tinysql.ResultSet) (*tinysql.ResultSet, resul
 		return nil, resultLimitInfo{}, nil
 	}
 
-	limited := &tinysql.ResultSet{
-		Cols: append([]string(nil), result.Cols...),
-		Rows: make([]tinysql.Row, 0, min(len(result.Rows), streamPreviewMaxRows)),
-	}
 	info := resultLimitInfo{RowsProduced: len(result.Rows)}
-	keys := resultColumnKeys(result.Cols)
+	fields := newStreamFields(result.Cols)
+	var scratch []byte
 	for _, row := range result.Rows {
-		if len(limited.Rows) >= streamPreviewMaxRows {
+		if info.RowsRetained >= streamPreviewMaxRows {
 			info.Truncated = true
 			info.Reason = "row"
 			break
 		}
-		rowBytes, err := streamRowBytes(result.Cols, keys, row)
+		var err error
+		scratch, err = fields.appendRow(scratch[:0], row)
 		if err != nil {
 			return nil, resultLimitInfo{}, fmt.Errorf("measure row: %w", err)
 		}
+		rowBytes := int64(len(scratch))
 		if info.ResultBytes+rowBytes > streamPreviewMaxBytes {
 			info.Truncated = true
 			info.Reason = "size"
 			break
 		}
-		limited.Rows = append(limited.Rows, row)
+		info.RowsRetained++
 		info.ResultBytes += rowBytes
 	}
-	info.RowsRetained = len(limited.Rows)
 	if !info.Truncated {
 		return result, info, nil
 	}
-	return limited, info, nil
+	// Detach the retained prefix so discarded rows can be collected.
+	return &tinysql.ResultSet{
+		Cols: append([]string(nil), result.Cols...),
+		Rows: append([]tinysql.Row{}, result.Rows[:info.RowsRetained]...),
+	}, info, nil
 }
 
 func applyResultLimitPayload(payload map[string]interface{}, info resultLimitInfo) {

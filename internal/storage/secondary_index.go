@@ -851,16 +851,21 @@ func materializeSecondaryIndexesForEncode(in map[string]*SecondaryIndex) map[str
 	return out
 }
 
-// cloneIndexEntries copies cold keys and postings in bounded blocks. Cap each
-// slice at its own length so growing it cannot overwrite another entry. A
-// single large key or posting list gets its own block.
 func cloneIndexEntries(entries []IndexEntry) []IndexEntry {
+	out := make([]IndexEntry, len(entries))
+	copyIndexEntries(out, entries)
+	return out
+}
+
+// copyIndexEntries copies keys and postings in bounded blocks. A large key
+// or posting list gets its own block. The destination may be the source
+// itself when detaching the views collected by SkipList.All.
+func copyIndexEntries(out, entries []IndexEntry) {
 	const (
 		maxBlockEntries  = 256
 		maxBlockKeyBytes = 32 << 10
 		maxBlockRowIDs   = 4 << 10
 	)
-	out := make([]IndexEntry, len(entries))
 	for start := 0; start < len(entries); {
 		end, keyBytes, rowIDs := start, 0, 0
 		for end < len(entries) && end-start < maxBlockEntries {
@@ -876,16 +881,20 @@ func cloneIndexEntries(entries []IndexEntry) []IndexEntry {
 		postings := make([]int, rowIDs)
 		for i := start; i < end; i++ {
 			entry := entries[i]
+			// Limit capacity so append cannot overwrite the next entry.
 			if n := copy(keys, entry.Key); n != 0 {
 				out[i].Key, keys = keys[:n:n], keys[n:]
+			} else {
+				out[i].Key = nil
 			}
 			if n := copy(postings, entry.RowIDs); n != 0 {
 				out[i].RowIDs, postings = postings[:n:n], postings[n:]
+			} else {
+				out[i].RowIDs = nil
 			}
 		}
 		start = end
 	}
-	return out
 }
 
 // Resolve column positions once for a bulk build rather than once per row.
@@ -925,7 +934,7 @@ func (t *Table) buildSecondaryIndex(idx *SecondaryIndex) (*SkipList, error) {
 				cmp = bytes.Compare(previous.key, key)
 			}
 			if cmp < 0 {
-				fast.appendBuildNode(&last, newSinglePostingNode(key, rowID, fast.randomLevel()), 1)
+				fast.appendBuildNode(&last, newSinglePostingNode(key, rowID, randomSkipListLevel()), 1)
 				continue
 			}
 			if cmp == 0 && !idx.Unique {

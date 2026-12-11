@@ -27,14 +27,17 @@ package engine
 // scored with ftsScoreNode, the output is identical to a full scan.
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"github.com/SimonWaldherr/tinySQL/internal/storage"
 	"math"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
 const (
@@ -446,20 +449,28 @@ func ftsBindIDF(node *ftsQueryNode, idf ftsIDFFunc, termIDs map[string]int32) *f
 		return &ftsQueryNode{op: node.op, phrase: node.phrase,
 			idfBound: true, termIDFs: weights, termIDNs: ids}
 	case "AND", "OR":
-		bound := &ftsQueryNode{op: node.op,
-			left:  ftsBindIDF(node.left, idf, termIDs),
-			right: ftsBindIDF(node.right, idf, termIDs)}
 		if node.op == "OR" {
-			if terms, ok := ftsLiteralORTerms(node); ok {
-				bound.termIDNs = make([]int32, len(terms))
-				bound.termIDFs = make([]float64, len(terms))
+			// Both scoring paths consume a flat list. Binding every subtree
+			// would retain all prefixes of a long OR chain. A new filter can
+			// reuse the term names but must bind its own IDs and weights.
+			terms := node.orTermsBound
+			if node.orTermsComputed {
+				terms = node.orTerms
+			} else if terms == nil {
+				terms, _ = ftsLiteralORTerms(node)
+			}
+			if len(terms) > 0 {
+				bound := &ftsQueryNode{op: "OR", orTermsBound: terms,
+					termIDNs: make([]int32, len(terms)), termIDFs: make([]float64, len(terms))}
 				for i, term := range terms {
 					bound.termIDNs[i], bound.termIDFs[i] = lookup(term), idf(term)
 				}
-				bound.orTermsBound = terms
+				return bound
 			}
 		}
-		return bound
+		return &ftsQueryNode{op: node.op,
+			left:  ftsBindIDF(node.left, idf, termIDs),
+			right: ftsBindIDF(node.right, idf, termIDs)}
 	case "NOT":
 		return &ftsQueryNode{op: "NOT", operand: ftsBindIDF(node.operand, idf, termIDs)}
 	default:
@@ -795,7 +806,7 @@ func ftsDisjunctionTopK(ctx context.Context, cache ftsDocCacheEntry, node *ftsQu
 		maxMerged += min(capacity-maxMerged, count)
 		maxPostings = max(maxPostings, count)
 	}
-	sort.Slice(order, func(i, j int) bool { return node.termIDFs[order[i]] > node.termIDFs[order[j]] })
+	slices.SortFunc(order, func(i, j int) int { return cmp.Compare(node.termIDFs[j], node.termIDFs[i]) })
 	// BM25's frequency factor is bounded by k1+1. Round the bound upward
 	// through each floating-point operation; strict comparison preserves ties.
 	factor := bm25K1 + 1
@@ -950,19 +961,40 @@ func ftsCanRankPostings(node *ftsQueryNode, k int) bool {
 		(node.op == "TERM" && node.idfBound || node.op == "OR" && len(node.termIDNs) > 0)
 }
 
+// A sorted, duplicate-free authorization set spanning exactly its length
+// contains every row between its endpoints. Keep absolute posting positions
+// so frequency counts and pruning blocks remain aligned.
+func ftsPostingRange[ID int | int32](postings []int32, allowed []ID) (start, end int, contiguous bool) {
+	if len(allowed) == 0 {
+		return 0, 0, true
+	}
+	first, last := int64(allowed[0]), int64(allowed[len(allowed)-1])
+	if last-first != int64(len(allowed)-1) {
+		return 0, 0, false
+	}
+	start = sort.Search(len(postings), func(i int) bool { return int64(postings[i]) >= first })
+	end = sort.Search(len(postings), func(i int) bool { return int64(postings[i]) > last })
+	return start, end, true
+}
+
 // ftsTermPostingTopK scores one term with the same conservative block bounds
 // as OR retrieval. Single-term queries need no union map or second heap.
 func ftsTermPostingTopK(ctx context.Context, cache *ftsDocCacheEntry, term string, termID int32, idf float64, k int, local *ftsScoredHeap, allowed []int32, slots []uint16) error {
+	postings := cache.postings[term]
+	start, end := 0, len(postings)
 	if allowed != nil {
-		return ftsFilteredTermPostingTopK(ctx, cache, term, termID, idf, k, local, allowed)
+		var contiguous bool
+		start, end, contiguous = ftsPostingRange(postings, allowed)
+		if !contiguous {
+			return ftsFilteredTermPostingTopK(ctx, cache, term, termID, idf, k, local, allowed)
+		}
 	}
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
 	detail := cache.postingDetail(term)
 	frequencies, blocks := detail.Counts, detail.Blocks
-	postings := cache.postings[term]
-	for pi := 0; pi < len(postings); pi++ {
+	for pi := start; pi < end; pi++ {
 		if pi%storage.FTSPostingBlockSize == 0 && len(*local) == k && pi/storage.FTSPostingBlockSize < len(blocks) {
 			block := blocks[pi/storage.FTSPostingBlockSize]
 			norm := block.MinDocLen

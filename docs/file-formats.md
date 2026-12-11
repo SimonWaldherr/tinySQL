@@ -58,6 +58,9 @@ figures are total Go bytes allocated per operation.
 | Workload | Before → after |
 | --- | --- |
 | CSV import, 500 rows | 476 → 262 KB allocated |
+| Fuzzy CSV import, 10,000 rows | 14.16 → 8.68 MB allocated |
+| Fuzzy JSON array import, 2,000 rows | 2.37 → 1.57 MB allocated |
+| Fuzzy JSONL import, 2,000 rows | 2.27 → 1.59 MB allocated |
 | JSON import, 500 rows | 645 → 419 KB allocated |
 | JSONL import, 2,000 rows | 1.57 → 1.33 MB allocated |
 | YAML import, 500 rows | 1.87 → 1.63 MB allocated |
@@ -89,8 +92,15 @@ skip copying rows when their values already have the required representation.
 Gzip checkpoints reuse the decoded input buffer. `.tsnap` stores presence
 bitmaps directly in the numeric block buffer.
 
+The playground uses the fuzzy importers for CSV, JSON and JSONL. CSV cleanup
+keeps clean lines intact and checks `MaxInputBytes` before normalization.
+JSON type inference reads the decoded records directly and skips missing
+and null values. With `AllowMixedTypes` enabled, inference stops once text
+values rule out an 80% majority for another type. The fuzzy import
+measurements include type inference and table creation.
+
 ```sh
-GOMAXPROCS=2 go test ./internal/importer -run '^$' -bench '^Benchmark(ImportStructuredFormats|JSONImport|ImportXLSXWithMedia)$' -benchmem -count=4 -benchtime=250ms
+GOMAXPROCS=2 go test ./internal/importer -run '^$' -bench '^Benchmark(ImportStructuredFormats|FuzzyImportCSV|JSONImport|ImportXLSXWithMedia)$' -benchmem -count=4 -benchtime=250ms
 GOMAXPROCS=2 go test -tags 'sqliteimport,shapefile' ./internal/importer -run '^$' -bench '^BenchmarkImport(KML|GeospatialStreams|SQLiteGeospatial)$' -benchmem -count=3 -benchtime=250ms
 GOMAXPROCS=2 go test -tags sqliteimport ./internal/storage -run '^$' -bench '^Benchmark(SQLiteTableFile|JSONTableFile)$' -benchmem -count=4 -benchtime=250ms
 GOMAXPROCS=2 go test ./internal/storage -run '^$' -bench '^BenchmarkOpenWALCheckpoint$/^AdvancedWALGzip$' -benchmem -count=3 -benchtime=250ms

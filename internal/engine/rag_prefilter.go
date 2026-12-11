@@ -603,6 +603,31 @@ func ragRowsForSpatialFilter(ctx context.Context, tenant string, table *storage.
 		return nil, fmt.Errorf("pre_filter.spatial: %w", err)
 	}
 
+	// A broad window can cover many more grid rows than the private ACL.
+	// Use the window only to estimate work. Membership always uses matches.
+	if restricted && !crossesAntimeridian && len(selected) <= idx.validCount/16 {
+		x0, y0, x1, y1 := west, south, east, north
+		switch {
+		case polygonMode:
+			x0, y0, x1, y1 = polygon.minX, polygon.minY, polygon.maxX, polygon.maxY
+		case radiusMode:
+			// A conservative estimate near the poles and date line is fine.
+			pad := opts.RadiusMeters / geoEarthRadiusMeters * (180 / math.Pi)
+			x0, y0, x1, y1 = lon-pad, lat-pad, lon+pad, lat+pad
+		}
+		b := idx.bounds
+		// Out-of-range centroids can wrap into the radius. Preserve the
+		// grid's candidate bounds whenever such a match is possible.
+		safe := !radiusMode || (len(idx.centroidOutliers) == 0 &&
+			b.MinX >= -180 && b.MaxX <= 180 && b.MinY >= -90 && b.MaxY <= 90)
+		width := min(x1, b.MaxX) - max(x0, b.MinX)
+		height := min(y1, b.MaxY) - max(y0, b.MinY)
+		cells := (width / idx.cellSizeLon) * (height / idx.cellSizeLat)
+		if safe && width > 0 && height > 0 && cells*geoGridTargetRowsPerCell >= 4*float64(len(selected)) {
+			return ragFilterIndexedScope(ctx, idx, selected, nil, matches)
+		}
+	}
+
 	var candidates []int32
 	switch {
 	case polygonMode:
@@ -615,6 +640,14 @@ func ragRowsForSpatialFilter(ctx context.Context, tenant string, table *storage.
 		}
 	default:
 		candidates = idx.candidatesRadius(lon, lat, opts.RadiusMeters)
+	}
+
+	// A bitmap costs at most about two bytes per candidate at this density.
+	// Keep narrow viewports sparse, and skip the bitmap when the grid already
+	// emitted unique rows in order and there is no scope to intersect.
+	if len(candidates) >= 256 && len(candidates) >= len(idx.valid)/16 &&
+		(restricted || crossesAntimeridian || !slices.IsSorted(candidates)) {
+		return ragDenseSpatialRows(ctx, idx, candidates, selected, matches)
 	}
 
 	rows := make([]int, 0, len(candidates))
@@ -635,6 +668,59 @@ func ragRowsForSpatialFilter(ctx context.Context, tenant string, table *storage.
 	rows = slices.Compact(rows) // Dateline windows may return a row twice.
 	if restricted {
 		rows = ragIntersectRowIDs(selected, rows)
+	}
+	return rows, nil
+}
+
+// ragDenseSpatialRows preserves the grid's candidate bounds, including split
+// dateline windows. A nonempty scope is private, sorted and duplicate-free.
+// The caller handles an explicitly empty scope before looking up the grid.
+func ragDenseSpatialRows(ctx context.Context, idx *geoGridIndex, candidates []int32, scope []int, matches func(geoEditBBox, geoGridCentroid) bool) ([]int, error) {
+	mask := make([]uint64, (len(idx.valid)+63)/64)
+	for i, row := range candidates {
+		if i&4095 == 0 {
+			if err := checkCtx(ctx); err != nil {
+				return nil, err
+			}
+		}
+		mask[row/64] |= uint64(1) << (uint(row) % 64)
+	}
+	if len(scope) != 0 {
+		return ragFilterIndexedScope(ctx, idx, scope, mask, matches)
+	}
+	rows := make([]int, 0, len(candidates))
+	for i, word := range mask {
+		if i&3 == 0 {
+			if err := checkCtx(ctx); err != nil {
+				return nil, err
+			}
+		}
+		for ; word != 0; word &= word - 1 {
+			row := i*64 + bits.TrailingZeros64(word)
+			if idx.valid[row] && matches(idx.bboxes[row], idx.centroids[row]) {
+				rows = append(rows, row)
+			}
+		}
+	}
+	return rows, nil
+}
+
+// The scope is sorted and private. A nil mask admits every authorized row
+// to the exact geometry test without materializing a grid candidate list.
+func ragFilterIndexedScope(ctx context.Context, idx *geoGridIndex, scope []int, mask []uint64, matches func(geoEditBBox, geoGridCentroid) bool) ([]int, error) {
+	rows := scope[:0]
+	for i, row := range scope {
+		if i&255 == 0 {
+			if err := checkCtx(ctx); err != nil {
+				return nil, err
+			}
+		}
+		if mask != nil && mask[row/64]&(uint64(1)<<(uint(row)%64)) == 0 {
+			continue
+		}
+		if idx.valid[row] && matches(idx.bboxes[row], idx.centroids[row]) {
+			rows = append(rows, row)
+		}
 	}
 	return rows, nil
 }
@@ -1588,17 +1674,15 @@ func deleteRAGFilteredFTSQueryLocked(key ragFilteredFTSQueryCacheKey, entry ragF
 }
 
 func ragFilteredFTSBasePlan(tenant string, table *storage.Table, colsKey string, query string, cache ftsDocCacheEntry, filter *ragRowFilter) (*ftsQueryNode, ftsCandidates) {
-	if len(filter.rows) <= min(64, len(cache.docs)/16) {
-		node := parseCachedFTSQuery(query)
-		if node == nil {
-			return nil, ftsCandidates{}
-		}
-		if terms, ok := ftsRootLiteralORTerms(node); ok && len(terms) >= 2 && len(terms) <= 8 {
-			// A large OR union costs more than scoring this small allowed set.
-			// Keep small postings unions. If they exceed that budget, scan only
-			// authorized rows. Bind the ACL-local weights once.
-			return node, ftsQueryCandidatesLimit(node, cache.postings, len(cache.docs), len(filter.rows))
-		}
+	node := parseCachedFTSQuery(query)
+	if node == nil {
+		return nil, ftsCandidates{}
+	}
+	if _, ok := ftsRootLiteralORTerms(node); ok {
+		// Literal terms need no wildcard expansion or corpus-wide weights.
+		// Limit union work to the size of the authorized scan.
+		limit := min(len(filter.rows), len(cache.docs)/2)
+		return node, ftsQueryCandidatesLimit(node, cache.postings, len(cache.docs), limit)
 	}
 	return prepareFTSQueryKeyed(tenant, table, colsKey, query, cache)
 }
@@ -1705,6 +1789,9 @@ func ragFilteredFTSStatistics(table *storage.Table, colsKey string, cache ftsDoc
 }
 
 func ragFilteredFTSDocFrequency(postings []int32, allowed []int) int {
+	if start, end, contiguous := ftsPostingRange(postings, allowed); contiguous {
+		return end - start
+	}
 	if len(postings) > 0 && len(allowed) > 0 {
 		if len(postings)/len(allowed) >= 16 {
 			_, count := retrievalIntersectSparse(allowed, postings, nil)

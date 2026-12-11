@@ -235,6 +235,56 @@ In a follow-up on the same fixture, a 50 km radius went from 2.42 ms to
 the previous version, where bounding boxes and polygons already used the
 subset path.
 
+### Regional spatial filters
+
+When an ID or metadata filter selects at most one sixteenth of the valid
+geometries, tinySQL estimates how many grid cells the window covers.
+If the estimated candidate count is at least four times the selection,
+it checks the selected rows directly against cached extents or centroids.
+The estimate only chooses the algorithm. The exact geometry tests still
+decide membership. Split bounding boxes and radii with potentially
+out-of-range centroids retain the grid lookup.
+
+For at least 256 grid candidates covering at least one sixteenth of the
+table, a bitmap can replace the sort and intersection. A request with an
+ID or metadata restriction walks its authorized rows in order and runs
+the exact geometry check only for members of the bitmap. Unrestricted
+requests can walk the set bits in row order. Small windows and already
+ordered unrestricted candidates normally skip the bitmap.
+
+`BenchmarkRetrievalSpatialScope` measures a warm grid of 20,000 points,
+with every twentieth row authorized. Each iteration rebuilds the combined
+filter without using a cached result. Each cell below shows allocated bytes
+and CPU time per operation, using medians of five runs per implementation
+on an Apple M2 Max with Go 1.27.5.
+
+| Region | Sort and intersect | Bitmap | Direct check |
+| --- | ---: | ---: | ---: |
+| Bounding box | 131,072 B, 382 µs | 43,648 B, 74 µs | 0 B, 42 µs |
+| Polygon | 131,496 B, 510 µs | 44,072 B, 86 µs | 424 B, 51 µs |
+| 700 km radius | 172,032 B, 734 µs | 60,032 B, 102 µs | 0 B, 70 µs |
+
+Each region ran in a separate process with one Go worker. CPU figures
+include a share of process startup and grid construction, spread over 500
+iterations. Allocations cover the filter step with a reusable selection
+buffer. Building the index and resolving the initial IDs are separate costs.
+
+For an unrestricted regional point query, skipping the sort cost an extra
+2,688 bytes for the bitmap. The local point query stayed at 1,728 bytes.
+
+```sh
+GOMAXPROCS=2 go test ./internal/engine -run '^$' -benchmem -count=5 \
+  -bench '^BenchmarkRetrievalSpatialScope$|^BenchmarkGISRAGIndex$/^spatial$/^polygons=false$' -benchtime=200ms
+
+# Sum user and system time per process and divide by 500.
+benchdir=$(mktemp -d)
+go test -c -o "$benchdir/spatial.test" ./internal/engine
+for region in bbox polygon radius; do
+  GOMAXPROCS=1 /usr/bin/time -p "$benchdir/spatial.test" -test.run '^$' \
+    -test.bench "^BenchmarkRetrievalSpatialScope$/^${region}$" -test.benchtime=500x
+done
+```
+
 ## Final hit rows
 
 The built-in vector, FTS, hybrid, and context retrievers allocate fresh result
@@ -336,21 +386,11 @@ GOMAXPROCS=1 go test ./internal/engine -run '^$' \
   -benchmem -benchtime=150ms -count=3
 ```
 
-For short literal OR queries with at most 64 allowed rows and at most one
-sixteenth of the corpus visible, filtered FTS can stop building a postings
-union when its estimated size exceeds the allowed set. The query then scores
-the allowed rows directly with ACL-local BM25 weights.
-
-With 8,192 indexed documents and 32 allowed rows, a cold-plan SQL request
-went from 20.27 to 9.09 µs and 38,000 to 14,608 B/op. The corpus index and
-row filter were already warm. The 512-row control used 41,272 B/op in both
-variants. These are medians of three 150 ms samples against `0936078` on
-the same host with one Go worker.
-
-```sh
-GOMAXPROCS=1 go test ./internal/engine -run '^$' \
-  -bench '^BenchmarkRAGFilteredFTSColdPlan$' -benchmem -benchtime=150ms -count=3
-```
+For literal terms joined by `OR`, filtered FTS can stop building a postings
+union when its estimated size exceeds the authorized set or half of the
+corpus. The query then scores the authorized rows with local BM25 weights.
+See [preparing a filtered query](rag-filtered-postings-performance.md#preparing-a-filtered-query)
+for measurements with the corpus index warm and the query plans evicted.
 
 ### Cold FTS with a narrow authorization set
 
@@ -1528,7 +1568,6 @@ sampled CPU seconds in the SQL executor to filtered posting ranking.
 | Shared-index SQL, 625 authorized rows | 27.79 → 9.53 µs | 5,048 | 44 |
 | Shared-index SQL, 12 authorized rows | 3.12 → 3.08 µs | 5,128 | 42 |
 | Shared-index SQL, 5,000 authorized rows | 16.69 → 15.86 µs | 18,968 | 140 |
-| Cold query plan, 512 authorized rows and a warm index | 7.65 → 7.71 µs | 11,832 | 90 |
 | Filtered common term, every fourth row authorized | 54.01 → 49.99 µs | 400 | 3 |
 | Filtered disjunction, every row authorized | 27.86 → 22.20 µs | 1,584 | 12 |
 | Unfiltered common term SQL | 33.96 → 33.95 µs | 7,968 | 62 |
@@ -1538,7 +1577,7 @@ and `GOMAXPROCS=2`. The baseline used `73ab5a0`.
 
 ```sh
 GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
-  -bench '^(BenchmarkRAGAuthorizedFTS|BenchmarkRAGFilteredFTSColdPlan|BenchmarkRAGFilteredPostingSelectivity)$/^(warm_medium_shared_index|warm_shared_index|stride1|stride4|allowed=512)$' \
+  -bench '^(BenchmarkRAGAuthorizedFTS|BenchmarkRAGFilteredPostingSelectivity)$/^(warm_medium_shared_index|warm_shared_index|stride1|stride4)$' \
   -benchmem -benchtime=140ms -count=5
 GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
   -bench '^Benchmark(RAGFTSFilteredBranch|RAGFTSCommonTerm)$' \

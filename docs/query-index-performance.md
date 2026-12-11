@@ -60,6 +60,18 @@ exclude execution.
   lowercase keyword does not allocate its token value. The keyword set is
   unchanged, and retained tokens cannot alias the lexer's mutable scratch.
 
+### Snapshot allocation for active indexes
+
+Active and cold secondary indexes now copy keys and row IDs in bounded
+blocks. Each slice has a capacity equal to its length, so appending to a
+posting list cannot overwrite its neighbor. Oversized entries get separate
+blocks. The persisted representation is unchanged.
+
+On the 10,000-key warm snapshot above, a follow-up with Go 1.27.5 and
+one Go worker reduced allocations from 20,005 to 85 and total allocation
+from 723,744 to 698,736 bytes. This measures the independent copy made
+before encoding. It excludes disk I/O.
+
 ## Reproduction
 
 ```sh

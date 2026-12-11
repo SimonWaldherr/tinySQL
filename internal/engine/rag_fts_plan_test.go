@@ -159,6 +159,49 @@ func TestFilteredFTSNarrowDisjunctionMatchesAuthorizedCorpus(t *testing.T) {
 	}
 }
 
+func TestFilteredFTSPostingRangeMatchesAuthorizedCorpus(t *testing.T) {
+	table := storage.NewTable("fts_scoped_range", []storage.Column{{Name: "body", Type: storage.TextType}}, false)
+	for i := range 1536 {
+		text := "alpha"
+		if i%3 == 0 {
+			text += " beta beta"
+		}
+		if i < 291 || i >= 1111 || i == 721 {
+			text = "alpha alpha beta hidden hidden hidden"
+		}
+		table.Rows = append(table.Rows, []any{text})
+	}
+	t.Cleanup(func() {
+		purgeFTSCachesFor("default", table.Name)
+		purgeRAGPreFilterCachesFor(table.Name)
+	})
+	// The range cuts through posting blocks. Excluding one interior row
+	// must disable the range shortcut even though both endpoints stay put.
+	getFTSDocCache("default", table, []int{0})
+	for _, exclude := range []int{-1, 721} {
+		filter := &ragRowFilter{}
+		for i := 291; i < 1111; i++ {
+			if i != exclude {
+				filter.rows = append(filter.rows, i)
+			}
+		}
+		for _, query := range []string{"alpha", "beta", "alpha OR beta OR hidden", "hidden OR missing"} {
+			want := referenceAuthorizedFTS(t, table, filter, query, 1000, []int{0})
+			for _, k := range []int{6, 1000} {
+				got, err := ragFTSSearchCandidatesFiltered(t.Context(), "default", table, query, k, []int{0}, filter)
+				if err != nil || !reflect.DeepEqual(got, want[:min(k, len(want))]) {
+					t.Fatalf("exclude=%d query=%q k=%d: got %d hits, want %d with identical scores, err=%v",
+						exclude, query, k, len(got), min(k, len(want)), err)
+				}
+			}
+			key := ftsPreparedQueryCacheKey{doc: ftsDocCacheKey{tenant: "default", table: table.Name, cols: "0"}, query: query}
+			if (*ftsPreparedQueryCacheSnapshot.Load())[key].table == table {
+				t.Fatalf("filtered query %q published a corpus-wide plan", query)
+			}
+		}
+	}
+}
+
 func BenchmarkRAGFTSFilteredBranch(b *testing.B) {
 	db := ragBenchCorpus(b)
 	b.Cleanup(func() { _ = db.Close() })
@@ -202,6 +245,9 @@ func BenchmarkRAGFilteredFTSColdPlan(b *testing.B) {
 			if err := db.Put("default", table); err != nil {
 				b.Fatal(err)
 			}
+			// Both scopes fit the small cold-corpus shortcut, which caches
+			// ranked hits without building a shared index or a query plan.
+			getFTSDocCache("default", table, []int{1})
 			const query = "alpha OR beta OR gamma"
 			const options = `{"pre_filter":{"equals":{"region":1}}}`
 			stmt := mustParse(`SELECT id, _fts_score FROM FTS_SEARCH_FILTERED('fts_cold_acl', '` + query + `', 16, '` + options + `', 'body')`)
@@ -216,6 +262,9 @@ func BenchmarkRAGFilteredFTSColdPlan(b *testing.B) {
 			key := ragFilteredFTSQueryCacheKey{table: table, version: table.Version, cols: "1", query: query, filter: filter}
 			if _, err := Execute(b.Context(), db, "default", stmt); err != nil {
 				b.Fatal(err)
+			}
+			if _, ok := ragFilteredFTSQueryCache[key]; !ok {
+				b.Fatal("warm-up did not prepare a filtered FTS plan")
 			}
 			b.ReportAllocs()
 			for b.Loop() {

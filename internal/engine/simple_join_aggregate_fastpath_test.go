@@ -1,6 +1,4 @@
-// Tests for the join+aggregate fast path (executeSimpleJoinAggregateFastPath,
-// exec_fastpath_join_aggregate.go): an equi-join combined with a
-// single-column GROUP BY on a column from either side.
+// Tests for grouped equi-joins over columns from either side.
 package engine
 
 import (
@@ -55,10 +53,13 @@ func TestJoinAggregateFastPathEligibility(t *testing.T) {
 		{"group by left equi-join column with count/sum", `SELECT o.cust_id, COUNT(*) AS n, SUM(o.amount) AS total FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id`, true},
 		{"group by right side column", `SELECT c.name, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY c.name`, true},
 		{"having disqualifies", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id HAVING COUNT(*) > 1`, false},
-		{"two column group by disqualifies", `SELECT o.cust_id, c.name, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id, c.name`, false},
+		{"unordered two-column group", `SELECT o.cust_id, c.name, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id, c.name`, false},
+		{"ordered two-column group", `SELECT o.cust_id, c.name, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id, c.name ORDER BY n`, true},
+		{"computed group", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id, c.id+1 ORDER BY n`, false},
+		{"ungrouped projection", `SELECT o.id, c.name, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id, c.name ORDER BY n`, false},
 		{"non-equi join disqualifies", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id > c.id GROUP BY o.cust_id`, false},
 		{"extra join predicate disqualifies", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id AND c.id > 0 GROUP BY o.cust_id`, false},
-		{"order without limit disqualifies", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id ORDER BY n`, false},
+		{"order without limit", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id ORDER BY n`, true},
 		{"limit without order disqualifies", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id LIMIT 1`, false},
 		{"projected order key", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id ORDER BY n LIMIT 1`, true},
 		{"unprojected order key disqualifies", `SELECT o.cust_id, COUNT(*) AS n FROM orders o JOIN custs c ON o.cust_id = c.id GROUP BY o.cust_id ORDER BY c.id LIMIT 1`, false},
@@ -158,7 +159,6 @@ func TestRankedJoinAggregatePageMatchesGeneric(t *testing.T) {
 		name string
 		sql  string
 	}{
-		{"right larger", strings.Replace(query, "orders AS o JOIN custs AS c", "custs AS c JOIN orders AS o", 1) + "n LIMIT 2"},
 		{"small inputs", query + "n LIMIT 2"},
 		{"non-native key", query + "n LIMIT 2"},
 	} {
@@ -189,6 +189,50 @@ func TestRankedJoinAggregatePageMatchesGeneric(t *testing.T) {
 	}
 	if _, err := Execute(t.Context(), db, "default", s); err == nil || !strings.Contains(err.Error(), "o.amount") {
 		t.Fatalf("renamed column error = %v, want unknown o.amount", err)
+	}
+}
+
+func TestOrderedJoinAggregateProbeOrder(t *testing.T) {
+	db := setupJoinAggTables(t)
+	t.Cleanup(func() { _ = db.Close() })
+	orders, err := db.Get("default", "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	custs, err := db.Get("default", "custs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orders.Rows, custs.Rows = nil, nil
+	for i := range 600 {
+		// Different encounter orders matter for equal counts. Each key
+		// matches two rows, including groups with NULL labels.
+		orders.Rows = append(orders.Rows, []any{i % 3, i / 2, float64(i)})
+		custs.Rows = append(custs.Rows, []any{299 - i/2, [4]any{"A", "B", nil, ""}[i%4]})
+	}
+	allOrders := append(orders.Rows, []any{1, 0, nil})
+	const query = `SELECT c.name, o.id, COUNT(*) AS n, SUM(o.amount) AS total, AVG(c.id) AS mean
+		FROM orders o JOIN custs c ON c.id = o.cust_id GROUP BY o.id, c.name ORDER BY n DESC`
+	env := ExecEnv{ctx: t.Context(), tenant: "default", db: db}
+	for _, tail := range []string{"", " LIMIT 5 OFFSET 2"} {
+		stmt := mustParse(query + tail).(*Select)
+		// Reuse the same statement as the build and probe sides switch.
+		for _, size := range []int{600, 601, 599} {
+			orders.Rows = allOrders[:size]
+			orders.Version++
+			got, used, err := executeSimpleJoinAggregateFastPath(env, stmt, nil)
+			if err != nil || !used {
+				t.Fatalf("orders=%d, handled=%t, err=%v", size, used, err)
+			}
+			want := execSQL(t, db, strings.Replace(query+tail, "GROUP BY", "WHERE 1=1 GROUP BY", 1))
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("orders=%d: grouped join = %#v, want %#v", size, got, want)
+			}
+			columns, err := ExecuteColumnar(t.Context(), db, "default", stmt)
+			if err != nil || columns == nil || !reflect.DeepEqual(*columns, columnarFromRows(want)) {
+				t.Fatalf("orders=%d: columnar join differs from generic result, err=%v", size, err)
+			}
+		}
 	}
 }
 
@@ -468,11 +512,7 @@ func TestJoinAggregateFastPathGroupsNullValuesTogether(t *testing.T) {
 	}
 }
 
-// TestJoinAggregateShapesStillFallThroughToGenericPath exercises query
-// shapes that are similar to, but outside of, the narrow fast-path shape
-// (multi-column GROUP BY with a join being the case the stage description
-// specifically calls out) and confirms they still produce correct results
-// via the generic path, unaffected by this change.
+// Unordered composite groups and HAVING still use the general executor.
 func TestJoinAggregateShapesStillFallThroughToGenericPath(t *testing.T) {
 	db := setupJoinAggTables(t)
 	execSQL(t, db, `INSERT INTO orders VALUES (103, 2, 7.0)`)
@@ -485,7 +525,7 @@ func TestJoinAggregateShapesStillFallThroughToGenericPath(t *testing.T) {
 	env := ExecEnv{ctx: context.Background(), tenant: "default", db: db}
 	stmt := mustParse(twoColGroupBySQL).(*Select)
 	if _, ok, err := buildSimpleJoinAggregatePlan(env, stmt); err != nil || ok {
-		t.Fatalf("expected two-column GROUP BY to stay ineligible for the new fast path, ok=%v err=%v", ok, err)
+		t.Fatalf("unordered two-column GROUP BY: handled=%v err=%v", ok, err)
 	}
 
 	rs := execSQL(t, db, twoColGroupBySQL)
