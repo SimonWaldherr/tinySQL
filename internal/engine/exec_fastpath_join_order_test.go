@@ -183,7 +183,7 @@ func TestRankedJoinPageCancelledProbeProfile(t *testing.T) {
 	if err != nil || !eligible {
 		t.Fatalf("ranked plan eligible=%t, err=%v", eligible, err)
 	}
-	lookup, err := plan.rightRowsByKey()
+	lookup, err := plan.rightRowsByKey(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}

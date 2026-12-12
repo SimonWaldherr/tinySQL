@@ -28,6 +28,57 @@ func (g *denseIntegerGroupRows) nextRow(row int) int {
 	return int(g.next32[row-1])
 }
 
+// denseIntegerSpan verifies every key before callers use unchecked offsets.
+// Unsigned subtraction also handles ranges crossing zero and rejects spans
+// that would overflow an int. A zero width requests the normal hash lookup.
+func denseIntegerSpan(ctx context.Context, rows [][]any, col, requiredCols int) (int, int, error) {
+	if len(rows) == 0 {
+		return 0, 0, nil
+	}
+	limit := min(uint(len(rows))*2, uint(math.MaxInt-len(rows)))
+	first, last := math.MaxInt, math.MinInt
+	for i, row := range rows {
+		if i&255 == 0 {
+			if err := checkCtx(ctx); err != nil {
+				return 0, 0, err
+			}
+		}
+		if len(row) < requiredCols {
+			return 0, 0, nil
+		}
+		key, ok := row[col].(int)
+		if !ok {
+			return 0, 0, nil
+		}
+		first, last = min(first, key), max(last, key)
+		if uint(last)-uint(first) >= limit {
+			return 0, 0, nil
+		}
+	}
+	width := int(uint(last)-uint(first)) + 1
+	return first, width, nil
+}
+
+// denseIntegerSlots indexes batched groups by key while newState continues
+// to append groups in encounter order. Both slices share one allocation.
+func (groups *aggregateGroups) denseIntegerSlots(ctx context.Context, rows [][]any, col int) (int, []*simpleAggregateState, error) {
+	first, width, err := denseIntegerSpan(ctx, rows, col, col+1)
+	if err != nil || width == 0 {
+		return 0, nil, err
+	}
+	// Bound both slices by observed cardinality, even if a large input
+	// alternates between just two widely separated keys.
+	if width > 64 {
+		enough, err := denseIntegerGroupsHaveCardinality(ctx, rows, col, first, width, width/4)
+		if err != nil || !enough {
+			return 0, nil, err
+		}
+	}
+	slots := make([]*simpleAggregateState, width+min(width, len(rows)))
+	groups.order = slots[width:width]
+	return first, slots[:width:width], nil
+}
+
 func buildDenseIntegerGroupRows(ctx context.Context, rows [][]any, col int, projs []simpleAggregateProjection, minGroups int) (*denseIntegerGroupRows, int, error) {
 	if len(rows) > math.MaxInt32 {
 		return nil, 0, nil
@@ -62,27 +113,10 @@ func buildDenseIntegerGroupRows(ctx context.Context, rows [][]any, col int, proj
 	if !sampleDenseIntegerGroups(rows, col, minGroups) {
 		return nil, 0, nil
 	}
-	limit := min(uint(len(rows))*2, uint(math.MaxInt-len(rows)))
-	first, last := math.MaxInt, math.MinInt
-	for i, row := range rows {
-		if i&255 == 0 {
-			if err := checkCtx(ctx); err != nil {
-				return nil, 0, err
-			}
-		}
-		if len(row) < requiredCols {
-			return nil, 0, nil
-		}
-		key, ok := row[col].(int)
-		if !ok {
-			return nil, 0, nil
-		}
-		first, last = min(first, key), max(last, key)
-		if uint(last)-uint(first) >= limit {
-			return nil, 0, nil
-		}
+	first, width, err := denseIntegerSpan(ctx, rows, col, requiredCols)
+	if err != nil {
+		return nil, 0, err
 	}
-	width := int(uint(last)-uint(first)) + 1
 	if width < minGroups {
 		return nil, 0, nil
 	}

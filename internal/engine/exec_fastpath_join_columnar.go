@@ -25,7 +25,7 @@ func projectColumnarJoinMatches(ctx context.Context, leftRows [][]any, plan *sim
 		if key == nil {
 			continue
 		}
-		right := rightByKey.first(comparableKeyPart(key))
+		right := rightByKey.lookup(comparableKeyPart(key))
 		if right == 0 {
 			continue
 		}

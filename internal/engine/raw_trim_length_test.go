@@ -88,3 +88,44 @@ func TestBoundTrimLengthAvoidsIntermediateStringBox(t *testing.T) {
 		t.Fatalf("trim length allocated %v objects per row", allocations)
 	}
 }
+
+func TestBoundCaseAndTrimMatchInterpreter(t *testing.T) {
+	columns := map[string]int{"v": 0, "cut": 1}
+	plan := &simpleSelectPlan{colIndex: columns}
+	rows := [][]any{
+		nil, {nil}, {" _- "}, {"-aBc_ ", " -_"}, {" \tKıßİ🙂\u2003", "K🙂"},
+		{"\xffé\x80", ""}, {"\x00\x7f", 0}, {[]byte("é"), nil}, {123, "13"}, {false, "e"},
+	}
+	for _, sql := range []string{
+		"UPPER(TRIM(v,' -_'))", "LOWER(LTRIM(v,' -_'))", "UPPER(RTRIM(v,cut))",
+		"LENGTH(UPPER(v))", "CHAR_LENGTH(LOWER(UPPER(v)))", "LEN(LOWER(TRIM(v,'')))",
+		"LENGTH(UPPER(LTRIM(v,cut)))", "LENGTH(LOWER(TRIM(COALESCE(v,' x '))))",
+	} {
+		expr := mustParse("SELECT " + sql).(*Select).Projs[0].Expr
+		bound := compileRawValue(columns, expr)
+		if bound == nil {
+			t.Fatal("expression did not bind", sql)
+		}
+		for _, raw := range rows {
+			want, wantErr := evalRawExpr(plan, raw, expr)
+			got, err := bound(raw)
+			if !conversionValuesEqual(got, want) || fmt.Sprint(err) != fmt.Sprint(wantErr) {
+				t.Fatalf("%s (%#v): %v/%v, want %v/%v", sql, raw, got, err, want, wantErr)
+			}
+		}
+	}
+	for _, sql := range []string{"UPPER(TRIM(v,' -_')) = 'ABC'", "'abc' <> LOWER(RTRIM(v,cut))"} {
+		expr := mustParse("SELECT 1 WHERE " + sql).(*Select).Where
+		filter := buildRawCaseComparisonFilter(columns, expr)
+		if filter == nil {
+			t.Fatal("filter did not bind", sql)
+		}
+		for _, raw := range rows {
+			want, wantErr := evalRawExpr(plan, raw, expr)
+			got, err := filter(raw)
+			if got != (toTri(want) == tvTrue) || fmt.Sprint(err) != fmt.Sprint(wantErr) {
+				t.Fatalf("%s (%#v): %v/%v, want %v/%v", sql, raw, got, err, want, wantErr)
+			}
+		}
+	}
+}

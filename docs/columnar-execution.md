@@ -7,9 +7,13 @@ column segments, compression, or an Arrow API.
 
 ## Aggregate batching
 
-Eligible `COUNT` and direct-column `SUM` and `AVG` queries use batches once
-their selected access path has at least 2,048 candidates. A batch contains at
-most 256 rows.
+Eligible queries with `COUNT` or direct-column `SUM`, `AVG`, `MIN` and `MAX`
+use batches once the selected access path has at least 2,048 candidates.
+A batch contains at most 256 rows. `MIN` and `MAX` compare the original
+values and keep the first value in a tie. `SUM` and `AVG` also support
+`COALESCE(column, default)`, `IFNULL` and `NVL` with a literal or bound
+parameter as the default.
+
 Filters still run once per candidate before aggregate values are extracted.
 Repeated `SUM`, `AVG`, and `COUNT(column)` projections over one column share its
 numeric buffer, NULL bitmap, and running state. A type bitmap tells the
@@ -34,11 +38,15 @@ bytes fell from 24,777 to 22,792 per query in the in-memory
 `BenchmarkParityAggregate` fixture and from 6.81 MB to 6.16 MB per query
 in the 20,000-group `BenchmarkColumnarGroupBy` fixture.
 
-Small candidate sets, MIN/MAX, DISTINCT aggregates, and
-expression arguments keep the scalar implementation. Nonnumeric or exact-decimal
-runtime values move the current batch and the remainder of the query to that
-path without reevaluating predicates. Scratch space is bounded by referenced
-columns; group state and materialized output can still grow with their result.
+Small candidate sets, DISTINCT aggregates, per-aggregate filters and other
+expression arguments use scalar evaluation. A nonnumeric or exact-decimal
+input to `SUM` or `AVG` moves the current batch and the remaining rows to
+that path without reevaluating predicates.
+
+An unfiltered scan grouped by one dense integer column can address groups
+by their distance from the minimum key. The executor checks the key range
+and occupancy before allocating slots. See the [integer grouping benchmarks](order-aggregate-performance.md#integer-keys-in-join-and-group-by)
+and [aggregate and string benchmarks](standard-query-performance.md#composed-string-functions-and-numeric-aggregates).
 
 ## Compact result API
 

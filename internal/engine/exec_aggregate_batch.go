@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/bits"
@@ -11,9 +12,22 @@ import (
 const aggregateBatchSize = 256
 const aggregateBatchMinRows = 2048
 
+type aggregateBatchInput struct {
+	column   int
+	fallback *Literal // COALESCE(column, literal), otherwise nil
+}
+
+func (input aggregateBatchInput) value(row []any) any {
+	v := row[input.column]
+	if v == nil && input.fallback != nil {
+		return input.fallback.Val
+	}
+	return v
+}
+
 type aggregateBatchColumn struct {
-	column     int
-	numberSlot int // numeric scratch index + 1, or zero for COUNT-only columns
+	aggregateBatchInput
+	numberSlot int // numeric scratch index + 1, or zero when no SUM or AVG reads this input
 	valid      [aggregateBatchSize / 64]uint64
 }
 
@@ -34,12 +48,9 @@ type aggregateBatchOp struct {
 	copyFrom   int // canonical projection + 1; zero means accumulate this op
 }
 
-// aggregateBatchEligible admits counts of selected rows and COUNT/SUM/AVG
-// over direct columns.
-// MIN/MAX preserve the original input type; decimals require exact rational
-// promotion. Those semantics remain in the scalar implementation. Runtime
-// nonnumeric values also switch to scalar accumulation, without rereading or
-// reevaluating the predicate of a batch.
+// MIN/MAX read the original cells so ties retain the first value's type.
+// SUM/AVG switch to scalar accumulation for decimals and nonnumeric inputs
+// without evaluating the batch predicate again.
 func aggregateBatchEligible(plan *simpleAggregatePlan, source *simpleSelectPlan) bool {
 	if len(plan.groupExprs) != 0 {
 		return false
@@ -72,6 +83,13 @@ func aggregateBatchEligible(plan *simpleAggregatePlan, source *simpleSelectPlan)
 			hasAggregate = true
 		case aggSum, aggAvg:
 			if proj.argColumn == 0 {
+				if _, fallback := rawCoalesceColumn(plan.colIndex, proj.arg); fallback == nil {
+					return false
+				}
+			}
+			hasAggregate = true
+		case aggMin, aggMax:
+			if proj.argColumn == 0 {
 				return false
 			}
 			hasAggregate = true
@@ -88,30 +106,34 @@ func buildAggregateBatch(plan *simpleAggregatePlan, source *simpleSelectPlan) ([
 	}
 	// Resolve/deduplicate column numbers first so append never copies populated
 	// vectors. SUM(x), AVG(x), COUNT(x) share one extraction and validity bitmap.
-	columnIDs := make([]int, 0, len(plan.projs))
+	inputs := make([]aggregateBatchInput, 0, len(plan.projs))
 	ops := make([]aggregateBatchOp, 0, len(plan.projs))
 	for i, proj := range plan.projs {
 		if proj.kind == aggGroupCol {
 			continue
 		}
 		col := -1
-		if proj.argColumn > 0 {
-			for j, id := range columnIDs {
-				if id == proj.argColumn-1 {
+		input := aggregateBatchInput{column: proj.argColumn - 1}
+		if proj.argColumn == 0 && (proj.kind == aggSum || proj.kind == aggAvg) {
+			input.column, input.fallback = rawCoalesceColumn(plan.colIndex, proj.arg)
+		}
+		if input.column >= 0 {
+			for j, id := range inputs {
+				if id == input {
 					col = j
 					break
 				}
 			}
 			if col < 0 {
-				col = len(columnIDs)
-				columnIDs = append(columnIDs, proj.argColumn-1)
+				col = len(inputs)
+				inputs = append(inputs, input)
 			}
 		}
 		ops = append(ops, aggregateBatchOp{kind: proj.kind, projection: i, column: col})
 	}
-	cols := make([]aggregateBatchColumn, len(columnIDs))
-	for i, id := range columnIDs {
-		cols[i].column = id
+	cols := make([]aggregateBatchColumn, len(inputs))
+	for i, input := range inputs {
+		cols[i].aggregateBatchInput = input
 	}
 	numberSlots := 0
 	for _, op := range ops {
@@ -127,8 +149,11 @@ func buildAggregateBatch(plan *simpleAggregatePlan, source *simpleSelectPlan) ([
 	// and SUM/AVG have identical running sums. Accumulate one representative
 	// while batches remain numeric. COUNT(*) duplicates can share too.
 	for i, op := range ops {
+		if op.kind == aggMin || op.kind == aggMax {
+			continue
+		}
 		for _, candidate := range ops {
-			if candidate.column != op.column {
+			if candidate.column != op.column || candidate.kind == aggMin || candidate.kind == aggMax {
 				continue
 			}
 			if op.column >= 0 && cols[op.column].numberSlot != 0 && candidate.kind == aggCount {
@@ -141,6 +166,70 @@ func buildAggregateBatch(plan *simpleAggregatePlan, source *simpleSelectPlan) ([
 		}
 	}
 	return cols, ops, true
+}
+
+func selectAggregateBatch(ctx context.Context, source *simpleSelectPlan, rows, selected [][]any, start, end int, needsFilter bool) (int, error) {
+	count := 0
+	for i := start; i < end; i++ {
+		if i&63 == 0 {
+			if err := checkCtx(ctx); err != nil {
+				return 0, err
+			}
+		}
+		id := i
+		if source.rowIDs != nil {
+			id = source.rowIDs[i]
+		}
+		if id < 0 || id >= len(rows) {
+			return 0, fmt.Errorf("index %q returned invalid row id %d", source.indexName, id)
+		}
+		row := rows[id]
+		match := true
+		if needsFilter {
+			var err error
+			if source.filter != nil {
+				match, err = source.filter(row)
+			} else {
+				match, err = evalRawWhere(source, row)
+			}
+			if err != nil {
+				return 0, err
+			}
+		}
+		if match {
+			selected[count] = row
+			count++
+		}
+	}
+	return count, nil
+}
+
+// Once a single SUM or AVG has promoted to REAL, accumulate in input
+// order without materializing another numeric vector. The first batches
+// still use sumAccumulator for exact integers and overflow promotion.
+// A decimal or short row leaves the entire batch for scalar evaluation.
+func accumulateRealBatch(state *simpleAggregateState, projection int, input aggregateBatchInput, rows [][]any) bool {
+	slot := state.sumAt(projection)
+	sum := math.Float64frombits(slot.bits)
+	count := 0
+	for _, row := range rows {
+		if input.column >= len(row) {
+			return false
+		}
+		v := input.value(row)
+		if v == nil {
+			continue
+		}
+		x, ok := numeric(v)
+		if !ok {
+			return false
+		}
+		sum += x
+		count++
+	}
+	slot.bits = math.Float64bits(sum)
+	*state.countAt(projection) += count
+	return true
 }
 
 func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *simpleSelectPlan, cols []aggregateBatchColumn, ops []aggregateBatchOp) (*ResultSet, bool, error) {
@@ -172,12 +261,21 @@ func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *sim
 	groups := newAggregateGroups(plan.projs, len(plan.groupCols))
 	key := make([]byte, 0, 64)
 	var whole *simpleAggregateState
+	var dense []*simpleAggregateState
+	var firstKey int
 	if len(plan.groupCols) == 0 {
 		whole = groups.state(nil, nil)
+	} else if len(plan.groupCols) == 1 && source.rowIDs == nil && source.where == nil {
+		var err error
+		firstKey, dense, err = groups.denseIntegerSlots(env.ctx, rows, plan.groupCols[0])
+		if err != nil {
+			return nil, true, err
+		}
 	}
 	// Once a runtime value needs scalar handling, retain that path for the
 	// rest of the query: a state may now contain an exact rational accumulator.
 	scalar := false
+	singleSum := whole != nil && len(ops) == 1 && numberSlots == 1
 	needsFilter := source.where != nil && !source.filterFullyCovered
 	for start := 0; start < n; start += aggregateBatchSize {
 		end := min(start+aggregateBatchSize, n)
@@ -188,36 +286,9 @@ func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *sim
 			}
 			batch = rows[start:end]
 		} else {
-			count := 0
-			for i := start; i < end; i++ {
-				if i&63 == 0 {
-					if err := checkCtx(env.ctx); err != nil {
-						return nil, true, err
-					}
-				}
-				id := i
-				if source.rowIDs != nil {
-					id = source.rowIDs[i]
-				}
-				if id < 0 || id >= len(rows) {
-					return nil, true, fmt.Errorf("index %q returned invalid row id %d", source.indexName, id)
-				}
-				match := true
-				if needsFilter {
-					var err error
-					if source.filter != nil {
-						match, err = source.filter(rows[id])
-					} else {
-						match, err = evalRawWhere(source, rows[id])
-					}
-					if err != nil {
-						return nil, true, err
-					}
-				}
-				if match {
-					selected[count] = rows[id]
-					count++
-				}
+			count, err := selectAggregateBatch(env.ctx, source, rows, selected[:], start, end, needsFilter)
+			if err != nil {
+				return nil, true, err
 			}
 			batch = selected[:count]
 		}
@@ -226,7 +297,14 @@ func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *sim
 			continue
 		}
 		if !scalar {
-			scalar = !extractAggregateColumns(batch, cols, numbers)
+			if singleSum && whole.sumAt(ops[0].projection).isFloat {
+				if accumulateRealBatch(whole, ops[0].projection, cols[0].aggregateBatchInput, batch) {
+					continue
+				}
+				scalar = true
+			} else {
+				scalar = !extractAggregateColumns(batch, cols, numbers)
+			}
 			if scalar {
 				// Materialize shared states before the first scalar row. COUNT(x)
 				// and SUM(x) can diverge on nonnumeric values, and decimal promotion
@@ -235,7 +313,18 @@ func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *sim
 			}
 		}
 		if whole == nil {
-			if len(plan.groupCols) == 1 {
+			if dense != nil {
+				col := plan.groupCols[0]
+				for i, raw := range batch {
+					slot := raw[col].(int) - firstKey
+					state := dense[slot]
+					if state == nil {
+						state = groups.newState(raw, plan.groupCols)
+						dense[slot] = state
+					}
+					states[i] = state
+				}
+			} else if len(plan.groupCols) == 1 {
 				for i, raw := range batch {
 					states[i] = groups.state(raw, plan.groupCols)
 				}
@@ -280,7 +369,19 @@ func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *sim
 			if op.copyFrom != 0 {
 				continue
 			}
-			if whole != nil {
+			if op.kind == aggMin || op.kind == aggMax {
+				column := cols[op.column].column
+				if whole != nil {
+					best := whole.minMaxAt(op.projection)
+					for _, row := range batch {
+						updateMinMax(best, op.kind, row[column])
+					}
+				} else {
+					for i, row := range batch {
+						states[i].addMinMax(op.projection, op.kind, row[column])
+					}
+				}
+			} else if whole != nil {
 				accumulateWholeBatch(whole, count, cols, numbers, op)
 			} else {
 				accumulateGroupedBatch(states[:count], cols, numbers, op)
@@ -323,7 +424,7 @@ func extractAggregateColumns(rows [][]any, cols []aggregateBatchColumn, numbers 
 			if col.column >= len(row) {
 				return false // scalar evaluation reports the usual column error
 			}
-			v := row[col.column]
+			v := col.value(row)
 			if v == nil {
 				continue
 			}

@@ -269,7 +269,7 @@ func TestRankedJoinAggregateRightTextGroups(t *testing.T) {
 		if err != nil || !eligible {
 			t.Fatalf("join plan eligible=%t, err=%v", eligible, err)
 		}
-		index, err := plan.join.rightRowsByKey()
+		index, err := plan.join.rightRowsByKey(t.Context())
 		if err != nil || index.groupSlots == nil {
 			t.Fatalf("right group lookup = %#v, err=%v", index, err)
 		}

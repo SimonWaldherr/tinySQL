@@ -312,3 +312,59 @@ GOMAXPROCS=2 go test ./internal/engine -run '^$' \
   -bench '^Benchmark(UnionAlignmentBoundKeys|UnionAliasedQuery|IntersectMembershipSubset)$' \
   -benchmem -benchtime=3x -count=3
 ```
+
+## Composed string functions and numeric aggregates
+
+For `TRIM`, `LTRIM` and `RTRIM` with a literal ASCII cutset, the raw
+evaluator builds a 32-byte membership table once. Unicode and parameterized
+cutsets keep their usual evaluation rules. An omitted cutset removes Unicode
+whitespace, while an explicit empty string removes nothing.
+
+`UPPER` and `LOWER` can consume a trimmed string directly, including in
+comparisons with a literal. For `LENGTH(UPPER(x))` and similar expressions,
+Go's simple case mappings preserve the number of decoded characters. The
+executor can count them without constructing the converted string. A BLOB
+still undergoes text conversion here, while plain `LENGTH(blob)` counts bytes.
+
+For scans of at least 2,048 candidate rows, direct-column `MIN` and `MAX`
+can run in the same batches as `AVG`, `SUM` and `COUNT`. Extrema use the
+original cells so equal values retain the first matching type. A single
+ungrouped sum or average can read subsequent batches directly once its
+running total is floating point. Inputs are added in encounter order. A
+decimal in a sum or average switches execution to scalar accumulation
+starting at the first row of the affected batch, without repeating the
+filter or double-counting the numeric prefix.
+
+`SUM` and `AVG` also accept a column with a literal or bound default in
+`COALESCE`, `IFNULL` and `NVL` on this path. Each execution reads the current
+parameter. More complex defaults retain short-circuit evaluation.
+
+`BenchmarkFunctionScan` reads 32,768 in-memory rows with nullable text
+and floating-point columns. The table shows medians of five alternating
+180 ms samples per build on an Apple M2 Max with Go 1.27.5 and one Go
+worker. Both builds include the same JOIN and GROUP BY changes. Parsing
+and fixture creation are outside the timed section.
+
+| Query or expression | Time before → after | Bytes/op before → after |
+| --- | ---: | ---: |
+| `SUM(LENGTH(TRIM(x, ' -_')))` | 1.220 → 0.845 ms | 1,545 → 1,561 |
+| `SUM(LENGTH(LTRIM(x, ' -_')))` | 1.140 → 0.765 ms | 1,545 → 1,561 |
+| `COUNT(*) WHERE UPPER(TRIM(x, ' -_')) = 'EXAMPLE TEXT'` | 1.797 → 0.749 ms | 485,585 → 1,656 |
+| `AVG(LENGTH(UPPER(TRIM(COALESCE(x, '')))))` | 4.335 → 0.850 ms | 1,695,546 → 1,545 |
+| `AVG(COALESCE(amount, 0))` | 625 → 67 µs | 1,528 → 1,576 |
+| `MAX(amount)` | 551 → 248 µs | 1,414 → 1,509 |
+| `AVG(amount)` | 101 → 66 µs | 1,512 → 1,528 |
+| MIN, MAX, AVG, SUM and COUNT | 1.570 → 0.475 ms | 1,986 → 2,288 |
+| MIN, MAX, AVG and COUNT over 16 groups | 1.704 → 0.721 ms | 10,674 → 9,856 |
+
+The allocation savings come from avoiding intermediate strings. Standalone
+projections of 20,000 rows still allocate 80,004 objects for `UPPER(note)`
+and 40,004 for `TRIM(note)`. The UPPER median changed by less than 1%.
+Plain TRIM on already clean text took 3.17 → 3.35 ms in the same run and
+3.51 → 3.56 ms in five longer 450 ms samples.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^Benchmark(FunctionScan|NullFunctions|TrimLength|ScalarUpperProjection|ScalarTrimProjection)$' \
+  -benchmem -benchtime=180ms -count=5
+```

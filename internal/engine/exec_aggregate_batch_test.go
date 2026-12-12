@@ -10,7 +10,7 @@ import (
 )
 
 func TestAggregateBatchesMatchScalar(t *testing.T) {
-	for _, dataset := range []string{"numeric", "mixed_numeric", "mixed", "decimal_first", "decimal_boundary", "decimal_late", "nonnumeric_late", "null"} {
+	for _, dataset := range []string{"dense_groups", "sparse_groups", "numeric", "mixed_numeric", "mixed", "decimal_first", "decimal_boundary", "decimal_late", "nonnumeric_late", "null"} {
 		t.Run(dataset, func(t *testing.T) {
 			db := columnarFixture(t, 4099, 4)
 			table, _ := db.Get("default", "batch_facts")
@@ -24,6 +24,12 @@ func TestAggregateBatchesMatchScalar(t *testing.T) {
 				}
 				if i%13 == 0 {
 					row[1] = float64(i % 16)
+				}
+				if dataset == "dense_groups" {
+					row[1] = (i*37)%513 - 256
+				}
+				if dataset == "sparse_groups" {
+					row[1] = (i % 2) * 4096
 				}
 				if dataset == "mixed_numeric" {
 					row[2] = []any{nil, int(-3), int64(math.MinInt64 + 3073), int64(math.MaxInt64 - 17), 0.125, math.Copysign(0, -1)}[i%6]
@@ -40,13 +46,19 @@ func TestAggregateBatchesMatchScalar(t *testing.T) {
 				table.Rows[0][2] = big.NewRat(1, 3)
 			case "decimal_boundary":
 				table.Rows[511][2] = big.NewRat(1, 3)
-			case "decimal_late":
+			case "decimal_late", "dense_groups":
 				table.Rows[1025][2] = big.NewRat(1, 3)
 			case "nonnumeric_late":
 				table.Rows[1025][2] = "not a number"
 			}
 			for _, sql := range []string{
 				`SELECT SUM(amount),AVG(amount),COUNT(amount),SUM(quantity),COUNT(*) FROM batch_facts`,
+				`SELECT MIN(amount),MAX(amount),AVG(amount),SUM(amount),COUNT(amount),MAX(quantity) FROM batch_facts`,
+				`SELECT grp,MAX(amount),MIN(amount),AVG(amount),COUNT(amount),SUM(amount) FROM batch_facts GROUP BY grp`,
+				`SELECT AVG(COALESCE(amount,0)),SUM(IFNULL(amount,1)),AVG(NVL(amount,NULL)),SUM(amount) FROM batch_facts`,
+				`SELECT AVG(COALESCE(amount,0)) FROM batch_facts`,
+				`SELECT SUM(amount) FROM batch_facts`,
+				`SELECT grp,MAX(amount),COUNT(amount),MIN(quantity) FROM batch_facts WHERE id>=1030 GROUP BY grp`,
 				`SELECT COUNT(amount),AVG(amount),SUM(amount),AVG(amount) AS again,COUNT(*) AS n,COUNT(*) AS again_n FROM batch_facts`,
 				`SELECT grp,SUM(amount),AVG(amount),COUNT(*) FROM batch_facts GROUP BY grp`,
 				`SELECT grp,COUNT(amount) AS n,AVG(amount) AS a,SUM(amount) AS s,COUNT(amount) AS again FROM batch_facts GROUP BY grp HAVING COUNT(amount)>0 ORDER BY a DESC`,
@@ -169,7 +181,7 @@ func TestAggregateBatchFallbackShapes(t *testing.T) {
 	db := columnarFixture(t, 4099, 4)
 	env := ExecEnv{ctx: t.Context(), db: db, tenant: "default"}
 	for _, sql := range []string{
-		`SELECT MIN(amount),SUM(amount) FROM batch_facts`,
+		`SELECT MIN(amount+1),SUM(amount) FROM batch_facts`,
 		`SELECT COUNT(DISTINCT amount),SUM(amount) FROM batch_facts`,
 		`SELECT SUM(amount+1) FROM batch_facts`,
 		`SELECT COUNT(amount+1) FROM batch_facts`,
@@ -181,6 +193,34 @@ func TestAggregateBatchFallbackShapes(t *testing.T) {
 		source, _ := buildSimpleAggregateSourcePlan(plan)
 		if _, _, ok := buildAggregateBatch(plan, source); ok {
 			t.Fatal("unexpected batch", sql)
+		}
+	}
+}
+
+func TestAggregateBatchCoalesceRebind(t *testing.T) {
+	db := columnarFixture(t, 4099, 4)
+	env := ExecEnv{ctx: t.Context(), db: db, tenant: "default"}
+	stmt := mustParse("SELECT AVG(COALESCE(amount,0)) AS mean FROM batch_facts").(*Select)
+	fallback := stmt.Projs[0].Expr.(*FuncCall).Args[0].(*FuncCall).Args[1].(*Literal)
+	fallback.Parameter = true
+	plan, ok, err := buildSimpleAggregatePlan(env, stmt)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	source, err := buildSimpleAggregateSourcePlan(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cols, ops, ok := buildAggregateBatch(plan, source)
+	if !ok {
+		t.Fatal("expected batched AVG")
+	}
+	for _, value := range []any{nil, 0, int64(9007199254740993), 1.25, big.NewRat(1, 3), "text"} {
+		fallback.Val = value
+		got, _, err := executeAggregateBatches(env, plan, source, cols, ops)
+		want, _, wantErr := executeSimpleMultiGroupAggregate(env, plan, source)
+		if err != nil || wantErr != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("fallback %v: got %v/%v, want %v/%v", value, got, err, want, wantErr)
 		}
 	}
 }

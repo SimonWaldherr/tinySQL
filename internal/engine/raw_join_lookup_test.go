@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"math"
 	"reflect"
@@ -39,7 +40,7 @@ func TestRawJoinLookupMatchesSliceBuckets(t *testing.T) {
 			visited = append(visited, row[1].(int))
 			return row[2].(bool), nil
 		}}
-	index, err := plan.rightRowsByKey()
+	index, err := plan.rightRowsByKey(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,16 +59,16 @@ func TestRawJoinLookupMatchesSliceBuckets(t *testing.T) {
 
 func TestRawJoinLookupVersionAndTableIdentity(t *testing.T) {
 	plan := &simpleJoinPlan{right: &storage.Table{Rows: [][]any{{"k", 1}, {"k", 2}}, Version: 1}}
-	first, err := plan.rightRowsByKey()
+	first, err := plan.rightRowsByKey(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again, err := plan.rightRowsByKey(); err != nil || again != first {
+	if again, err := plan.rightRowsByKey(t.Context()); err != nil || again != first {
 		t.Fatalf("unchanged input did not reuse index: %v", err)
 	}
 	plan.right.Rows = [][]any{{"k", 3}, {"other", 4}, {"k", 5}}
 	plan.right.Version++
-	second, err := plan.rightRowsByKey()
+	second, err := plan.rightRowsByKey(t.Context())
 	if err != nil || second == first {
 		t.Fatalf("version change did not rebuild index: %v", err)
 	}
@@ -78,7 +79,7 @@ func TestRawJoinLookupVersionAndTableIdentity(t *testing.T) {
 		t.Fatal(got)
 	}
 	plan.right = &storage.Table{Rows: [][]any{{"k", 6}}, Version: plan.right.Version}
-	third, err := plan.rightRowsByKey()
+	third, err := plan.rightRowsByKey(t.Context())
 	if err != nil || third == second || third.next != nil {
 		t.Fatalf("table replacement/unique-key index: %v", err)
 	}
@@ -106,7 +107,7 @@ func TestRawJoinLookupConcurrentColdBuild(t *testing.T) {
 	for range cap(results) {
 		wg.Go(func() {
 			<-start
-			index, err := plan.rightRowsByKey()
+			index, err := plan.rightRowsByKey(t.Context())
 			results <- outcome{index, err}
 		})
 	}
@@ -121,7 +122,7 @@ func TestRawJoinLookupConcurrentColdBuild(t *testing.T) {
 		if first == nil {
 			first = result.index
 		}
-		if result.index != first || len(result.index.byKey) != size || result.index.next != nil {
+		if result.index != first || result.index.distinct != size || result.index.next != nil {
 			t.Fatal("concurrent queries did not share a complete immutable unique-key index")
 		}
 	}
@@ -132,21 +133,21 @@ func TestRawJoinLookupConcurrentColdBuild(t *testing.T) {
 
 func TestRawJoinLookupFailedBuildDoesNotPublish(t *testing.T) {
 	plan := &simpleJoinPlan{right: &storage.Table{Rows: [][]any{{1}, {1}}, Version: 1}}
-	first, err := plan.rightRowsByKey()
+	first, err := plan.rightRowsByKey(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantErr := errors.New("right filter failed")
 	plan.right.Version++
 	plan.rightFilter = func([]any) (bool, error) { return false, wantErr }
-	if index, err := plan.rightRowsByKey(); index != nil || !errors.Is(err, wantErr) {
+	if index, err := plan.rightRowsByKey(t.Context()); index != nil || !errors.Is(err, wantErr) {
 		t.Fatalf("failed build: index=%v, error=%v", index, err)
 	}
 	if plan.rightLookup.index != first || plan.rightLookup.version != 1 {
 		t.Fatal("failed build published an incomplete index")
 	}
 	plan.rightFilter = nil
-	if index, err := plan.rightRowsByKey(); err != nil || index == first || len(collectRawJoinMatches(index, 1)) != 2 {
+	if index, err := plan.rightRowsByKey(t.Context()); err != nil || index == first || len(collectRawJoinMatches(index, 1)) != 2 {
 		t.Fatalf("retry did not rebuild: %v", err)
 	}
 }
@@ -226,8 +227,84 @@ func TestRawJoinCountGroupsWithDuplicateKeys(t *testing.T) {
 
 func collectRawJoinMatches(index *simpleJoinRightIndex, key any) [][]any {
 	var rows [][]any
-	for rowID := index.first(key); rowID != 0; rowID = index.after(rowID) {
+	for rowID := index.lookup(key); rowID != 0; rowID = index.after(rowID) {
 		rows = append(rows, index.rows[rowID-1])
 	}
 	return rows
+}
+
+func TestRawJoinDenseLookup(t *testing.T) {
+	for _, first := range []int{math.MinInt, -16, math.MaxInt - 30} {
+		rows := make([][]any, 257)
+		var want [][]any
+		for i := range rows {
+			rows[i] = []any{first + 2*(i%16), i}
+			if i%16 == 0 {
+				want = append(want, rows[i])
+			}
+		}
+		plan := &simpleJoinPlan{right: &storage.Table{Rows: rows}}
+		index, err := plan.rightRowsByKey(t.Context())
+		if err != nil || len(index.dense) != 31 || index.distinct != 16 {
+			t.Fatalf("first %d: unexpected index %+v, error %v", first, index, err)
+		}
+		if got := collectRawJoinMatches(index, first); !reflect.DeepEqual(got, want) {
+			t.Fatalf("first %d: duplicate order %v, want %v", first, got, want)
+		}
+		for _, miss := range []any{nil, first - 1, first + 1, first + 31, int64(first), float64(first)} {
+			if index.lookup(miss) != 0 {
+				t.Fatalf("first %d: unexpected match for %T(%v)", first, miss, miss)
+			}
+		}
+		plan.right.Version++
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := plan.rightRowsByKey(ctx); !errors.Is(err, context.Canceled) || plan.rightLookup.index != index {
+			t.Fatalf("cancelled rebuild changed the published index or returned %v", err)
+		}
+		rows[len(rows)-1][0] = int64(first)
+		mixed, err := plan.rightRowsByKey(t.Context())
+		if err != nil || mixed.dense != nil || mixed.lookup(int64(first)) != len(rows) {
+			t.Fatalf("mixed keys: unexpected index %+v, error %v", mixed, err)
+		}
+	}
+}
+
+func TestRawJoinCountPreparedGroups(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	left := storage.NewTable("lhs", []storage.Column{{Name: "id", Type: storage.IntType}, {Name: "grp", Type: storage.TextType}}, false)
+	right := storage.NewTable("rhs", []storage.Column{{Name: "id", Type: storage.IntType}}, false)
+	keys := []any{0, int64(0), 0.0, math.Copysign(0, -1), math.NaN(), nil, []byte("a"), fmtKeyPart([]byte("a"))}
+	for _, key := range keys {
+		left.Rows = append(left.Rows, []any{1, key}, []any{2, key})
+	}
+	left.Rows = append(left.Rows, []any{1, math.Float64frombits(0x7ff8000000000002)}, []any{nil, "miss"})
+	for i := range 300 {
+		right.Rows = append(right.Rows, []any{i % 3})
+	}
+	for _, table := range []*storage.Table{left, right} {
+		if err := db.Put("default", table); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stmt := mustParse("SELECT l.grp AS g, COUNT(*) AS n FROM lhs l JOIN rhs r ON l.id=r.id GROUP BY l.grp")
+	for _, extra := range []int{0, 1} {
+		if extra != 0 {
+			execSQL(t, db, "INSERT INTO rhs VALUES (2), (NULL)")
+		}
+		rs, err := Execute(t.Context(), db, "default", stmt)
+		if err != nil || len(rs.Rows) != len(keys) {
+			t.Fatalf("grouped counts: %+v, error %v", rs, err)
+		}
+		for i, key := range keys {
+			want := 200 + extra
+			if f, ok := key.(float64); ok && math.IsNaN(f) {
+				want += 100
+			}
+			if row := rs.Rows[i]; fmtKeyPart(row["g"]) != fmtKeyPart(key) || row["n"] != want {
+				t.Fatalf("group %d: got %v, want %T(%v) count %d", i, row, key, key, want)
+			}
+		}
+	}
 }

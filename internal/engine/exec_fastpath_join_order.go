@@ -167,7 +167,7 @@ func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightBy
 		if key == nil {
 			continue
 		}
-		for rowID := rightByKey.first(key); rowID != 0; rowID = rightByKey.after(rowID) {
+		for rowID := rightByKey.lookup(key); rowID != 0; rowID = rightByKey.after(rowID) {
 			if matched&255 == 0 {
 				if err := checkCtx(env.ctx); err != nil {
 					probePhase.finish(0)

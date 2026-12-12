@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"slices"
@@ -61,14 +62,14 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 
 	var lookupPhase *queryPhase
 	if env.profile != nil {
-		_, lookupPhase = startQueryPhase(env, "JOIN LOOKUP", "build or reuse right hash index; distinct keys")
+		_, lookupPhase = startQueryPhase(env, "JOIN LOOKUP", "build or reuse right index; distinct keys")
 	}
-	rightByKey, err := plan.rightRowsByKey()
+	rightByKey, err := plan.rightRowsByKey(env.ctx)
 	if err != nil {
 		lookupPhase.finish(0)
 		return nil, true, err
 	}
-	lookupPhase.finish(int64(len(rightByKey.byKey)))
+	lookupPhase.finish(int64(rightByKey.distinct))
 	if len(plan.rankedOrder) != 0 && !orderedRange {
 		result, err := executeRankedJoinPage(env, s, plan, rightByKey, columns)
 		return result, true, err
@@ -128,7 +129,7 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 		if leftKey == nil {
 			continue
 		}
-		for rowID := rightByKey.first(comparableKeyPart(leftKey)); rowID != 0; rowID = rightByKey.after(rowID) {
+		for rowID := rightByKey.lookup(comparableKeyPart(leftKey)); rowID != 0; rowID = rightByKey.after(rowID) {
 			right := rightByKey.rows[rowID-1]
 			if plan.where != nil {
 				match, err := evalJoinRawWhere(plan, left, right)
@@ -188,16 +189,31 @@ func appendDirectJoinColumns(projs []simpleProjection, raw [2][]any, columns *Co
 }
 
 // Row IDs are one-based so zero is both a missing bucket and the end of a
-// chain. Unique keys need only a map entry; the shared link array is allocated
-// lazily on the first duplicate.
+// chain. Only duplicate keys need links. Counts-only plans store bucket
+// sizes in place of row IDs and never allocate links.
 type simpleJoinRightIndex struct {
 	rows       [][]any
+	distinct   int
+	firstKey   int
+	dense      []int
 	byKey      map[any]int
 	next       []int
 	groupSlots []uint8
 }
 
-func (index *simpleJoinRightIndex) first(key any) int { return index.byKey[key] }
+// lookup returns a one-based bucket head, or the match count for a
+// counts-only plan. A zero always means that the key was absent.
+func (index *simpleJoinRightIndex) lookup(key any) int {
+	if index.dense == nil {
+		return index.byKey[key]
+	}
+	value, ok := key.(int)
+	slot := uint(value) - uint(index.firstKey)
+	if !ok || slot >= uint(len(index.dense)) {
+		return 0
+	}
+	return index.dense[slot]
+}
 
 func (index *simpleJoinRightIndex) after(rowID int) int {
 	if index.next == nil {
@@ -211,7 +227,7 @@ func (index *simpleJoinRightIndex) after(rowID int) int {
 // published index remains immutable while callers use it. Writers obtain the
 // exclusive content lock and increment Table.Version, causing the next query
 // to rebuild the index from the new rows.
-func (p *simpleJoinPlan) rightRowsByKey() (*simpleJoinRightIndex, error) {
+func (p *simpleJoinPlan) rightRowsByKey(ctx context.Context) (*simpleJoinRightIndex, error) {
 	cache := &p.rightLookup
 	cache.mu.RLock()
 	if cache.table == p.right && cache.version == p.right.Version {
@@ -228,7 +244,36 @@ func (p *simpleJoinPlan) rightRowsByKey() (*simpleJoinRightIndex, error) {
 	if cache.table == p.right && cache.version == p.right.Version {
 		return cache.index, nil
 	}
+	index, err := p.buildRightIndex(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if p.rightTextGroupColumn != 0 {
+		index.groupSlots = rightJoinTextGroupSlots(index.rows, p.rightTextGroupColumn-1)
+	}
+	cache.table = p.right
+	cache.version = p.right.Version
+	cache.index = index
+	return index, nil
+}
+
+func (p *simpleJoinPlan) buildRightIndex(ctx context.Context) (*simpleJoinRightIndex, error) {
 	rows := p.right.Rows
+	index := &simpleJoinRightIndex{rows: rows}
+	// A selective filter can leave very few keys in a wide range. Keep
+	// its sampled hash build so the predicate still runs once per row.
+	if len(rows) >= 128 && p.rightFilter == nil {
+		first, width, err := denseIntegerSpan(ctx, rows, p.rightKey, p.rightKey+1)
+		if err != nil {
+			return nil, err
+		}
+		if width > 0 {
+			if err := index.buildDense(ctx, p, first, width); err != nil {
+				return nil, err
+			}
+			return index, nil
+		}
+	}
 	capacity := len(rows)
 	// The predicate can discard nearly the whole relation. Sample while
 	// building the first buckets, so each predicate still runs only once.
@@ -236,9 +281,14 @@ func (p *simpleJoinPlan) rightRowsByKey() (*simpleJoinRightIndex, error) {
 	if p.rightFilter != nil {
 		capacity = min(capacity, sample)
 	}
-	index := &simpleJoinRightIndex{rows: rows, byKey: make(map[any]int, capacity)}
+	index.byKey = make(map[any]int, capacity)
 	var tails []int
 	for i, right := range rows {
+		if i&255 == 0 {
+			if err := checkCtx(ctx); err != nil {
+				return nil, err
+			}
+		}
 		if i == sample && p.rightFilter != nil && len(index.byKey) >= sample/2 {
 			distinct := len(index.byKey)
 			estimated := len(rows)/sample*distinct + min(len(rows)%sample, distinct)
@@ -263,6 +313,10 @@ func (p *simpleJoinPlan) rightRowsByKey() (*simpleJoinRightIndex, error) {
 			continue
 		}
 		key := comparableKeyPart(keyVal)
+		if p.rightCountsOnly {
+			index.byKey[key]++
+			continue
+		}
 		rowID := i + 1
 		head := index.byKey[key]
 		if head == 0 {
@@ -282,13 +336,39 @@ func (p *simpleJoinPlan) rightRowsByKey() (*simpleJoinRightIndex, error) {
 		index.next[tail-1] = rowID
 		tails[head-1] = rowID
 	}
-	if p.rightTextGroupColumn != 0 {
-		index.groupSlots = rightJoinTextGroupSlots(rows, p.rightTextGroupColumn-1)
-	}
-	cache.table = p.right
-	cache.version = p.right.Version
-	cache.index = index
+	index.distinct = len(index.byKey)
 	return index, nil
+}
+
+func (index *simpleJoinRightIndex) buildDense(ctx context.Context, plan *simpleJoinPlan, first, width int) error {
+	rows := index.rows
+	index.firstKey = first
+	index.dense = make([]int, width)
+	// Prepending in reverse preserves duplicate order without a tail array.
+	for i := len(rows) - 1; i >= 0; i-- {
+		if i&255 == 0 {
+			if err := checkCtx(ctx); err != nil {
+				return err
+			}
+		}
+		slot := rows[i][plan.rightKey].(int) - first
+		head := index.dense[slot]
+		if head == 0 {
+			index.distinct++
+		}
+		if plan.rightCountsOnly {
+			index.dense[slot]++
+			continue
+		}
+		if head != 0 {
+			if index.next == nil {
+				index.next = make([]int, len(rows))
+			}
+			index.next[i] = head
+		}
+		index.dense[slot] = i + 1
+	}
+	return nil
 }
 
 func buildSimpleJoinPlan(env ExecEnv, s *Select) (*simpleJoinPlan, bool, error) {

@@ -45,39 +45,25 @@ func compileRawScalar(columns map[string]int, call *FuncCall) rawValueEvaluator 
 		return compileRawStringSlice(columns, call)
 	case "REGEXP_MATCH", "REGEXP_EXTRACT", "REGEXP_REPLACE":
 		return compileRawRegexp(columns, call)
-	case "ISNULL", "LENGTH", "LEN", "CHAR_LENGTH":
+	case "LENGTH", "LEN", "CHAR_LENGTH":
 		if len(call.Args) != 1 {
 			return nil
 		}
-		if call.Name == "LENGTH" || call.Name == "LEN" || call.Name == "CHAR_LENGTH" {
-			if trim, ok := call.Args[0].(*FuncCall); ok {
-				switch trim.Name {
-				case "TRIM", "LTRIM", "RTRIM":
-					return compileRawTrimLength(columns, trim)
-				}
-			}
+		return compileRawLength(columns, call.Args[0])
+	case "ISNULL":
+		if len(call.Args) != 1 {
+			return nil
 		}
 		value := compileRawValue(columns, call.Args[0])
 		if value == nil {
 			return nil
 		}
-		switch call.Name {
-		case "ISNULL":
-			return func(raw []any) (any, error) {
-				v, err := value(raw)
-				if err != nil {
-					return nil, err
-				}
-				return isNull(v), nil
+		return func(raw []any) (any, error) {
+			v, err := value(raw)
+			if err != nil {
+				return nil, err
 			}
-		default:
-			return func(raw []any) (any, error) {
-				v, err := value(raw)
-				if err != nil {
-					return nil, err
-				}
-				return stringLengthValue(v), nil
-			}
+			return isNull(v), nil
 		}
 	case "NULLIF":
 		if len(call.Args) != 2 {
@@ -162,6 +148,15 @@ func compileRawCaseConversion(columns map[string]int, call *FuncCall) rawValueEv
 		return nil
 	}
 	upper := call.Name == "UPPER"
+	if trim := bindRawTrim(columns, call.Args[0]); trim != nil {
+		return func(raw []any) (any, error) {
+			original, text, err := trim.evaluate(raw)
+			if err != nil || original == nil {
+				return nil, err
+			}
+			return caseStringText(original, text, upper), nil
+		}
+	}
 	if nested, ok := call.Args[0].(*FuncCall); ok && len(nested.Args) == 1 &&
 		nested.Over == nil && nested.Filter == nil && (nested.Name == "UPPER" || nested.Name == "LOWER") {
 		if value := compileRawValue(columns, nested.Args[0]); value != nil {
@@ -265,50 +260,97 @@ func compileRawTrim(columns map[string]int, call *FuncCall) rawValueEvaluator {
 	}
 }
 
-// A length consumer needs the trimmed text, without boxing an intermediate
-// string. Ordinary TRIM still returns the original box for unchanged strings.
-func compileRawTrimLength(columns map[string]int, call *FuncCall) rawValueEvaluator {
-	trim := bindRawTrim(columns, call)
-	if trim == nil {
+func compileRawLength(columns map[string]int, expr Expr) rawValueEvaluator {
+	// Go's simple case mappings emit one rune per decoded rune, even for
+	// malformed UTF-8. LENGTH can skip them, but must still coerce BLOBs
+	// to text when a case function was present.
+	asText := false
+	for {
+		fn, ok := expr.(*FuncCall)
+		if !ok || (fn.Name != "UPPER" && fn.Name != "LOWER") || fn.Over != nil || fn.Filter != nil || len(fn.Args) != 1 {
+			break
+		}
+		asText = true
+		expr = fn.Args[0]
+	}
+	if trim := bindRawTrim(columns, expr); trim != nil {
+		return func(raw []any) (any, error) {
+			original, text, err := trim.evaluate(raw)
+			if err != nil || original == nil {
+				return nil, err
+			}
+			return stringCharCount(text), nil
+		}
+	}
+	value := compileRawValue(columns, expr)
+	if value == nil {
 		return nil
 	}
 	return func(raw []any) (any, error) {
-		original, text, err := trim.evaluate(raw)
-		if err != nil || original == nil {
+		v, err := value(raw)
+		if err != nil || v == nil {
 			return nil, err
 		}
-		return stringCharCount(text), nil
+		if asText {
+			return stringCharCount(valueText(v)), nil
+		}
+		return stringLengthValue(v), nil
 	}
+}
+
+// Include the high byte range as zero bits so non-ASCII input always
+// stops an ASCII trim without an extra bounds check.
+type asciiTrimSet [4]uint64
+
+func (set *asciiTrimSet) contains(b byte) bool {
+	return set[b/64]&(uint64(1)<<(b%64)) != 0
 }
 
 type rawTrimOperands struct {
 	value, cut rawValueEvaluator
 	name       string
 	side       trimSide
+	asciiCut   *asciiTrimSet
 }
 
-func bindRawTrim(columns map[string]int, call *FuncCall) *rawTrimOperands {
-	if call.Over != nil || call.Filter != nil || len(call.Args) < 1 || len(call.Args) > 2 {
+func bindRawTrim(columns map[string]int, expr Expr) *rawTrimOperands {
+	call, ok := expr.(*FuncCall)
+	if !ok || call.Over != nil || call.Filter != nil || len(call.Args) < 1 || len(call.Args) > 2 {
 		return nil
 	}
-	value := compileRawValue(columns, call.Args[0])
-	if value == nil {
+	trim := &rawTrimOperands{name: call.Name}
+	switch call.Name {
+	case "TRIM":
+		trim.side = trimBoth
+	case "LTRIM":
+		trim.side = trimLeft
+	case "RTRIM":
+		trim.side = trimRight
+	default:
 		return nil
 	}
-	var cut rawValueEvaluator
+	trim.value = compileRawValue(columns, call.Args[0])
+	if trim.value == nil {
+		return nil
+	}
 	if len(call.Args) == 2 {
-		cut = compileRawValue(columns, call.Args[1])
-		if cut == nil {
+		// Literal ASCII cutsets can be indexed by byte without decoding
+		// the input. Dynamic and Unicode cutsets retain strings.Trim rules.
+		if lit, ok := call.Args[1].(*Literal); ok && !lit.Parameter {
+			if cut, ok := lit.Val.(string); ok && stringIsASCII(cut) {
+				trim.asciiCut = new(asciiTrimSet)
+				for i := 0; i < len(cut); i++ {
+					trim.asciiCut[cut[i]/64] |= uint64(1) << (cut[i] % 64)
+				}
+				return trim
+			}
+		}
+		trim.cut = compileRawValue(columns, call.Args[1])
+		if trim.cut == nil {
 			return nil
 		}
 	}
-	side := trimBoth
-	if call.Name == "LTRIM" {
-		side = trimLeft
-	} else if call.Name == "RTRIM" {
-		side = trimRight
-	}
-	return &rawTrimOperands{value: value, cut: cut, name: call.Name, side: side}
+	return trim
 }
 
 // A nil original represents SQL NULL. Text conversion precedes cutset
@@ -319,6 +361,19 @@ func (trim *rawTrimOperands) evaluate(raw []any) (original any, text string, err
 		return nil, "", err
 	}
 	text = valueText(value)
+	if set := trim.asciiCut; set != nil {
+		if trim.side != trimRight {
+			for len(text) > 0 && set.contains(text[0]) {
+				text = text[1:]
+			}
+		}
+		if trim.side != trimLeft {
+			for len(text) > 0 && set.contains(text[len(text)-1]) {
+				text = text[:len(text)-1]
+			}
+		}
+		return value, text, nil
+	}
 	cutset := ""
 	if trim.cut != nil {
 		cut, err := trim.cut(raw)

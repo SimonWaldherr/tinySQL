@@ -468,10 +468,13 @@ func (state *simpleAggregateState) reset() {
 }
 
 func (state *simpleAggregateState) addMinMax(projection int, kind aggKind, v any) {
+	updateMinMax(state.minMaxAt(projection), kind, v)
+}
+
+func updateMinMax(best *any, kind aggKind, v any) {
 	if v == nil {
 		return
 	}
-	best := state.minMaxAt(projection)
 	if *best == nil {
 		*best = v
 		return
@@ -518,7 +521,7 @@ func (state *simpleAggregateState) addSum(i int, v any, projections int) {
 	*count++
 }
 
-func evalSimpleAggregateArg(rawPlan *simpleSelectPlan, raw []any, proj simpleAggregateProjection) (any, error) {
+func evalSimpleAggregateArg(rawPlan *simpleSelectPlan, raw []any, proj *simpleAggregateProjection) (any, error) {
 	if proj.argColumn > 0 {
 		col := proj.argColumn - 1
 		if col >= len(raw) {
@@ -533,7 +536,8 @@ func evalSimpleAggregateArg(rawPlan *simpleSelectPlan, raw []any, proj simpleAgg
 }
 
 func accumulateSimpleAggregateState(env ExecEnv, rawPlan *simpleSelectPlan, raw []any, state *simpleAggregateState, projs []simpleAggregateProjection) error {
-	for i, proj := range projs {
+	for i := range projs {
+		proj := &projs[i]
 		if proj.filter != nil {
 			match, err := proj.filterEval(raw)
 			if err != nil {

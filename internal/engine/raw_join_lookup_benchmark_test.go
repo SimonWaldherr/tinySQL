@@ -32,7 +32,7 @@ func BenchmarkRawJoinLookupBuild(b *testing.B) {
 				// Rebuild a version-invalidated index; fixture construction and
 				// projection allocations are outside this index-only benchmark.
 				table.Version++
-				lookup, err := plan.rightRowsByKey()
+				lookup, err := plan.rightRowsByKey(b.Context())
 				if err != nil || lookup == nil {
 					b.Fatalf("lookup = %v, err = %v", lookup, err)
 				}

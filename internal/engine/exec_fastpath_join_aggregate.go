@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"math"
 	"slices"
 	"strings"
 
@@ -16,6 +17,7 @@ type joinGroupColumn struct {
 
 type simpleJoinAggregatePlan struct {
 	join               *simpleJoinPlan
+	compactCount       bool
 	leftStructVersion  int
 	rightStructVersion int
 	groupBy            []joinGroupColumn
@@ -41,15 +43,15 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select, columns *Columna
 
 	var lookupPhase *queryPhase
 	if env.profile != nil {
-		_, lookupPhase = startQueryPhase(env, "JOIN LOOKUP", "build or reuse right hash index; distinct keys")
+		_, lookupPhase = startQueryPhase(env, "JOIN LOOKUP", "build or reuse right index; distinct keys")
 		defer lookupPhase.finish(-1)
 	}
-	rightByKey, err := plan.join.rightRowsByKey()
+	rightByKey, err := plan.join.rightRowsByKey(env.ctx)
 	if err != nil {
 		return nil, true, err
 	}
-	lookupPhase.finish(int64(len(rightByKey.byKey)))
-	if !ranked && simpleJoinAggregateCountStarOnly(plan) {
+	lookupPhase.finish(int64(rightByKey.distinct))
+	if plan.compactCount {
 		return executeSimpleJoinCountStarFastPath(env, plan, rightByKey)
 	}
 
@@ -94,7 +96,7 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select, columns *Columna
 		if leftKeyVal == nil {
 			continue
 		}
-		for rowID := rightByKey.first(comparableKeyPart(leftKeyVal)); rowID != 0; rowID = rightByKey.after(rowID) {
+		for rowID := rightByKey.lookup(comparableKeyPart(leftKeyVal)); rowID != 0; rowID = rightByKey.after(rowID) {
 			right := rightByKey.rows[rowID-1]
 			match, err := evalJoinRawWhere(plan.join, left, right)
 			if err != nil {
@@ -193,12 +195,8 @@ func rightJoinTextGroupSlots(rows [][]any, column int) []uint8 {
 	return slots
 }
 
-// simpleJoinAggregateCountStarOnly identifies the particularly common
-// `SELECT group_col, COUNT(*) ... GROUP BY group_col` shape. A regular
-// simpleAggregateState is deliberately general (it can hold decimal SUM/AVG
-// and MIN/MAX state). COUNT(*)
-// needs only a group value and an integer, so keeping that state compact makes
-// high-cardinality join/group queries substantially lighter on the allocator.
+// A single group column and COUNT(*) need only the original key and an
+// integer per group. Both projection orders can use the compact state.
 func simpleJoinAggregateCountStarOnly(plan *simpleJoinAggregatePlan) bool {
 	if len(plan.projs) != 2 {
 		return false
@@ -233,23 +231,45 @@ func executeSimpleJoinCountStarFastPath(env ExecEnv, plan *simpleJoinAggregatePl
 	}
 	// Keep the compact states in one contiguous slice. The map only needs an
 	// index, which avoids one heap object for every distinct group.
-	groups := make(map[string]int)
+	groups := make(map[any]int)
+	var encoded map[string]int
+	var keyBuf []byte
 	order := make([]simpleJoinCountState, 0)
-	keyBuf := make([]byte, 0, 32)
 	addCount := func(groupValue any, count int) {
-		keyBuf = writeSingleGroupKey(keyBuf[:0], groupValue)
-		stateIndex, exists := groups[string(keyBuf)]
-		if !exists {
-			stateIndex = len(order)
-			groups[string(keyBuf)] = stateIndex
-			order = append(order, simpleJoinCountState{groupValue: groupValue})
+		// Native equality matches GROUP BY except for signed zero and NaN.
+		// Keep encoded values separate so a string cannot mimic a binary key.
+		direct := false
+		switch v := groupValue.(type) {
+		case nil, int, int64, string, bool:
+			direct = true
+		case float64:
+			direct = v != 0 && !math.IsNaN(v)
 		}
-		order[stateIndex].count += count
+		var position int
+		if direct {
+			position = groups[groupValue]
+			if position == 0 {
+				groups[groupValue] = len(order) + 1
+			}
+		} else {
+			keyBuf = writeSingleGroupKey(keyBuf[:0], groupValue)
+			position = encoded[string(keyBuf)]
+			if position == 0 {
+				if encoded == nil {
+					encoded = make(map[string]int)
+				}
+				encoded[string(keyBuf)] = len(order) + 1
+			}
+		}
+		if position == 0 {
+			order = append(order, simpleJoinCountState{groupValue: groupValue, count: count})
+		} else {
+			order[position-1].count += count
+		}
 	}
 	// A left group is constant across the bucket. Side filters have already
 	// been applied, so a join with no residual needs only its match count.
 	group := plan.groupBy[0]
-	countWholeBucket := group.side == 0 && plan.join.where == nil
 	for i, left := range plan.join.left.Rows {
 		if i&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
@@ -269,18 +289,14 @@ func executeSimpleJoinCountStarFastPath(env ExecEnv, plan *simpleJoinAggregatePl
 		if leftKey == nil {
 			continue
 		}
-		rowID := rightByKey.first(comparableKeyPart(leftKey))
-		if countWholeBucket {
-			if rowID != 0 {
-				count := 1
-				for rowID = rightByKey.after(rowID); rowID != 0; rowID = rightByKey.after(rowID) {
-					count++
-				}
-				addCount(left[group.column], count)
+		bucket := rightByKey.lookup(comparableKeyPart(leftKey))
+		if plan.join.rightCountsOnly {
+			if bucket != 0 {
+				addCount(left[group.column], bucket)
 			}
 			continue
 		}
-		for ; rowID != 0; rowID = rightByKey.after(rowID) {
+		for rowID := bucket; rowID != 0; rowID = rightByKey.after(rowID) {
 			right := rightByKey.rows[rowID-1]
 			match, err := evalJoinRawWhere(plan.join, left, right)
 			if err != nil {
@@ -464,6 +480,8 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 		projs:              projs,
 		outputCols:         outputCols,
 	}
+	plan.compactCount = !ranked && simpleJoinAggregateCountStarOnly(plan)
+	joinPlan.rightCountsOnly = plan.compactCount && groupBy[0].side == 0 && joinPlan.where == nil
 	if cacheable {
 		cache.left = left
 		cache.right = right

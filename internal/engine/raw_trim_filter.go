@@ -7,18 +7,7 @@ func buildRawTrimComparisonFilter(columns map[string]int, expr Expr) func([]any)
 	if !ok || !isComparisonOp(binary.Op) {
 		return nil
 	}
-	bind := func(expr Expr) *rawTrimOperands {
-		call, ok := expr.(*FuncCall)
-		if !ok {
-			return nil
-		}
-		switch call.Name {
-		case "TRIM", "LTRIM", "RTRIM":
-			return bindRawTrim(columns, call)
-		}
-		return nil
-	}
-	left, right := bind(binary.Left), bind(binary.Right)
+	left, right := bindRawTrim(columns, binary.Left), bindRawTrim(columns, binary.Right)
 	op := binary.Op
 	if left != nil && right != nil {
 		return func(raw []any) (bool, error) {

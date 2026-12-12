@@ -327,9 +327,12 @@ func caseStringValue(val any, upper bool) any {
 	if val == nil {
 		return nil
 	}
-	str := valueText(val)
-	converted := mapStringCase(str, upper)
-	if _, ok := val.(string); ok && converted == str {
+	return caseStringText(val, valueText(val), upper)
+}
+
+func caseStringText(val any, text string, upper bool) any {
+	converted := mapStringCase(text, upper)
+	if original, ok := val.(string); ok && converted == original {
 		return val
 	}
 	return converted

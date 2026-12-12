@@ -758,3 +758,57 @@ GOMAXPROCS=1 go test -p 1 -ldflags='-s -w' ./benchmarks -run '^$' \
   -bench '^BenchmarkParity(OrderedAggregate|AggregatePage|ShuffledAggregatePage|DeepAggregatePage)$/^(tinySQL|SQLite)$/^mem$' \
   -benchmem -benchtime=140ms -count=5
 ```
+
+## Integer keys in JOIN and GROUP BY
+
+The raw equi-join checks unfiltered build inputs of at least 128 rows for
+native Go `int` keys. If the range spans at most twice the row count, a
+slice indexed by the distance from the minimum key holds the bucket heads.
+Building chains backwards keeps duplicate matches in input order without
+a second array of tail positions. NULLs, mixed types and wider ranges use
+the hash index. Both representations are cached until the table changes.
+
+This query needs only the number of orders per location to calculate the
+total for each region.
+
+```sql
+SELECT l.region, COUNT(*) AS n
+FROM locations l JOIN orders r ON l.id = r.location_id
+GROUP BY l.region
+```
+
+The index stores a count per bucket. After filtering each side independently,
+one lookup per qualifying left row accounts for every matching order.
+A predicate that still needs both rows, such as `l.opened < r.created`,
+requires individual matches. The same applies to grouping by a right
+column.
+
+Batched single-table aggregates use the same range check for an unfiltered
+scan grouped by one column. For spans over 64 slots, the executor checks
+that at least a quarter of the range (rounded down) is populated before
+allocating the group pointers. Groups are created in encounter order and
+each accumulator receives its inputs in the original sequence.
+
+The table isolates the JOIN and grouping changes against `136cd31`, before
+the [aggregate and string changes](standard-query-performance.md#composed-string-functions-and-numeric-aggregates).
+Each value is the median of five alternating 250 ms samples per build
+using Go 1.27.5 on an Apple M2 Max with `GOMAXPROCS=1`. The build benchmark
+recreates the index on every iteration. The prepared count reuses the index
+for 1,000 left rows and 50,000 right rows spread over 500 keys. It returns
+one group representing 100,000 matches. Bytes are total allocations per
+operation, excluding fixture setup.
+
+| In-memory workload | Time before → after | B/op before → after |
+| --- | ---: | ---: |
+| Build JOIN index, 50,000 unique integers | 2.065 → 0.249 ms | 1,747,584 → 401,536 |
+| Prepared JOIN with grouped COUNT(*), repeated keys | 222.8 → 16.0 µs | 424 → 440 |
+| JOIN grouped by two text columns, sorted by SUM, including parsing | 657 → 352 µs | 244,062 → 66,596 |
+| Same grouped JOIN, prepared | 418 → 306 µs | 22,394 → 22,125 |
+| COUNT(*) over 131,072 rows, 16 integer groups | 1.155 → 0.493 ms | 9,361 → 8,240 |
+| Columnar SUM and COUNT(*), 20,000 integer groups | 3.790 → 2.172 ms | 4,842,772 → 3,229,388 |
+| One text column, 50 groups, COUNT(*) and AVG | 375 → 386 µs | 29,641 → 29,641 |
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' -benchmem -benchtime=250ms -count=5 \
+  -bench '^Benchmark(RawJoinLookupBuild|RawJoinLargePrepared|JoinGroupByOrderedPair|AggregateCountBatches|ColumnarGroupBy|GroupBySingleColumnFastPath)$'
+```

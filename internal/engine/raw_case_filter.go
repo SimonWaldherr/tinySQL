@@ -27,12 +27,21 @@ func buildRawCaseComparisonFilter(columns map[string]int, expr Expr) func([]any)
 	if !ok {
 		return nil
 	}
+	upper := call.Name == "UPPER"
+	negate := binary.Op != "="
+	if trim := bindRawTrim(columns, call.Args[0]); trim != nil {
+		return func(raw []any) (bool, error) {
+			original, text, err := trim.evaluate(raw)
+			if err != nil || original == nil {
+				return false, err
+			}
+			return equalConvertedCase(text, want, upper) != negate, nil
+		}
+	}
 	value := compileRawValue(columns, call.Args[0])
 	if value == nil {
 		return nil
 	}
-	upper := call.Name == "UPPER"
-	negate := binary.Op != "="
 	return func(raw []any) (bool, error) {
 		v, err := value(raw)
 		if err != nil || v == nil {

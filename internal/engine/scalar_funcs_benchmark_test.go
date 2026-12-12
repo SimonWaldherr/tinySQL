@@ -57,3 +57,30 @@ func BenchmarkScalarNestedUpperLower(b *testing.B) {
 	db := setupPerfTable(b, 20000)
 	runBench(b, db, `SELECT LOWER(UPPER(note)) FROM t`)
 }
+
+func BenchmarkFunctionScan(b *testing.B) {
+	db := columnarFixture(b, 32768, 5)
+	table, err := db.Get("default", "batch_facts")
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i, row := range table.Rows {
+		row[4] = " -_ Example Text _- "
+		if i%13 == 0 {
+			row[4] = nil
+		}
+	}
+	for _, tc := range []struct{ name, query string }{
+		{"Trim", "SELECT SUM(LENGTH(TRIM(padding4, ' -_'))) FROM batch_facts"},
+		{"LeftTrim", "SELECT SUM(LENGTH(LTRIM(padding4, ' -_'))) FROM batch_facts"},
+		{"UpperTrim", "SELECT COUNT(*) FROM batch_facts WHERE UPPER(TRIM(padding4, ' -_')) = 'EXAMPLE TEXT'"},
+		{"CaseLength", "SELECT AVG(LENGTH(UPPER(TRIM(COALESCE(padding4, ''))))) FROM batch_facts"},
+		{"Coalesce", "SELECT AVG(COALESCE(amount, 0)) FROM batch_facts"},
+		{"Max", "SELECT MAX(amount) FROM batch_facts"},
+		{"Avg", "SELECT AVG(amount) FROM batch_facts"},
+		{"Stats", "SELECT MIN(amount), MAX(amount), AVG(amount), SUM(amount), COUNT(amount) FROM batch_facts"},
+		{"GroupedStats", "SELECT grp, MIN(amount), MAX(amount), AVG(amount), COUNT(amount) FROM batch_facts GROUP BY grp"},
+	} {
+		b.Run(tc.name, func(b *testing.B) { runBench(b, db, tc.query) })
+	}
+}
