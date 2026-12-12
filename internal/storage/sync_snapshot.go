@@ -313,7 +313,9 @@ type syncEntry struct {
 // exclusion) and the state is read exactly.
 func (db *DB) collectDirtyTables(dc dirtyTracker, hasDirtyTracker, skipSearch, wait bool) []syncEntry {
 	var out []syncEntry
-	seen := make(map[string]bool) // tenant\x00lower(table name)
+	// Only pooled backends can enumerate a table a second time.
+	ps, pooled := db.backend.(pooledTableSource)
+	seen := make(map[string]bool)
 	state := func(t *Table) (int, bool, int, bool) {
 		if wait {
 			return t.searchIndexPersistenceState(skipSearch)
@@ -324,7 +326,9 @@ func (db *DB) collectDirtyTables(dc dirtyTracker, hasDirtyTracker, skipSearch, w
 	db.mu.RLock()
 	for tn, tdb := range db.tenants {
 		for _, t := range tdb.tables {
-			seen[tn+"\x00"+strings.ToLower(t.Name)] = true
+			if pooled {
+				seen[syncTableKey(tn, t.Name)] = true
+			}
 			ftsGeneration, ftsDirty, vectorGeneration, vectorDirty := state(t)
 			if hasDirtyTracker && !dc.IsDirty(tn, t.Name, t.Version) && !ftsDirty && !vectorDirty {
 				continue
@@ -337,9 +341,9 @@ func (db *DB) collectDirtyTables(dc dirtyTracker, hasDirtyTracker, skipSearch, w
 	// db.tenants entries take precedence: a table already covered above
 	// (e.g. HybridBackend/PagedIndexBackend's SaveTable mirrors a Put into
 	// their own pool too) must not be saved twice.
-	if ps, ok := db.backend.(pooledTableSource); ok {
+	if pooled {
 		for _, ref := range ps.PooledTables() {
-			key := strings.ToLower(ref.Tenant) + "\x00" + strings.ToLower(ref.Table.Name)
+			key := syncTableKey(ref.Tenant, ref.Table.Name)
 			if seen[key] {
 				continue
 			}

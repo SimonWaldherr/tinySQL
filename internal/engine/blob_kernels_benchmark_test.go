@@ -123,3 +123,32 @@ func BenchmarkBlobKernels(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkMediaBlob(b *testing.B) {
+	data := make([]byte, 1<<20)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	args := []Expr{&Literal{Val: data}}
+	for _, tc := range []struct {
+		name string
+		run  func() (any, error)
+	}{
+		{"Base64", func() (any, error) { return blobToBase64Value(data) }},
+		{"Hex", func() (any, error) { return blobHexValue(data) }},
+		{"SQLHex", func() (any, error) { return evalHex(ExecEnv{}, args, nil) }},
+		{"SHA256", func() (any, error) { return evalSHA256Func(ExecEnv{}, &FuncCall{Args: args}, nil) }},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				result, err := tc.run()
+				if err != nil {
+					b.Fatal(err)
+				}
+				blobBenchmarkResult = result
+			}
+		})
+	}
+}

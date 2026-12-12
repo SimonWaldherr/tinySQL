@@ -450,19 +450,19 @@ func evalSubstringFunc(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 }
 
 func evalMD5Func(env ExecEnv, ex *FuncCall, row Row) (any, error) {
-	return evalMD5(env, ex.Args, row)
+	return evalDigest(env, ex.Args, row, "md5")
 }
 
 func evalSHA1Func(env ExecEnv, ex *FuncCall, row Row) (any, error) {
-	return evalSHA1(env, ex.Args, row)
+	return evalDigest(env, ex.Args, row, "sha1")
 }
 
 func evalSHA256Func(env ExecEnv, ex *FuncCall, row Row) (any, error) {
-	return evalSHA256(env, ex.Args, row)
+	return evalDigest(env, ex.Args, row, "sha256")
 }
 
 func evalSHA512Func(env ExecEnv, ex *FuncCall, row Row) (any, error) {
-	return evalSHA512(env, ex.Args, row)
+	return evalDigest(env, ex.Args, row, "sha512")
 }
 
 func evalBase64Func(env ExecEnv, ex *FuncCall, row Row) (any, error) {

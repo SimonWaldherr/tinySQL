@@ -141,7 +141,9 @@ func openDB(cfg StorageConfig, artifactPageSize int) (*DB, error) {
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil, fmt.Errorf("open memory db: %w", err)
 			}
-			snapshot.restore(db)
+			if err := snapshot.restore(db); err != nil {
+				return nil, err
+			}
 			mb.compactOnClose = !snapshot.present
 		}
 
@@ -344,7 +346,9 @@ func loadGOBInto(db *DB, filename string, checkpoint *checkpointMetadata) (bool,
 	if err != nil {
 		return false, err
 	}
-	snapshot.restore(db)
+	if err := snapshot.restore(db); err != nil {
+		return false, err
+	}
 	return len(snapshot.tables) > 0 || snapshot.catalog != nil, nil
 }
 

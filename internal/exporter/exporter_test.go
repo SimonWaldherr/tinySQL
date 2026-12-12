@@ -218,7 +218,9 @@ func TestExportTableManifest(t *testing.T) {
 func TestManifestFingerprintMatchesOriginalEncoding(t *testing.T) {
 	type code int
 	rows := [][]any{
-		{nil, []byte(nil), []byte{0xab, 0x27, 0xff}, true, code(4)},
+		{nil, []byte(nil), []byte{0xab, 0x27, 0xff}, true, code(4), int64(-123)},
+		{strings.Repeat("x", 4095), bytes.Repeat([]byte{0xff, 0, 1}, 4097), 42},
+		{make([]byte, 3071), make([]byte, 3073), strings.Repeat("🍏", 4100), false},
 		{time.Date(2026, 2, 24, 16, 5, 6, 7, time.FixedZone("zone", 3600)), "a:b\x00é", -25, math.Copysign(0, -1), 1.25e42},
 		{},
 	}
@@ -320,5 +322,48 @@ func TestExportGOB(t *testing.T) {
 	}
 	if len(got.Rows[0]) != len(rs.Cols) {
 		t.Fatalf("GOB projection leaked unselected cells: %#v", got.Rows[0])
+	}
+}
+
+type xmlWriteCounter struct{ calls int }
+
+func (w *xmlWriteCounter) Write(p []byte) (int, error) {
+	w.calls++
+	return len(p), nil
+}
+
+func TestXMLBufferedWrites(t *testing.T) {
+	rs := benchmarkResultSet(1000)
+	var w xmlWriteCounter
+	if err := ExportXML(&w, rs); err != nil {
+		t.Fatal(err)
+	}
+	if w.calls >= len(rs.Rows) {
+		t.Fatalf("%d writes for %d rows", w.calls, len(rs.Rows))
+	}
+	if err := ExportXML(&jsonExportLimitedWriter{remaining: 1}, makeSample()); err != errJSONExportWrite {
+		t.Fatalf("final flush error = %v", err)
+	}
+}
+
+func TestExportSQLMediaChunks(t *testing.T) {
+	data := bytes.Repeat([]byte{0, 0xff, 0x27, 0x80}, (16<<10)+1)
+	rs := &engine.ResultSet{Cols: []string{"a", "label", "b"}, Rows: []engine.Row{
+		{"a": data, "label": "O'Hara", "b": data[:16385]},
+		{"a": data[:16384], "label": "two", "b": []byte{}},
+		{"a": nil, "label": "three", "b": data},
+	}}
+	var got bytes.Buffer
+	if err := ExportSQL(&got, rs, "files"); err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "INSERT INTO files (a, label, b) VALUES ("
+	want := fmt.Sprintf("%sX'%X', 'O''Hara', X'%X');\n%sX'%X', 'two', X'');\n%sNULL, 'three', X'%X');\n", prefix, data, data[:16385], prefix, data[:16384], prefix, data)
+	if got.String() != want {
+		t.Fatal("SQL differs across BLOB chunk or row boundary")
+	}
+	writer := &jsonExportLimitedWriter{remaining: 40000}
+	if err := ExportSQL(writer, rs, "files"); err != errJSONExportWrite || writer.String() != want[:40000] {
+		t.Fatalf("SQL partial write: %v, %d bytes", err, writer.Len())
 	}
 }

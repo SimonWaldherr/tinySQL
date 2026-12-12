@@ -2,8 +2,9 @@
 
 ## Parsing and formatting
 
-`parseDateTime` dispatches legacy `MM/DD/YYYY` and `DD-Mon-YYYY` dates to their
-matching layout before trying ISO layouts. `parseTimeValue` also reads common
+`parseDateTime` reads `MM/DD/YYYY` and `DD-Mon-YYYY` directly and validates
+the day against the Gregorian calendar. Month abbreviations are English and
+case insensitive. `parseTimeValue` also reads common
 fixed-width clocks and minute-precision SQL timestamps directly. The parsers
 retain their previous accepted layouts, timezone offsets and error behavior.
 In particular, this does not extend the SQLite-named date functions to accept
@@ -174,6 +175,12 @@ SELECT CONVERT(VARCHAR(8), MAKE_DATE(2024, 2, 29), 112); -- 20240229
 ```
 
 ## Measurements
+
+Direct parsing reduced the median for `09/08/2026` from 58.2 to 22.2 ns
+and for `08-Sep-2026` from 68.8 to 29.5 ns. Both versions allocated zero
+bytes per call. ISO date parsing was unchanged at 15.7 ns. The comparison used the corresponding source from `336b73c`
+and five alternating 350 ms samples per version on an Apple M2 Max with
+Go 1.27.5 and `GOMAXPROCS=1`.
 
 Local medians on Apple M2 Max, Go 1.27.2, darwin/arm64, three 300 ms samples:
 

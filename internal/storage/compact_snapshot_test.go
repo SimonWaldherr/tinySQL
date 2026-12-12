@@ -313,3 +313,32 @@ func TestCompactSnapshotFailedSaveKeepsPreviousFile(t *testing.T) {
 		t.Fatalf("failed write changed the previous snapshot: %v", err)
 	}
 }
+
+func TestSnapshotByteReadersPreserveMetadata(t *testing.T) {
+	db := NewDB()
+	defer db.Close()
+	table := NewTable("items", []Column{{Name: "id", Type: IntType}}, false)
+	table.Rows = [][]any{{42}}
+	if err := db.Put("default", table); err != nil {
+		t.Fatal(err)
+	}
+	for _, compact := range []bool{false, true} {
+		var buf bytes.Buffer
+		dump, catalog := snapshotForCheckpoint(db)
+		if err := encodeSnapshot(&buf, dump, catalog, compact, false, []any{uint64(123)}); err != nil {
+			t.Fatal(err)
+		}
+		for _, reader := range []io.Reader{bytes.NewReader(buf.Bytes()), &buf} {
+			var watermark uint64
+			loaded, err := LoadFromReader(reader, &watermark)
+			if err != nil {
+				t.Fatalf("compact=%t reader=%T: %v", compact, reader, err)
+			}
+			got, err := loaded.Get("default", "items")
+			if err != nil || len(got.Rows) != 1 || got.Rows[0][0] != 42 || watermark != 123 {
+				t.Fatalf("compact=%t reader=%T: incomplete image", compact, reader)
+			}
+			loaded.Close()
+		}
+	}
+}

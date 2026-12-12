@@ -22,6 +22,89 @@ the length to its start. Large lengths cannot wrap into an invalid slice. The
 same addition fix applies to VEC_SLICE; its output remains independent of the
 input vector.
 
+### Images, audio and other binary files
+
+Bind a Go `[]byte` parameter to a `BLOB` column. The SQL executor accepts up
+to 64 MiB per BLOB. For a file listing, select the length and a short byte
+range to avoid returning the entire payload to the caller. The start offset
+is zero-based. The storage backend may still need to read the complete row.
+
+```sql
+CREATE TABLE media (id INT, mime TEXT, content BLOB);
+INSERT INTO media VALUES (?, ?, ?);
+SELECT id, mime, BLOB_LENGTH(content) AS bytes,
+       HEX(BLOB_SUBSTR(content, 0, 16)) AS signature
+FROM media;
+```
+
+**Compatibility note.** On native BLOBs, `MD5`, `SHA1`, `SHA256`, `SHA512`
+and `BASE64` previously operated on a formatted decimal list of bytes.
+They now process the bytes themselves. Recompute any stored results derived
+from those calls before comparing them with new results. Digests produced
+by `HASH` and encodings produced by `BLOB_TO_BASE64` are unaffected.
+`BASE64_ENCODE` now accepts native BLOBs as well as strings.
+
+For example, `BASE64(X'00FF')` returns `AP8=` and `SHA256(content)` agrees
+with `HASH('sha256', content)`. For text, `BASE64('deadbeef')` encodes eight
+characters while `BLOB_TO_BASE64('deadbeef')` decodes four hex bytes first.
+
+HEX and Base64 functions allocate the final string once and encode in
+chunks. SQL exports write large BLOB literals in chunks of 16 KiB of input
+while preserving the uppercase `X'...'` syntax. This bounds the additional
+buffer for a large binary cell. The input result set and any buffering by
+the destination are separate.
+
+Median cumulative bytes allocated in three paired 200 ms runs on an Apple
+M2 Max, Go 1.27.5, with one Go worker. Each export writes one row to
+`io.Discard`. The SHA256 comparison includes the correction described above.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| BLOB_TO_BASE64, 1 MiB | 2,801,704 | 1,400,872 |
+| BLOB_HEX, 1 MiB | 4,194,344 | 2,097,192 |
+| HEX, 1 MiB | 12,688,302 | 2,097,168 |
+| SHA256, 1 MiB | 28,613,720 | 144 |
+| SQL export, 1 MiB | 10,589,600 | 41,024 |
+| SQL export, 8 MiB | 102,634,912 | 41,024 |
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine ./internal/exporter -run '^$' -bench '^Benchmark(SQL)?MediaBlob$' -benchmem -benchtime=200ms -count=3
+```
+
+### Text hashing and decoding
+
+`HASH` and the digest functions hash native BLOBs directly. For text, the
+engine uses a local buffer for up to 1 KiB and feeds longer inputs into the
+same digest in 1 KiB blocks. Splitting a UTF-8 character across two blocks
+does not affect the digest because it covers the original bytes.
+
+`UNHEX` accepts an odd number of digits by treating the first digit as the
+low nibble of a byte. Both `UNHEX` and `BASE64_DECODE` build the string
+result in chunks. Wrapped Base64 can require a temporary buffer for the
+remaining input when a line break interrupts a block. `BLOB_FROM_BASE64`
+returns owned bytes and reuses the destination when it retries the URL-safe
+alphabet.
+
+Local medians from three paired 200 ms runs with Go 1.27.5 on an Apple
+M2 Max. The hashing input and the decoded payload each measure 1 MiB.
+Base64 inputs use the standard alphabet with no line breaks.
+
+| Operation | Time before → after | Allocated bytes before → after |
+| --- | ---: | ---: |
+| SHA256 on text | 500 → 441 µs | 1,048,720 → 1,264 |
+| SHA512 on text | 788 → 730 µs | 1,048,848 → 1,456 |
+| UNHEX | 978 → 916 µs | 2,097,168 → 1,048,592 |
+| BASE64_DECODE | 616 → 581 µs | 2,105,360 → 1,056,784 |
+| BLOB_FROM_BASE64 | 985 → 546 µs | 1,056,792 → 1,056,792 |
+
+For 64-byte payloads, `UNHEX` and `BASE64_DECODE` saved one allocation
+each with little change in runtime. Long text hashes trade one or two
+additional small allocations for a bounded working buffer.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkHashEncoding$' -benchmem -benchtime=200ms -count=3
+```
+
 ## Vectors
 
 Flat numeric JSON arrays are parsed into one sized float64 slice without a

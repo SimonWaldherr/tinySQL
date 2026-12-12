@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -21,6 +22,10 @@ func TestImportCSVStreamingErrors(t *testing.T) {
 		opts   ImportOptions
 		want   error
 	}{
+		{"limit during delimiter detection", strings.NewReader("id\n1\n2\n"), ImportOptions{MaxInputBytes: 5}, ErrInputTooLarge},
+		{"source error during gzip detection", io.MultiReader(strings.NewReader("i"), failingCSVReader{}), ImportOptions{}, errCSVSource},
+		{"source error during encoding detection", io.MultiReader(strings.NewReader("id"), failingCSVReader{}), ImportOptions{}, errCSVSource},
+		{"truncated gzip header", strings.NewReader("\x1f\x8b"), ImportOptions{}, io.ErrUnexpectedEOF},
 		{"limit during sampling", strings.NewReader(input), ImportOptions{SampleRecords: 20000, MaxInputBytes: 5000}, ErrInputTooLarge},
 		{"limit during insert", strings.NewReader(input), ImportOptions{SampleRecords: 1, MaxInputBytes: 5000}, ErrInputTooLarge},
 		{"source error", io.MultiReader(strings.NewReader(input), failingCSVReader{}), ImportOptions{SampleRecords: 1}, errCSVSource},
@@ -85,7 +90,7 @@ func TestImportCSVRejectsInvalidUTF16Surrogates(t *testing.T) {
 			t.Fatalf("input %x: error = %v, want invalid UTF-16", data, err)
 		}
 	}
-	decoded, err := decodeUTF16All([]byte{0xff, 0xfe, 0x3d, 0xd8, 0x00, 0xde}, false)
+	decoded, err := decodeUTF16All(bufio.NewReader(bytes.NewReader([]byte{0xff, 0xfe, 0x3d, 0xd8, 0x00, 0xde})), false)
 	if err != nil || string(decoded) != "😀" {
 		t.Fatalf("valid surrogate pair: decoded = %q, error = %v", decoded, err)
 	}
@@ -108,5 +113,46 @@ func TestImportCSVStrictTypesSkipsInvalidRow(t *testing.T) {
 	}
 	if len(table.Rows) != 2 || fmt.Sprint(table.Rows[1][0]) != "3" {
 		t.Fatalf("rows = %v", table.Rows)
+	}
+}
+
+func BenchmarkPrepareUTF16CSV(b *testing.B) {
+	data := append([]byte{0xff, 0xfe}, bytes.Repeat([]byte{'1', 0, ',', 0, 'a', 0, 'b', 0, 'c', 0, '\n', 0}, 50000)...)
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		r, _, _, err := prepareReader(b.Context(), bytes.NewReader(data), &ImportOptions{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if n, err := io.Copy(io.Discard, r); err != nil || n != 300000 {
+			b.Fatalf("bytes=%d err=%v", n, err)
+		}
+	}
+}
+
+func TestPrepareUTF16FragmentedInput(t *testing.T) {
+	for _, tc := range []struct {
+		encoding string
+		data     []byte
+	}{
+		{"utf-16le", []byte{0xff, 0xfe, 'a', 0, 0x3d, 0xd8, 0, 0xde}},
+		{"utf-16be", []byte{0xfe, 0xff, 0, 'a', 0xd8, 0x3d, 0xde, 0}},
+	} {
+		r, enc, _, err := prepareReader(t.Context(), iotest.OneByteReader(bytes.NewReader(tc.data)), &ImportOptions{})
+		if err != nil || enc != tc.encoding {
+			t.Fatalf("encoding=%s err=%v", enc, err)
+		}
+		if data, err := io.ReadAll(r); err != nil || string(data) != "a😀" {
+			t.Fatalf("data=%q err=%v", data, err)
+		}
+		_, _, _, err = prepareReader(t.Context(), bytes.NewReader(append(tc.data, 1)), &ImportOptions{})
+		if err == nil || !strings.Contains(err.Error(), "odd UTF-16") {
+			t.Fatalf("odd input: %v", err)
+		}
+		_, _, _, err = prepareReader(t.Context(), bytes.NewReader(tc.data), &ImportOptions{MaxInputBytes: 7})
+		if !errors.Is(err, ErrInputTooLarge) {
+			t.Fatalf("limit: %v", err)
+		}
 	}
 }

@@ -22,28 +22,39 @@ type compactSnapshotTable struct {
 }
 
 func snapshotDecoder(r io.Reader) (*gob.Decoder, bool, error) {
-	br := bufio.NewReaderSize(r, serializationBufferSize)
-	first, err := br.Peek(1)
+	// GOB reads directly from a byte reader. Reuse an existing buffer or
+	// in-memory reader and put the legacy length byte back after probing.
+	br, ok := r.(interface {
+		io.Reader
+		io.ByteScanner
+	})
+	if !ok {
+		br = bufio.NewReaderSize(r, serializationBufferSize)
+	}
+	first, err := br.ReadByte()
+	if err == io.EOF {
+		return gob.NewDecoder(br), false, nil
+	}
 	if err != nil {
-		if !errors.Is(err, io.EOF) {
+		return nil, false, err
+	}
+	if first != compactSnapshotMagic[0] {
+		if err := br.UnreadByte(); err != nil {
 			return nil, false, err
 		}
 		return gob.NewDecoder(br), false, nil
 	}
-	if first[0] != compactSnapshotMagic[0] {
-		return gob.NewDecoder(br), false, nil
-	}
-	magic, err := br.Peek(len(compactSnapshotMagic))
-	if err != nil {
+	var magic [len(compactSnapshotMagic)]byte
+	magic[0] = first
+	if _, err := io.ReadFull(br, magic[1:]); err != nil {
 		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
 		return nil, true, fmt.Errorf("read compact GOB snapshot header: %w", err)
 	}
-	if string(magic) != compactSnapshotMagic {
-		return nil, true, fmt.Errorf("unsupported GOB snapshot header %q", magic)
+	if string(magic[:]) != compactSnapshotMagic {
+		return nil, true, fmt.Errorf("unsupported GOB snapshot header %q", magic[:])
 	}
-	_, _ = br.Discard(len(compactSnapshotMagic))
 	return gob.NewDecoder(br), true, nil
 }
 

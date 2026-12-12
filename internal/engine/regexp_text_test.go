@@ -8,7 +8,7 @@ import (
 
 func TestRegexpTextOperationsMatchGo(t *testing.T) {
 	columns := map[string]int{"text": 0, "replacement": 1}
-	for _, pattern := range []string{"", "abc", "é", `^abc$`, `(?m)^abc$`, `\babc\b`, `a(b)(c)`, `(?i)s`, `a{3}`, `\x{FFFD}`, `\.`, `a([0-9]{2})`, `^a[0-9]{2}`, `[0-9]{2}$`, `^a[0-9]{2}$`, `aa[0-9]`} {
+	for _, pattern := range []string{"", "abc", "é", `^abc$`, `(?m)^abc$`, `\babc\b`, `a(b)(c)`, `(?i)s`, `a{3}`, `\x{FFFD}`, `\.`, `a([0-9]{2})`, `^a[0-9]{2}`, `[0-9]{2}$`, `^a[0-9]{2}$`, `aa[0-9]`, `[a-z]{2}[0-9]`, `([a-z])(\d{2})`, `[ab]{2}`} {
 		re := regexp.MustCompile(pattern)
 		args := []Expr{&VarRef{Name: "text"}, &Literal{Val: pattern}, &VarRef{Name: "replacement"}}
 		extract := compileRawValue(columns, &FuncCall{Name: "REGEXP_EXTRACT", Args: args[:2]})

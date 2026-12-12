@@ -3,11 +3,7 @@
 package engine
 
 import (
-	"crypto/md5"
 	crand "crypto/rand"
-	"crypto/sha1"
-	"crypto/sha256"
-	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -93,9 +89,9 @@ func evalHex(env ExecEnv, args []Expr, row Row) (any, error) {
 		return nil, nil
 	}
 	if b, ok := val.([]byte); ok {
-		return fmt.Sprintf("%X", b), nil
+		return encodeBlobHex(b, "0123456789ABCDEF"), nil
 	}
-	return fmt.Sprintf("%X", []byte(valueText(val))), nil
+	return encodeBlobHex([]byte(valueText(val)), "0123456789ABCDEF"), nil
 }
 
 func evalUnhex(env ExecEnv, args []Expr, row Row) (any, error) {
@@ -107,19 +103,28 @@ func evalUnhex(env ExecEnv, args []Expr, row Row) (any, error) {
 		return nil, err
 	}
 	s := valueText(val)
+	var out strings.Builder
+	out.Grow(len(s)/2 + len(s)%2)
+	// SQL accepts an odd digit count as if prefixed by a zero.
 	if len(s)%2 != 0 {
-		s = "0" + s
+		digit := blobHexDigits[s[0]]
+		if digit == 0xff {
+			return nil, fmt.Errorf("UNHEX: invalid hex string")
+		}
+		out.WriteByte(digit & 15)
+		s = s[1:]
 	}
-	// fmt.Sscanf(s[i:i+2], "%02X", &b) per byte pair used to drive this: each
-	// call re-parses the "%02X" format string and goes through reflection to
-	// set b, which dominates UNHEX's cost far more than the actual decode
-	// work. encoding/hex accepts the same upper/lower-case hex digits in one
-	// allocation-bounded pass.
-	result, err := hex.DecodeString(s)
-	if err != nil {
-		return nil, fmt.Errorf("UNHEX: invalid hex string")
+	var chunk [1024]byte
+	for len(s) > 0 {
+		size := min(len(s), 2*len(chunk))
+		n, err := hex.Decode(chunk[:], []byte(s[:size]))
+		if err != nil {
+			return nil, fmt.Errorf("UNHEX: invalid hex string")
+		}
+		out.Write(chunk[:n])
+		s = s[size:]
 	}
-	return string(result), nil
+	return out.String(), nil
 }
 
 func evalUuid(env ExecEnv, args []Expr, row Row) (any, error) {
@@ -131,92 +136,15 @@ func evalUuid(env ExecEnv, args []Expr, row Row) (any, error) {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:]), nil
 }
 
-func evalMD5(env ExecEnv, args []Expr, row Row) (any, error) {
+func evalDigest(env ExecEnv, args []Expr, row Row, algorithm string) (any, error) {
 	if len(args) != 1 {
-		return nil, fmt.Errorf("MD5 expects 1 argument")
+		return nil, fmt.Errorf("%s expects 1 argument", strings.ToUpper(algorithm))
 	}
-
 	val, err := evalExpr(env, args[0], row)
-	if err != nil {
+	if err != nil || val == nil {
 		return nil, err
 	}
-
-	if val == nil {
-		return nil, nil
-	}
-
-	str := valueText(val)
-
-	// MD5 hash
-	hasher := md5.New()
-	hasher.Write([]byte(str))
-	return fmt.Sprintf("%x", hasher.Sum(nil)), nil
-}
-
-func evalSHA1(env ExecEnv, args []Expr, row Row) (any, error) {
-	if len(args) != 1 {
-		return nil, fmt.Errorf("SHA1 expects 1 argument")
-	}
-
-	val, err := evalExpr(env, args[0], row)
-	if err != nil {
-		return nil, err
-	}
-
-	if val == nil {
-		return nil, nil
-	}
-
-	str := valueText(val)
-
-	// SHA1 hash
-	hasher := sha1.New()
-	hasher.Write([]byte(str))
-	return fmt.Sprintf("%x", hasher.Sum(nil)), nil
-}
-
-func evalSHA256(env ExecEnv, args []Expr, row Row) (any, error) {
-	if len(args) != 1 {
-		return nil, fmt.Errorf("SHA256 expects 1 argument")
-	}
-
-	val, err := evalExpr(env, args[0], row)
-	if err != nil {
-		return nil, err
-	}
-
-	if val == nil {
-		return nil, nil
-	}
-
-	str := valueText(val)
-
-	// SHA256 hash
-	hasher := sha256.New()
-	hasher.Write([]byte(str))
-	return fmt.Sprintf("%x", hasher.Sum(nil)), nil
-}
-
-func evalSHA512(env ExecEnv, args []Expr, row Row) (any, error) {
-	if len(args) != 1 {
-		return nil, fmt.Errorf("SHA512 expects 1 argument")
-	}
-
-	val, err := evalExpr(env, args[0], row)
-	if err != nil {
-		return nil, err
-	}
-
-	if val == nil {
-		return nil, nil
-	}
-
-	str := valueText(val)
-
-	// SHA512 hash
-	hasher := sha512.New()
-	hasher.Write([]byte(str))
-	return fmt.Sprintf("%x", hasher.Sum(nil)), nil
+	return hashValue(algorithm, val)
 }
 
 func evalBase64(env ExecEnv, args []Expr, row Row) (any, error) {
@@ -233,11 +161,10 @@ func evalBase64(env ExecEnv, args []Expr, row Row) (any, error) {
 		return nil, nil
 	}
 
-	str := valueText(val)
-
-	// Base64 encode
-	encoded := base64.StdEncoding.EncodeToString([]byte(str))
-	return encoded, nil
+	if data, ok := val.([]byte); ok {
+		return encodeBlobBase64(blobSource{raw: data}), nil
+	}
+	return encodeBlobBase64(blobSource{text: valueText(val)}), nil
 }
 
 func evalBase64Decode(env ExecEnv, args []Expr, row Row) (any, error) {
@@ -256,11 +183,32 @@ func evalBase64Decode(env ExecEnv, args []Expr, row Row) (any, error) {
 
 	str := valueText(val)
 
-	// Base64 decode
-	decoded, err := base64.StdEncoding.DecodeString(str)
-	if err != nil {
-		return nil, fmt.Errorf("BASE64_DECODE: %v", err)
+	// Normally each 1024 input bytes yields exactly 768 decoded bytes.
+	// A short intermediate block indicates line breaks or early padding.
+	// Decode the remaining suffix as a unit in that case, preserving Go's
+	// handling of newlines and offsets for malformed input.
+	var out strings.Builder
+	out.Grow(base64.StdEncoding.DecodedLen(len(str)))
+	var chunk [768]byte
+	for offset := 0; offset < len(str); {
+		size := min(len(str)-offset, 1024)
+		n, err := base64.StdEncoding.Decode(chunk[:], []byte(str[offset:offset+size]))
+		if size == 1024 && n < len(chunk) && offset+size < len(str) {
+			var rest []byte
+			rest, err = base64.StdEncoding.DecodeString(str[offset:])
+			if err == nil {
+				out.Write(rest)
+				break
+			}
+		}
+		if err != nil {
+			if at, ok := err.(base64.CorruptInputError); ok {
+				err = at + base64.CorruptInputError(offset)
+			}
+			return nil, fmt.Errorf("BASE64_DECODE: %v", err)
+		}
+		out.Write(chunk[:n])
+		offset += size
 	}
-
-	return string(decoded), nil
+	return out.String(), nil
 }

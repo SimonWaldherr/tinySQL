@@ -23,6 +23,54 @@ cache:
 - `UPPER` and `LOWER`: raw evaluation avoids the function-call scratch pool and
   argument wrappers. Unicode conversion still uses the standard library.
 
+## URL lookup, string operations and conversions
+
+`URL_QUERY_GET(url, key)` returns the first valid decoded value. A missing
+key yields NULL and a bare key yields an empty string. The lookup skips
+malformed fields as Go's `URL.Query` does. For up to 256 ampersands it checks
+the configured parameter limit with an equivalent number of empty fields
+and then decodes only keys and candidate values. Larger queries use
+`URL.Query` directly. Short values from long URLs are copied to avoid
+retaining the entire input.
+
+For `URL_RESOLVE('https://example.org/media/', path)`, a compiled projection
+parses the literal base once. Parameterized bases and malformed literals
+keep runtime evaluation. Relative paths, escapes and fragments follow
+Go's `net/url` rules.
+
+`REVERSE` walks UTF-8 code points from the end. Each malformed byte still
+produces a replacement character. `CONCAT` and `CONCAT_WS` evaluate each
+argument once before sizing the result. They skip NULL and retain empty
+strings. Calls with more than eight fields allocate a slice of string headers.
+
+`CAST` and `CONVERT` reuse text values when no formatting or length change
+is needed. A byte count within a VARCHAR limit guarantees that the code
+point count also fits. CHAR and NCHAR still pad short values. Boolean
+conversion preserves the separate rules for CAST, CONVERT and column
+assignment. Invalid Boolean text in `TRY_CONVERT` returns NULL without
+constructing a discarded error.
+
+### Per-row measurements
+
+Medians from three paired 200 ms runs on Apple M2 Max with Go 1.27.5.
+The benchmark evaluates prepared expressions on a single row. Timings
+varied with host load. The 81-parameter URL has the requested key first.
+
+| Expression | Time before → after | Allocated bytes before → after |
+| --- | ---: | ---: |
+| URL_QUERY_GET, 4 parameters | 1,498 → 689 ns | 632 → 168 |
+| URL_QUERY_GET, 81 parameters | 20.5 → 3.85 µs | 5,688 → 168 |
+| URL_RESOLVE, literal base | 1,727 → 1,142 ns | 536 → 392 |
+| REVERSE, 4 KiB ASCII | 45.8 → 17.3 µs | 21,265 → 4,112 |
+| REVERSE, mixed UTF-8 | 61.7 → 46.8 µs | 20,496 → 8,208 |
+| CONCAT, five arguments | 514 → 319 ns | 192 → 80 |
+| CONVERT to VARCHAR(128), short text | 80.7 → 18.0 ns | 16 → 0 |
+| TRY_CONVERT to BOOL, invalid text | 64.7 → 17.2 ns | 16 → 0 |
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkURLStringConversion$' -benchmem -benchtime=200ms -count=3
+```
+
 ## Correctness change
 
 A nonmatching `IN` list containing NULL now produces UNKNOWN, as does its
@@ -132,4 +180,39 @@ control timings moved by less than 1%.
 GOMAXPROCS=2 go test ./internal/engine -run '^$' \
   -bench '^Benchmark(WhereEqualityAlternatives|BetweenCountScan)$' \
   -benchmem -count=7 -benchtime=150ms
+```
+
+## Whole-row substring search
+
+```sql
+SELECT id FROM orders
+WHERE CONTAINS_ALL(ROW_TO_TEXT(), 'urgent', 'widget');
+```
+
+`ROW_TO_TEXT()` separates column values with spaces. A nonempty term
+without a space can only match inside a single column. For up to 64 such
+literal terms, the raw WHERE filter tracks which terms still need a match.
+It stops after the first hit for `CONTAINS_ANY` or the last required hit for
+`CONTAINS_ALL`. It skips numeric formatting when none of the remaining terms
+can occur in the printed number.
+
+Phrases can match across columns. A space, an empty term or more than 64
+terms keeps the joined-text comparison. Bound parameters are evaluated at
+execution time. Percent signs and underscores remain literal characters.
+
+The benchmarks scan 20,000 rows with three text and two numeric values.
+The first query returns matching IDs. The other three have no hits, so
+their allocation figures include no result rows. Medians of five alternating
+runs against `336b73c` on an Apple M2 Max with Go 1.27.5 and two Go workers:
+
+| Search | Time per query | Allocated bytes per query |
+| --- | ---: | ---: |
+| All of number, lorem, 123 | 7.16 → 4.67 ms | 4,052,674 → 87,532 |
+| All of number, lorem, missing | 6.81 → 2.32 ms | 3,966,258 → 1,042 |
+| Either of two absent words | 6.86 → 1.96 ms | 3,966,201 → 1,039 |
+| Either of two absent phrases | 6.63 → 6.63 ms | 3,966,209 → 3,966,214 |
+
+```sh
+GOMAXPROCS=2 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkContains(AllRowScan|RowText)$' -benchmem -count=5 -benchtime=150ms
 ```

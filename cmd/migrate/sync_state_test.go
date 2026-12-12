@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -299,16 +301,27 @@ func TestComputeRowKeyAndRowContentHash(t *testing.T) {
 		t.Fatalf("computeRowKey collided for different keys: %q", k1)
 	}
 
-	h1 := rowContentHash([]any{int64(1), "alice", 30})
-	h2 := rowContentHash([]any{int64(1), "alice", 30})
+	h1 := rowContentHash([]any{int64(1), "alice", 30}, "")
+	h2 := rowContentHash([]any{int64(1), "alice", 30}, "")
 	if h1 != h2 {
 		t.Fatalf("rowContentHash not deterministic: %q vs %q", h1, h2)
 	}
-	h3 := rowContentHash([]any{int64(1), "alice", 31})
+	h3 := rowContentHash([]any{int64(1), "alice", 31}, "")
 	if h1 == h3 {
 		t.Fatalf("rowContentHash collided for different content: %q", h1)
 	}
 	if len(h1) != 64 {
 		t.Errorf("expected 64-char hex sha256 digest, got %d chars: %q", len(h1), h1)
+	}
+}
+
+func TestRowContentHashBinaryCompatibility(t *testing.T) {
+	blob := []byte{0, 0xff, 0x1f, 0x80}
+	row := []any{int64(42), blob, nil, true}
+	want := fmt.Sprintf("%x", sha256.Sum256([]byte("42\x1f"+string(blob)+"\x1f\x00NULL\x1ftrue")))
+	for _, previous := range []string{"", want, "old"} {
+		if got := rowContentHash(row, previous); got != want {
+			t.Fatalf("got %s, want %s", got, want)
+		}
 	}
 }

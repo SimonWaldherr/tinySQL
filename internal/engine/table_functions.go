@@ -9,6 +9,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 
@@ -276,77 +277,72 @@ func (f *CSVTableFunc) Execute(ctx context.Context, args []Expr, env ExecEnv, ro
 	return &ResultSet{Cols: cols, Rows: rows}, nil
 }
 
-// ==================== Helper functions (to be implemented) ====================
+// A table function owns its decoded objects. Normalize only top-level
+// keys, sharing the spelling of each column across rows of this result.
+type jsonTableColumns map[string]string
 
-// Decoded objects are owned by this result. Reuse their map when keys already
-// have the required casing; no stored/native JSON value is passed here.
-func jsonTableRow(value any) Row {
-	if object, ok := value.(map[string]any); ok {
-		lower := true
-		for key := range object {
-			if strings.ToLower(key) != key {
-				lower = false
-				break
-			}
-		}
-		if lower {
-			return Row(object)
-		}
-		row := make(Row, len(object))
-		for key, value := range object {
-			row[strings.ToLower(key)] = value
-		}
-		return row
+func (cols jsonTableColumns) row(value any) Row {
+	object, ok := value.(map[string]any)
+	if !ok {
+		cols["value"] = "value"
+		return Row{"value": value}
 	}
-	return Row{"value": value}
+	var buf [8]string
+	rename := buf[:0]
+	for key := range object {
+		lower, known := cols[key]
+		if !known {
+			lower = strings.ToLower(key)
+			cols[key] = lower
+		}
+		if key != lower {
+			rename = append(rename, key)
+		}
+	}
+	// Prefer a literal lowercase key. For other collisions, settle ties
+	// by source spelling so the result does not depend on map iteration.
+	sort.Strings(rename)
+	for _, key := range rename {
+		lower := cols[key]
+		if _, exists := object[lower]; !exists {
+			object[lower] = object[key]
+		}
+		delete(object, key)
+	}
+	return Row(object)
+}
+
+func (cols jsonTableColumns) names() []string {
+	names := make([]string, 0, len(cols))
+	for _, name := range cols {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return slices.Compact(names)
 }
 
 func parseJSONToTable(jsonStr string, spec string) (*ResultSet, error) {
-	// Try to unmarshal JSON. Accept either a single object or an array of objects.
-	var anyv any
-	if err := json.Unmarshal([]byte(jsonStr), &anyv); err != nil {
+	var value any
+	if err := json.Unmarshal([]byte(jsonStr), &value); err != nil {
 		return nil, fmt.Errorf("parse JSON: %v", err)
 	}
-
-	switch v := anyv.(type) {
-	case []any:
-		// Array: each element may be an object or primitive
-		colsSet := map[string]struct{}{}
-		rows := make([]Row, 0, len(v))
-		for _, item := range v {
-			r := jsonTableRow(item)
-			for k := range r {
-				colsSet[k] = struct{}{}
-			}
-			rows = append(rows, r)
-		}
-		cols := make([]string, 0, len(colsSet))
-		for c := range colsSet {
-			cols = append(cols, c)
-		}
-		sort.Strings(cols)
-
-		return &ResultSet{Cols: cols, Rows: rows}, nil
-	case map[string]any:
-		// Single object -> treat as single-row table with object keys
-		cols := make([]string, 0, len(v))
-		for k := range v {
-			cols = append(cols, strings.ToLower(k))
-		}
-		sort.Strings(cols)
-		r := jsonTableRow(v)
-		return &ResultSet{Cols: cols, Rows: []Row{r}}, nil
-	default:
-		// Primitive -> single-column table
-		return &ResultSet{Cols: []string{"value"}, Rows: []Row{{"value": v}}}, nil
+	items, ok := value.([]any)
+	if !ok {
+		items = []any{value}
 	}
+	cols := jsonTableColumns{}
+	rows := make([]Row, len(items))
+	for i, item := range items {
+		rows[i] = cols.row(item)
+	}
+	return &ResultSet{Cols: cols.names(), Rows: rows}, nil
 }
 
 func parseJSONLinesToTable(jsonlStr string) (*ResultSet, error) {
 	scanner := bufio.NewScanner(strings.NewReader(jsonlStr))
 	// The source is already resident; allow a full input-sized JSON record.
 	scanner.Buffer(make([]byte, 4096), max(bufio.MaxScanTokenSize, len(jsonlStr)+1))
-	colsSet := map[string]struct{}{}
+	cols := jsonTableColumns{}
 	rows := []Row{}
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
@@ -357,21 +353,12 @@ func parseJSONLinesToTable(jsonlStr string) (*ResultSet, error) {
 		if err := json.Unmarshal(line, &anyv); err != nil {
 			return nil, fmt.Errorf("parse JSONL line: %v", err)
 		}
-		r := jsonTableRow(anyv)
-		for k := range r {
-			colsSet[k] = struct{}{}
-		}
-		rows = append(rows, r)
+		rows = append(rows, cols.row(anyv))
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
-	cols := make([]string, 0, len(colsSet))
-	for c := range colsSet {
-		cols = append(cols, c)
-	}
-	sort.Strings(cols)
-	return &ResultSet{Cols: cols, Rows: rows}, nil
+	return &ResultSet{Cols: cols.names(), Rows: rows}, nil
 }
 
 // Note: CSV parsing is now delegated to importer.ImportCSV in CSVTableFunc.Execute.

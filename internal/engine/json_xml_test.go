@@ -85,6 +85,8 @@ func TestJSONTableOwnedRows(t *testing.T) {
 		{`[{"id":1,"name":"a"},{"ID":2,"Nested":{"UP":true}},null,[1,2]]`, []string{"id", "name", "nested", "value"}, []Row{{"id": float64(1), "name": "a"}, {"id": float64(2), "nested": map[string]any{"UP": true}}, {"value": nil}, {"value": []any{float64(1), float64(2)}}}},
 		{`{"NAME":"a","id":1}`, []string{"id", "name"}, []Row{{"name": "a", "id": float64(1)}}},
 		{`[]`, []string{}, []Row{}},
+		{`{"Id":1,"ID":2}`, []string{"id"}, []Row{{"id": float64(2)}}},
+		{`[{"Äpfel":1,"ID":3,"id":2},{"äpfel":4}]`, []string{"id", "äpfel"}, []Row{{"äpfel": float64(1), "id": float64(2)}, {"äpfel": float64(4)}}},
 		{`null`, []string{"value"}, []Row{{"value": nil}}},
 	} {
 		got, err := parseJSONToTable(tc.input, "")

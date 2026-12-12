@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"hash/fnv"
 	"math"
 	"math/bits"
@@ -142,15 +143,54 @@ func evalURLQueryGet(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 	if err != nil || key == nil {
 		return nil, err
 	}
-	u, err := url.Parse(valueText(raw))
+	input := valueText(raw)
+	u, err := url.Parse(input)
 	if err != nil {
 		return nil, fmt.Errorf("URL_QUERY_GET: %w", err)
 	}
-	values, ok := u.Query()[valueText(key)]
-	if !ok || len(values) == 0 {
+	value, found := firstQueryValue(u, valueText(key))
+	if !found {
 		return nil, nil
 	}
-	return values[0], nil
+	// Unescaped substrings may still point into the complete URL.
+	if len(input) > 4096 && len(value) < len(input)/4 {
+		value = strings.Clone(value)
+	}
+	return value, nil
+}
+
+// ParseQuery enforces the process's urlmaxqueryparams setting before
+// decoding any fields. An equal number of empty fields exercises the same
+// limit without building a map of unrelated values.
+var emptyQueryFields = strings.Repeat("&", 256)
+
+func firstQueryValue(u *url.URL, key string) (string, bool) {
+	query := u.RawQuery
+	count := strings.Count(query, "&")
+	if count > len(emptyQueryFields) {
+		values := u.Query()[key]
+		if len(values) == 0 {
+			return "", false
+		}
+		return values[0], true
+	}
+	if _, err := url.ParseQuery(emptyQueryFields[:count]); err != nil {
+		return "", false
+	}
+	for field := range strings.SplitSeq(query, "&") {
+		if field == "" || strings.Contains(field, ";") {
+			continue
+		}
+		name, value, _ := strings.Cut(field, "=")
+		name, err := url.QueryUnescape(name)
+		if err != nil || name != key {
+			continue
+		}
+		if decoded, err := url.QueryUnescape(value); err == nil {
+			return decoded, true
+		}
+	}
+	return "", false
 }
 
 // evalURLResolve resolves a relative reference against an absolute or relative
@@ -171,6 +211,10 @@ func evalURLResolve(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("URL_RESOLVE base: %w", err)
 	}
+	return resolveURLReference(base, referenceValue)
+}
+
+func resolveURLReference(base *url.URL, referenceValue any) (any, error) {
 	reference, err := url.Parse(valueText(referenceValue))
 	if err != nil {
 		return nil, fmt.Errorf("URL_RESOLVE reference: %w", err)
@@ -257,40 +301,85 @@ func evalHashFunc(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 	if algVal == nil || textVal == nil {
 		return nil, nil
 	}
-	alg := strings.ToLower(valueText(algVal))
-	// Hash the actual bytes. fmt.Sprintf("%v", []byte{...}) renders a decimal
-	// list ("[104 105]"), so a BLOB would otherwise be hashed as that text
-	// rather than its bytes, yielding a digest of the wrong data.
-	var data []byte
-	switch v := textVal.(type) {
-	case []byte:
-		data = v
-	case string:
-		data = []byte(v)
-	default:
-		data = []byte(valueText(textVal))
-	}
+	return hashValue(strings.ToLower(valueText(algVal)), textVal)
+}
 
+func hashValue(alg string, textVal any) (any, error) {
+	if data, ok := textVal.([]byte); ok {
+		return hashBytes(alg, data)
+	}
+	text := valueText(textVal)
+	// Keep the one-shot hash for short SQL values without allocating a
+	// byte slice per row. Long strings are fed to the digest in blocks.
+	var buf [1024]byte
+	if len(text) <= len(buf) {
+		n := copy(buf[:], text)
+		return hashBytes(alg, buf[:n])
+	}
+	return hashLongText(alg, text)
+}
+
+func hashLongText(alg, text string) (any, error) {
+	var h hash.Hash
+	switch alg {
+	case "md5":
+		h = md5.New()
+	case "sha1":
+		h = sha1.New()
+	case "sha256":
+		h = sha256.New()
+	case "sha512":
+		h = sha512.New()
+	case "fnv":
+		h = fnv.New64a()
+	default:
+		return nil, unknownHash(alg)
+	}
+	var buf [1024]byte
+	for len(text) > 0 {
+		n := copy(buf[:], text)
+		if _, err := h.Write(buf[:n]); err != nil {
+			return nil, err
+		}
+		text = text[n:]
+	}
+	return digestHex(h.Sum(nil)), nil
+}
+
+func unknownHash(alg string) error {
+	return fmt.Errorf("HASH: unknown algorithm %q (use md5/sha1/sha256/sha512/fnv)", alg)
+}
+
+func hashBytes(alg string, data []byte) (any, error) {
+	var sum []byte
 	switch alg {
 	case "md5":
 		h := md5.Sum(data)
-		return hex.EncodeToString(h[:]), nil
+		sum = h[:]
 	case "sha1":
 		h := sha1.Sum(data)
-		return hex.EncodeToString(h[:]), nil
+		sum = h[:]
 	case "sha256":
 		h := sha256.Sum256(data)
-		return hex.EncodeToString(h[:]), nil
+		sum = h[:]
 	case "sha512":
 		h := sha512.Sum512(data)
-		return hex.EncodeToString(h[:]), nil
+		sum = h[:]
 	case "fnv":
 		h := fnv.New64a()
 		h.Write(data)
-		return fmt.Sprintf("%016x", h.Sum64()), nil
+		var digest [8]byte
+		sum = h.Sum(digest[:0])
 	default:
-		return nil, fmt.Errorf("HASH: unknown algorithm %q (use md5/sha1/sha256/sha512/fnv)", alg)
+		return nil, unknownHash(alg)
 	}
+	return digestHex(sum), nil
+}
+
+func digestHex(sum []byte) string {
+	var encoded [sha512.Size * 2]byte
+	n := hex.Encode(encoded[:], sum)
+	return string(encoded[:n])
 }
 
 // ─────────────────────────── BITMAP helpers ──────────────────────────────────
@@ -658,7 +747,24 @@ func (s blobSource) at(i int) byte {
 // blobHexString renders raw bytes as lowercase hex. Used only by BLOB_HEX, which
 // exists to produce text; functions returning a blob return the bytes themselves.
 func blobHexString(b []byte) string {
-	return hex.EncodeToString(b)
+	return encodeBlobHex(b, "0123456789abcdef")
+}
+
+// Size the result once. A second full-size conversion buffer would
+// temporarily double the memory needed for the encoded media.
+func encodeBlobHex(data []byte, digits string) string {
+	var out strings.Builder
+	out.Grow(hex.EncodedLen(len(data)))
+	var buf [1024]byte
+	for len(data) > 0 {
+		n := min(len(data), len(buf)/2)
+		for i, b := range data[:n] {
+			buf[2*i], buf[2*i+1] = digits[b>>4], digits[b&15]
+		}
+		out.Write(buf[:2*n])
+		data = data[n:]
+	}
+	return out.String()
 }
 
 func blobLengthValue(v any) (any, error) {
@@ -703,7 +809,7 @@ func blobHexValue(v any) (any, error) {
 			}
 			return strings.ToLower(s.text), nil
 		}
-		return hex.EncodeToString([]byte(s.text)), nil
+		return blobHexString([]byte(s.text)), nil
 	}
 	b, err := blobDecode(v)
 	if err != nil {
@@ -874,11 +980,34 @@ func blobToBase64Value(v any) (any, error) {
 	if v == nil {
 		return nil, nil
 	}
-	b, err := blobDecode(v)
+	source, err := readBlobSource(v)
 	if err != nil {
 		return nil, err
 	}
-	return base64.StdEncoding.EncodeToString(b), nil
+	return encodeBlobBase64(source), nil
+}
+
+func encodeBlobBase64(source blobSource) string {
+	var out strings.Builder
+	size := source.len()
+	out.Grow(base64.StdEncoding.EncodedLen(size))
+	// Every non-final chunk is a multiple of three. Borrow native bytes
+	// directly and decode legacy HEX strings one chunk at a time.
+	var decoded [768]byte
+	var encoded [1024]byte
+	for start := 0; start < size; start += len(decoded) {
+		n := min(size-start, len(decoded))
+		var data []byte
+		if source.raw != nil {
+			data = source.raw[start : start+n]
+		} else {
+			data = decoded[:n]
+			source.copyTo(data, start)
+		}
+		base64.StdEncoding.Encode(encoded[:], data)
+		out.Write(encoded[:base64.StdEncoding.EncodedLen(n)])
+	}
+	return out.String()
 }
 
 // evalBlobToBase64 encodes a BLOB as a base64 string.
@@ -902,25 +1031,17 @@ func blobFromBase64Value(v any) (any, error) {
 		return nil, fmt.Errorf("BLOB_FROM_BASE64: argument must be a string, got %T", v)
 	}
 	s = strings.TrimSpace(s)
-	if strings.ContainsAny(s, "-_") {
-		// Standard base64 rejects these bytes, so decoding it first would only
-		// allocate a discarded buffer. Keep URL-safe errors for invalid input.
-		b, err := base64.URLEncoding.DecodeString(s)
-		if err != nil {
-			return nil, fmt.Errorf("BLOB_FROM_BASE64: %w", err)
-		}
-		return b, nil
-	}
-	b, err := base64.StdEncoding.DecodeString(s)
+	// Standard input needs one pass. Retry the URL alphabet in the same
+	// destination, preserving the URL decoder's diagnostic on failure.
+	dst := make([]byte, base64.StdEncoding.DecodedLen(len(s)))
+	n, err := base64.StdEncoding.Decode(dst, []byte(s))
 	if err != nil {
-		// The final URL-safe error is part of the existing error contract,
-		// including when the input contains '+' or '/'.
-		b, err = base64.URLEncoding.DecodeString(s)
+		n, err = base64.URLEncoding.Decode(dst, []byte(s))
 		if err != nil {
 			return nil, fmt.Errorf("BLOB_FROM_BASE64: %w", err)
 		}
 	}
-	return b, nil
+	return dst[:n], nil
 }
 
 // evalBlobFromBase64 decodes a base64 string into an owned BLOB.

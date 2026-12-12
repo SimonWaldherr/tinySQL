@@ -10,6 +10,8 @@ package engine
 import (
 	"cmp"
 	"fmt"
+	"math/bits"
+	"strconv"
 	"strings"
 )
 
@@ -892,14 +894,69 @@ func buildRawFilterFTSMatch(colIndex map[string]int, ex *FuncCall) func([]any) (
 	}
 }
 
-// buildRawFilterContains compiles CONTAINS_ALL/CONTAINS_ANY with literal
-// string terms into a closure that evaluates the searched text once per row
-// (reusing the raw-path evalRawExpr, so a ROW_TO_TEXT() first argument still
-// gets its cheap precomputed-column-index handling) and checks it against
-// precompiled lowercase terms directly, skipping the generic
-// rawCallScratchPool + map-dispatch path used for arbitrary function calls.
-// Must stay behaviorally identical to evalContainsAll/evalContainsAny in
-// fts.go (same case-insensitive substring semantics, same nil-text handling).
+// A nonempty term without spaces cannot span ROW_TO_TEXT's column
+// separator. Track outstanding terms per row so each column is formatted
+// at most once and a shared plan never retains mutable match state.
+func buildColumnContains(cols []int, terms []string, all bool) func([]any) (bool, error) {
+	if len(terms) > 64 {
+		return nil
+	}
+	var numeric uint64
+	for i, term := range terms {
+		if term == "" || strings.Contains(term, " ") {
+			return nil
+		}
+		// Include exponent notation and the lowercase forms of NaN and ±Inf.
+		if strings.Trim(term, "0123456789+-.einaf") == "" {
+			numeric |= uint64(1) << i
+		}
+	}
+	initial := uint64(1)<<len(terms) - 1
+	return func(raw []any) (bool, error) {
+		pending := initial
+		var buf [32]byte
+		for _, col := range cols {
+			if col < 0 || col >= len(raw) || raw[col] == nil {
+				continue
+			}
+			mask := pending
+			switch raw[col].(type) {
+			case int, int64, float64:
+				mask &= numeric
+				if mask == 0 {
+					continue
+				}
+			}
+			// Match valueText's formatting without retaining numeric strings.
+			var text string
+			switch v := raw[col].(type) {
+			case int:
+				text = string(strconv.AppendInt(buf[:0], int64(v), 10))
+			case int64:
+				text = string(strconv.AppendInt(buf[:0], v, 10))
+			case float64:
+				text = strings.ToLower(string(strconv.AppendFloat(buf[:0], v, 'g', -1, 64)))
+			default:
+				text = strings.ToLower(valueText(v))
+			}
+			for ; mask != 0; mask &= mask - 1 {
+				i := bits.TrailingZeros64(mask)
+				if strings.Contains(text, terms[i]) {
+					if !all {
+						return true, nil
+					}
+					pending &^= uint64(1) << i
+					if pending == 0 {
+						return true, nil
+					}
+				}
+			}
+		}
+		return false, nil
+	}
+}
+
+// buildRawFilterContains compiles literal substring terms once per plan.
 func buildRawFilterContains(colIndex map[string]int, ex *FuncCall) func([]any) (bool, error) {
 	if len(ex.Args) < 2 || !isSimpleRawExpr(ex.Args[0]) || exprHasRowAwareFuncCall(ex.Args[0]) {
 		return nil
@@ -907,7 +964,7 @@ func buildRawFilterContains(colIndex map[string]int, ex *FuncCall) func([]any) (
 	terms := make([]string, 0, len(ex.Args)-1)
 	for _, arg := range ex.Args[1:] {
 		lit, ok := arg.(*Literal)
-		if !ok {
+		if !ok || lit.Parameter {
 			return nil
 		}
 		s, ok := lit.Val.(string)
@@ -917,13 +974,15 @@ func buildRawFilterContains(colIndex map[string]int, ex *FuncCall) func([]any) (
 		terms = append(terms, strings.ToLower(s))
 	}
 	all := ex.Name == "CONTAINS_ALL"
-	// Eager, not lazy: this plan is captured by the closure below, and that
-	// closure can end up in a cached plan template (see
-	// loadSimpleSelectPlanTemplate) shared by concurrently executing
-	// statements. Building rowTextCols on first use would then be a write
-	// from two goroutines at once.
-	plan := &simpleSelectPlan{colIndex: colIndex, rowTextCols: rawRowTextColumns(colIndex)}
 	textExpr := ex.Args[0]
+	// Cached plans can execute concurrently. Resolve column order eagerly.
+	cols := rawRowTextColumns(colIndex)
+	if call, ok := textExpr.(*FuncCall); ok && call.Name == "ROW_TO_TEXT" && len(call.Args) == 0 {
+		if filter := buildColumnContains(cols, terms, all); filter != nil {
+			return filter
+		}
+	}
+	plan := &simpleSelectPlan{colIndex: colIndex, rowTextCols: cols}
 	return func(raw []any) (bool, error) {
 		v, err := evalRawExpr(plan, raw, textExpr)
 		if err != nil {

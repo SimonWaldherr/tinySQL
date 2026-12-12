@@ -171,7 +171,7 @@ func TestPlanIncrementalSync_Watermark_EmptyChangedRowsKeepsPrevWatermark(t *tes
 
 func TestPlanIncrementalSync_NoWatermark_UnchangedRowExcluded(t *testing.T) {
 	row := rowFor(1, "alice")
-	prevHash := rowContentHash(row.Columns)
+	prevHash := rowContentHash(row.Columns, "")
 
 	prev := &TableSyncState{
 		Keys:      []string{row.Key},
@@ -195,7 +195,7 @@ func TestPlanIncrementalSync_NoWatermark_UnchangedRowExcluded(t *testing.T) {
 
 func TestPlanIncrementalSync_NoWatermark_ChangedRowIncluded(t *testing.T) {
 	oldRow := rowFor(1, "alice")
-	oldHash := rowContentHash(oldRow.Columns)
+	oldHash := rowContentHash(oldRow.Columns, "")
 
 	prev := &TableSyncState{
 		Keys:      []string{oldRow.Key},
@@ -212,7 +212,7 @@ func TestPlanIncrementalSync_NoWatermark_ChangedRowIncluded(t *testing.T) {
 	if len(toDelete) != 0 {
 		t.Fatalf("expected no deletes, got %v", toDelete)
 	}
-	newHash := rowContentHash(newRow.Columns)
+	newHash := rowContentHash(newRow.Columns, "")
 	if next.RowHashes[newRow.Key] != newHash {
 		t.Fatalf("expected updated hash %q, got %q", newHash, next.RowHashes[newRow.Key])
 	}
@@ -230,8 +230,8 @@ func TestPlanIncrementalSync_NoWatermark_MixedChangedAndUnchanged(t *testing.T) 
 	prev := &TableSyncState{
 		Keys: []string{unchanged.Key, changedOld.Key},
 		RowHashes: map[string]string{
-			unchanged.Key:  rowContentHash(unchanged.Columns),
-			changedOld.Key: rowContentHash(changedOld.Columns),
+			unchanged.Key:  rowContentHash(unchanged.Columns, ""),
+			changedOld.Key: rowContentHash(changedOld.Columns, ""),
 		},
 	}
 
@@ -361,5 +361,21 @@ func TestPlanIncrementalSync_NextKeysNotAliased(t *testing.T) {
 	next.Keys[0] = "mutated"
 	if currentKeys[0] == "mutated" {
 		t.Fatal("next.Keys aliases the caller's currentKeys slice")
+	}
+}
+
+func BenchmarkIncrementalUnchanged(b *testing.B) {
+	rows := make([]IncrementalRow, 10000)
+	for i := range rows {
+		rows[i] = rowFor(int64(i), "unchanged")
+	}
+	keys := keysFromIncrementalRows(rows)
+	_, _, prev := planIncrementalSync(nil, keys, rows, false)
+	b.ReportAllocs()
+	for b.Loop() {
+		upserts, deletes, _ := planIncrementalSync(prev, keys, rows, false)
+		if len(upserts)+len(deletes) != 0 {
+			b.Fatal("unexpected changes")
+		}
 	}
 }

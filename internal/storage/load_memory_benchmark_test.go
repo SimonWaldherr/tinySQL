@@ -131,3 +131,29 @@ func BenchmarkLegacyReplicationSnapshot(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkSnapshotBytesRoundTrip(b *testing.B) {
+	db := NewDB()
+	defer db.Close()
+	table := NewTable("items", []Column{{Name: "id", Type: IntType}}, false)
+	for i := range 100 {
+		table.Rows = append(table.Rows, []any{i})
+	}
+	if err := db.Put("default", table); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		data, err := SaveToBytes(db)
+		if err != nil {
+			b.Fatal(err)
+		}
+		restored, err := LoadFromBytes(data)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := restored.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

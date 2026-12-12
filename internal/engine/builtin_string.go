@@ -396,23 +396,7 @@ func stringEdge(val any, str string, n int, right bool) any {
 }
 
 func evalConcat(env ExecEnv, args []Expr, row Row) (any, error) {
-	if len(args) == 0 {
-		return "", nil
-	}
-
-	var sb strings.Builder
-	for _, arg := range args {
-		val, err := evalExpr(env, arg, row)
-		if err != nil {
-			return nil, err
-		}
-
-		if val != nil {
-			sb.WriteString(valueText(val))
-		}
-	}
-
-	return sb.String(), nil
+	return joinTextValues("", len(args), func(i int) (any, error) { return evalExpr(env, args[i], row) })
 }
 
 func evalLength(env ExecEnv, args []Expr, row Row) (any, error) {
@@ -724,12 +708,30 @@ func evalReverse(env ExecEnv, args []Expr, row Row) (any, error) {
 	if val == nil {
 		return nil, nil
 	}
-	str := valueText(val)
-	runes := []rune(str)
-	for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
-		runes[i], runes[j] = runes[j], runes[i]
+	return reverseText(valueText(val)), nil
+}
+
+// Walk backward by code point. DecodeLastRuneInString replaces each
+// malformed byte with U+FFFD, matching conversion through []rune.
+func reverseText(s string) string {
+	var out strings.Builder
+	out.Grow(len(s))
+	for len(s) > 0 {
+		last := len(s) - 1
+		if s[last] < utf8.RuneSelf {
+			out.WriteByte(s[last])
+			s = s[:last]
+			continue
+		}
+		_, width := utf8.DecodeLastRuneInString(s)
+		if width == 1 {
+			out.WriteRune(utf8.RuneError)
+		} else {
+			out.WriteString(s[len(s)-width:])
+		}
+		s = s[:len(s)-width]
 	}
-	return string(runes), nil
+	return out.String()
 }
 
 func evalRepeat(env ExecEnv, args []Expr, row Row) (any, error) {
@@ -1091,39 +1093,24 @@ func evalConcatWs(env ExecEnv, args []Expr, row Row) (any, error) {
 	return joinTextValues(valueText(sepVal), len(args)-1, func(i int) (any, error) { return evalExpr(env, args[i+1], row) })
 }
 
-// Avoid a temporary field slice. Keep the first value unchanged until a
-// second non-NULL field requires joining; empty fields still occupy positions.
+// Keep short argument lists on the stack. Join sizes the result after
+// evaluating each argument once, skipping NULL but retaining empty fields.
 func joinTextValues(sep string, n int, value func(int) (any, error)) (any, error) {
-	var first string
-	count := 0
-	var out strings.Builder
+	var local [8]string
+	fields := local[:0]
+	if n > len(local) {
+		fields = make([]string, 0, n)
+	}
 	for i := 0; i < n; i++ {
 		v, err := value(i)
 		if err != nil {
 			return nil, err
 		}
-		if v == nil {
-			continue
+		if v != nil {
+			fields = append(fields, valueText(v))
 		}
-		text := valueText(v)
-		switch count {
-		case 0:
-			first = text
-		case 1:
-			out.Grow(len(first) + len(sep) + len(text))
-			out.WriteString(first)
-			out.WriteString(sep)
-			out.WriteString(text)
-		default:
-			out.WriteString(sep)
-			out.WriteString(text)
-		}
-		count++
 	}
-	if count < 2 {
-		return first, nil
-	}
-	return out.String(), nil
+	return strings.Join(fields, sep), nil
 }
 
 func evalPosition(env ExecEnv, args []Expr, row Row) (any, error) {
@@ -1229,6 +1216,9 @@ func castValue(val any, targetType string) (any, error) {
 
 	switch targetType {
 	case "TEXT", "STRING", "VARCHAR", "CHAR":
+		if _, ok := val.(string); ok {
+			return val, nil
+		}
 		return valueText(val), nil
 	case "INT", "INTEGER":
 		return coerceToInt(val)
@@ -1247,7 +1237,7 @@ func castValue(val any, targetType string) (any, error) {
 		case float64:
 			return v != 0, nil
 		case string:
-			return strings.ToLower(v) == "true" || v == "1", nil
+			return v == "1" || strings.EqualFold(v, "true"), nil
 		}
 		return false, nil
 	case "GEOMETRY", "GEOM":

@@ -268,8 +268,8 @@ func coerceToBool(v any) (any, error) {
 	case big.Rat:
 		return x.Sign() != 0, nil
 	case string:
-		s := strings.ToLower(strings.TrimSpace(x))
-		return s == "true" || s == "1" || s == "t" || s == "yes", nil
+		result, valid := conversionBooleanText(x)
+		return valid && result, nil
 	default:
 		return nil, fmt.Errorf("cannot convert %T to BOOL", v)
 	}

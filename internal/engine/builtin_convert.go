@@ -95,9 +95,20 @@ func convertCallValue(name string, value any, target conversionTarget, style int
 	if value == nil {
 		return nil, nil
 	}
-	if strings.EqualFold(name, "TRY_CONVERT") && style < 0 && (target.name == "INT" || target.name == "INTEGER" || target.name == "BIGINT") {
-		result, _ := conversionIntegerValue(value)
-		return result, nil
+	if style < 0 && strings.EqualFold(name, "TRY_CONVERT") {
+		switch target.name {
+		case "INT", "INTEGER", "BIGINT":
+			result, _ := conversionIntegerValue(value)
+			return result, nil
+		case "BOOL", "BOOLEAN":
+			if text, ok := value.(string); ok {
+				result, valid := conversionBooleanText(text)
+				if !valid {
+					return nil, nil
+				}
+				return result, nil
+			}
+		}
 	}
 	result, err := convertValue(value, target, style)
 	if err != nil {
@@ -147,6 +158,12 @@ func convertValue(value any, target conversionTarget, style int) (any, error) {
 			_, layout, _ := conversionDateLayout(style)
 			text = date.Format(layout)
 		} else {
+			// A byte length within the character limit also fits in runes.
+			// Fixed-width targets may still need padding.
+			if s, ok := value.(string); ok && (target.length == 0 ||
+				len(s) <= target.length && (target.name == "VARCHAR" || target.name == "NVARCHAR")) {
+				return value, nil
+			}
 			text = valueText(value)
 		}
 		if target.length != 0 {
@@ -182,19 +199,39 @@ func convertValue(value any, target conversionTarget, style int) (any, error) {
 		return f, nil
 	case "BOOL", "BOOLEAN":
 		if text, ok := value.(string); ok {
-			switch strings.ToLower(strings.TrimSpace(text)) {
-			case "true", "1", "t", "yes":
-				return true, nil
-			case "false", "0", "f", "no":
-				return false, nil
-			default:
-				return nil, fmt.Errorf("invalid boolean value")
+			if result, valid := conversionBooleanText(text); valid {
+				return result, nil
 			}
+			return nil, fmt.Errorf("invalid boolean value")
 		}
 		return coerceToBool(value)
 	default:
 		return castValue(value, target.name)
 	}
+}
+
+// These tokens are ASCII. Checking byte lengths also rules out Unicode
+// fold equivalents such as long s, which strings.ToLower never accepted.
+func conversionBooleanText(text string) (bool, bool) {
+	s := strings.TrimSpace(text)
+	switch len(s) {
+	case 1:
+		switch s[0] {
+		case '1', 't', 'T':
+			return true, true
+		case '0', 'f', 'F':
+			return false, true
+		}
+	case 2:
+		return false, strings.EqualFold(s, "no")
+	case 3:
+		return true, strings.EqualFold(s, "yes")
+	case 4:
+		return true, strings.EqualFold(s, "true")
+	case 5:
+		return false, strings.EqualFold(s, "false")
+	}
+	return false, false
 }
 
 // Check the exclusive float bound before conversion; float64(MaxInt64) rounds

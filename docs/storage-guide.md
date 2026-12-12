@@ -190,6 +190,23 @@ when writing its own checkpoint path. This records the replay
 watermark together with the snapshot. `SaveToFile` remains suitable for a
 separate backup destination.
 
+For in-memory backups, `SaveToBytes` writes directly into the destination
+buffer. `LoadFromBytes` probes the format on the input slice. These paths
+avoid separate 64 KiB write and read buffers. On a 100-row table,
+`BenchmarkSnapshotBytesRoundTrip` fell from 254 to 129 KB allocated per
+save and restore. Runtime was similar at 273 and 268 µs.
+
+Backends without a separate table pool also skip the duplicate lookup
+when `DB.Sync` scans the resident tables. With 1,000 unchanged tables,
+`BenchmarkSyncCleanDirectory` went from 132 KB to zero allocations per
+scan. This benchmark isolates the directory scan and excludes disk I/O.
+Both figures are medians of five paired runs on an M2 Max with Go 1.27.5.
+
+```sh
+GOMAXPROCS=1 go test ./internal/storage -run '^$' -benchmem -count=5 \
+  -bench '^Benchmark(SnapshotBytesRoundTrip|SyncCleanDirectory)$' -benchtime=200ms
+```
+
 #### Compact GOB snapshots
 
 For `memory`, `wal`, and `advanced_wal`, use

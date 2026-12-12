@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -94,13 +95,17 @@ func planIncrementalSync(prev *TableSyncState, currentKeys []string, changedRows
 		prev = &TableSyncState{}
 	}
 
-	currentSet := make(map[string]struct{}, len(currentKeys))
-	for _, k := range currentKeys {
-		currentSet[k] = struct{}{}
-	}
-	for _, k := range prev.Keys {
-		if _, ok := currentSet[k]; !ok {
-			toDeleteKeys = append(toDeleteKeys, k)
+	// Identical scans (and initial imports) cannot have deletions. A
+	// reordering still needs the set comparison, as does a key change.
+	if len(prev.Keys) != 0 && !slices.Equal(prev.Keys, currentKeys) {
+		currentSet := make(map[string]struct{}, len(currentKeys))
+		for _, k := range currentKeys {
+			currentSet[k] = struct{}{}
+		}
+		for _, k := range prev.Keys {
+			if _, ok := currentSet[k]; !ok {
+				toDeleteKeys = append(toDeleteKeys, k)
+			}
 		}
 	}
 
@@ -131,10 +136,10 @@ func planIncrementalSync(prev *TableSyncState, currentKeys []string, changedRows
 
 	nextHashes := make(map[string]string, len(changedRows))
 	for _, row := range changedRows {
-		hash := rowContentHash(row.Columns)
+		prevHash, existed := prev.RowHashes[row.Key]
+		hash := rowContentHash(row.Columns, prevHash)
 		nextHashes[row.Key] = hash
 
-		prevHash, existed := prev.RowHashes[row.Key]
 		if !existed || prevHash != hash {
 			toUpsert = append(toUpsert, row)
 		}

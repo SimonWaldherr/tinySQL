@@ -1,6 +1,9 @@
 package engine
 
-import "fmt"
+import (
+	"fmt"
+	"net/url"
+)
 
 // Prepare only functions with row-independent semantics. Unsupported children,
 // invalid arities and statement clocks retain the complete interpreter call.
@@ -9,6 +12,33 @@ func compileRawScalar(columns map[string]int, call *FuncCall) rawValueEvaluator 
 		return nil
 	}
 	switch call.Name {
+	case "URL_RESOLVE":
+		if len(call.Args) != 2 {
+			return nil
+		}
+		literal, ok := call.Args[0].(*Literal)
+		if !ok || literal.Parameter {
+			return nil
+		}
+		text, ok := literal.Val.(string)
+		if !ok {
+			return nil
+		}
+		base, err := url.Parse(text)
+		if err != nil {
+			return nil
+		}
+		ref := compileRawValue(columns, call.Args[1])
+		if ref == nil {
+			return nil
+		}
+		return func(raw []any) (any, error) {
+			v, err := ref(raw)
+			if err != nil || v == nil {
+				return nil, err
+			}
+			return resolveURLReference(base, v)
+		}
 	case "LOWER", "UPPER":
 		return compileRawCaseConversion(columns, call)
 	case "LEFT", "RIGHT", "SUBSTR", "SUBSTRING":

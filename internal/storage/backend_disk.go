@@ -217,11 +217,8 @@ func (b *DiskBackend) LoadTable(tenant, name string) (*Table, error) {
 	if err != nil {
 		return nil, fmt.Errorf("disk backend: invalid file path for %s/%s: %w", tenant, name, err)
 	}
-	t, err := b.readTableFile(path)
+	t, err := b.readTableFile(path, tenant, name)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("disk backend: load %s/%s: %w", tenant, name, err)
 	}
 
@@ -755,7 +752,7 @@ func init() {
 	safeGobRegister(diskTable{})
 }
 
-func (b *DiskBackend) readTableFile(path string) (*Table, error) {
+func (b *DiskBackend) readTableFile(path, tenant, name string) (*Table, error) {
 	var source flate.Reader
 	if b.encryptor != nil {
 		// GCM authenticates the whole ciphertext as one unit, so the file
@@ -801,7 +798,7 @@ func (b *DiskBackend) readTableFile(path string) (*Table, error) {
 			if err != nil {
 				return nil, err
 			}
-			return b.tableFromDisk(dt), nil
+			return b.tableFromDisk(dt, tenant, name)
 		}
 	}
 
@@ -821,6 +818,12 @@ func (b *DiskBackend) readTableFile(path string) (*Table, error) {
 		decoder.UseNumber()
 		if err := decoder.Decode(&dt); err != nil {
 			return nil, err
+		}
+
+		// Inspect read-ahead too. Decoding a second value could buffer an
+		// entire concatenated table just to reject it.
+		if err := checkJSONTableEnd(io.MultiReader(decoder.Buffered(), r)); err != nil {
+			return nil, fmt.Errorf("check end of JSON table file: %w", err)
 		}
 
 		// encoding/json represents []byte as base64 strings inside interface
@@ -869,19 +872,52 @@ func (b *DiskBackend) readTableFile(path string) (*Table, error) {
 			}
 		}
 	} else {
-		if err := gob.NewDecoder(r).Decode(&dt); err != nil {
+		// Own the read-ahead buffer so GOB cannot hide trailing bytes.
+		stream, ok := r.(flate.Reader)
+		if !ok {
+			decoded := borrowDiskReader(r)
+			defer releaseDiskReader(decoded)
+			stream = decoded
+		}
+		if err := gob.NewDecoder(stream).Decode(&dt); err != nil {
 			return nil, err
 		}
+		if _, err := stream.ReadByte(); err != io.EOF {
+			if err == nil {
+				return nil, errors.New("unexpected data after GOB table")
+			}
+			return nil, fmt.Errorf("check end of GOB table file: %w", err)
+		}
 	}
-	if err := finishCompressedRead(r); err != nil {
-		return nil, fmt.Errorf("verify compressed table file %s: %w", path, err)
+	return b.tableFromDisk(dt, tenant, name)
+}
+
+func checkJSONTableEnd(r io.Reader) error {
+	var buf [512]byte
+	for {
+		n, err := r.Read(buf[:])
+		for _, c := range buf[:n] {
+			switch c {
+			case ' ', '\t', '\r', '\n':
+			default:
+				return errors.New("unexpected data after JSON table")
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 	}
-	return b.tableFromDisk(dt), nil
 }
 
 // tableFromDisk turns a decoded file image into a table, applying the
 // configuration's view of the search-index images.
-func (b *DiskBackend) tableFromDisk(dt diskTable) *Table {
+func (b *DiskBackend) tableFromDisk(dt diskTable, tenant, name string) (*Table, error) {
+	if normalizeTenantKey(dt.Tenant) != normalizeTenantKey(tenant) || strings.ToLower(dt.Name) != strings.ToLower(name) {
+		return nil, fmt.Errorf("table file belongs to tenant %q, table %q", dt.Tenant, dt.Name)
+	}
 	if b.skipSearchIndexes.Load() {
 		// Images left by a version (or configuration) that persisted them are
 		// not wanted: the engine rebuilds an index lazily from the rows, and
@@ -891,7 +927,7 @@ func (b *DiskBackend) tableFromDisk(dt diskTable) *Table {
 	}
 	// diskToTable normalizes vector cells regardless of source format: GOB
 	// preserves []float64 exactly, JSON decodes numeric arrays as []any.
-	return diskToTableOwned(dt)
+	return diskToTableOwned(dt), nil
 }
 
 // ──── Manifest (JSON) ───────────────────────────────────────────────────
@@ -956,6 +992,9 @@ func (b *DiskBackend) loadManifest() error {
 			}
 			if err := validatePathSegment(lc, "manifest table", false); err != nil {
 				return fmt.Errorf("disk backend: invalid table %q for tenant %q: %w", tm.Name, tn, err)
+			}
+			if b.meta[tn][lc] != nil {
+				return fmt.Errorf("disk backend: duplicate manifest table %q for tenant %q", lc, tn)
 			}
 			cleanPath, err := sanitizeRelativePath(tm.FilePath)
 			if err != nil {

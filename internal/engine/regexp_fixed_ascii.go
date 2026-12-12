@@ -13,8 +13,8 @@ func (m *regexpASCIIMask) set(c byte) {
 }
 
 // A fixed-width ASCII match begins and ends on rune boundaries even in
-// malformed UTF-8. Each accepted byte is a complete rune. Only accelerate
-// short patterns with an anchor or a literal prefix for finding candidates.
+// malformed UTF-8. Each accepted byte is a complete rune. The width limit also
+// lets us track all overlapping candidates in a single machine word.
 func compileFixedASCIIRegexp(nodes []*syntax.Regexp, start, end bool) *fixedASCIIRegexp {
 	const maxWidth = 64
 	var prefix strings.Builder
@@ -72,13 +72,28 @@ func compileFixedASCIIRegexp(nodes []*syntax.Regexp, start, end bool) *fixedASCI
 		}
 	}
 	width := prefix.Len() + len(masks)
-	if width == 0 || prefix.Len() == 0 && !start && !end {
+	if width == 0 {
 		return nil
 	}
-	return &fixedASCIIRegexp{prefix: prefix.String(), masks: masks, width: width, start: start, end: end}
+	re := &fixedASCIIRegexp{prefix: prefix.String(), masks: masks, width: width, start: start, end: end}
+	if !start && !end && prefix.Len() == 0 {
+		// Transpose the position masks for Shift-And search. A set bit i
+		// means the input byte is accepted at pattern position i.
+		re.positions = new([utf8.RuneSelf]uint64)
+		for i, mask := range masks {
+			for c := range re.positions {
+				if mask[c/64]&(uint64(1)<<(c%64)) != 0 {
+					re.positions[c] |= uint64(1) << i
+				}
+			}
+		}
+		re.masks = nil
+	}
+	return re
 }
 
 type fixedASCIIRegexp struct {
+	positions  *[utf8.RuneSelf]uint64
 	prefix     string
 	masks      []regexpASCIIMask
 	width      int
@@ -98,6 +113,23 @@ func (re *fixedASCIIRegexp) index(text string) int {
 		}
 		if strings.HasPrefix(text[at:], re.prefix) && matchASCIIRegexpMasks(text[at+len(re.prefix):], re.masks) {
 			return at
+		}
+		return -1
+	}
+	if positions := re.positions; positions != nil {
+		var active uint64
+		last := uint64(1) << (re.width - 1)
+		for i := 0; i < len(text); i++ {
+			c := text[i]
+			if c >= utf8.RuneSelf {
+				active = 0
+				continue
+			}
+			// Advance existing prefixes and start a new one at this byte.
+			active = (active<<1 | 1) & positions[c]
+			if active&last != 0 {
+				return i + 1 - re.width
+			}
 		}
 		return -1
 	}

@@ -273,6 +273,9 @@ const keyPartSeparator = "\x1f"
 // computeRowKey joins the canonicalized forms of keyVals into a single
 // stable row-key string usable as a map key.
 func computeRowKey(keyVals []any) string {
+	if len(keyVals) == 1 {
+		return canonicalKeyPart(keyVals[0])
+	}
 	var key strings.Builder
 	for i, v := range keyVals {
 		if i > 0 {
@@ -286,13 +289,26 @@ func computeRowKey(keyVals []any) string {
 // rowContentHash computes a SHA-256 hex digest over the canonicalized
 // values of an entire row, used to detect content changes when no
 // watermark column is available to do it more cheaply.
-func rowContentHash(row []any) string {
+func rowContentHash(row []any, previous string) string {
 	h := sha256.New()
 	for i, v := range row {
 		if i > 0 {
 			h.Write([]byte(keyPartSeparator))
 		}
-		h.Write([]byte(canonicalKeyPart(v)))
+		// Binary cells already contain their canonical bytes. Avoid a
+		// round trip through a string for each BLOB in a full scan.
+		if blob, ok := v.([]byte); ok {
+			h.Write(blob)
+		} else {
+			h.Write([]byte(canonicalKeyPart(v)))
+		}
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	var digest [sha256.Size]byte
+	var encoded [sha256.Size * 2]byte
+	hex.Encode(encoded[:], h.Sum(digest[:0]))
+	// Retain the immutable hash string from the last scan for unchanged rows.
+	if string(encoded[:]) == previous {
+		return previous
+	}
+	return string(encoded[:])
 }

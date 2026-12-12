@@ -153,7 +153,9 @@ func LoadFromFile(filename string) (*DB, error) {
 		return nil, err
 	}
 	db := NewDB()
-	snapshot.restore(db)
+	if err := snapshot.restore(db); err != nil {
+		return nil, err
+	}
 	if snapshot.present && filename != "" {
 		cfg := WALConfig{Path: filename}
 		wal, err := openWAL(db, cfg, &checkpoint.watermark)
@@ -174,7 +176,9 @@ func LoadFromFileReadOnly(filename string) (*DB, error) {
 		return nil, err
 	}
 	db := NewDB()
-	snapshot.restore(db)
+	if err := snapshot.restore(db); err != nil {
+		return nil, err
+	}
 	if snapshot.present {
 		if _, _, _, _, err := replayWAL(db, walPathForCheckpoint(filename), checkpoint.watermark, false); err != nil {
 			return nil, err
@@ -239,6 +243,10 @@ func withSnapshotFile(filename string, read func(io.Reader) error) error {
 // unchanged.
 func SaveToWriter(db *DB, w io.Writer, extra ...any) error {
 	dump, catalog := snapshotForCheckpoint(db)
+	// A byte snapshot already has a growable destination.
+	if _, ok := w.(*bytes.Buffer); ok {
+		return encodeSnapshot(w, dump, catalog, false, false, extra)
+	}
 	bw := bufio.NewWriterSize(w, serializationBufferSize)
 	if err := encodeSnapshot(bw, dump, catalog, false, false, extra); err != nil {
 		return err
@@ -345,7 +353,9 @@ func LoadFromReader(r io.Reader, extra ...any) (*DB, error) {
 		return nil, err
 	}
 	db := NewDB()
-	snapshot.restore(db)
+	if err := snapshot.restore(db); err != nil {
+		return nil, err
+	}
 	return db, nil
 }
 
@@ -356,14 +366,17 @@ type gobSnapshot struct {
 	compact bool
 }
 
-func (s gobSnapshot) restore(db *DB) {
+func (s gobSnapshot) restore(db *DB) error {
 	db.compactFileSnapshots = s.compact
 	for _, dt := range s.tables {
-		_ = db.Put(dt.Tenant, diskToTableOwned(dt))
+		if err := db.Put(dt.Tenant, diskToTableOwned(dt)); err != nil {
+			return fmt.Errorf("restore snapshot: %w", err)
+		}
 	}
 	if s.catalog != nil {
 		db.setCatalog(diskToCatalog(*s.catalog))
 	}
+	return nil
 }
 
 func readSnapshot(r io.Reader, extra []any, checkpoint *checkpointMetadata) (gobSnapshot, error) {
@@ -468,6 +481,8 @@ func decodeCheckpointFields(dec *gob.Decoder, fields ...any) int {
 // passed through to SaveToWriter unchanged.
 func SaveToBytes(db *DB, extra ...any) ([]byte, error) {
 	var buf bytes.Buffer
+	// Reserve space for the GOB type descriptions before writing the rows.
+	buf.Grow(4096)
 	if err := SaveToWriter(db, &buf, extra...); err != nil {
 		return nil, err
 	}

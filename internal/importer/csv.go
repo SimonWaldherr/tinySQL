@@ -288,9 +288,16 @@ func isCSVRecordError(err error) bool {
 // prepareReader handles gzip detection and encoding normalization, returning an
 // io.Reader ready for CSV parsing plus encoding metadata.
 func prepareReader(ctx context.Context, src io.Reader, opts *ImportOptions) (io.Reader, string, bool, error) {
-	r := limitInput(ctx, maybeGzip(contextReader{ctx: ctx, r: src}), opts)
+	source, err := maybeGzip(contextReader{ctx: ctx, r: src})
+	if err != nil {
+		return nil, "", false, err
+	}
+	r := limitInput(ctx, source, opts)
 	br := bufio.NewReader(r)
-	sampleBytes, _ := br.Peek(maxInt(opts.SampleBytes, 16))
+	sampleBytes, err := peekCSV(br, 3)
+	if err != nil {
+		return nil, "", false, err
+	}
 	enc, hasBOM := detectEncoding(sampleBytes)
 	if requested := strings.ToLower(strings.TrimSpace(opts.Encoding)); requested != "" && requested != "auto" {
 		var err error
@@ -302,11 +309,7 @@ func prepareReader(ctx context.Context, src io.Reader, opts *ImportOptions) (io.
 
 	switch enc {
 	case "utf-16le", "utf-16be":
-		all, err := io.ReadAll(br)
-		if err != nil {
-			return nil, "", false, fmt.Errorf("read UTF-16 stream: %w", err)
-		}
-		utf8data, err := decodeUTF16All(all, enc == "utf-16be")
+		utf8data, err := decodeUTF16All(br, enc == "utf-16be")
 		if err != nil {
 			return nil, "", false, fmt.Errorf("decode UTF-16: %w", err)
 		}
@@ -431,7 +434,10 @@ func (r *strictUTF8Reader) process(data []byte) {
 // prepared bufio.Reader, csv.Reader, column names and first data row (if any).
 func initCSVFromReader(rr io.Reader, opts *ImportOptions) (*bufio.Reader, *csv.Reader, []string, []string, rune, bool, string, error) {
 	sr := bufio.NewReader(rr)
-	peek := peekN(sr, opts.SampleBytes)
+	peek, err := peekCSV(sr, max(1, opts.SampleBytes))
+	if err != nil {
+		return nil, nil, nil, nil, 0, false, "", err
+	}
 	lines := splitUniversal(string(peek))
 
 	delim := detectDelimiter(lines, candidateDelims(opts.DelimiterCandidates))
@@ -532,16 +538,16 @@ func applyDefaults(o *ImportOptions) {
 	}
 }
 
-func maybeGzip(r io.Reader) io.Reader {
+func maybeGzip(r io.Reader) (io.Reader, error) {
 	br := bufio.NewReader(r)
-	magic, _ := br.Peek(2)
-	if len(magic) >= 2 && magic[0] == 0x1F && magic[1] == 0x8B {
-		gr, err := gzip.NewReader(br)
-		if err == nil {
-			return gr
-		}
+	magic, err := peekCSV(br, 2)
+	if err != nil {
+		return nil, err
 	}
-	return br
+	if len(magic) == 2 && magic[0] == 0x1F && magic[1] == 0x8B {
+		return gzip.NewReader(br)
+	}
+	return br, nil
 }
 
 func detectEncoding(b []byte) (enc string, hasUTF8BOM bool) {
@@ -557,42 +563,50 @@ func detectEncoding(b []byte) (enc string, hasUTF8BOM bool) {
 	return "utf-8", false
 }
 
-func decodeUTF16All(b []byte, bigEndian bool) ([]byte, error) {
-	// Strip BOM if present
-	if bigEndian && len(b) >= 2 && b[0] == 0xFE && b[1] == 0xFF {
-		b = b[2:]
-	} else if !bigEndian && len(b) >= 2 && b[0] == 0xFF && b[1] == 0xFE {
-		b = b[2:]
-	}
-
-	// An incomplete code unit is malformed input. Padding would silently
-	// fabricate a character and violates the strict text import contract.
-	if len(b)%2 != 0 {
-		return nil, fmt.Errorf("odd UTF-16 byte length")
-	}
-
-	u16s := make([]uint16, len(b)/2)
-	for i := 0; i < len(u16s); i++ {
-		if bigEndian {
-			u16s[i] = uint16(b[i*2])<<8 | uint16(b[i*2+1])
-		} else {
-			u16s[i] = uint16(b[i*2+1])<<8 | uint16(b[i*2])
-		}
-	}
-	for i := 0; i < len(u16s); i++ {
-		unit := u16s[i]
-		if unit >= 0xd800 && unit <= 0xdbff {
-			if i+1 >= len(u16s) || u16s[i+1] < 0xdc00 || u16s[i+1] > 0xdfff {
+// Validate the full input before CSV import can change a table. Retain only
+// the UTF-8 output, even if a surrogate pair straddles two input buffers.
+func decodeUTF16All(r *bufio.Reader, bigEndian bool) ([]byte, error) {
+	var out bytes.Buffer
+	var high rune
+	for first := true; ; first = false {
+		a, err := r.ReadByte()
+		if err == io.EOF {
+			if high != 0 {
 				return nil, fmt.Errorf("invalid UTF-16 surrogate pair")
 			}
-			i++
-		} else if unit >= 0xdc00 && unit <= 0xdfff {
+			return out.Bytes(), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		b, err := r.ReadByte()
+		if err == io.EOF {
+			return nil, fmt.Errorf("odd UTF-16 byte length")
+		}
+		if err != nil {
+			return nil, err
+		}
+		if bigEndian {
+			a, b = b, a
+		}
+		unit := rune(a) | rune(b)<<8
+		switch {
+		case first && unit == 0xfeff:
+			continue
+		case high != 0:
+			unit = utf16.DecodeRune(high, unit)
+			if unit == utf8.RuneError {
+				return nil, fmt.Errorf("invalid UTF-16 surrogate pair")
+			}
+			high = 0
+		case unit >= 0xd800 && unit <= 0xdbff:
+			high = unit
+			continue
+		case utf16.IsSurrogate(unit):
 			return nil, fmt.Errorf("invalid UTF-16 surrogate pair")
 		}
+		out.WriteRune(unit)
 	}
-
-	runes := utf16.Decode(u16s)
-	return []byte(string(runes)), nil
 }
 
 func candidateDelims(c []rune) []rune {
@@ -608,12 +622,14 @@ func candidateDelims(c []rune) []rune {
 	return out
 }
 
-func peekN(br *bufio.Reader, n int) []byte {
-	if n <= 0 {
-		n = 1
+// Peek consumes pending reader errors. A short sample is fine, but a
+// size limit or source error must reach the caller before any rows are used.
+func peekCSV(br *bufio.Reader, n int) ([]byte, error) {
+	b, err := br.Peek(n)
+	if err == io.EOF || err == bufio.ErrBufferFull {
+		err = nil
 	}
-	b, _ := br.Peek(n)
-	return b
+	return b, err
 }
 
 func splitUniversal(s string) []string {
@@ -923,11 +939,4 @@ func generateColumnNames(n int) []string {
 		out[i] = fmt.Sprintf("col_%d", i+1)
 	}
 	return out
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

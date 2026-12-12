@@ -12,9 +12,9 @@ package exporter
 import (
 	"archive/zip"
 	"bytes"
-	"encoding/xml"
 	"io"
 	"strconv"
+	"strings"
 
 	"github.com/SimonWaldherr/tinySQL/internal/engine"
 )
@@ -119,6 +119,7 @@ func xlsxWriteSheet(w io.Writer, rs *engine.ResultSet, opts Options) error {
 	}
 
 	var row bytes.Buffer
+	fields := textFields{hex: strings.EqualFold(opts.BinaryEncoding, "hex")}
 	var rowNumber [24]byte
 	writeRow := func(n int, values engine.Row) error {
 		row.Reset()
@@ -128,9 +129,9 @@ func xlsxWriteSheet(w io.Writer, rs *engine.ResultSet, opts Options) error {
 		row.WriteString(`">`)
 		for i, key := range keys {
 			if n == 1 {
-				xlsxAppendCell(&row, columnRefs[i], number, rs.Cols[i], opts.BinaryEncoding)
+				xlsxAppendCell(&row, columnRefs[i], number, rs.Cols[i], &fields)
 			} else {
-				xlsxAppendCell(&row, columnRefs[i], number, values[key], opts.BinaryEncoding)
+				xlsxAppendCell(&row, columnRefs[i], number, values[key], &fields)
 			}
 		}
 		row.WriteString("</row>\n")
@@ -152,7 +153,7 @@ func xlsxWriteSheet(w io.Writer, rs *engine.ResultSet, opts Options) error {
 
 // xlsxAppendCell renders one cell, choosing a native numeric or boolean
 // XLSX cell type when v's Go type allows it and an inline string otherwise.
-func xlsxAppendCell(row *bytes.Buffer, column string, rowNumber []byte, v any, binaryEncoding string) {
+func xlsxAppendCell(row *bytes.Buffer, column string, rowNumber []byte, v any, fields *textFields) {
 	if v == nil {
 		return
 	}
@@ -198,7 +199,7 @@ func xlsxAppendCell(row *bytes.Buffer, column string, rowNumber []byte, v any, b
 		number = strconv.AppendFloat(scratch[:0], t, 'g', -1, 64)
 	default:
 		row.WriteString(`" t="inlineStr"><is><t xml:space="preserve">`)
-		_ = xml.EscapeText(row, []byte(valueToString(v, binaryEncoding)))
+		_ = fields.write(row, v)
 		row.WriteString(`</t></is></c>`)
 		return
 	}

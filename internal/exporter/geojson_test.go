@@ -175,3 +175,20 @@ func TestExportGeoJSONMalformedBinaryCellDoesNotCorruptOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestGeoJSONGeometryRepresentations(t *testing.T) {
+	const point = `{"type":"Point","coordinates":[1,2]}`
+	for _, value := range []any{point, json.RawMessage(point), []byte(point), "invalid", nil} {
+		var buf bytes.Buffer
+		if err := writeGeometry(&buf, value); err != nil {
+			t.Fatal(err)
+		}
+		want := point
+		if value == nil || value == "invalid" {
+			want = "null"
+		}
+		if buf.String() != want {
+			t.Fatalf("%T: got %s, want %s", value, buf.String(), want)
+		}
+	}
+}

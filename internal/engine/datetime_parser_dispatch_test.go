@@ -85,6 +85,10 @@ func TestDateTimeParserLayoutCompatibility(t *testing.T) {
 		"2026-09-08T12:34:56,1Z", "2026-09-08T12:34:56.1+02:30", "2026-09-08T12:34:56-07:00",
 		"2026-09-08T12:34:56+24:00", "2026-09-08T12:34:56+02:60", "2026-09-08T12:34:56+25:00", "2026-09-08 12:34:56Z",
 	}
+	for month := time.January; month <= time.December; month++ {
+		date := time.Date(2024, month+1, 0, 0, 0, 0, 0, time.UTC)
+		inputs = append(inputs, date.Format("02-Jan-2006"), date.Format("01/02/2006"))
+	}
 	for _, input := range inputs {
 		t.Run(input, func(t *testing.T) {
 			for _, parser := range []struct {

@@ -637,3 +637,23 @@ func TestConcurrentSyncsAreSerialized(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type cleanSyncTracker struct{}
+
+func (cleanSyncTracker) IsDirty(string, string, int) bool { return false }
+
+func BenchmarkSyncCleanDirectory(b *testing.B) {
+	db := NewDB()
+	defer db.Close()
+	for i := range 1000 {
+		if err := db.Put("default", NewTable(fmt.Sprintf("items_%d", i), []Column{{Name: "id", Type: IntType}}, false)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if entries := db.collectDirtyTables(cleanSyncTracker{}, true, true, false); len(entries) != 0 {
+			b.Fatal("unexpected dirty table")
+		}
+	}
+}

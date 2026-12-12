@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
+	"fmt"
 	"path/filepath"
 	"testing"
 )
@@ -141,7 +142,10 @@ func TestBlobPersistsAcrossDiskAndHybridBackends(t *testing.T) {
 			if _, err := c.ExecContext(ctx, `CREATE TABLE tiles (id INT, data BLOB)`, nil); err != nil {
 				t.Fatal(err)
 			}
-			want := []byte{0x1f, 0x8b, 0x08, 0xff, 0x00}
+			want := make([]byte, 1<<20+1)
+			for i := range want {
+				want[i] = byte(i)
+			}
 			if _, err := c.ExecContext(ctx, `INSERT INTO tiles VALUES (?, ?)`, []driver.NamedValue{{Ordinal: 1, Value: int64(1)}, {Ordinal: 2, Value: want}}); err != nil {
 				t.Fatal(err)
 			}
@@ -155,17 +159,24 @@ func TestBlobPersistsAcrossDiskAndHybridBackends(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer raw.Close()
-			rows, err := raw.(*conn).QueryContext(ctx, `SELECT data FROM tiles WHERE id = 1`, nil)
+			rows, err := raw.(*conn).QueryContext(ctx, `SELECT data, SHA256(data), BLOB_SUBSTR(data, 16380, 16) FROM tiles WHERE id = 1`, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			values := make([]driver.Value, 1)
+			defer rows.Close()
+			values := make([]driver.Value, 3)
 			if err := rows.Next(values); err != nil {
 				t.Fatal(err)
 			}
 			got, ok := values[0].([]byte)
 			if !ok || !bytes.Equal(got, want) {
-				t.Fatalf("reopened BLOB = %#v, want %x", values[0], want)
+				t.Fatalf("reopened BLOB has type %T and length %d, want %d unchanged bytes", values[0], len(got), len(want))
+			}
+			if values[1] != fmt.Sprintf("%x", sha256.Sum256(want)) {
+				t.Fatalf("reopened BLOB digest = %v", values[1])
+			}
+			if part, ok := values[2].([]byte); !ok || !bytes.Equal(part, want[16380:16396]) {
+				t.Fatalf("reopened BLOB range = %v", values[2])
 			}
 		})
 	}

@@ -3,6 +3,7 @@ package exporter
 import (
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/engine"
@@ -168,5 +169,32 @@ func BenchmarkJSONExportEncoding(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func BenchmarkSQLMediaBlob(b *testing.B) {
+	for _, size := range []int{1 << 20, 8 << 20} {
+		b.Run(fmt.Sprintf("%dMiB", size>>20), func(b *testing.B) {
+			data := make([]byte, size)
+			for i := range data {
+				data[i] = byte(i)
+			}
+			rs := &engine.ResultSet{Cols: []string{"id", "content"}, Rows: []engine.Row{{"id": 1, "content": data}}}
+			b.SetBytes(int64(size))
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := ExportSQL(io.Discard, rs, "media"); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkManifestLargeCells(b *testing.B) {
+	rows := [][]any{{strings.Repeat("x", 1<<20), make([]byte, 1<<20)}}
+	b.ReportAllocs()
+	for b.Loop() {
+		tableDataSHA256(rows)
 	}
 }

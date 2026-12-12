@@ -47,6 +47,17 @@ coordinate-system rules, see the [geospatial standards guide](geospatial-standar
 | SQLite (`.sqlite`) | `sqlite` | `sqliteimport` build tag. SQLite tables written by this backend are directly readable by SQLite tools. tinySQL uses its metadata table to open them. |
 | Analytical table snapshots (`.tsnap`) | `tinystore.Write`, `tinystore.Read` | Column-oriented storage for `TEXT`, `INT`, and `FLOAT` data. |
 
+On a cold read, the directory backend checks the tenant and table name in
+the file against the requested manifest entry. A missing file for a listed
+table is an I/O error. Each table file must end after one table. JSON allows
+trailing whitespace. These checks also apply to gzip files.
+
+Whole-database GOB snapshots can still carry trailing checkpoint metadata
+or application values. Both classic and compact snapshots reject duplicate
+table names within a tenant, using the same case-insensitive lookup as SQL.
+These structural checks cannot detect every change to a cell. For per-block
+checksums on GOB table files, enable `RowBlockFiles`.
+
 See the [storage guide](storage-guide.md) for mode configuration and the
 [analytical snapshots guide](analytical-snapshots.md) for `.tsnap` limits.
 
@@ -99,7 +110,61 @@ and null values. With `AllowMixedTypes` enabled, inference stops once text
 values rule out an 80% majority for another type. The fuzzy import
 measurements include type inference and table creation.
 
+The standard CSV importer decodes UTF-16LE and UTF-16BE directly from
+the input reader. It retains the UTF-8 output until the entire stream
+passes validation. A truncated code unit, an invalid surrogate pair or a
+size limit reached during sampling stops the import before table creation.
+
+XML export batches writes across rows. For 1,000 four-column rows in
+`TestXMLBufferedWrites`, calls to the destination writer fell from 1,001
+to 27. GeoJSON export writes validated geometry strings directly to
+destinations that implement `io.StringWriter`. Invalid geometry JSON still
+produces `null`.
+
+CSV, TSV, XML and XLSX exports share a 1 KiB scratch buffer per export
+for formatting cells. Base64 and hex payloads are encoded in chunks.
+XML text is split on UTF-8 boundaries before escaping. XLSX still buffers
+one worksheet row. The delimited writer handles commas, tabs, semicolons
+and pipes directly. Other delimiters use `encoding/csv` for the whole row.
+
+GOB result exports reuse the row slice when every map already contains
+exactly the selected column names. A projection with duplicate names,
+aliases or extra keys still exports only the selected cells. Consumers can
+decode into the existing `Cols []string` and `Rows []map[string]any` fields.
+This change does not affect database checkpoints.
+
+The following medians compare the exporters immediately before and after
+buffer and row reuse. Each of five paired runs exported 1,000 rows to
+`io.Discard` with `GOMAXPROCS=1`. Bytes are cumulative heap allocations per
+export. The binary cases add a 128-byte value to each row.
+
+| Export | Bytes allocated | Allocations |
+| --- | ---: | ---: |
+| CSV or TSV | 11,648 → 5,312 | 1,892 → 3 |
+| CSV with base64 | 203,664 → 5,312 | 2,892 → 3 |
+| CSV with hex | 299,664 → 5,312 | 2,892 → 3 |
+| XML | 51,504 → 5,536 | 5,901 → 12 |
+| XLSX | 18,827 → 11,947 | 1,101 → 98 |
+| GOB with matching keys | 521,262 → 513,068 | 8,041 → 8,040 |
+
+Table manifest fingerprints retain the version 1 SHA-256 input, including
+type tags, byte lengths, Base64 padding and row separators. A 4 KiB buffer
+batches small fields and streams large text and BLOB cells into the hash.
+For one row containing 1 MiB of text and a 1 MiB BLOB, cumulative allocations
+fell from 2,711,743 to 4,384 bytes. The 1,000-row mixed fixture dropped from
+1,895 to 5 allocations (medians of three paired runs).
+
+In five paired runs with one Go worker, preparing 50,000 UTF-16 CSV rows
+allocated 1.06 MB per operation, down from 9.25 MB. This excludes parsing
+and insertion. Exporting 1,000 polygons to `io.Discard` allocated 297 KB,
+down from 377 KB.
+
 ```sh
+GOMAXPROCS=1 go test ./internal/importer -run '^$' -bench '^BenchmarkPrepareUTF16CSV$' -benchmem -benchtime=200ms -count=5
+GOMAXPROCS=1 go test ./internal/exporter -run '^$' -bench '^Benchmark(Streaming|Binary|Aliased)Exports$/(csv|tsv|xml|gob|xlsx)' -benchmem -benchtime=200ms -count=5
+GOMAXPROCS=1 go test ./internal/exporter -run '^$' -bench '^BenchmarkManifest(Fingerprint|LargeCells)$' -benchmem -benchtime=200ms -count=3
+GOMAXPROCS=1 go test ./internal/exporter -run '^$' -bench '^BenchmarkGeometryExports$/^geojson$' -benchmem -benchtime=200ms -count=5
+
 GOMAXPROCS=2 go test ./internal/importer -run '^$' -bench '^Benchmark(ImportStructuredFormats|FuzzyImportCSV|JSONImport|ImportXLSXWithMedia)$' -benchmem -count=4 -benchtime=250ms
 GOMAXPROCS=2 go test -tags 'sqliteimport,shapefile' ./internal/importer -run '^$' -bench '^BenchmarkImport(KML|GeospatialStreams|SQLiteGeospatial)$' -benchmem -count=3 -benchtime=250ms
 GOMAXPROCS=2 go test -tags sqliteimport ./internal/storage -run '^$' -bench '^Benchmark(SQLiteTableFile|JSONTableFile)$' -benchmem -count=4 -benchtime=250ms

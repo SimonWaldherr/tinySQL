@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/base64"
 	"fmt"
 	"io"
 	"os"
@@ -161,10 +160,12 @@ func evalBase64EncodeFunc(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 		return nil, nil
 	}
 
-	data, ok := dataVal.(string)
-	if !ok {
-		return nil, fmt.Errorf("base64_encode(): data must be a string")
+	switch data := dataVal.(type) {
+	case []byte:
+		return encodeBlobBase64(blobSource{raw: data}), nil
+	case string:
+		return encodeBlobBase64(blobSource{text: data}), nil
+	default:
+		return nil, fmt.Errorf("base64_encode(): data must be a string or BLOB")
 	}
-
-	return base64.StdEncoding.EncodeToString([]byte(data)), nil
 }

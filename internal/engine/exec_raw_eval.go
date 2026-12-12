@@ -446,6 +446,8 @@ func evalRawFuncCall(plan *simpleSelectPlan, raw []any, ex *FuncCall) (any, erro
 		}
 		path, _ := value.(string)
 		return jsonGet(doc, path), nil
+	case "CONCAT":
+		return joinTextValues("", len(ex.Args), func(i int) (any, error) { return evalRawExpr(plan, raw, ex.Args[i]) })
 	case "CONCAT_WS", "COLUMNS_TO_TEXT":
 		if len(ex.Args) < 2 {
 			return nil, fmt.Errorf("CONCAT_WS expects at least 2 arguments")

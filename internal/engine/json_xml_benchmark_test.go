@@ -79,3 +79,13 @@ func BenchmarkJSONPathSQL(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkJSONMixedKeys(b *testing.B) {
+	input := strings.Repeat("{\"EventID\":1,\"UserName\":\"sample\",\"Value\":12.5}\n", 2000)
+	for b.Loop() {
+		rs, err := parseJSONLinesToTable(input)
+		if err != nil || len(rs.Rows) != 2000 || rs.Rows[0]["eventid"] != float64(1) {
+			b.Fatal(err)
+		}
+	}
+}

@@ -14,6 +14,21 @@ not by itself establish a performance benefit over the existing map-backed
 sets. tinySQL's `COUNT(DISTINCT)` additionally has type-specific and historic
 cross-type equality rules, so its implementation remains specialized.
 
+## JSON table functions
+
+`TABLE_FROM_JSON` and `TABLE_FROM_JSON_LINES` reuse decoded object maps and
+normalize each distinct top-level key once per result. Nested keys retain
+their spelling. When keys in one object map to the same SQL column, the
+lowercase spelling wins. Otherwise the first spelling in byte order wins.
+For example, `{"Id":1,"ID":2}` produces a single column `id` with value 2.
+Use `BenchmarkJSONMixedKeys` to measure this path with 2,000 JSON Lines records.
+
+For that input, median decode time fell from 3.32 to 2.84 ms. Allocated
+bytes per result fell from 1,700,629 to 964,601 and allocations from
+36,018 to 24,020. The comparison used the corresponding source from `336b73c`
+and five alternating 350 ms samples per version on an Apple M2 Max with
+Go 1.27.5 and `GOMAXPROCS=1`.
+
 ## Changes and compatibility
 
 `storage.JSONMarshal` and the JSON disk encoder normalize common maps and

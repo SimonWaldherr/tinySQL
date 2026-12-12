@@ -137,7 +137,18 @@ migrate export-db \
 
 Incremental mode accepts a plain table, not a source query. It tracks keys,
 row hashes, and an optional watermark in a durable state file. Use
--allow-hash-identity only when a full-row synthetic identity is suitable.
+`-allow-hash-identity` only when a full-row synthetic identity is suitable.
+
+The planner skips building a deletion lookup when the current keys match
+the previous sequence exactly. A different order still triggers a set
+comparison. Without a watermark, the planner hashes every row and reuses
+the previous digest string when the content matches. Binary cells feed
+their bytes directly into SHA-256. Existing state files remain compatible.
+
+For 10,000 unchanged rows, `BenchmarkIncrementalUnchanged` went from
+2.90 to 0.86 MB allocated and from 3.10 to 1.86 ms per plan. This excludes
+database I/O and state file writes. Figures are medians of five paired
+200 ms runs on an M2 Max with Go 1.27.5 and `GOMAXPROCS=1`.
 
 ### SQLite migration benchmarks
 

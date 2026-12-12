@@ -7,6 +7,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -345,5 +346,84 @@ func TestContainsAllRawAndGeneralPathsAgree(t *testing.T) {
 		if generalGot != c.want {
 			t.Errorf("case text=%q terms=%v: general path = %v, want %v", c.text, c.terms, generalGot, c.want)
 		}
+	}
+}
+
+func TestContainsRowTextMatchesJoinedValues(t *testing.T) {
+	columns := map[string]int{"c": 0, "a": 1, "b": 2, "t.c": 0}
+	rows := [][]any{
+		{nil, nil, nil}, {"", nil, ""}, {"end", "Alpha", "BETA"}, {"end", "Alpha", nil},
+		{"100%_", "Київ", "ÄPFEL"}, {"a\tb", "\xff", "İ"},
+		{int64(-123), 1.25, true}, {math.Inf(1), math.NaN(), 1e-10},
+		{[]byte{1, 2}, 42}, {},
+	}
+	many := make([]string, 64)
+	for i := range many {
+		many[i] = "alpha"
+	}
+	for _, terms := range [][]string{
+		{"alpha", "END"}, {"alpha", "alpha"}, {"alpha beta"}, {"beta end"}, {"alpha end"},
+		{""}, {"", "missing"}, {"київ", "Äp", "%_"}, {"a\tb", "i"}, {"\xff"},
+		{"-12", "1.25", "TRUE"}, {"INF", "NaN", "e-10"}, {"[1", "42"},
+		many, append(many, "absent"),
+	} {
+		for _, name := range []string{"CONTAINS_ALL", "CONTAINS_ANY"} {
+			call := &FuncCall{Name: name, Args: []Expr{&FuncCall{Name: "ROW_TO_TEXT"}}}
+			for _, term := range terms {
+				call.Args = append(call.Args, &Literal{Val: term})
+			}
+			filter := buildRawFilterContains(columns, call)
+			if filter == nil {
+				t.Fatal("missing raw predicate")
+			}
+			for _, row := range rows {
+				text := strings.ToLower(rawRowToText([]int{1, 2, 0}, row))
+				matched := 0
+				for _, term := range terms {
+					if strings.Contains(text, strings.ToLower(term)) {
+						matched++
+					}
+				}
+				want := matched == len(terms)
+				if name == "CONTAINS_ANY" {
+					want = matched > 0
+				}
+				got, err := filter(row)
+				if err != nil || got != want {
+					t.Fatalf("%s(%q, %q): got %v, %v; want %v", name, text, terms, got, err, want)
+				}
+			}
+		}
+	}
+}
+
+func TestContainsRowTextRebindsSearchTerm(t *testing.T) {
+	call := mustParse("SELECT id FROM t WHERE CONTAINS_ANY(ROW_TO_TEXT(), 'alpha')").(*Select).Where.(*FuncCall)
+	term := call.Args[1].(*Literal)
+	term.Parameter = true
+	filter := buildRawFilter(map[string]int{"a": 0, "b": 1}, call)
+	if filter == nil {
+		t.Fatal("expected a raw filter")
+	}
+	for _, tc := range []struct {
+		value any
+		want  bool
+	}{{"alpha", true}, {"absent", false}, {"ALPHA beta", true}, {nil, false}} {
+		term.Val = tc.value
+		if got, err := filter([]any{"Alpha", "Beta"}); err != nil || got != tc.want {
+			t.Fatalf("term %v: got %t, %v, want %t", tc.value, got, err, tc.want)
+		}
+	}
+}
+
+func BenchmarkContainsRowText(b *testing.B) {
+	db := setupPerfTable(b, 20000)
+	b.Cleanup(func() { _ = db.Close() })
+	for _, tc := range []struct{ name, predicate string }{
+		{"words", "CONTAINS_ALL(ROW_TO_TEXT(), 'number', 'lorem', 'missing')"},
+		{"any", "CONTAINS_ANY(ROW_TO_TEXT(), 'unknown', 'absent')"},
+		{"phrase", "CONTAINS_ANY(ROW_TO_TEXT(), 'missing phrase', 'not found')"},
+	} {
+		b.Run(tc.name, func(b *testing.B) { runBench(b, db, "SELECT id FROM t WHERE "+tc.predicate) })
 	}
 }

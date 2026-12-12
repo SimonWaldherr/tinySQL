@@ -577,19 +577,38 @@ func parseDateTime(val any) (time.Time, error) {
 	return parseDateTimeFallback(str)
 }
 
-func parseDateTimeFallback(str string) (time.Time, error) {
-	// These legacy layouts cannot overlap ISO timestamps. Try their matching
-	// shape before allocating errors for all the preceding ISO layouts.
-	var legacyLayout string
-	if len(str) == 10 && str[2] == '/' && str[5] == '/' {
-		legacyLayout = "01/02/2006"
-	} else if len(str) == 11 && str[2] == '-' && str[6] == '-' {
-		legacyLayout = "02-Jan-2006"
-	}
-	if legacyLayout != "" {
-		if t, err := time.Parse(legacyLayout, str); err == nil {
-			return t, nil
+// parseLegacyDate is separate from parseFixedDateTime because DATE can
+// reuse the first ten bytes of a validated ISO timestamp verbatim.
+func parseLegacyDate(s string) (time.Time, bool) {
+	var month, day int
+	var dayOK bool
+	switch {
+	case len(s) == 10 && s[2] == '/' && s[5] == '/':
+		month, _ = calendarDigits(s[:2])
+		day, dayOK = calendarDigits(s[3:5])
+	case len(s) == 11 && s[2] == '-' && s[6] == '-':
+		// Month abbreviations are three ASCII letters, case insensitive.
+		const months = "janfebmaraprmayjunjulaugsepoctnovdec"
+		name := [3]byte{s[3] | 0x20, s[4] | 0x20, s[5] | 0x20}
+		pos := strings.Index(months, string(name[:]))
+		if pos < 0 || pos%3 != 0 {
+			return time.Time{}, false
 		}
+		month = pos/3 + 1
+		day, dayOK = calendarDigits(s[:2])
+	default:
+		return time.Time{}, false
+	}
+	year, yearOK := calendarDigits(s[len(s)-4:])
+	if !yearOK || month < 1 || month > 12 || !dayOK || day < 1 || day > calendarMonthDays(year, month, calendarGregorian) {
+		return time.Time{}, false
+	}
+	return time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC), true
+}
+
+func parseDateTimeFallback(str string) (time.Time, error) {
+	if t, ok := parseLegacyDate(str); ok {
+		return t, nil
 	}
 	for _, f := range parseDateTimeFallbackFormats {
 		if t, err := time.Parse(f, str); err == nil {

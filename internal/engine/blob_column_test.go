@@ -19,6 +19,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -361,5 +362,48 @@ func TestBlobSubstrDoesNotAliasSource(t *testing.T) {
 	part[0] = 0xff
 	if src[2] != 0x22 {
 		t.Errorf("BLOB_SUBSTR aliases its source: mutating the result changed the stored blob to %x", src)
+	}
+}
+
+func TestMediaBlobDigestsAndEncoding(t *testing.T) {
+	db, _ := blobColumnDB(t)
+	defer db.Close()
+	execSQL(t, db, `INSERT INTO files VALUES (1, X'00FF89504E470D0A1A0A', 'png')`)
+	for _, fn := range []string{"MD5", "SHA1", "SHA256", "SHA512"} {
+		sql := fmt.Sprintf("SELECT %s(data) AS digest, HASH('%s',data) AS reference, %s(NULL) AS missing FROM files", fn, fn, fn)
+		row := execSQL(t, db, sql).Rows[0]
+		if row["digest"] == nil || row["digest"] != row["reference"] || row["missing"] != nil {
+			t.Fatalf("%s: %#v", sql, row)
+		}
+	}
+	row := execSQL(t, db, `SELECT BASE64(data) AS b, BASE64_ENCODE(data) AS e,
+ BLOB_FROM_BASE64(BASE64(data)) AS decoded, BASE64('deadbeef') AS txt,
+ SHA256(data) AS digest, HEX(data) AS h FROM files`).Rows[0]
+	data := []byte{0, 255, 137, 80, 78, 71, 13, 10, 26, 10}
+	encoded := base64.StdEncoding.EncodeToString(data)
+	if row["b"] != encoded || row["e"] != encoded || !bytes.Equal(row["decoded"].([]byte), data) ||
+		row["txt"] != base64.StdEncoding.EncodeToString([]byte("deadbeef")) || row["digest"] != fmt.Sprintf("%x", sha256.Sum256(data)) ||
+		row["h"] != "00FF89504E470D0A1A0A" {
+		t.Fatalf("media row: %#v", row)
+	}
+}
+
+func TestMediaEncodingBoundaries(t *testing.T) {
+	for _, n := range []int{0, 1, 2, 511, 512, 513, 767, 768, 769, 1535, 1536, 1537, 1<<20 + 1} {
+		data := make([]byte, n)
+		for i := range data {
+			data[i] = byte(i)
+		}
+		wantHex := hex.EncodeToString(data)
+		if got := blobHexString(data); got != wantHex {
+			t.Fatalf("hex mismatch for %d bytes", n)
+		}
+		want := base64.StdEncoding.EncodeToString(data)
+		for _, v := range []any{data, strings.ToUpper(wantHex)} {
+			got, err := blobToBase64Value(v)
+			if err != nil || got != want {
+				t.Fatalf("base64 for %T (%d bytes): %v", v, n, err)
+			}
+		}
 	}
 }

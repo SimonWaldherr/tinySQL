@@ -14,6 +14,7 @@ import (
 
 func TestRegexpMatcherMatchesGo(t *testing.T) {
 	patterns := []string{
+		`[a-z]{2}b`, `[a-z]{64}`, `[a-z]{65}`, `[0-9]{2}-[a-z]{3}`, `[a-z][0-9]`,
 		``, `^`, `$`, `^$`, `()`, `abc`, `^abc`, `abc$`, `^abc$`, `\Aabc\z`,
 		`a.*b`, `^a.*b`, `a.*b$`, `^a.*b$`, `^a.*?b$`, `(?s)^a.*b$`,
 		`.*`, `^.*`, `.*$`, `^.*$`, `(?s)^.*$`, `^a.*b.*c$`, `(?s)a.*b.*c`,
@@ -27,6 +28,7 @@ func TestRegexpMatcherMatchesGo(t *testing.T) {
 		`^a[0-9]`, `aa[0-9]`, `x([a-c]){2}z`, `^a[^0-9]{2}$`, `(?i)^k[a-z]{2}$`, `(?m)^a[0-9]$`,
 	}
 	texts := []string{
+		strings.Repeat("a", 64), strings.Repeat("a", 65), "é01-feb", "a\xffb", "aaaab", "a０",
 		"", "a", "b", "abc", "abbc", "ab", "aa", "xaabcy", "a\nb", "a\nbc", "a\rbc", "ab\n",
 		"\n", "\nabc", "abc\n", "abc\nabc", "a\nb\nc", "a.*b$", "^a", "a\x00b",
 		"é🙂", "é\n🙂", "K", "Σ", "ς", "�", "\xff", "a\xffb", "a\xc0\xafbc", "\xc3a",
@@ -168,5 +170,20 @@ func TestRegexpMatcherConcurrentCacheEviction(t *testing.T) {
 	regexCacheMu.RUnlock()
 	if n > regexCacheMaxEntries {
 		t.Fatalf("cache exceeded bound: %d", n)
+	}
+}
+
+func BenchmarkRegexpDateSearch(b *testing.B) {
+	match, err := compileCachedRegexpMatcher(`\d{4}-\d{2}-\d{2}`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	texts := [...]string{"event received on 2026-09-08 at noon", "event received on 2026-09-xx at noon"}
+	i := 0
+	for b.Loop() {
+		if match(texts[i%2]) != (i%2 == 0) {
+			b.Fatal("incorrect match")
+		}
+		i++
 	}
 }

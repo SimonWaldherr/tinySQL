@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"testing"
@@ -25,7 +26,7 @@ func TestDetectEncodingAndDecodeUTF16(t *testing.T) {
 
 	// decodeUTF16All
 	utf16le := []byte{0xFF, 0xFE, 0x61, 0x00, 0x62, 0x00}
-	out, err := decodeUTF16All(utf16le, false)
+	out, err := decodeUTF16All(bufio.NewReader(bytes.NewReader(utf16le)), false)
 	if err != nil {
 		t.Fatalf("decodeUTF16All failed: %v", err)
 	}

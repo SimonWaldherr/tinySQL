@@ -20,8 +20,10 @@ use direct string searches. Literal runs separated by `.*` use ordered searches
 with non-overlapping segments. The optimization analyzes the parsed regexp,
 including escaped literals and text anchors. Short, fixed-width ASCII classes
 such as `number [0-9]{3}0` can use byte masks when the pattern has an anchor or
-literal prefix. Case folding, multiline anchors and variable-width classes use
-Go regexp.
+literal prefix. For patterns like `\d{4}-\d{2}-\d{2}` without either, a Shift-And
+search tracks overlapping candidates in one 64-bit word. This path supports
+up to 64 ASCII bytes and uses a 1 KiB lookup table per compiled pattern.
+Case folding, multiline anchors and variable-width classes use Go regexp.
 The same fixed-width matcher supplies the first match for `REGEXP_EXTRACT`
 and successive non-overlapping matches for `REGEXP_REPLACE` with literal
 replacement text. Capture substitutions use Go regexp.
@@ -33,11 +35,18 @@ zero-length matches. `REGEXP_MATCH(NULL, pattern)` returns false; the infix
 predicate retains SQL NULL semantics. Invalid patterns fall back to evaluation
 so NULL inputs still short-circuit errors as before.
 
+`BenchmarkRegexpDateSearch` alternates between a match and a near miss
+for `\d{4}-\d{2}-\d{2}` inside a log message. With the pattern already
+compiled, median search time fell from 441 to 23.1 ns with zero allocations
+per search. The comparison used the corresponding source from `336b73c`
+and five alternating 350 ms samples per version on an Apple M2 Max with
+Go 1.27.5 and `GOMAXPROCS=1`.
+
 ## Reproduce
 
 ```sh
 go test ./internal/engine -run 'TestRegexp'
-go test ./internal/engine -run '^$' -bench '^BenchmarkRegexpMatchFilter$' -benchmem -count=3 -benchtime=700ms
+go test ./internal/engine -run '^$' -bench '^BenchmarkRegexp(MatchFilter|DateSearch)$' -benchmem -count=3 -benchtime=700ms
 go test ./internal/engine -run '^$' -bench 'BenchmarkRegexp(MatchFunction|Row)Scan$' -benchmem -count=3 -benchtime=500ms
 go test ./internal/engine -run '^$' -bench '^BenchmarkRegexpProjection$' -benchmem -count=4 -benchtime=150ms
 go test ./internal/engine -run '^$' -bench '^BenchmarkRegexpLikeSubstr$' -benchmem -count=3 -benchtime=500ms
