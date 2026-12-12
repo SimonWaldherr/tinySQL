@@ -1,6 +1,9 @@
 package engine
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 type cteSelectProjection struct {
 	source string
@@ -8,10 +11,25 @@ type cteSelectProjection struct {
 	key    string
 }
 
+// Star exposes sorted, unqualified names. Dotted names and case
+// collisions require the general executor's key resolution.
+func cteStarColumns(cols []string) ([]string, bool) {
+	names := make([]string, len(cols))
+	for i, col := range cols {
+		if strings.Contains(col, ".") {
+			return nil, false
+		}
+		names[i] = strings.ToLower(col)
+	}
+	slices.Sort(names)
+	unique := slices.Compact(names)
+	return unique, len(unique) == len(names)
+}
+
 // Select from immutable materialized rows before allocating projection maps.
 // Only direct columns reach this path: expressions, windows and DISTINCT keep
 // their existing evaluation order in the general executor.
-func executeOrderedCTESelect(env ExecEnv, s *Select, source *ResultSet, projections []cteSelectProjection, columns []string, resolve func(string) (string, bool), filter rowWhereTriFilter) (*ResultSet, bool, error) {
+func executePagedCTESelect(env ExecEnv, s *Select, source *ResultSet, projections []cteSelectProjection, columns []string, resolve func(string) (string, bool), filter rowWhereTriFilter, dst *ColumnarResultSet) (*ResultSet, bool, error) {
 	// Output aliases win over source names. Assignment in projection order also
 	// preserves the last value when output names coincide case-insensitively.
 	aliases := make(map[string]string, len(projections))
@@ -78,11 +96,37 @@ func executeOrderedCTESelect(env ExecEnv, s *Select, source *ResultSet, projecti
 	}
 	// The unlimited sorter reorders its argument in place. A filtered slice
 	// already owns its headers; otherwise copy them to protect sibling CTE uses.
-	if filter == nil && s.Limit == nil && s.Offset == nil {
+	if len(order) > 0 && filter == nil && s.Limit == nil && s.Offset == nil {
 		rows = append([]Row(nil), rows...)
 	}
 	rows = applySortOrderWithLimit(order, rows, s.Limit, s.Offset)
 	rows = applyOffsetLimit(s, rows)
+	if dst != nil {
+		*dst = newColumnarResult(columns, len(rows))
+		for i, row := range rows {
+			if i&63 == 0 {
+				if err := checkCtx(env.ctx); err != nil {
+					return nil, true, err
+				}
+			}
+			for j, p := range projections {
+				dst.Values[j] = append(dst.Values[j], row[p.source])
+			}
+		}
+		dst.RowCount = len(rows)
+		return nil, true, nil
+	}
+	if s.Projs[0].Star {
+		// Preserve the qualified keys visible to row consumers without
+		// expanding all source rows before filtering and pagination.
+		name, alias := strings.ToLower(s.From.Table), strings.ToLower(s.From.Alias)
+		for _, p := range projections {
+			projections = append(projections, cteSelectProjection{source: p.source, key: name + "." + p.key})
+			if alias != "" && alias != name {
+				projections = append(projections, cteSelectProjection{source: p.source, key: alias + "." + p.key})
+			}
+		}
+	}
 	out := make([]Row, len(rows))
 	for i, row := range rows {
 		if i&63 == 0 {

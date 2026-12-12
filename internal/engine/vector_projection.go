@@ -15,7 +15,7 @@ func canProjectRetrievalSearch(env ExecEnv, s *Select, fn TableFunction) bool {
 	default:
 		return false
 	}
-	if env.applyOuter != nil || len(s.Joins) != 0 || s.Where != nil || s.Pivot != nil ||
+	if env.applyOuter != nil || len(s.Joins) != 0 || s.Where != nil || s.reshapesRows() ||
 		s.Having != nil || len(s.GroupBy) != 0 || len(s.DistinctOn) != 0 || s.Union != nil {
 		return false
 	}

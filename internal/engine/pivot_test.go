@@ -1,9 +1,10 @@
-// Tests for the PIVOT clause. Before this, PIVOT had zero implementation
-// anywhere (lexer, parser, or executor) — see internal/engine/parser.go's
-// parsePivotClause and exec.go's processPivot.
 package engine
 
 import (
+	"fmt"
+	"math/big"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -191,5 +192,89 @@ func TestTriggerForKeywordIsCaseInsensitive(t *testing.T) {
 	`)
 	if _, err := p.ParseStatement(); err != nil {
 		t.Fatalf("lowercase 'for each row' should parse, got: %v", err)
+	}
+}
+
+func BenchmarkPivot(b *testing.B) {
+	for _, tc := range []struct {
+		groups, width int
+		filter        string
+	}{
+		{16, 4, ""}, {16, 64, ""}, {1024, 8, ""}, {16, 64, " WHERE amount >= 0"},
+	} {
+		name := fmt.Sprintf("groups%d/cols%d", tc.groups, tc.width)
+		if tc.filter != "" {
+			name += "/filtered"
+		}
+		b.Run(name, func(b *testing.B) {
+			db := storage.NewDB()
+			b.Cleanup(func() { _ = db.Close() })
+			table := storage.NewTable("sales", []storage.Column{
+				{Name: "region", Type: storage.IntType}, {Name: "category", Type: storage.TextType}, {Name: "amount", Type: storage.IntType},
+			}, false)
+			keys := make([]string, tc.width)
+			for i := range keys {
+				keys[i] = fmt.Sprintf("k%d", i)
+			}
+			for i := range 16384 {
+				table.Rows = append(table.Rows, []any{i % tc.groups, keys[i/tc.groups%tc.width], 1})
+			}
+			if err := db.Put("default", table); err != nil {
+				b.Fatal(err)
+			}
+			stmt := mustParse("SELECT * FROM sales" + tc.filter + " PIVOT (SUM(amount) FOR category IN ('" + strings.Join(keys, "','") + "'))")
+			b.ReportAllocs()
+			for b.Loop() {
+				rs, err := Execute(b.Context(), db, "default", stmt)
+				if err != nil || len(rs.Rows) != tc.groups || rs.Rows[0]["k0"] != 16384/tc.groups/tc.width {
+					b.Fatalf("incorrect pivot: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestPivotStoredRowsMatchFilteredInput(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	table := storage.NewTable("facts", []storage.Column{
+		{Name: "grp", Type: storage.TextType}, {Name: "cat", Type: storage.IntType}, {Name: "v", Type: storage.IntType},
+	}, false)
+	table.Rows = [][]any{
+		{"b", 1, 2}, {"a", nil, 3}, {"b", int64(1), big.NewRat(1, 3)},
+		{"b", 2.0, 5}, {"c", 7, 8}, {nil, 2, nil}, {"a", 1, 9},
+	}
+	if err := db.Put("default", table); err != nil {
+		t.Fatal(err)
+	}
+	for _, agg := range []string{"SUM", "AVG", "MIN", "MAX", "COUNT"} {
+		for _, keys := range []string{"1 AS one, 1 AS again, 2 AS two", "1 AS one, 1.0 AS again, 2 AS two, NULL AS absent"} {
+			tail := " PIVOT (" + agg + "(v) FOR cat IN (" + keys + "))"
+			got := execSQL(t, db, "SELECT * FROM facts"+tail)
+			want := execSQL(t, db, "SELECT * FROM facts WHERE 1=1"+tail)
+			if !reflect.DeepEqual(got, want) || len(got.Rows) != 4 || got.Rows[0]["grp"] != "b" ||
+				!reflect.DeepEqual(got.Rows[0]["one"], got.Rows[0]["again"]) {
+				t.Fatalf("%s: got %#v, want %#v", tail, got, want)
+			}
+			if agg == "SUM" && (!reflect.DeepEqual(got.Rows[0]["one"], big.NewRat(7, 3)) || got.Rows[0]["two"] != 5 || got.Rows[2]["one"] != nil) {
+				t.Fatalf("unexpected sums: %v", got.Rows)
+			}
+		}
+	}
+}
+
+func TestPivotWithoutGroupColumns(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	execSQL(t, db, "CREATE TABLE facts (cat TEXT, v INT)")
+	stmt := mustParse("SELECT * FROM facts PIVOT (SUM(v) FOR cat IN ('x', 'x' AS again, 'z'))")
+	for _, want := range [][]Row{{}, {{"x": 3, "again": 3, "z": nil}}} {
+		rs, err := Execute(t.Context(), db, "default", stmt)
+		if err != nil || !reflect.DeepEqual(rs.Rows, want) {
+			t.Fatalf("got %v, %v, want %v", rs, err, want)
+		}
+		if len(want) == 0 {
+			execSQL(t, db, "INSERT INTO facts VALUES ('x',1),('x',2),('y',3)")
+		}
 	}
 }

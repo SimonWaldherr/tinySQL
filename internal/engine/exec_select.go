@@ -98,7 +98,7 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 		if rs, ok, err := executeCTEAggregateFastPath(cteEnv, s); ok || err != nil {
 			return rs, err
 		}
-		if rs, ok, err := executeSimpleCTESelectFastPath(cteEnv, s); ok || err != nil {
+		if rs, ok, err := executeSimpleCTESelectFastPath(cteEnv, s, columns); ok || err != nil {
 			return rs, err
 		}
 	}
@@ -151,10 +151,35 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 		}
 	}
 	// FROM (Tabelle, CTE oder Subselect) - now optional
-	phaseEnv, phase := startQueryPhase(cteEnv, "SOURCE", "materialize FROM rows")
+	sourceDetail := "materialize FROM rows"
+	if s.Unpivot != nil {
+		sourceDetail = "expand UNPIVOT columns"
+	} else if s.Pivot != nil {
+		sourceDetail = "read PIVOT source"
+	}
+	phaseEnv, phase := startQueryPhase(cteEnv, "SOURCE", sourceDetail)
 	var leftRows []Row
-	var handled bool
-	if s.From.TableFunc != nil && cteEnv.profile == nil {
+	var handled, pivoted bool
+	if s.Unpivot != nil {
+		rs, complete, expandErr := executeUnpivot(phaseEnv, s, !referencesCTE && env.applyOuter == nil && env.triggerRow == nil, columns)
+		if expandErr != nil {
+			phase.finish(0)
+			return nil, expandErr
+		}
+		if complete {
+			if rs == nil {
+				phase.finish(int64(columns.RowCount))
+			} else {
+				phase.finish(int64(len(rs.Rows)))
+			}
+			return rs, nil
+		}
+		leftRows, handled = rs.Rows, true
+	} else if s.Pivot != nil && !referencesCTE && env.applyOuter == nil && env.triggerRow == nil {
+		leftRows, pivoted, err = executeTablePivot(phaseEnv, s)
+		handled = pivoted
+	}
+	if !handled && s.From.TableFunc != nil && cteEnv.profile == nil {
 		result, leftRows, handled, err = executeRankedVecSelect(phaseEnv, s, columns)
 		if handled && (err != nil || result != nil || leftRows == nil) {
 			return result, err
@@ -204,14 +229,22 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 	phase = nil
 	if cteEnv.profile != nil {
 		operation, detail := "PROJECT", "expressions and window functions"
-		if term.Pivot != nil {
+		if pivoted {
+			detail = "project pivoted groups"
+		} else if term.Pivot != nil {
 			operation, detail = "PIVOT/PROJECT", "pivot and projection"
 		} else if len(term.GroupBy) > 0 || anyAggInSelect(term.Projs) || isAggregate(term.Having) {
 			operation, detail = "GROUP/PROJECT/HAVING", "general aggregation"
 		}
 		phaseEnv, phase = startQueryPhase(cteEnv, operation, detail)
 	}
-	outRows, outCols, err := processGroupByHaving(phaseEnv, term, filtered)
+	var outRows []Row
+	var outCols []string
+	if pivoted {
+		outRows, outCols, err = processNonAggregateQuery(phaseEnv, term, filtered)
+	} else {
+		outRows, outCols, err = processGroupByHaving(phaseEnv, term, filtered)
+	}
 	phase.finish(int64(len(outRows)))
 	if err != nil {
 		return nil, err
@@ -312,9 +345,9 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 // unambiguous CTE-name/alias-qualified projections can read the immutable
 // ResultSet directly. Ordering selects source rows before building the output
 // maps; ambiguous dotted source columns retain the general lookup rules.
-func executeSimpleCTESelectFastPath(env ExecEnv, s *Select) (result *ResultSet, ok bool, err error) {
+func executeSimpleCTESelectFastPath(env ExecEnv, s *Select, columns *ColumnarResultSet) (result *ResultSet, ok bool, err error) {
 	if s == nil || len(s.Joins) > 0 || len(s.GroupBy) > 0 || s.Having != nil ||
-		s.Union != nil || s.Pivot != nil || s.Distinct ||
+		s.Union != nil || s.reshapesRows() || s.Distinct ||
 		s.From.Table == "" || s.From.Subquery != nil || s.From.TableFunc != nil ||
 		anyAggInSelect(s.Projs) || anyWindowInSelect(s.Projs) {
 		return nil, false, nil
@@ -328,6 +361,7 @@ func executeSimpleCTESelectFastPath(env ExecEnv, s *Select) (result *ResultSet, 
 	// generic lookup rules, where qualified and literal dotted keys can collide.
 	cteName := strings.ToLower(s.From.Table)
 	sourceAlias := strings.ToLower(s.From.Alias)
+	star := len(s.Projs) == 1 && s.Projs[0].Star
 	var columnKeys map[string]struct{}
 	columnsBound, dottedColumns := false, false
 	resolveSource := func(name string) (string, bool) {
@@ -336,7 +370,7 @@ func executeSimpleCTESelectFastPath(env ExecEnv, s *Select) (result *ResultSet, 
 		}
 		qualifier, column, qualified := strings.Cut(name, ".")
 		if !qualified {
-			if len(s.OrderBy) == 0 {
+			if len(s.OrderBy) == 0 && !star {
 				return name, true
 			}
 			qualifier, column = cteName, name
@@ -361,48 +395,73 @@ func executeSimpleCTESelectFastPath(env ExecEnv, s *Select) (result *ResultSet, 
 		_, found := columnKeys[column]
 		return column, found
 	}
-	// Reject expression/star projections before allocating a candidate plan.
-	// Recursive CTE members commonly project expressions and execute hundreds
-	// of times, so even two speculative slices here become measurable churn.
-	for _, item := range s.Projs {
-		ref, direct := item.Expr.(*VarRef)
-		if item.Star || !direct {
+	var projections []cteSelectProjection
+	var outputCols []string
+	if star {
+		var valid bool
+		outputCols, valid = cteStarColumns(cteResult.Cols)
+		if !valid {
 			return nil, false, nil
 		}
-		name := ref.Lower
-		if name == "" {
-			name = strings.ToLower(ref.Name)
+		projections = make([]cteSelectProjection, len(outputCols))
+		for i, name := range outputCols {
+			projections[i] = cteSelectProjection{source: name, key: name, name: name}
 		}
-		if _, valid := resolveSource(name); !valid {
-			return nil, false, nil
-		}
-	}
-
-	projections := make([]cteSelectProjection, 0, len(s.Projs))
-	outputCols := make([]string, 0, len(s.Projs))
-	for i, item := range s.Projs {
-		ref := item.Expr.(*VarRef)
-		source := ref.Lower
-		if source == "" {
-			source = strings.ToLower(ref.Name)
-		}
-		source, _ = resolveSource(source)
-		name := projName(item, i)
-		projections = append(projections, cteSelectProjection{source: source, name: name, key: strings.ToLower(name)})
-		seen := false
-		for _, existing := range outputCols {
-			if existing == name {
-				seen = true
-				break
+	} else {
+		// Reject expression/star projections before allocating a candidate plan.
+		// Recursive CTE members commonly project expressions and execute hundreds
+		// of times, so even two speculative slices here become measurable churn.
+		for _, item := range s.Projs {
+			ref, direct := item.Expr.(*VarRef)
+			if item.Star || !direct {
+				return nil, false, nil
+			}
+			name := ref.Lower
+			if name == "" {
+				name = strings.ToLower(ref.Name)
+			}
+			if _, valid := resolveSource(name); !valid {
+				return nil, false, nil
 			}
 		}
-		if !seen {
-			outputCols = append(outputCols, name)
+
+		projections = make([]cteSelectProjection, 0, len(s.Projs))
+		outputCols = make([]string, 0, len(s.Projs))
+		for i, item := range s.Projs {
+			ref := item.Expr.(*VarRef)
+			source := ref.Lower
+			if source == "" {
+				source = strings.ToLower(ref.Name)
+			}
+			source, _ = resolveSource(source)
+			name := projName(item, i)
+			projections = append(projections, cteSelectProjection{source: source, name: name, key: strings.ToLower(name)})
+			seen := false
+			for _, existing := range outputCols {
+				if existing == name {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				outputCols = append(outputCols, name)
+			}
 		}
 	}
-
+	// Colliding aliases use the last assigned value in the row map.
+	// Retain that projection for positional results as well.
+	if columns != nil && !star {
+		seen := make(map[string]bool, len(projections))
+		for _, p := range projections {
+			if seen[p.key] {
+				columns = nil
+				break
+			}
+			seen[p.key] = true
+		}
+	}
 	predicate := s.Where
-	if len(s.OrderBy) > 0 || exprHasQualifiedVarRef(predicate) {
+	if star || len(s.OrderBy) > 0 || exprHasQualifiedVarRef(predicate) {
 		var valid bool
 		predicate, valid = resolveCTEFilter(predicate, resolveSource)
 		if !valid {
@@ -439,11 +498,14 @@ func executeSimpleCTESelectFastPath(env ExecEnv, s *Select) (result *ResultSet, 
 			if result != nil {
 				rows = int64(len(result.Rows))
 			}
+			if columns != nil && result == nil && err == nil {
+				rows = int64(columns.RowCount)
+			}
 			phase.finish(rows)
 		}()
 	}
-	if len(s.OrderBy) > 0 {
-		return executeOrderedCTESelect(env, s, cteResult, projections, outputCols, resolveSource, filter)
+	if star || len(s.OrderBy) > 0 {
+		return executePagedCTESelect(env, s, cteResult, projections, outputCols, resolveSource, filter, columns)
 	}
 	capacity := len(cteResult.Rows) - offset
 	if capacity < 0 {
@@ -454,7 +516,12 @@ func executeSimpleCTESelectFastPath(env ExecEnv, s *Select) (result *ResultSet, 
 	} else if filter != nil {
 		capacity /= 2
 	}
-	outRows := make([]Row, 0, capacity)
+	var outRows []Row
+	if columns != nil {
+		*columns = newColumnarResult(outputCols, capacity)
+	} else {
+		outRows = make([]Row, 0, capacity)
+	}
 	matched := 0
 	for i, row := range cteResult.Rows {
 		if i&63 == 0 {
@@ -475,19 +542,33 @@ func executeSimpleCTESelectFastPath(env ExecEnv, s *Select) (result *ResultSet, 
 			matched++
 			continue
 		}
-		out := make(Row, len(projections))
-		for _, p := range projections {
+		var out Row
+		if columns == nil {
+			out = make(Row, len(projections))
+		}
+		for j, p := range projections {
 			value, exists := row[p.source]
 			if !exists {
 				return nil, true, unknownColumnErr(p.name, columnSuggestionFromRow(p.name, row))
 			}
-			out[p.key] = value
+			if columns != nil {
+				columns.Values[j] = append(columns.Values[j], value)
+			} else {
+				out[p.key] = value
+			}
 		}
-		outRows = append(outRows, out)
+		if columns != nil {
+			columns.RowCount++
+		} else {
+			outRows = append(outRows, out)
+		}
 		matched++
-		if limit >= 0 && len(outRows) >= limit {
+		if limit >= 0 && matched-offset >= limit {
 			break
 		}
+	}
+	if columns != nil {
+		return nil, true, nil
 	}
 	return &ResultSet{Cols: outputCols, Rows: outRows}, true, nil
 }

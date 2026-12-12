@@ -39,6 +39,9 @@ func TestCTEOrderedSelectionMatchesGeneralPipeline(t *testing.T) {
 	}
 	env := ExecEnv{ctx: t.Context(), ctes: map[string]*ResultSet{"c": source}}
 	for _, query := range []string{
+		"SELECT * FROM c q",
+		"SELECT * FROM c q WHERE q.id>=19 ORDER BY c.grp,q.val DESC",
+		"SELECT * FROM c WHERE id<0",
 		"SELECT q.id AS id FROM c q ORDER BY q.val",
 		"SELECT q.id AS id FROM c q ORDER BY c.val DESC NULLS FIRST",
 		"SELECT q.id AS id FROM c q ORDER BY q.grp,q.val DESC NULLS LAST",
@@ -113,7 +116,7 @@ func TestCTEOrderedSelectionOwnsOutputAndKeepsStatement(t *testing.T) {
 	for range 4 {
 		wg.Go(func() {
 			for range 5 {
-				got, ok, err := executeSimpleCTESelectFastPath(env, stmt)
+				got, ok, err := executeSimpleCTESelectFastPath(env, stmt, nil)
 				if err != nil || !ok || len(got.Rows) != 2 || got.Rows[0]["id"] != 3 || got.Rows[1]["id"] != 1 {
 					t.Errorf("ordered selection: %#v / %v / %v", got, ok, err)
 					return
@@ -130,7 +133,7 @@ func TestCTEOrderedSelectionOwnsOutputAndKeepsStatement(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	env.ctx = ctx
-	if _, _, err := executeSimpleCTESelectFastPath(env, stmt); !errors.Is(err, context.Canceled) {
+	if _, _, err := executeSimpleCTESelectFastPath(env, stmt, nil); !errors.Is(err, context.Canceled) {
 		t.Fatal("cancelled ordered scan", err)
 	}
 }
@@ -153,5 +156,30 @@ func TestCTEOrderedSelectionPreservesMaterialization(t *testing.T) {
 	// rows that would be discarded. LIMIT must not hide an unknown column.
 	if _, err := Execute(t.Context(), db, "default", mustParse("WITH c AS (SELECT 1 AS n UNION ALL SELECT 2) SELECT CASE WHEN n=2 THEN missing ELSE n END AS n FROM c ORDER BY n LIMIT 1")); err == nil {
 		t.Fatal("LIMIT suppressed a projection error")
+	}
+}
+
+func TestCTEColumnarProjection(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	execSQL(t, db, "CREATE TABLE src (id INT, v INT)")
+	execSQL(t, db, "INSERT INTO src VALUES (1,20),(2,NULL),(3,10)")
+	const prefix = "WITH c(k, score) AS (SELECT id, v FROM src) "
+	for _, q := range []string{
+		"SELECT * FROM c q ORDER BY q.score DESC NULLS LAST LIMIT 2",
+		"SELECT * FROM c WHERE score IS NULL",
+		"SELECT q.k AS item FROM c q WHERE q.k>0 LIMIT 1 OFFSET 1",
+		"SELECT score FROM c ORDER BY k DESC",
+		"SELECT score FROM c WHERE k<0",
+		"SELECT k AS x, score AS X FROM c",
+		"SELECT k AS x, score AS x FROM c ORDER BY x",
+		"SELECT k, label, n FROM c UNPIVOT INCLUDE NULLS (n FOR label IN (score))",
+	} {
+		stmt := mustParse(prefix + q)
+		want := columnarFromRows(execSQL(t, db, prefix+q))
+		got, err := ExecuteColumnar(t.Context(), db, "default", stmt)
+		if err != nil || !reflect.DeepEqual(*got, want) {
+			t.Fatalf("%s: got %#v (%v), want %#v", q, got, err, want)
+		}
 	}
 }

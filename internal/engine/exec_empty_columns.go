@@ -30,10 +30,17 @@ func selectProjectionColumns(env ExecEnv, s *Select, schemaOnly bool) ([]string,
 			sources = append(sources, join.Right)
 		}
 		var star []string
-		for _, source := range sources {
+		for i, source := range sources {
 			names, err := emptySourceColumns(env, source, schemaOnly)
 			if err != nil {
 				return nil, err
+			}
+			if i == 0 && s.Unpivot != nil {
+				layout, err := s.Unpivot.bind(names)
+				if err != nil {
+					return nil, err
+				}
+				names = layout.names
 			}
 			for _, name := range names {
 				name = strings.ToLower(name)

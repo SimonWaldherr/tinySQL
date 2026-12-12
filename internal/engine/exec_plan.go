@@ -1073,7 +1073,7 @@ func simpleSelectEligible(s *Select) bool {
 	// keeps its general-path implementation: its "first row per key" result
 	// depends on ORDER BY, which the raw distinct path deliberately declines.
 	if len(s.DistinctOn) > 0 || len(s.CTEs) > 0 || len(s.Joins) > 0 ||
-		len(s.GroupBy) > 0 || s.Having != nil || s.Union != nil || s.Pivot != nil ||
+		len(s.GroupBy) > 0 || s.Having != nil || s.Union != nil || s.reshapesRows() ||
 		s.From.Table == "" || s.From.Subquery != nil || s.From.TableFunc != nil {
 		return false
 	}

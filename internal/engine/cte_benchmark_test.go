@@ -75,3 +75,39 @@ func BenchmarkRecursiveCTEChain(b *testing.B) {
 		)
 		SELECT n FROM chain ORDER BY n`)
 }
+
+// Include materialization in each measurement so a cheap consumer cannot
+// hide the cost of producing the CTE.
+func BenchmarkCTEProjection(b *testing.B) {
+	db := setupPerfTable(b, 20000)
+	const prefix = "WITH c AS (SELECT id, grp, val FROM t) "
+	for _, tc := range []struct {
+		name, sql string
+		columnar  bool
+		count     int
+	}{
+		{"StarPage", "SELECT * FROM c q ORDER BY q.id DESC LIMIT 20", false, 20},
+		{"Star", "SELECT * FROM c", false, 20000},
+		{"Columns", "SELECT id, grp, val FROM c", true, 20000},
+		{"SortedColumns", "SELECT id, grp FROM c ORDER BY val", true, 20000},
+		{"UnpivotPage", "SELECT id, metric, amount FROM c UNPIVOT INCLUDE NULLS (amount FOR metric IN (grp,val)) LIMIT 20", false, 20},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			stmt := mustParse(prefix + tc.sql)
+			b.ReportAllocs()
+			for b.Loop() {
+				if tc.columnar {
+					rs, err := ExecuteColumnar(b.Context(), db, "default", stmt)
+					if err != nil || rs.RowCount != tc.count {
+						b.Fatalf("expected %d rows: %v", tc.count, err)
+					}
+				} else {
+					rs, err := Execute(b.Context(), db, "default", stmt)
+					if err != nil || len(rs.Rows) != tc.count {
+						b.Fatalf("expected %d rows: %v", tc.count, err)
+					}
+				}
+			}
+		})
+	}
+}

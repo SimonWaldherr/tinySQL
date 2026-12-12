@@ -678,7 +678,7 @@ func simpleJoinSelectEligible(s *Select) bool {
 	if !(!s.Distinct && len(s.DistinctOn) <= 0 && len(s.CTEs) <= 0 && len(s.GroupBy) <= 0 &&
 		s.Having == nil && s.Union == nil && (unpaged || ranked || orderedRange) &&
 		s.From.Table != "" && s.From.Subquery == nil && s.From.TableFunc == nil && len(s.Joins) == 1 &&
-		s.Joins[0].Type == JoinInner && s.Joins[0].Right.Table != "" && s.Pivot == nil &&
+		s.Joins[0].Type == JoinInner && s.Joins[0].Right.Table != "" && !s.reshapesRows() &&
 		s.Joins[0].Right.Subquery == nil && s.Joins[0].Right.TableFunc == nil && !isSQLiteSchemaTable(s.From.Table) && !isSQLiteSchemaTable(s.Joins[0].Right.Table)) {
 		return false
 	}

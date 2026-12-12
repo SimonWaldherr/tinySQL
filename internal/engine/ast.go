@@ -405,6 +405,7 @@ type Select struct {
 	Projs      []SelectItem
 	Where      Expr
 	Pivot      *PivotClause
+	Unpivot    *UnpivotClause
 	GroupBy    []Expr
 	Having     Expr
 	OrderBy    []OrderItem
@@ -422,6 +423,20 @@ type Select struct {
 	// simpleJoinAggregatePlanCache stores the immutable shape of the two-table
 	// grouped join. It also binds aggregate projections and grouping columns.
 	simpleJoinAggregatePlanCache *simpleJoinAggregatePlanCache
+}
+
+func (s *Select) reshapesRows() bool { return s.Pivot != nil || s.Unpivot != nil }
+
+// UnpivotClause expands the listed columns of a FROM source into rows.
+type UnpivotClause struct {
+	Value, Name  string
+	Columns      []UnpivotColumn
+	IncludeNulls bool
+	Alias        string
+}
+
+type UnpivotColumn struct {
+	Column, Label string
 }
 
 // PivotClause represents "PIVOT (agg(value_expr) FOR pivot_col IN (v1 [AS a1], v2 [AS a2], ...))".

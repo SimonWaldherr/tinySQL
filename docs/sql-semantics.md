@@ -135,6 +135,47 @@ Unknown window sort keys raise an error instead of being treated as NULL keys.
 HAVING requires GROUP BY or an aggregate; it is never silently discarded on
 an ordinary row query.
 
+## PIVOT
+
+For a table with columns `region`, `category` and `amount`, this query
+returns one row per region.
+
+```sql
+SELECT region, books, music
+FROM sales
+PIVOT (SUM(amount) FOR category IN ('Books' AS books, 'Music' AS music))
+ORDER BY region;
+```
+
+Every additional source column outside the pivot key and aggregate
+argument becomes part of the grouping key. Use a subquery to remove
+unwanted dimensions. A `WHERE` before `PIVOT` filters the input rows.
+Regions that have sales only in other categories still appear. Missing
+categories yield NULL for `SUM`, `AVG`, `MIN` and `MAX`, and zero for
+`COUNT(amount)`. A NULL category never matches an entry in the list.
+
+## UNPIVOT
+
+`UNPIVOT` turns selected columns of the first `FROM` source into rows
+before joins, filtering and aggregation. Each output row retains the
+columns outside the `IN` list.
+
+```sql
+SELECT region, quarter, amount
+FROM quarterly_sales
+UNPIVOT (amount FOR quarter IN (q1 AS 'Q1', q2 AS 'Q2'))
+ORDER BY region, quarter;
+```
+
+For a source row with `region = 'East'`, `q1 = 10` and `q2 = NULL`, this
+returns `('East', 'Q1', 10)`. Use `UNPIVOT INCLUDE NULLS` to also return
+`('East', 'Q2', NULL)`. The default is `EXCLUDE NULLS`.
+
+Without an explicit label, the name column receives the column name
+as written in the list. Values keep their source types. Each source
+column can appear once. The two output names must be distinct and
+must not collide with retained columns.
+
 ## Splitting strings into rows
 
 ```sql

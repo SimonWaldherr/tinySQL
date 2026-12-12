@@ -23,7 +23,7 @@ func BenchmarkCTEWideBinding(b *testing.B) {
 	env := ExecEnv{ctx: b.Context(), ctes: map[string]*ResultSet{"c": rs}}
 	b.ReportAllocs()
 	for b.Loop() {
-		result, ok, err := executeSimpleCTESelectFastPath(env, stmt)
+		result, ok, err := executeSimpleCTESelectFastPath(env, stmt, nil)
 		if err != nil || !ok || len(result.Rows) != 20 {
 			b.Fatalf("CTE binding: %v / %v", ok, err)
 		}

@@ -45,34 +45,18 @@ func processPivot(env ExecEnv, pv *PivotClause, filtered []Row) ([]Row, error) {
 	// except the pivot column and the value expression's own column(s).
 	var groupCols []string
 	if len(filtered) > 0 {
-		seen := map[string]bool{}
 		for k := range filtered[0] {
-			if strings.Contains(k, ".") || exclude[k] || seen[k] {
+			if strings.Contains(k, ".") || exclude[k] {
 				continue
 			}
-			seen[k] = true
 			groupCols = append(groupCols, k)
 		}
 		sort.Strings(groupCols)
 	}
 
-	// Evaluate each IN (...) entry once (they must be constant expressions)
-	// and determine its output column name.
-	type pivotOut struct {
-		key  any
-		name string
-	}
-	outs := make([]pivotOut, len(pv.Values))
-	for i, v := range pv.Values {
-		val, err := evalExpr(env, v.Expr, Row{})
-		if err != nil {
-			return nil, fmt.Errorf("PIVOT: evaluating IN-list value: %w", err)
-		}
-		name := v.Alias
-		if name == "" {
-			name = fmt.Sprint(val)
-		}
-		outs[i] = pivotOut{key: val, name: name}
+	outputs, err := bindPivotOutputs(env, pv)
+	if err != nil {
+		return nil, err
 	}
 
 	// Group source rows by their group-by column values, preserving first-
@@ -82,9 +66,14 @@ func processPivot(env ExecEnv, pv *PivotClause, filtered []Row) ([]Row, error) {
 		rows   []Row
 	}
 	groups := make(map[string]*group)
-	var order []string
+	var order []*group
 	keyBuf := make([]byte, 0, 64)
-	for _, r := range filtered {
+	for i, r := range filtered {
+		if i&255 == 0 {
+			if err := checkCtx(env.ctx); err != nil {
+				return nil, err
+			}
+		}
 		keyBuf = keyBuf[:0]
 		for i, c := range groupCols {
 			if i > 0 {
@@ -101,33 +90,38 @@ func processPivot(env ExecEnv, pv *PivotClause, filtered []Row) ([]Row, error) {
 			}
 			g = &group{values: values}
 			groups[gk] = g
-			order = append(order, gk)
+			order = append(order, g)
 		}
 		g.rows = append(g.rows, r)
 	}
 
 	outRows := make([]Row, 0, len(order))
-	for _, gk := range order {
-		g := groups[gk]
-		out := Row{}
+	call := &FuncCall{Name: pv.AggFunc, Args: []Expr{pv.ValueExpr}}
+	buckets := make([][]Row, len(outputs.names))
+	for _, g := range order {
+		out := make(Row, len(groupCols)+len(buckets))
 		for i, c := range groupCols {
 			putVal(out, c, g.values[i])
 		}
-		for _, o := range outs {
-			var matching []Row
-			for _, r := range g.rows {
-				pcv, _ := getValLower(r, pivotColLower)
-				cmp, err := compare(pcv, o.key)
-				if err == nil && cmp == 0 {
-					matching = append(matching, r)
+		// Partition once per group. Evaluate expressions in IN-list order,
+		// retaining source order within each aggregate.
+		for i, row := range g.rows {
+			if i&255 == 0 {
+				if err := checkCtx(env.ctx); err != nil {
+					return nil, err
 				}
 			}
-			aggCall := &FuncCall{Name: pv.AggFunc, Args: []Expr{pv.ValueExpr}}
-			val, err := evalAggregateFuncCall(env, aggCall, matching)
+			for _, pos := range outputs.matches(row[pivotColLower]) {
+				buckets[pos] = append(buckets[pos], row)
+			}
+		}
+		for i, name := range outputs.names {
+			val, err := evalAggregateFuncCall(env, call, buckets[i])
 			if err != nil {
 				return nil, fmt.Errorf("PIVOT: %s: %w", pv.AggFunc, err)
 			}
-			putVal(out, o.name, val)
+			out[name] = val
+			buckets[i] = buckets[i][:0]
 		}
 		outRows = append(outRows, out)
 	}

@@ -9,7 +9,7 @@ import (
 // SelectForWindowColumns reports whether an unpaged window query can project
 // directly into result columns. Column names and ordering are checked at execution.
 func SelectForWindowColumns(s *Select) bool {
-	if s == nil || s.Limit != nil || s.Offset != nil || s.Union != nil || s.Pivot != nil ||
+	if s == nil || s.Limit != nil || s.Offset != nil || s.Union != nil || s.reshapesRows() ||
 		s.Distinct || len(s.DistinctOn) != 0 || len(s.GroupBy) != 0 || s.Having != nil {
 		return false
 	}

@@ -1135,7 +1135,7 @@ func simpleAggregateEligibleSelect(s *Select) bool {
 		s.Union != nil ||
 		s.From.Table == "" || s.From.Subquery != nil || s.From.TableFunc != nil ||
 		(len(s.GroupBy) == 0 && !anyAggInSelect(s.Projs)) ||
-		s.Pivot != nil || isSQLiteSchemaTable(s.From.Table) {
+		s.reshapesRows() || isSQLiteSchemaTable(s.From.Table) {
 		return false
 	}
 	return !isCatalogOrSysTableRef(s.From.Table)

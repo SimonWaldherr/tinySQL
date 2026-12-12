@@ -812,3 +812,92 @@ operation, excluding fixture setup.
 GOMAXPROCS=1 go test ./internal/engine -run '^$' -benchmem -benchtime=250ms -count=5 \
   -bench '^Benchmark(RawJoinLookupBuild|RawJoinLargePrepared|JoinGroupByOrderedPair|AggregateCountBatches|ColumnarGroupBy|GroupBySingleColumnFastPath)$'
 ```
+
+## PIVOT by category
+
+An unfiltered [PIVOT](sql-semantics.md#pivot) on a physical table with
+a direct, unqualified value column can aggregate stored rows in one pass.
+It creates a group before testing the category, so a group with no matching
+category still appears. Each output column uses the existing COUNT, SUM,
+AVG, MIN or MAX accumulator. Memory for the accumulators grows with the
+number of groups times the number of pivot columns.
+
+Filtered inputs, joins, value expressions and other aggregates use the
+general evaluator. It partitions each group into buckets and reuses the
+bucket storage for the next group. Both paths index lists of text keys or
+integer keys. Mixed types use ordinary SQL comparisons with the source
+value on the left. Duplicate categories can populate several aliases.
+
+`BenchmarkPivot` sums 16,384 in-memory sales rows. The filtered case
+uses `WHERE amount >= 0` to retain every row and exercise the general
+evaluator. The table shows medians of five alternating 250 ms samples
+per build against `441076c` on an Apple M2 Max with Go 1.27.5 and one
+Go worker. Parsing and fixture setup are outside the timed loop.
+
+| Groups | Categories | Filter | Time before → after | Bytes/op before → after |
+| ---: | ---: | --- | ---: | ---: |
+| 16 | 4 | None | 6.124 → 0.402 ms | 6,416,599 → 17,674 |
+| 16 | 64 | None | 24.230 → 0.615 ms | 6,703,280 → 285,210 |
+| 1,024 | 8 | None | 10.192 → 2.156 ms | 8,428,736 → 2,036,089 |
+| 16 | 64 | All rows pass | 24.445 → 6.124 ms | 7,121,107 → 6,803,523 |
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkPivot$' -benchmem -benchtime=250ms -count=5
+```
+
+## UNPIVOT
+
+For a plain projection, `UNPIVOT` reads each source row once and can
+stop when the requested page is full. With `INCLUDE NULLS`, the number
+of output rows per source row is fixed, so `OFFSET` can skip whole
+source rows. `ExecuteColumnar` writes projected values directly to
+column slices. Filters, joins, grouping and sorting use the general
+executor after expansion.
+
+The benchmark uses 1,024 rows, one ID and either 2 or 16 integer
+measures with 25% NULLs. The `UNION ALL` query has one filtered SELECT
+per measure. It produces the same set of values in a different order.
+Neither query sorts. Times are medians of three 180 ms samples on an
+Apple M2 Max with Go 1.27.5 and one Go worker, excluding parsing and setup.
+
+| Measures | Result rows | Execution | Time/op | Bytes/op |
+| ---: | ---: | --- | ---: | ---: |
+| 2 | 1,536 | UNION ALL | 887 µs | 919,839 |
+| 2 | 1,536 | UNPIVOT | 414 µs | 535,491 |
+| 2 | 1,536 | UNPIVOT columnar | 62 µs | 99,436 |
+| 16 | 12,288 | UNION ALL | 3,875 µs | 7,202,058 |
+| 16 | 12,288 | UNPIVOT | 2,021 µs | 4,263,593 |
+| 16 | 12,288 | UNPIVOT columnar | 431 µs | 790,381 |
+| 16 | 10 | UNPIVOT LIMIT 10 | 5 µs | 7,152 |
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkUnpivot$' -benchmem -benchtime=180ms -count=3
+```
+
+## Reading a materialized CTE
+
+For a single CTE source, `SELECT *` can filter, sort and page the
+materialized rows before adding CTE and alias qualifiers to the output.
+The result keeps sorted column names and the source stays in its original
+order for other readers. Dotted names and case collisions use the general
+executor. Direct columnar projections skip the intermediate output maps.
+`UNPIVOT` can also read plain CTE columns directly.
+
+`BenchmarkCTEProjection` includes the cost of materializing 20,000 rows
+with three columns. Both page queries return 20 rows. The comparison
+uses the same working tree before and after the CTE changes, including
+the new `UNPIVOT` implementation in both builds. Values are medians of
+five alternating 250 ms samples per build on an Apple M2 Max with Go
+1.27.5 and one Go worker.
+
+| Consumer | Time before → after | Bytes/op before → after |
+| --- | ---: | ---: |
+| StarPage (descending ID) | 39.843 → 6.517 ms | 39,534,597 → 6,900,584 |
+| Star (all rows) | 17.965 → 9.269 ms | 20,653,504 → 13,769,161 |
+| Columns | 8.973 → 4.967 ms | 14,752,090 → 7,868,149 |
+| SortedColumns | 10.069 → 5.746 ms | 15,235,622 → 8,351,694 |
+| UnpivotPage | 8.471 → 3.856 ms | 13,776,782 → 6,892,080 |
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkCTEProjection$' -benchmem -benchtime=250ms -count=5
+```

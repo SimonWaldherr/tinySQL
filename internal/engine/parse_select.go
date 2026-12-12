@@ -226,6 +226,12 @@ func (p *Parser) parseSelectTerm() (*Select, error) {
 		return nil, err
 	}
 
+	if p.startsUnpivot() && (sel.From.Table != "" || sel.From.Subquery != nil || sel.From.TableFunc != nil) {
+		if err := p.parseUnpivot(sel); err != nil {
+			return nil, err
+		}
+	}
+
 	// Parse JOINs
 	if err := p.parseJoinClauses(sel); err != nil {
 		return nil, err
@@ -485,6 +491,9 @@ func (p *Parser) parseRequiredAlias(asMsg, missingMsg string) (string, error) {
 
 func (p *Parser) parseOptionalAlias(defaultAlias, asMsg string) (string, error) {
 	alias := defaultAlias
+	if p.startsUnpivot() {
+		return alias, nil
+	}
 	if p.cur.Typ == tKeyword && p.cur.Val == "AS" {
 		p.next()
 		alias = p.parseIdentLike()
@@ -892,5 +901,76 @@ func (p *Parser) parseUnionClause(sel *Select) error {
 			current.Next = unionClause
 		}
 	}
+	return nil
+}
+
+// Keep UNPIVOT usable as an ordinary alias outside the clause.
+func (p *Parser) startsUnpivot() bool {
+	return p.contextualWord(p.cur, "UNPIVOT") && (p.peek.Val == "(" || p.contextualWord(p.peek, "INCLUDE") || p.contextualWord(p.peek, "EXCLUDE"))
+}
+
+func (p *Parser) parseUnpivot(s *Select) error {
+	p.next()
+	u := &UnpivotClause{}
+	if p.contextualWord(p.cur, "INCLUDE") || p.contextualWord(p.cur, "EXCLUDE") {
+		u.IncludeNulls = p.contextualWord(p.cur, "INCLUDE")
+		p.next()
+		if err := p.expectKeyword("NULLS"); err != nil {
+			return err
+		}
+	}
+	if err := p.expectSymbol("("); err != nil {
+		return err
+	}
+	u.Value = strings.ToLower(p.parseIdentLike())
+	if err := p.expectKeyword("FOR"); err != nil {
+		return err
+	}
+	u.Name = strings.ToLower(p.parseIdentLike())
+	if u.Name == "" || u.Value == "" || u.Name == u.Value {
+		return p.errf("UNPIVOT requires distinct name and value columns")
+	}
+	if err := p.expectKeyword("IN"); err != nil {
+		return err
+	}
+	if err := p.expectSymbol("("); err != nil {
+		return err
+	}
+	for {
+		name := p.parseIdentLike()
+		if name == "" {
+			return p.errf("expected column in UNPIVOT list")
+		}
+		col := UnpivotColumn{Column: strings.ToLower(name), Label: name}
+		if p.cur.Typ == tKeyword && p.cur.Val == "AS" {
+			p.next()
+			if p.cur.Typ == tString {
+				col.Label = p.cur.Val
+				p.next()
+			} else {
+				col.Label = p.parseIdentLike()
+				if col.Label == "" {
+					return p.errf("expected UNPIVOT label")
+				}
+			}
+		}
+		u.Columns = append(u.Columns, col)
+		if p.cur.Typ != tSymbol || p.cur.Val != "," {
+			break
+		}
+		p.next()
+	}
+	if err := p.expectSymbol(")"); err != nil {
+		return err
+	}
+	if err := p.expectSymbol(")"); err != nil {
+		return err
+	}
+	alias, err := p.parseOptionalAlias(aliasOr(s.From), "expected UNPIVOT alias")
+	if err != nil {
+		return err
+	}
+	u.Alias = strings.ToLower(alias)
+	s.Unpivot = u
 	return nil
 }

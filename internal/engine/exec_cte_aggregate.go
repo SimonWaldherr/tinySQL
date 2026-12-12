@@ -10,7 +10,7 @@ import (
 // qualifiers. Keep the existing row aggregate and WHERE semantics; this only
 // binds unambiguous source names once per consumer.
 func executeCTEAggregateFastPath(env ExecEnv, s *Select) (result *ResultSet, handled bool, err error) {
-	if s == nil || len(s.Joins) != 0 || s.Union != nil || s.Pivot != nil ||
+	if s == nil || len(s.Joins) != 0 || s.Union != nil || s.reshapesRows() ||
 		s.Distinct || len(s.DistinctOn) != 0 || s.Having != nil ||
 		s.From.Table == "" || s.From.Subquery != nil || s.From.TableFunc != nil ||
 		(len(s.GroupBy) == 0 && !anyAggInSelect(s.Projs)) || anyWindowInSelect(s.Projs) {
