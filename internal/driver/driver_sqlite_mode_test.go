@@ -62,3 +62,15 @@ func TestDriverModeSQLitePersistsAndReopens(t *testing.T) {
 		t.Fatalf("raw query got %q, want %q", rawBody, "hello sqlite mode")
 	}
 }
+
+func TestAutoIncrementSQLiteBackend(t *testing.T) {
+	dsn := "file:" + filepath.Join(t.TempDir(), "items.db") + "?tenant=default&mode=sqlite"
+	db := openSequenceDB(t, dsn)
+	sequenceExec(t, db, "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+	sequenceExec(t, db, "INSERT INTO items VALUES (42)")
+	sequenceExec(t, db, "DELETE FROM items")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkSequenceResult(t, sequenceExec(t, openSequenceDB(t, dsn), "INSERT INTO items DEFAULT VALUES"), 43, 1)
+}

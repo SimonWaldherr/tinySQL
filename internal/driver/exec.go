@@ -661,6 +661,11 @@ func (c *conn) executeAndLockContent(ctx context.Context, st engine.Statement) (
 	return engine.Execute(ctx, c.srv.db, c.tenant, st)
 }
 
+type insertResult struct{ id, affected int64 }
+
+func (r insertResult) LastInsertId() (int64, error) { return r.id, nil }
+func (r insertResult) RowsAffected() (int64, error) { return r.affected, nil }
+
 func (c *conn) execStatement(ctx context.Context, st engine.Statement) (driver.Result, error) {
 	if isWriteStatement(st) {
 		rs, err := c.executeWriteStatement(ctx, st)
@@ -673,6 +678,13 @@ func (c *conn) execStatement(ctx context.Context, st engine.Statement) (driver.R
 		case *engine.Insert:
 			if s.Cached {
 				return driver.RowsAffected(affectedRows(rs, "cached")), nil
+			}
+			if rs != nil && rs.Insert != nil {
+				count := int64(rs.Insert.Inserted + rs.Insert.Updated)
+				if rs.Insert.Inserted == 0 {
+					return driver.RowsAffected(count), nil
+				}
+				return insertResult{id: rs.Insert.LastID, affected: count}, nil
 			}
 			return driver.RowsAffected(int64(len(s.Rows))), nil
 		case *engine.FlushInserts:

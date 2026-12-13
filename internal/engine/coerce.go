@@ -82,6 +82,9 @@ func coerceColumnValue(v any, col storage.Column) (any, error) {
 	if v == nil {
 		return nil, nil
 	}
+	if col.AutoIncrement {
+		return coerceAutoIncrement(v)
+	}
 	if col.StrictJSON {
 		var data []byte
 		switch value := v.(type) {
@@ -360,4 +363,30 @@ func anySliceToFloat64(arr []any) ([]float64, error) {
 		}
 	}
 	return out, nil
+}
+
+// A generated key must round-trip exactly. Ordinary integer affinity also
+// admits non-numeric text and fractional values, which cannot be sequence IDs.
+func coerceAutoIncrement(v any) (any, error) {
+	var id int64
+	switch n := v.(type) {
+	case int:
+		return n, nil
+	case int64:
+		id = n
+	case float64:
+		if math.Trunc(n) != n || n < math.MinInt64 || n >= 1<<63 {
+			return nil, fmt.Errorf("invalid AUTOINCREMENT integer")
+		}
+		id = int64(n)
+	case string:
+		x, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid AUTOINCREMENT integer")
+		}
+		id = x
+	default:
+		return nil, fmt.Errorf("invalid AUTOINCREMENT integer of type %T", v)
+	}
+	return intResult(id), nil
 }

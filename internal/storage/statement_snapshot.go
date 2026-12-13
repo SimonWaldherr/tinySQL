@@ -202,41 +202,44 @@ func captureDirtyRows(t *Table) []int { return t.dirtyRows }
 // insertTableState uses the original row count to undo appends. Single-row
 // UPSERT may save a pre-update row header instead, using RecordUpsertRow.
 type insertTableState struct {
-	table          *Table
-	rowCount       int
-	emptyRows      [][]any // releases an adopted staging array on rollback
-	updatedRow     []any   // UPSERT replaces the row slice, so the old header suffices
-	updatedRowID   int
-	version        int
-	stats          *TableStats
-	dirtyFrom      int
-	dirtyRows      []int
-	dirtyRowsState dirtyRowsState
+	table             *Table
+	rowCount          int
+	emptyRows         [][]any // releases an adopted staging array on rollback
+	updatedRow        []any   // UPSERT replaces the row slice, so the old header suffices
+	updatedRowID      int
+	version           int
+	autoIncrementLast int64
+	stats             *TableStats
+	dirtyFrom         int
+	dirtyRows         []int
+	dirtyRowsState    dirtyRowsState
 }
 
 // rowUpdateTableState stores only the rows a point UPDATE may replace plus the
 // table metadata changed by every successful UPDATE. Secondary indexes are
 // restored row-locally from these pre-update rows.
 type rowUpdateTableState struct {
-	table          *Table
-	rowIDs         []int
-	rows           [][]any
-	version        int
-	stats          *TableStats
-	dirtyFrom      int
-	dirtyRows      []int
-	dirtyRowsState dirtyRowsState
+	table             *Table
+	rowIDs            []int
+	rows              [][]any
+	version           int
+	autoIncrementLast int64
+	stats             *TableStats
+	dirtyFrom         int
+	dirtyRows         []int
+	dirtyRowsState    dirtyRowsState
 }
 
 // rowsOnlyTableState is the pre-image behind SnapshotForRowsOnlyStatement.
 type rowsOnlyTableState struct {
-	table          *Table
-	rows           [][]any
-	version        int
-	stats          *TableStats
-	dirtyFrom      int
-	dirtyRows      []int
-	dirtyRowsState dirtyRowsState
+	table             *Table
+	rows              [][]any
+	version           int
+	autoIncrementLast int64
+	stats             *TableStats
+	dirtyFrom         int
+	dirtyRows         []int
+	dirtyRowsState    dirtyRowsState
 	// ftsGeneration and vectorGeneration are how often the lazily built full-text
 	// and vector index structures changed before the statement; see
 	// restoreRowsOnlyTable.
@@ -248,15 +251,16 @@ type rowsOnlyTableState struct {
 }
 
 type rowDeleteTableState struct {
-	table          *Table
-	rowID          int
-	row            []any
-	rowCount       int
-	version        int
-	stats          *TableStats
-	dirtyFrom      int
-	dirtyRows      []int
-	dirtyRowsState dirtyRowsState
+	table             *Table
+	rowID             int
+	row               []any
+	rowCount          int
+	version           int
+	autoIncrementLast int64
+	stats             *TableStats
+	dirtyFrom         int
+	dirtyRows         []int
+	dirtyRowsState    dirtyRowsState
 	// lastRow and nextRow are the row headers (not copies) that sat at
 	// rowCount-1 and rowID+1. They tell a swap-and-pop point DELETE (the last row
 	// moves into rowID's slot) from a DELETE that closed the gap (the next row
@@ -362,13 +366,14 @@ func (db *DB) SnapshotForRowsOnlyStatement(tenant, name string) (*StatementSnaps
 	return &StatementSnapshot{
 		tenant: tenant,
 		rowsOnly: &rowsOnlyTableState{
-			table:          table,
-			rows:           rows,
-			version:        table.Version,
-			stats:          cloneTableStats(table.Stats),
-			dirtyFrom:      table.dirtyFrom,
-			dirtyRows:      captureDirtyRows(table),
-			dirtyRowsState: table.dirtyRowsState,
+			table:             table,
+			rows:              rows,
+			version:           table.Version,
+			autoIncrementLast: table.AutoIncrementLast,
+			stats:             cloneTableStats(table.Stats),
+			dirtyFrom:         table.dirtyFrom,
+			dirtyRows:         captureDirtyRows(table),
+			dirtyRowsState:    table.dirtyRowsState,
 
 			ftsGeneration:    ftsGeneration,
 			vectorGeneration: vectorGeneration,
@@ -387,13 +392,14 @@ func (db *DB) CaptureInsertTableStatement(snap *StatementSnapshot, tenant string
 	*snap = StatementSnapshot{
 		tenant: tenant,
 		insert: insertTableState{
-			table:          table,
-			rowCount:       len(table.Rows),
-			version:        table.Version,
-			stats:          cloneTableStats(table.Stats),
-			dirtyFrom:      table.dirtyFrom,
-			dirtyRows:      captureDirtyRows(table),
-			dirtyRowsState: table.dirtyRowsState,
+			table:             table,
+			rowCount:          len(table.Rows),
+			version:           table.Version,
+			autoIncrementLast: table.AutoIncrementLast,
+			stats:             cloneTableStats(table.Stats),
+			dirtyFrom:         table.dirtyFrom,
+			dirtyRows:         captureDirtyRows(table),
+			dirtyRowsState:    table.dirtyRowsState,
 		},
 		catalog: armCatalogRollback(db.Catalog()),
 	}
@@ -436,12 +442,13 @@ func (db *DB) SnapshotForRowUpdateStatement(tenant, name string, rowIDs []int) (
 			rowIDs: append([]int(nil), rowIDs...),
 			// UPDATE replaces row slices instead of mutating their cells in place,
 			// so these original headers are an immutable rollback image.
-			rows:           rows,
-			version:        table.Version,
-			stats:          cloneTableStats(table.Stats),
-			dirtyFrom:      table.dirtyFrom,
-			dirtyRows:      captureDirtyRows(table),
-			dirtyRowsState: table.dirtyRowsState,
+			rows:              rows,
+			version:           table.Version,
+			autoIncrementLast: table.AutoIncrementLast,
+			stats:             cloneTableStats(table.Stats),
+			dirtyFrom:         table.dirtyFrom,
+			dirtyRows:         captureDirtyRows(table),
+			dirtyRowsState:    table.dirtyRowsState,
 		},
 		catalog: armCatalogRollback(db.Catalog()),
 	}, nil
@@ -481,18 +488,19 @@ func (db *DB) SnapshotForRowDeleteStatement(tenant, name string, rowIDs []int) (
 	return &StatementSnapshot{
 		tenant: tenant,
 		rowDelete: &rowDeleteTableState{
-			table:          table,
-			rowID:          rowID,
-			row:            row,
-			lastRow:        lastRow,
-			nextRow:        nextRow,
-			structVersion:  table.structVersion,
-			rowCount:       len(table.Rows),
-			version:        table.Version,
-			stats:          cloneTableStats(table.Stats),
-			dirtyFrom:      table.dirtyFrom,
-			dirtyRows:      captureDirtyRows(table),
-			dirtyRowsState: table.dirtyRowsState,
+			table:             table,
+			rowID:             rowID,
+			row:               row,
+			lastRow:           lastRow,
+			nextRow:           nextRow,
+			structVersion:     table.structVersion,
+			rowCount:          len(table.Rows),
+			version:           table.Version,
+			autoIncrementLast: table.AutoIncrementLast,
+			stats:             cloneTableStats(table.Stats),
+			dirtyFrom:         table.dirtyFrom,
+			dirtyRows:         captureDirtyRows(table),
+			dirtyRowsState:    table.dirtyRowsState,
 		},
 		catalog: armCatalogRollback(db.Catalog()),
 	}, nil
@@ -633,6 +641,7 @@ func restoreInsertTable(state *insertTableState) {
 		}
 	}
 	table.Version = state.version
+	table.AutoIncrementLast = state.autoIncrementLast
 	table.Stats = cloneTableStats(state.stats)
 	table.dirtyFrom = state.dirtyFrom
 	table.dirtyRows = state.dirtyRows
@@ -690,6 +699,7 @@ func restoreRowUpdateTable(state *rowUpdateTableState) {
 		restoreUpdatedRow(table, rowID, state.rows[i], indexNames)
 	}
 	table.Version = state.version
+	table.AutoIncrementLast = state.autoIncrementLast
 	table.Stats = cloneTableStats(state.stats)
 	table.dirtyFrom = state.dirtyFrom
 	table.dirtyRows = state.dirtyRows
@@ -742,6 +752,7 @@ func restoreRowsOnlyTable(state *rowsOnlyTableState) {
 		table.noteStructuralInvalidation()
 	}
 	table.Version = state.version
+	table.AutoIncrementLast = state.autoIncrementLast
 	table.Stats = cloneTableStats(state.stats)
 	table.dirtyFrom = state.dirtyFrom
 	table.dirtyRows = state.dirtyRows
@@ -814,6 +825,7 @@ func restoreRowDeleteTable(state *rowDeleteTableState) {
 	}
 	rebuildRollbackIndexes(table)
 	table.Version = state.version
+	table.AutoIncrementLast = state.autoIncrementLast
 	table.Stats = cloneTableStats(state.stats)
 	table.dirtyFrom = state.dirtyFrom
 	table.dirtyRows = state.dirtyRows
@@ -851,6 +863,8 @@ func restoreTable(dst, saved *Table) {
 	dst.CheckConstraints = copy.CheckConstraints
 	dst.colPos = copy.colPos
 	dst.Version = copy.Version
+	dst.AutoIncrementLast = copy.AutoIncrementLast
+	dst.autoColumn = copy.autoColumn
 	// A statement that changed no existing row (a pure append, or nothing)
 	// leaves structVersion and the UPDATE log exactly as saved, and so does a
 	// whole-database snapshot for every table the statement never touched: there

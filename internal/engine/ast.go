@@ -319,6 +319,7 @@ type OnConflictClause struct {
 
 // Insert represents an INSERT statement.
 type Insert struct {
+	DefaultValues       bool // INSERT INTO t DEFAULT VALUES
 	Table               string
 	Cols                []string
 	Rows                [][]Expr

@@ -35,9 +35,20 @@ func (p *Parser) parseInsert() (Statement, error) {
 		}
 	}
 	var rows [][]Expr
+	var defaultValues bool
 	var selectSource *Select
 	var err error
 	switch p.cur.Val {
+	case "DEFAULT":
+		if cached || len(cols) > 0 {
+			return nil, p.errf("DEFAULT VALUES requires an ordinary INSERT without a column list")
+		}
+		p.next()
+		if err := p.expectKeyword("VALUES"); err != nil {
+			return nil, err
+		}
+		defaultValues = true
+		rows = [][]Expr{{}}
 	case "VALUES":
 		p.next()
 		rows, err = p.parseInsertValueRows()
@@ -60,7 +71,7 @@ func (p *Parser) parseInsert() (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Insert{Table: tname, Cols: cols, Rows: rows, Select: selectSource, Cached: cached, OnConflictDoNothing: onConflictDoNothing, OnConflict: onConflict, Returning: returning}, nil
+	return &Insert{Table: tname, Cols: cols, Rows: rows, DefaultValues: defaultValues, Select: selectSource, Cached: cached, OnConflictDoNothing: onConflictDoNothing, OnConflict: onConflict, Returning: returning}, nil
 }
 
 func (p *Parser) parseInsertBufferCommand(preposition string) (Statement, error) {

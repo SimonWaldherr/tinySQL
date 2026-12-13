@@ -105,6 +105,7 @@ func cloneTableMeta(t *Table) *Table {
 	nt := newTable(t.Name, t.Cols, t.IsTemp, t.incarnation)
 	nt.CheckConstraints = CloneCheckConstraints(t.CheckConstraints)
 	nt.Version = t.Version
+	nt.AutoIncrementLast = t.AutoIncrementLast
 	nt.structVersion = t.structVersion
 	nt.rowUpdateBase = t.rowUpdateBase
 	nt.rowUpdateLog = t.rowUpdateLog.clone()
@@ -191,6 +192,7 @@ func cloneTableCore(t *Table, rows [][]any, copySearchIndexes, borrow bool) *Tab
 	nt.columnBindings.Store(t.columnBindings.Load())
 	nt.CheckConstraints = CloneCheckConstraints(t.CheckConstraints)
 	nt.Version = t.Version
+	nt.AutoIncrementLast = t.AutoIncrementLast
 	nt.structVersion = t.structVersion
 	nt.rowUpdateBase = t.rowUpdateBase
 	nt.rowUpdateLog = t.rowUpdateLog.clone()

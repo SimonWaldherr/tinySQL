@@ -1302,3 +1302,26 @@ func TestPublicIndexAdvisor(t *testing.T) {
 		t.Fatal("unexpected recommendation")
 	}
 }
+
+func TestAutoIncrementResult(t *testing.T) {
+	db := tsql.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	run := func(query string) *tsql.ResultSet {
+		t.Helper()
+		rs, err := tsql.ExecSQL(t.Context(), db, "default", query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rs
+	}
+	run("CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT DEFAULT 'untitled')")
+	rs := run("INSERT INTO tasks DEFAULT VALUES RETURNING id, title")
+	want := tsql.InsertResult{LastID: 1, Inserted: 1}
+	if rs.Insert == nil || *rs.Insert != want || len(rs.Rows) != 1 || rs.Rows[0]["title"] != "untitled" {
+		t.Fatalf("unexpected insert result: %+v", rs)
+	}
+	data, err := json.Marshal(run("SELECT id FROM tasks"))
+	if err != nil || bytes.Contains(data, []byte(`"Insert":`)) {
+		t.Fatalf("unexpected SELECT encoding: %s, %v", data, err)
+	}
+}

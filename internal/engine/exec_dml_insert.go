@@ -35,7 +35,7 @@ func executeInsert(env ExecEnv, s *Insert) (*ResultSet, error) {
 			return nil, err
 		}
 	}
-	if len(s.Cols) == 0 {
+	if len(s.Cols) == 0 && !s.DefaultValues {
 		return executeInsertAllColumns(env, s, t, &rows)
 	}
 	return executeInsertSpecificColumns(env, s, t, &rows)
@@ -63,6 +63,7 @@ func directInsertProjections(projs []SelectItem) bool {
 // of literal slots. INSERT consumes it synchronously before advancing; stored
 // rows and RETURNING maps retain values, never the temporary expressions.
 type insertRowSource struct {
+	lastID      int64
 	values      [][]Expr
 	staged      [][]any
 	selected    *materializedSelect
@@ -239,14 +240,14 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 	updated := 0
 	// Reserve row headers once when every input row will be appended on
 	// success. A trigger or ON CONFLICT can change how many rows are appended.
-	copyStaged := needsInsertRow || len(t.CheckConstraints) != 0
+	copyStaged := needsInsertRow || len(t.CheckConstraints) != 0 || t.AutoIncrementIndex() >= 0
 	if !hasBefore && !hasAfter && !s.OnConflictDoNothing && onConflictPrep == nil {
-		if !needsInsertRow && !wal.active() && rows.staged == nil {
+		if !needsInsertRow && !wal.active() && rows.staged == nil && t.AutoIncrementIndex() < 0 {
 			if used, err := insertEmptyIntegerBatch(env, t, rows.values); used || err != nil {
 				if err != nil {
 					return nil, err
 				}
-				return finishInsert(env, s, t, &wal, rowCount, 0, nil, nil)
+				return rows.finishInsert(env, s, t, &wal, rowCount, 0, nil, nil)
 			}
 		}
 		if rows.staged != nil && !copyStaged && len(constrainedCols) == 0 && len(indexNames) == 0 && !wal.active() {
@@ -264,7 +265,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 					return nil, err
 				}
 			}
-			return finishInsert(env, s, t, &wal, rowCount, 0, nil, nil)
+			return rows.finishInsert(env, s, t, &wal, rowCount, 0, nil, nil)
 		}
 		if rows.staged != nil && !copyStaged && len(t.Rows) == 0 {
 			// Append reuses the staged row headers as it publishes each
@@ -303,6 +304,9 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 				}
 				row[i] = cv
 			}
+		}
+		if err := assignAutoIncrement(t, row); err != nil {
+			return nil, err
 		}
 		if s.OnConflictDoNothing {
 			if err := validateInsertNonUniqueConstraints(env, t, row, constrainedCols, fks); err != nil {
@@ -359,7 +363,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 			indexNames = rawIndexNames(t)
 			sort.Strings(indexNames)
 		}
-		if err := appendInsertRow(&env, t, row, indexNames, &wal); err != nil {
+		if err := rows.appendInsertRow(&env, t, row, indexNames, &wal); err != nil {
 			return nil, err
 		}
 		if hasAfter {
@@ -374,7 +378,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 		}
 		inserted++
 	}
-	return finishInsert(env, s, t, &wal, inserted, updated, returningRows, direct)
+	return rows.finishInsert(env, s, t, &wal, inserted, updated, returningRows, direct)
 }
 
 func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows *insertRowSource) (*ResultSet, error) {
@@ -480,6 +484,9 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 			}
 			row[idx] = cv
 		}
+		if err := assignAutoIncrement(t, row); err != nil {
+			return nil, err
+		}
 		if s.OnConflictDoNothing {
 			if err := validateInsertNonUniqueConstraints(env, t, row, constrainedCols, fks); err != nil {
 				return nil, err
@@ -535,7 +542,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 			indexNames = rawIndexNames(t)
 			sort.Strings(indexNames)
 		}
-		if err := appendInsertRow(&env, t, row, indexNames, &wal); err != nil {
+		if err := rows.appendInsertRow(&env, t, row, indexNames, &wal); err != nil {
 			return nil, err
 		}
 		if hasAfter {
@@ -550,7 +557,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 		}
 		inserted++
 	}
-	return finishInsert(env, s, t, &wal, inserted, updated, returningRows, direct)
+	return rows.finishInsert(env, s, t, &wal, inserted, updated, returningRows, direct)
 }
 
 func validateInsertRow(env *ExecEnv, t *storage.Table, row []any, constrainedCols []int, fks *fkTargetCache) error {
@@ -565,7 +572,33 @@ func validateInsertRow(env *ExecEnv, t *storage.Table, row []any, constrainedCol
 	return nil
 }
 
-func appendInsertRow(env *ExecEnv, t *storage.Table, row []any, indexNames []string, wal *walAuto) error {
+// InsertResult describes only writes by the outer statement.
+type InsertResult struct {
+	LastID            int64
+	Inserted, Updated int
+}
+
+func assignAutoIncrement(t *storage.Table, row []any) error {
+	i := t.AutoIncrementIndex()
+	if i < 0 || row[i] != nil {
+		return nil
+	}
+	if t.AutoIncrementLast == math.MaxInt64 {
+		return fmt.Errorf("AUTOINCREMENT exhausted on table %q", t.Name)
+	}
+	row[i] = intResult(t.AutoIncrementLast + 1)
+	return nil
+}
+
+func (rows *insertRowSource) appendInsertRow(env *ExecEnv, t *storage.Table, row []any, indexNames []string, wal *walAuto) error {
+	if i := t.AutoIncrementIndex(); i >= 0 {
+		id, ok := constraintInteger(row[i])
+		if !ok {
+			return fmt.Errorf("invalid AUTOINCREMENT value in column %q", t.Cols[i].Name)
+		}
+		rows.lastID = id
+		t.AutoIncrementLast = max(t.AutoIncrementLast, id)
+	}
 	rowID := len(t.Rows)
 	t.Rows = append(t.Rows, row)
 	if len(indexNames) != 0 {
@@ -579,7 +612,7 @@ func appendInsertRow(env *ExecEnv, t *storage.Table, row []any, indexNames []str
 	return nil
 }
 
-func finishInsert(env ExecEnv, s *Insert, t *storage.Table, wal *walAuto, inserted, updated int, returningRows []Row, direct []returningColumn) (*ResultSet, error) {
+func (rows *insertRowSource) finishInsert(env ExecEnv, s *Insert, t *storage.Table, wal *walAuto, inserted, updated int, returningRows []Row, direct []returningColumn) (*ResultSet, error) {
 	if err := wal.commit(); err != nil {
 		return nil, err
 	}
@@ -594,13 +627,23 @@ func finishInsert(env ExecEnv, s *Insert, t *storage.Table, wal *walAuto, insert
 		t.InvalidateStats()
 		markDependentMaterializedViewsStale(env, s.Table)
 	}
+	var result *ResultSet
 	if direct != nil {
-		return &ResultSet{Cols: returningOutputCols(t.Cols, s.Returning), Rows: returningRows}, nil
+		result = &ResultSet{Cols: returningOutputCols(t.Cols, s.Returning), Rows: returningRows}
+	} else if len(s.Returning) > 0 {
+		var err error
+		result, err = projectReturningRows(env, t.Cols, s.Returning, returningRows)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if len(s.Returning) > 0 {
-		return projectReturningRows(env, t.Cols, s.Returning, returningRows)
+	if t.AutoIncrementIndex() >= 0 {
+		if result == nil {
+			result = &ResultSet{}
+		}
+		result.Insert = &InsertResult{LastID: rows.lastID, Inserted: inserted, Updated: updated}
 	}
-	return nil, nil
+	return result, nil
 }
 
 // insertConflictsUniqueConstraint reports precisely the conflict classes that

@@ -43,6 +43,21 @@ func (p *Parser) parseColumnDefs() ([]storage.Column, []storage.CheckConstraint,
 		}
 		break
 	}
+	primaryKeys, auto := 0, false
+	for _, col := range cols {
+		if col.Constraint == storage.PrimaryKey {
+			primaryKeys++
+		}
+		if col.AutoIncrement {
+			if col.Constraint != storage.PrimaryKey || col.HasDefault {
+				return nil, nil, p.errf("AUTOINCREMENT requires an INTEGER PRIMARY KEY without a DEFAULT")
+			}
+			auto = true
+		}
+	}
+	if auto && primaryKeys != 1 {
+		return nil, nil, p.errf("AUTOINCREMENT requires a single primary key")
+	}
 	return cols, checks, nil
 }
 
@@ -342,7 +357,13 @@ func (p *Parser) parseColumnConstraints(col *storage.Column, checks *[]storage.C
 			}
 			constraintName = ""
 			*checks = append(*checks, ck)
-		case "GENERATED", "AS", "COLLATE", "AUTOINCREMENT":
+		case "AUTOINCREMENT":
+			if col.AutoIncrement || col.Constraint != storage.PrimaryKey || (col.DeclaredType != "INTEGER" && col.DeclaredType != "INT") {
+				return p.errf("AUTOINCREMENT requires an INTEGER PRIMARY KEY (column %q)", col.Name)
+			}
+			col.AutoIncrement = true
+			p.next()
+		case "GENERATED", "AS", "COLLATE":
 			return p.unsupportedColumnConstraint(col.Name)
 		default:
 			return nil
@@ -390,8 +411,6 @@ func (p *Parser) unsupportedColumnConstraint(colName string) error {
 		return p.errf("generated columns are not supported (column %q); compute the value in the query or on insert", colName)
 	case "COLLATE":
 		return p.errf("COLLATE is not supported (column %q); tinySQL compares text with its default collation", colName)
-	case "AUTOINCREMENT":
-		return p.errf("AUTOINCREMENT is not supported (column %q); declare it PRIMARY KEY and supply the values explicitly", colName)
 	}
 	return p.errf("unsupported constraint on column %q", colName)
 }

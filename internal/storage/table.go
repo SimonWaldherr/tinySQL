@@ -16,6 +16,10 @@ import (
 type Table struct {
 	Name string
 	Cols []Column
+	// AutoIncrementLast survives deletion of the highest key. It is part of
+	// the transaction's table state, never shared by separate table instances.
+	AutoIncrementLast int64
+	autoColumn        int // one-based, zero for tables without AUTOINCREMENT
 	// Copies of one logical table retain its incarnation. A new table may
 	// have the same name and Version as one dropped in the same transaction.
 	incarnation uint64
@@ -652,7 +656,30 @@ func NewTable(name string, cols []Column, isTemp bool) *Table {
 }
 
 func newTable(name string, cols []Column, isTemp bool, incarnation uint64) *Table {
-	return &Table{Name: name, Cols: cols, colPos: columnPositions(cols), IsTemp: isTemp, incarnation: incarnation, dirtyFrom: -1, Indexes: make(map[string]*SecondaryIndex), FTSIndexes: make(map[string]*FTSIndex), VectorIndexes: make(map[string]*VectorIndex)}
+	t := &Table{Name: name, Cols: cols, colPos: columnPositions(cols), IsTemp: isTemp, incarnation: incarnation, dirtyFrom: -1, Indexes: make(map[string]*SecondaryIndex), FTSIndexes: make(map[string]*FTSIndex), VectorIndexes: make(map[string]*VectorIndex)}
+	for i := range cols {
+		if cols[i].AutoIncrement {
+			t.autoColumn = i + 1
+			break
+		}
+	}
+	return t
+}
+
+// AutoIncrementIndex returns the generated key column, or -1.
+func (t *Table) AutoIncrementIndex() int { return t.autoColumn - 1 }
+
+// ObserveAutoIncrement also handles explicit keys on import and WAL replay.
+// Caller holds the table write lock. Deleted keys never lower the counter.
+func (t *Table) ObserveAutoIncrement(row []any) {
+	if i := t.AutoIncrementIndex(); i >= 0 && i < len(row) {
+		switch v := row[i].(type) {
+		case int:
+			t.AutoIncrementLast = max(t.AutoIncrementLast, int64(v))
+		case int64:
+			t.AutoIncrementLast = max(t.AutoIncrementLast, v)
+		}
+	}
 }
 
 func columnPositions(cols []Column) map[string]int {
@@ -912,6 +939,9 @@ func (t *Table) MarkRowUpdated(idx int) {
 // callers whose statement can alter other cells (trigger bodies, cascades,
 // generated columns) must pass zero or invalidate instead.
 func (t *Table) MarkRowUpdatedCols(idx int, cols uint64) {
+	if t.autoColumn != 0 && idx >= 0 && idx < len(t.Rows) {
+		t.ObserveAutoIncrement(t.Rows[idx])
+	}
 	t.dirtyFrom = -1
 	t.noteRowUpdatedCols(idx, cols)
 	if t.dirtyRowsState == dirtyRowsUnknown || idx < 0 {

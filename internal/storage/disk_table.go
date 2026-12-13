@@ -61,17 +61,18 @@ func tableToDiskMetadata(tn string, t *Table, includeIndexes, includeSearchIndex
 		vectorIndexes = t.snapshotVectorIndexes()
 	}
 	dt := diskTable{
-		Tenant:           tn,
-		Name:             t.Name,
-		IsTemp:           t.IsTemp,
-		CheckConstraints: CloneCheckConstraints(t.CheckConstraints),
-		Version:          t.Version,
-		StructVersion:    t.structVersion,
-		Cols:             make([]diskColumn, len(t.Cols)),
-		Indexes:          indexes,
-		FTSIndexes:       ftsIndexes,
-		VectorIndexes:    vectorIndexes,
-		Stats:            cloneTableStats(t.Stats),
+		Tenant:            tn,
+		Name:              t.Name,
+		IsTemp:            t.IsTemp,
+		CheckConstraints:  CloneCheckConstraints(t.CheckConstraints),
+		Version:           t.Version,
+		StructVersion:     t.structVersion,
+		AutoIncrementLast: t.AutoIncrementLast,
+		Cols:              make([]diskColumn, len(t.Cols)),
+		Indexes:           indexes,
+		FTSIndexes:        ftsIndexes,
+		VectorIndexes:     vectorIndexes,
+		Stats:             cloneTableStats(t.Stats),
 	}
 	for i, c := range t.Cols {
 		dt.Cols[i] = diskColumn(c)
@@ -96,21 +97,10 @@ func tableToDiskRows(tn string, t *Table, indexes []int) (diskTable, []int) {
 		prev = idx
 	}
 
-	dt := diskTable{
-		Tenant:           tn,
-		Name:             t.Name,
-		IsTemp:           t.IsTemp,
-		CheckConstraints: CloneCheckConstraints(t.CheckConstraints),
-		Version:          t.Version,
-		Cols:             make([]diskColumn, len(t.Cols)),
-		Rows:             make([][]any, 0, len(kept)),
-		// See tableToDiskRange: a delta record's Indexes field is never read
-		// back, so materializing it is pure cost on every UPDATE.
-		Stats: cloneTableStats(t.Stats),
-	}
-	for i, c := range t.Cols {
-		dt.Cols[i] = diskColumn(c)
-	}
+	// Append and update deltas carry the same metadata, including the
+	// sequence even when the row containing the highest key was deleted.
+	dt := tableToDiskMetadata(tn, t, false, false)
+	dt.Rows = make([][]any, 0, len(kept))
 	for _, idx := range kept {
 		dt.Rows = append(dt.Rows, diskRowFromTable(dt.Cols, t.Rows[idx]))
 	}
@@ -210,6 +200,7 @@ func restoreDiskTable(dt diskTable, owned bool) *Table {
 	t.CheckConstraints = CloneCheckConstraints(dt.CheckConstraints)
 	t.Version = dt.Version
 	t.structVersion = dt.StructVersion
+	t.AutoIncrementLast = dt.AutoIncrementLast
 	if owned {
 		// Keep the same nil/empty map conventions as the copying path and
 		// discard nil entries that its clone helpers would skip.

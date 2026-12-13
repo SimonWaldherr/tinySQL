@@ -15,6 +15,45 @@ representation can round integers above 2^53; use CAST(value AS TEXT) when an
 exact large integer must cross that boundary. The contracts include the signed
 nanosecond limits transported as text.
 
+## Generated integer keys
+
+Declare `AUTOINCREMENT` after the table's sole `INTEGER PRIMARY KEY` or
+`INT PRIMARY KEY` when creating the table. The key cannot also have a
+`DEFAULT`. Omitting the key or inserting NULL requests the next ID.
+
+```sql
+CREATE TABLE tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT DEFAULT 'untitled'
+);
+INSERT INTO tasks DEFAULT VALUES RETURNING id, title;     -- 1, untitled
+INSERT INTO tasks (title) VALUES ('review') RETURNING id; -- 2
+DELETE FROM tasks WHERE id = 2;
+INSERT INTO tasks VALUES (NULL, 'publish') RETURNING id;  -- 3
+```
+
+The counter starts at zero. An explicit integer key, including zero or a
+negative value, is stored as supplied. A higher key assigned by INSERT or
+UPDATE advances the counter. Deleting rows or lowering a key leaves the
+counter unchanged. A rollback restores the previous counter. At the maximum
+signed 64-bit key, requesting another generated ID fails.
+
+The native Go API exposes `ResultSet.Insert` for these tables. Check
+`Inserted > 0` before using `LastID`, since zero is a valid explicit key.
+
+With Go's `database/sql`, `LastInsertId()` returns the last key inserted by
+the statement itself, excluding trigger writes. It returns an error if
+the statement only updated or skipped rows. Use `RETURNING id` to read
+each key from a multi-row insert. Cached inserts receive generated IDs
+when flushed.
+
+Use `SELECT seq FROM sqlite_sequence WHERE name = 'tasks'` to inspect
+the current tenant's counter. This read-only view reports the table's
+counter even after a DELETE. With access control enabled, readers need
+SELECT permission on both the view and the underlying table. A concurrent
+insert can change the counter, so use the statement result to identify
+the row just inserted.
+
 ## Dates and clocks
 
 Timezone-free timestamps parse as UTC. Explicit offsets and native time.Time

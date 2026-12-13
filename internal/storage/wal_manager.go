@@ -487,6 +487,7 @@ func handleWalRecord(db *DB, rec walRecord, pending map[uint64][]walOperation, c
 					rows := restoreDiskRows(op.table.Cols, op.table.Rows, true)
 					existing.Rows = append(existing.Rows, rows...)
 					existing.Version = op.table.Version
+					existing.AutoIncrementLast = op.table.AutoIncrementLast
 					// WAL deltas carry rows, while the existing table owns the
 					// durable index definitions. Index row IDs and table rows must
 					// end up atomically consistent, but rebuilding here would redo
@@ -511,6 +512,7 @@ func handleWalRecord(db *DB, rec walRecord, pending map[uint64][]walOperation, c
 						existing.Rows[idx] = rows[i]
 					}
 					existing.Version = op.table.Version
+					existing.AutoIncrementLast = op.table.AutoIncrementLast
 					// Replaces existing rows in place, so anything keyed on
 					// "only appends happened since I last looked" (see
 					// Table.noteStructuralChange) must not treat this table

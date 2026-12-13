@@ -657,3 +657,19 @@ func BenchmarkSyncCleanDirectory(b *testing.B) {
 		}
 	}
 }
+
+func TestAutoIncrementSnapshotAndWALDelta(t *testing.T) {
+	table := NewTable("orders", []Column{{Name: "id", Type: IntType, Constraint: PrimaryKey, AutoIncrement: true}}, false)
+	table.Rows = [][]any{{1}}
+	table.AutoIncrementLast = 42 // The largest key has already been deleted.
+	snap := takeTableSnapshot("default", table, snapshotToken{})
+	defer snap.release()
+	delta, _ := tableToDiskRows("default", table, []int{0})
+	table.AutoIncrementLast = 99
+	for name, image := range map[string]diskTable{"sync": snapshotFileImage("default", snap), "update": delta} {
+		got := diskToTable(image)
+		if got.AutoIncrementIndex() != 0 || got.AutoIncrementLast != 42 {
+			t.Errorf("%s restored sequence column %d, last ID %d", name, got.AutoIncrementIndex(), got.AutoIncrementLast)
+		}
+	}
+}

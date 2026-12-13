@@ -1137,6 +1137,9 @@ func applyOperation(db *DB, record *WALRecord) (*Table, error) {
 		}
 	}
 
+	if record.OpType == WALOpInsert || record.OpType == WALOpUpdate {
+		table.ObserveAutoIncrement(record.AfterImage)
+	}
 	switch record.OpType {
 	case WALOpInsert:
 		table.Rows = append(table.Rows, record.AfterImage)

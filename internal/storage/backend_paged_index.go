@@ -182,6 +182,7 @@ func (b *PagedIndexBackend) LoadTable(tenant, name string) (*Table, error) {
 	t.Rows = td.Rows
 	t.Version = td.Version
 	t.structVersion = td.StructVersion
+	t.AutoIncrementLast = td.AutoIncrementLast
 	if len(td.FTSIndexes) > 0 {
 		if err := json.Unmarshal(td.FTSIndexes, &t.FTSIndexes); err != nil {
 			return nil, fmt.Errorf("decode paged FTS indexes for %s.%s: %w", tenant, name, err)
@@ -229,15 +230,16 @@ func (b *PagedIndexBackend) saveToPager(tenant string, t *Table) error {
 		return fmt.Errorf("encode paged vector indexes for %s.%s: %w", tenant, t.Name, err)
 	}
 	td := &pager.TableData{
-		Name:          t.Name,
-		Columns:       storageColumnsToPager(t.Cols),
-		Rows:          t.Rows,
-		IsTemp:        t.IsTemp,
-		Version:       t.Version,
-		StructVersion: t.structVersion,
-		FTSIndexes:    ftsIndexes,
-		VectorIndexes: vectorIndexes,
-		Indexes:       make([]pager.IndexInfo, 0, len(t.Indexes)),
+		Name:              t.Name,
+		Columns:           storageColumnsToPager(t.Cols),
+		Rows:              t.Rows,
+		IsTemp:            t.IsTemp,
+		Version:           t.Version,
+		StructVersion:     t.structVersion,
+		AutoIncrementLast: t.AutoIncrementLast,
+		FTSIndexes:        ftsIndexes,
+		VectorIndexes:     vectorIndexes,
+		Indexes:           make([]pager.IndexInfo, 0, len(t.Indexes)),
 	}
 	for _, index := range t.Indexes {
 		// This Entries slice becomes the physical B+Tree index pages the
@@ -427,6 +429,7 @@ func (b *PagedIndexBackend) IndexMetadata(tenant, name string) (*Table, error) {
 		t := NewTable(entry.Table, pagerCatalogColumnsToStorage(entry.Columns), false)
 		t.Version = entry.Version
 		t.structVersion = entry.StructVersion
+		t.AutoIncrementLast = entry.AutoIncrementLast
 		if len(entry.FTSIndexes) > 0 {
 			_ = json.Unmarshal(entry.FTSIndexes, &t.FTSIndexes)
 		}
@@ -680,12 +683,13 @@ func storageColumnsToPager(cols []Column) []pager.ColumnInfo {
 	out := make([]pager.ColumnInfo, len(cols))
 	for i, col := range cols {
 		out[i] = pager.ColumnInfo{
-			Name:         col.Name,
-			NotNull:      col.NotNull,
-			StrictJSON:   col.StrictJSON,
-			Type:         int(col.Type),
-			Constraint:   int(col.Constraint),
-			PointerTable: col.PointerTable,
+			Name:          col.Name,
+			NotNull:       col.NotNull,
+			StrictJSON:    col.StrictJSON,
+			AutoIncrement: col.AutoIncrement,
+			Type:          int(col.Type),
+			Constraint:    int(col.Constraint),
+			PointerTable:  col.PointerTable,
 		}
 		if col.ForeignKey != nil {
 			out[i].FKTable = col.ForeignKey.Table
@@ -699,12 +703,13 @@ func pagerColumnsToStorage(cols []pager.ColumnInfo) []Column {
 	out := make([]Column, len(cols))
 	for i, col := range cols {
 		out[i] = Column{
-			Name:         col.Name,
-			NotNull:      col.NotNull,
-			StrictJSON:   col.StrictJSON,
-			Type:         ColType(col.Type),
-			Constraint:   ConstraintType(col.Constraint),
-			PointerTable: col.PointerTable,
+			Name:          col.Name,
+			NotNull:       col.NotNull,
+			StrictJSON:    col.StrictJSON,
+			AutoIncrement: col.AutoIncrement,
+			Type:          ColType(col.Type),
+			Constraint:    ConstraintType(col.Constraint),
+			PointerTable:  col.PointerTable,
 		}
 		if col.FKTable != "" {
 			out[i].ForeignKey = &ForeignKeyRef{Table: col.FKTable, Column: col.FKColumn}
@@ -717,12 +722,13 @@ func pagerCatalogColumnsToStorage(cols []pager.CatalogColumn) []Column {
 	out := make([]Column, len(cols))
 	for i, col := range cols {
 		out[i] = Column{
-			Name:         col.Name,
-			NotNull:      col.NotNull,
-			StrictJSON:   col.StrictJSON,
-			Type:         ColType(col.Type),
-			Constraint:   ConstraintType(col.Constraint),
-			PointerTable: col.PtrTable,
+			Name:          col.Name,
+			NotNull:       col.NotNull,
+			StrictJSON:    col.StrictJSON,
+			AutoIncrement: col.AutoIncrement,
+			Type:          ColType(col.Type),
+			Constraint:    ConstraintType(col.Constraint),
+			PointerTable:  col.PtrTable,
 		}
 		if col.FKTable != "" {
 			out[i].ForeignKey = &ForeignKeyRef{Table: col.FKTable, Column: col.FKColumn}

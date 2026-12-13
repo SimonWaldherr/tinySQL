@@ -56,10 +56,12 @@ func TestUnsupportedColumnConstraintsAreRejected(t *testing.T) {
 		// GENERATED ALWAYS prefix.
 		{`CREATE TABLE gc (a INT, b INT AS (a+1))`, "generated columns are not supported"},
 		{`CREATE TABLE cl (name TEXT COLLATE NOCASE)`, "COLLATE is not supported"},
-		// AUTOINCREMENT already failed before this change, but with a bare
-		// "parse error near AUTOINCREMENT" that named no cause and offered no
-		// alternative.
-		{`CREATE TABLE ai (id INTEGER PRIMARY KEY AUTOINCREMENT)`, "AUTOINCREMENT is not supported"},
+		{`CREATE TABLE ai (id TEXT PRIMARY KEY AUTOINCREMENT)`, "AUTOINCREMENT"},
+		{`CREATE TABLE ai (id INTEGER AUTOINCREMENT)`, "AUTOINCREMENT"},
+		{`CREATE TABLE ai (id INTEGER PRIMARY KEY AUTOINCREMENT, other INT PRIMARY KEY)`, "AUTOINCREMENT"},
+		{`CREATE TABLE ai (id INTEGER PRIMARY KEY AUTOINCREMENT DEFAULT 1)`, "AUTOINCREMENT"},
+		{`CREATE TABLE ai (id INT PRIMARY KEY AUTOINCREMENT AUTOINCREMENT)`, "AUTOINCREMENT"},
+		{`ALTER TABLE ai ADD COLUMN id INT PRIMARY KEY AUTOINCREMENT`, "AUTOINCREMENT"},
 	}
 	for _, tc := range cases {
 		expectParseError(t, tc.sql, tc.want)

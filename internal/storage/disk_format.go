@@ -19,32 +19,34 @@ import (
 )
 
 type diskColumn struct {
-	Name         string
-	Type         ColType
-	DeclaredType string
-	StrictJSON   bool
-	Affinity     SQLiteAffinity
-	NotNull      bool
-	HasDefault   bool
-	DefaultValue any
-	Constraint   ConstraintType
-	ForeignKey   *ForeignKeyRef
-	PointerTable string
+	Name          string
+	Type          ColType
+	DeclaredType  string
+	StrictJSON    bool
+	AutoIncrement bool
+	Affinity      SQLiteAffinity
+	NotNull       bool
+	HasDefault    bool
+	DefaultValue  any
+	Constraint    ConstraintType
+	ForeignKey    *ForeignKeyRef
+	PointerTable  string
 }
 
 type diskTable struct {
-	Tenant           string
-	Name             string
-	Cols             []diskColumn
-	Rows             [][]any // JSON columns stored as strings
-	IsTemp           bool
-	CheckConstraints []CheckConstraint
-	Version          int
-	StructVersion    int
-	Indexes          map[string]*SecondaryIndex
-	FTSIndexes       map[string]*FTSIndex
-	VectorIndexes    map[string]*VectorIndex
-	Stats            *TableStats
+	Tenant            string
+	Name              string
+	Cols              []diskColumn
+	Rows              [][]any // JSON columns stored as strings
+	IsTemp            bool
+	CheckConstraints  []CheckConstraint
+	Version           int
+	StructVersion     int
+	AutoIncrementLast int64
+	Indexes           map[string]*SecondaryIndex
+	FTSIndexes        map[string]*FTSIndex
+	VectorIndexes     map[string]*VectorIndex
+	Stats             *TableStats
 }
 
 type diskCatalog struct {

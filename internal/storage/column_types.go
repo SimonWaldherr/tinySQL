@@ -303,6 +303,8 @@ type Column struct {
 	// StrictJSON requires a JSON object or array and stores an owned decoded value.
 	// Used by the document table profile; ordinary JSON columns retain their semantics.
 	StrictJSON bool
+	// AutoIncrement is valid only on a single integer primary key.
+	AutoIncrement bool
 	// Affinity is populated for SQLite-style declarations. AffinityDefault
 	// means this column was declared using a native tinySQL type.
 	Affinity SQLiteAffinity

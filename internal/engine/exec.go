@@ -134,8 +134,11 @@ type Row map[string]any
 // ResultSet holds the column order and the returned rows from a query.
 // Cols preserve the display order; Rows store values in a case-insensitive map.
 type ResultSet struct {
-	Cols []string
-	Rows []Row
+	// Insert is statement-local so trigger writes and concurrent connections
+	// cannot overwrite the result of an AUTOINCREMENT insert.
+	Insert *InsertResult `json:",omitempty"`
+	Cols   []string
+	Rows   []Row
 	// cteCacheable marks ResultSets materialized by a non-recursive CTE.
 	// They are immutable for the lifetime of one statement, so the converted
 	// row maps used by FROM/JOIN can safely be shared by repeated references.

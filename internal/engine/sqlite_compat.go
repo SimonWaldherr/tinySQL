@@ -319,8 +319,8 @@ func sqliteJournalMode(mode storage.StorageMode) string {
 // from resolveFromClause into that star expansion.
 var sqliteMasterCols = []string{"type", "name", "tbl_name", "rootpage", "sql"}
 
-// schemaTableKind distinguishes the two catalogue views that sqliteSchemaRows
-// feeds. They share every row; they differ only in which columns are visible.
+// schemaTableKind distinguishes the two catalog projections and the
+// read-only sequence metadata of the current tenant.
 type schemaTableKind int
 
 const (
@@ -335,10 +335,13 @@ const (
 	// dropping the information, it moved to a name that cannot be mistaken for
 	// SQLite's and is free to carry tinySQL-specific columns.
 	tinysqlSchema
+	sqliteSequence
 )
 
 func classifySchemaTable(name string) schemaTableKind {
 	switch strings.ToLower(strings.Trim(strings.TrimSpace(name), `"'`)) {
+	case "sqlite_sequence":
+		return sqliteSequence
 	case "sqlite_schema", "sqlite_master":
 		return sqliteCompatSchema
 	case "tinysql_schema", "tinysql_master":
@@ -353,8 +356,26 @@ func isSQLiteSchemaTable(name string) bool {
 }
 
 func resolveSQLiteSchemaTable(env ExecEnv, s *Select) []Row {
-	rows := sqliteSchemaRows(env)
-	if classifySchemaTable(s.From.Table) == sqliteCompatSchema {
+	kind := classifySchemaTable(s.From.Table)
+	var rows []Row
+	if kind == sqliteSequence {
+		for _, t := range env.db.ListTables(env.tenant) {
+			if t.AutoIncrementIndex() < 0 {
+				continue
+			}
+			if env.db.IsRBACEnabled() {
+				user, ok := UserFromContext(env.ctx)
+				schema, name := splitObjectName(t.Name)
+				if !ok || !env.db.Catalog().HasPermission(user, storage.PermSelect, schema, name) {
+					continue
+				}
+			}
+			rows = append(rows, Row{"name": t.Name, "seq": intResult(t.AutoIncrementLast)})
+		}
+	} else {
+		rows = sqliteSchemaRows(env)
+	}
+	if kind == sqliteCompatSchema {
 		for i, r := range rows {
 			rows[i] = projectSQLiteMasterRow(r)
 		}
@@ -473,6 +494,9 @@ func sqliteCreateTableSQL(schema, name string, t *storage.Table) string {
 		switch c.Constraint {
 		case storage.PrimaryKey:
 			b.WriteString(" PRIMARY KEY")
+			if c.AutoIncrement {
+				b.WriteString(" AUTOINCREMENT")
+			}
 		case storage.Unique:
 			b.WriteString(" UNIQUE")
 		case storage.ForeignKey:

@@ -33,8 +33,12 @@ func NewIndexAdvisor(db *DB, options IndexAdvisorOptions) (*IndexAdvisor, error)
 type Row = engine.Row
 
 // ResultSet holds query results with column names and data rows.
-// Returned by SELECT queries and available for inspection.
+// INSERT into an AUTOINCREMENT table also populates ResultSet.Insert.
 type ResultSet = engine.ResultSet
+
+// InsertResult counts writes by the outer statement. LastID is the last
+// inserted key and is meaningful only when Inserted is positive.
+type InsertResult = engine.InsertResult
 
 // QueryProfile records wall-clock parsing, statement execution and measured
 // execution stages. Its durations exclude client-side result formatting.

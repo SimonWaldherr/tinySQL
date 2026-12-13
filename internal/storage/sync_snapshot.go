@@ -143,6 +143,7 @@ func takeTableSnapshot(tenant string, live *Table, token snapshotToken) *tableSn
 	snap := NewTable(live.Name, cloneColumnsDeep(live.Cols), live.IsTemp)
 	snap.CheckConstraints = CloneCheckConstraints(live.CheckConstraints)
 	snap.Version = live.Version
+	snap.AutoIncrementLast = live.AutoIncrementLast
 	snap.structVersion = live.structVersion
 	snap.Stats = cloneTableStats(live.Stats)
 	rows := make([][]any, len(live.Rows))
@@ -248,18 +249,19 @@ func (s *tableSnapshot) release() {
 func snapshotFileImage(tn string, s *tableSnapshot) diskTable {
 	t := s.table
 	dt := diskTable{
-		Tenant:           tn,
-		Name:             t.Name,
-		IsTemp:           t.IsTemp,
-		CheckConstraints: t.CheckConstraints,
-		Version:          t.Version,
-		StructVersion:    t.structVersion,
-		Cols:             make([]diskColumn, len(t.Cols)),
-		Rows:             t.Rows,
-		Indexes:          materializeSecondaryIndexesForEncode(t.Indexes),
-		FTSIndexes:       t.FTSIndexes,
-		VectorIndexes:    t.VectorIndexes,
-		Stats:            t.Stats,
+		Tenant:            tn,
+		Name:              t.Name,
+		IsTemp:            t.IsTemp,
+		CheckConstraints:  t.CheckConstraints,
+		Version:           t.Version,
+		StructVersion:     t.structVersion,
+		AutoIncrementLast: t.AutoIncrementLast,
+		Cols:              make([]diskColumn, len(t.Cols)),
+		Rows:              t.Rows,
+		Indexes:           materializeSecondaryIndexesForEncode(t.Indexes),
+		FTSIndexes:        t.FTSIndexes,
+		VectorIndexes:     t.VectorIndexes,
+		Stats:             t.Stats,
 	}
 	for i, c := range t.Cols {
 		dt.Cols[i] = diskColumn(c)

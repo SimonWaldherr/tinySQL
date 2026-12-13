@@ -21,16 +21,17 @@ import (
 
 // CatalogEntry is the value stored in the system catalog B+Tree.
 type CatalogEntry struct {
-	Tenant        string          `json:"tenant"`
-	Table         string          `json:"table"`
-	RootPageID    PageID          `json:"root_page_id"`
-	Columns       []CatalogColumn `json:"columns"`
-	Indexes       []IndexInfo     `json:"indexes,omitempty"`
-	RowCount      int64           `json:"row_count"`
-	Version       int             `json:"version"`
-	StructVersion int             `json:"struct_version,omitempty"`
-	FTSIndexes    []byte          `json:"fts_indexes,omitempty"`
-	VectorIndexes []byte          `json:"vector_indexes,omitempty"`
+	Tenant            string          `json:"tenant"`
+	Table             string          `json:"table"`
+	RootPageID        PageID          `json:"root_page_id"`
+	Columns           []CatalogColumn `json:"columns"`
+	Indexes           []IndexInfo     `json:"indexes,omitempty"`
+	RowCount          int64           `json:"row_count"`
+	Version           int             `json:"version"`
+	StructVersion     int             `json:"struct_version,omitempty"`
+	AutoIncrementLast int64           `json:"auto_increment_last,omitempty"`
+	FTSIndexes        []byte          `json:"fts_indexes,omitempty"`
+	VectorIndexes     []byte          `json:"vector_indexes,omitempty"`
 }
 
 // IndexInfo identifies one persistent secondary-index B+Tree. Entries are
@@ -52,14 +53,15 @@ type IndexEntry struct {
 
 // CatalogColumn describes a column in the system catalog.
 type CatalogColumn struct {
-	NotNull    bool   `json:"not_null,omitempty"`
-	StrictJSON bool   `json:"strict_json,omitempty"`
-	Name       string `json:"name"`
-	Type       int    `json:"type"`       // ColType as int
-	Constraint int    `json:"constraint"` // ConstraintType as int
-	FKTable    string `json:"fk_table,omitempty"`
-	FKColumn   string `json:"fk_col,omitempty"`
-	PtrTable   string `json:"ptr_table,omitempty"`
+	NotNull       bool   `json:"not_null,omitempty"`
+	StrictJSON    bool   `json:"strict_json,omitempty"`
+	AutoIncrement bool   `json:"auto_increment,omitempty"`
+	Name          string `json:"name"`
+	Type          int    `json:"type"`       // ColType as int
+	Constraint    int    `json:"constraint"` // ConstraintType as int
+	FKTable       string `json:"fk_table,omitempty"`
+	FKColumn      string `json:"fk_col,omitempty"`
+	PtrTable      string `json:"ptr_table,omitempty"`
 }
 
 // catalogKey constructs the catalog lookup key.

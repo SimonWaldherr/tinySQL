@@ -298,3 +298,36 @@ func TestRBACInsertConflictPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAutoIncrementSequenceVisibility(t *testing.T) {
+	db := storage.NewDB()
+	defer db.Close()
+	for _, tc := range []struct{ tenant, table string }{
+		{"default", "visible_items"}, {"default", "private_items"}, {"other", "visible_items"},
+	} {
+		_, err := Execute(context.Background(), db, tc.tenant, mustParse("CREATE TABLE "+tc.table+" (id INTEGER PRIMARY KEY AUTOINCREMENT)"))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	execSQL(t, db, "INSERT INTO visible_items VALUES (42)")
+	cat := db.Catalog()
+	if err := cat.CreateRole("reader"); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"sqlite_sequence", "visible_items"} {
+		if err := cat.GrantPermission("reader", storage.PermSelect, "main", table); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cat.CreateUser("reader1", "password", []string{"reader"}); err != nil {
+		t.Fatal(err)
+	}
+	rs, err := Execute(WithUser(context.Background(), "reader1"), db, "default", mustParse("SELECT s.name AS name, s.seq AS seq FROM sqlite_sequence AS s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rs.Rows) != 1 || rs.Rows[0]["name"] != "visible_items" || rs.Rows[0]["seq"] != 42 {
+		t.Fatalf("unexpected sequence rows %#v", rs.Rows)
+	}
+}

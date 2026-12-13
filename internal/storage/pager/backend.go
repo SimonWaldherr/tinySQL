@@ -116,12 +116,13 @@ func columnsToCatalog(cols []ColumnInfo) []CatalogColumn {
 	out := make([]CatalogColumn, len(cols))
 	for i, c := range cols {
 		cc := CatalogColumn{
-			Name:       c.Name,
-			NotNull:    c.NotNull,
-			StrictJSON: c.StrictJSON,
-			Type:       c.Type,
-			Constraint: c.Constraint,
-			PtrTable:   c.PointerTable,
+			Name:          c.Name,
+			NotNull:       c.NotNull,
+			StrictJSON:    c.StrictJSON,
+			AutoIncrement: c.AutoIncrement,
+			Type:          c.Type,
+			Constraint:    c.Constraint,
+			PtrTable:      c.PointerTable,
 		}
 		if c.FKTable != "" {
 			cc.FKTable = c.FKTable
@@ -136,14 +137,15 @@ func catalogToColumns(cats []CatalogColumn) []ColumnInfo {
 	out := make([]ColumnInfo, len(cats))
 	for i, cc := range cats {
 		out[i] = ColumnInfo{
-			Name:         cc.Name,
-			NotNull:      cc.NotNull,
-			StrictJSON:   cc.StrictJSON,
-			Type:         cc.Type,
-			Constraint:   cc.Constraint,
-			FKTable:      cc.FKTable,
-			FKColumn:     cc.FKColumn,
-			PointerTable: cc.PtrTable,
+			Name:          cc.Name,
+			NotNull:       cc.NotNull,
+			StrictJSON:    cc.StrictJSON,
+			AutoIncrement: cc.AutoIncrement,
+			Type:          cc.Type,
+			Constraint:    cc.Constraint,
+			FKTable:       cc.FKTable,
+			FKColumn:      cc.FKColumn,
+			PointerTable:  cc.PtrTable,
 		}
 	}
 	return out
@@ -152,14 +154,15 @@ func catalogToColumns(cats []CatalogColumn) []ColumnInfo {
 // ColumnInfo is a simplified, pager-internal column descriptor that does not
 // import the storage package (to avoid circular dependencies).
 type ColumnInfo struct {
-	Name         string
-	Type         int // ColType as int
-	Constraint   int // ConstraintType as int
-	FKTable      string
-	FKColumn     string
-	PointerTable string
-	NotNull      bool
-	StrictJSON   bool
+	Name          string
+	Type          int // ColType as int
+	Constraint    int // ConstraintType as int
+	FKTable       string
+	FKColumn      string
+	PointerTable  string
+	NotNull       bool
+	StrictJSON    bool
+	AutoIncrement bool
 }
 
 // ── Table I/O ─────────────────────────────────────────────────────────────
@@ -167,15 +170,16 @@ type ColumnInfo struct {
 // TableData is the pager-level representation of a table. Higher layers
 // convert between TableData and storage.Table.
 type TableData struct {
-	Name          string
-	Columns       []ColumnInfo
-	Rows          [][]any
-	Indexes       []IndexInfo
-	IsTemp        bool
-	Version       int
-	StructVersion int
-	FTSIndexes    []byte
-	VectorIndexes []byte
+	Name              string
+	Columns           []ColumnInfo
+	Rows              [][]any
+	Indexes           []IndexInfo
+	IsTemp            bool
+	Version           int
+	StructVersion     int
+	AutoIncrementLast int64
+	FTSIndexes        []byte
+	VectorIndexes     []byte
 }
 
 // LoadTable retrieves all rows of a table from its B+Tree.
@@ -215,14 +219,15 @@ func (pb *PageBackend) LoadTable(tenant, name string) (*TableData, error) {
 	}
 
 	return &TableData{
-		Name:          entry.Table,
-		Columns:       catalogToColumns(entry.Columns),
-		Rows:          rows,
-		Indexes:       cloneIndexInfos(entry.Indexes),
-		Version:       entry.Version,
-		StructVersion: entry.StructVersion,
-		FTSIndexes:    append([]byte(nil), entry.FTSIndexes...),
-		VectorIndexes: append([]byte(nil), entry.VectorIndexes...),
+		Name:              entry.Table,
+		Columns:           catalogToColumns(entry.Columns),
+		Rows:              rows,
+		Indexes:           cloneIndexInfos(entry.Indexes),
+		Version:           entry.Version,
+		StructVersion:     entry.StructVersion,
+		AutoIncrementLast: entry.AutoIncrementLast,
+		FTSIndexes:        append([]byte(nil), entry.FTSIndexes...),
+		VectorIndexes:     append([]byte(nil), entry.VectorIndexes...),
 	}, nil
 }
 
@@ -381,16 +386,17 @@ func (pb *PageBackend) SaveTable(tenant string, td *TableData) error {
 		version = existingEntry.Version + 1
 	}
 	catEntry := CatalogEntry{
-		Tenant:        tenant,
-		Table:         td.Name,
-		RootPageID:    root,
-		Columns:       columnsToCatalog(td.Columns),
-		Indexes:       indexes,
-		RowCount:      int64(len(td.Rows)),
-		Version:       version,
-		StructVersion: td.StructVersion,
-		FTSIndexes:    append([]byte(nil), td.FTSIndexes...),
-		VectorIndexes: append([]byte(nil), td.VectorIndexes...),
+		Tenant:            tenant,
+		Table:             td.Name,
+		RootPageID:        root,
+		Columns:           columnsToCatalog(td.Columns),
+		Indexes:           indexes,
+		RowCount:          int64(len(td.Rows)),
+		Version:           version,
+		StructVersion:     td.StructVersion,
+		AutoIncrementLast: td.AutoIncrementLast,
+		FTSIndexes:        append([]byte(nil), td.FTSIndexes...),
+		VectorIndexes:     append([]byte(nil), td.VectorIndexes...),
 	}
 	if err := pb.catalog.PutEntry(txID, catEntry); err != nil {
 		_ = pb.pager.AbortTx(txID)
@@ -574,6 +580,23 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 	}
 
 	entry.RowCount = firstRowID + int64(len(newRows))
+	// The append path updates the catalog without a full SaveTable.
+	for i, col := range entry.Columns {
+		if !col.AutoIncrement {
+			continue
+		}
+		for _, row := range newRows {
+			if i >= len(row) {
+				continue
+			}
+			switch id := row[i].(type) {
+			case int:
+				entry.AutoIncrementLast = max(entry.AutoIncrementLast, int64(id))
+			case int64:
+				entry.AutoIncrementLast = max(entry.AutoIncrementLast, id)
+			}
+		}
+	}
 	entry.Version++
 	if err := pb.catalog.PutEntry(txID, *entry); err != nil {
 		_ = pb.pager.AbortTx(txID)

@@ -49,15 +49,16 @@ type SQLiteBackend struct {
 // ModeJSON already encodes them, so this reuses an already-tested shape
 // instead of inventing a new one.
 type sqliteMetaRow struct {
-	IsTemp        bool
-	Version       int
-	Cols          []diskColumn
-	Indexes       map[string]*SecondaryIndex
-	Stats         *TableStats
-	FTSIndexes    map[string]*FTSIndex
-	VectorIndexes map[string]*VectorIndex
-	StructVersion int
-	DataTable     string
+	IsTemp            bool
+	Version           int
+	Cols              []diskColumn
+	Indexes           map[string]*SecondaryIndex
+	Stats             *TableStats
+	FTSIndexes        map[string]*FTSIndex
+	VectorIndexes     map[string]*VectorIndex
+	StructVersion     int
+	AutoIncrementLast int64
+	DataTable         string
 }
 
 // NewSQLiteBackend opens (creating if necessary) a SQLite database file at
@@ -94,6 +95,7 @@ func NewSQLiteBackend(path string) (*SQLiteBackend, error) {
 		fts_indexes_json TEXT,
 		vector_indexes_json TEXT,
 		struct_version INTEGER NOT NULL DEFAULT 0,
+		auto_increment_last INTEGER NOT NULL DEFAULT 0,
 		data_table TEXT NOT NULL UNIQUE,
 		PRIMARY KEY (tenant, name)
 	)`
@@ -103,7 +105,7 @@ func NewSQLiteBackend(path string) (*SQLiteBackend, error) {
 	}
 	// Existing SQLite databases predate the persisted FTS metadata. SQLite has
 	// no ADD COLUMN IF NOT EXISTS, so inspect the schema before migrating.
-	var hasFTSIndexes, hasVectorIndexes, hasStructVersion bool
+	var hasFTSIndexes, hasVectorIndexes, hasStructVersion, hasSequence bool
 	rows, err := db.Query(`PRAGMA table_info("__tinysql_meta")`)
 	if err != nil {
 		_ = db.Close()
@@ -123,6 +125,8 @@ func NewSQLiteBackend(path string) (*SQLiteBackend, error) {
 			hasFTSIndexes = true
 		case "vector_indexes_json":
 			hasVectorIndexes = true
+		case "auto_increment_last":
+			hasSequence = true
 		case "struct_version":
 			hasStructVersion = true
 		}
@@ -138,6 +142,12 @@ func NewSQLiteBackend(path string) (*SQLiteBackend, error) {
 		if _, err := db.Exec(`ALTER TABLE "__tinysql_meta" ADD COLUMN vector_indexes_json TEXT`); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("open sqlite db: add vector index metadata: %w", err)
+		}
+	}
+	if !hasSequence {
+		if _, err := db.Exec(`ALTER TABLE "__tinysql_meta" ADD COLUMN auto_increment_last INTEGER NOT NULL DEFAULT 0`); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("open sqlite db: add sequence metadata: %w", err)
 		}
 	}
 	if !hasStructVersion {
@@ -167,7 +177,7 @@ func quoteIdent(name string) string {
 
 func (b *SQLiteBackend) loadMeta(tenant, name string) (*sqliteMetaRow, error) {
 	row := b.db.QueryRow(
-		`SELECT is_temp, version, struct_version, cols_json, indexes_json, stats_json, fts_indexes_json, vector_indexes_json, data_table FROM "__tinysql_meta" WHERE tenant = ? AND name = ?`,
+		`SELECT is_temp, version, struct_version, auto_increment_last, cols_json, indexes_json, stats_json, fts_indexes_json, vector_indexes_json, data_table FROM "__tinysql_meta" WHERE tenant = ? AND name = ?`,
 		tenant, name,
 	)
 	var (
@@ -176,15 +186,16 @@ func (b *SQLiteBackend) loadMeta(tenant, name string) (*sqliteMetaRow, error) {
 		colsJSON                                                  string
 		indexesJSON, statsJSON, ftsIndexesJSON, vectorIndexesJSON sql.NullString
 		structVersion                                             int
+		lastID                                                    int64
 		dataTable                                                 string
 	)
-	if err := row.Scan(&isTemp, &version, &structVersion, &colsJSON, &indexesJSON, &statsJSON, &ftsIndexesJSON, &vectorIndexesJSON, &dataTable); err != nil {
+	if err := row.Scan(&isTemp, &version, &structVersion, &lastID, &colsJSON, &indexesJSON, &statsJSON, &ftsIndexesJSON, &vectorIndexesJSON, &dataTable); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	meta := &sqliteMetaRow{IsTemp: isTemp != 0, Version: version, StructVersion: structVersion, DataTable: dataTable}
+	meta := &sqliteMetaRow{IsTemp: isTemp != 0, Version: version, StructVersion: structVersion, AutoIncrementLast: lastID, DataTable: dataTable}
 	if err := json.Unmarshal([]byte(colsJSON), &meta.Cols); err != nil {
 		return nil, fmt.Errorf("decode column metadata for %s.%s: %w", tenant, name, err)
 	}
@@ -261,6 +272,7 @@ func (b *SQLiteBackend) LoadTable(tenant, name string) (*Table, error) {
 	t := NewTable(name, cols, meta.IsTemp)
 	t.Version = meta.Version
 	t.structVersion = meta.StructVersion
+	t.AutoIncrementLast = meta.AutoIncrementLast
 	t.Indexes = cloneSecondaryIndexes(meta.Indexes)
 	t.FTSIndexes = cloneFTSIndexes(meta.FTSIndexes)
 	t.VectorIndexes = cloneVectorIndexes(meta.VectorIndexes)
@@ -382,19 +394,20 @@ func (b *SQLiteBackend) SaveTable(tenant string, t *Table) error {
 	}
 
 	_, err = tx.Exec(
-		`INSERT INTO "__tinysql_meta" (tenant, name, is_temp, version, struct_version, cols_json, indexes_json, stats_json, fts_indexes_json, vector_indexes_json, data_table)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO "__tinysql_meta" (tenant, name, is_temp, version, struct_version, auto_increment_last, cols_json, indexes_json, stats_json, fts_indexes_json, vector_indexes_json, data_table)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(tenant, name) DO UPDATE SET
 		   is_temp = excluded.is_temp,
 		   version = excluded.version,
 		   struct_version = excluded.struct_version,
+		   auto_increment_last = excluded.auto_increment_last,
 		   cols_json = excluded.cols_json,
 		   indexes_json = excluded.indexes_json,
 		   stats_json = excluded.stats_json,
 		   fts_indexes_json = excluded.fts_indexes_json,
 		   vector_indexes_json = excluded.vector_indexes_json,
 		   data_table = excluded.data_table`,
-		tenant, t.Name, t.IsTemp, t.Version, t.structVersion, string(colsJSON), string(indexesJSON), string(statsJSON), string(ftsIndexesJSON), string(vectorIndexesJSON), dataTable,
+		tenant, t.Name, t.IsTemp, t.Version, t.structVersion, t.AutoIncrementLast, string(colsJSON), string(indexesJSON), string(statsJSON), string(ftsIndexesJSON), string(vectorIndexesJSON), dataTable,
 	)
 	if err != nil {
 		return fmt.Errorf("save table %s.%s: update meta: %w", tenant, t.Name, err)

@@ -73,6 +73,9 @@ func (p *Parser) parseAlter() (Statement, error) {
 		if err := p.parseColumnConstraints(&col, &checks); err != nil {
 			return nil, err
 		}
+		if col.AutoIncrement {
+			return nil, p.errf("cannot add an AUTOINCREMENT column with ALTER TABLE")
+		}
 		return &AlterTable{Table: tableName, AddColumn: &col, AddChecks: checks}, nil
 	case "RENAME":
 		p.next()
