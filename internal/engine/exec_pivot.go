@@ -80,7 +80,7 @@ func (out *pivotOutputs) matches(value any) []int {
 func executeTablePivot(env ExecEnv, s *Select) ([]Row, bool, error) {
 	pv := s.Pivot
 	ref, direct := pv.ValueExpr.(*VarRef)
-	if !direct || strings.Contains(ref.Name, ".") || s.Where != nil || len(s.Joins) != 0 ||
+	if !direct || strings.Contains(ref.Name, ".") || len(s.Joins) != 0 ||
 		s.From.Table == "" || s.From.Subquery != nil || s.From.TableFunc != nil ||
 		isCatalogOrSysTableRef(s.From.Table) || isSQLiteSchemaTable(s.From.Table) {
 		return nil, false, nil
@@ -99,13 +99,13 @@ func executeTablePivot(env ExecEnv, s *Select) ([]Row, bool, error) {
 	pivot, value := -1, -1
 	var groupCols []int
 	var names []string
-	seen := make(map[string]bool)
+	positions := make(map[string]int, len(table.Cols))
 	for i, col := range table.Cols {
 		name := strings.ToLower(col.Name)
-		if seen[name] || strings.Contains(name, ".") {
+		if _, exists := positions[name]; exists || strings.Contains(name, ".") {
 			return nil, false, nil
 		}
-		seen[name] = true
+		positions[name] = i
 		if name == pivotName {
 			pivot = i
 		}
@@ -119,6 +119,13 @@ func executeTablePivot(env ExecEnv, s *Select) ([]Row, bool, error) {
 	}
 	if pivot < 0 || value < 0 {
 		return nil, false, nil
+	}
+	var filter func([]any) (bool, error)
+	if s.Where != nil {
+		filter = pivotSourceFilter(positions, s.Where)
+		if filter == nil {
+			return nil, false, nil
+		}
 	}
 	_, phase := startQueryPhase(env, "PIVOT", "aggregate stored rows")
 	defer phase.finish(-1)
@@ -135,6 +142,15 @@ func executeTablePivot(env ExecEnv, s *Select) ([]Row, bool, error) {
 		if i&255 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
 				return nil, true, err
+			}
+		}
+		if filter != nil {
+			match, err := filter(row)
+			if err != nil {
+				return nil, true, err
+			}
+			if !match {
+				continue
 			}
 		}
 		// Even a group with no matching category must appear in the result.
@@ -172,4 +188,31 @@ func executeTablePivot(env ExecEnv, s *Select) ([]Row, bool, error) {
 	}
 	phase.finish(int64(len(rows)))
 	return rows, true, nil
+}
+
+// Use the same three-valued comparison as the row-map WHERE evaluator.
+// Whole expressions that need a row context stay on the general path.
+func pivotSourceFilter(positions map[string]int, where Expr) func([]any) (bool, error) {
+	switch ex := where.(type) {
+	case *Binary:
+		ref, column := ex.Left.(*VarRef)
+		lit, literal := ex.Right.(*Literal)
+		if column && literal && isComparisonOp(ex.Op) {
+			if pos, ok := positions[strings.ToLower(ref.Name)]; ok {
+				return func(row []any) (bool, error) {
+					result, err := triCompareVals(row[pos], lit.Val, ex.Op)
+					return result == tvTrue, err
+				}
+			}
+		}
+	case *IsNull:
+		if ref, ok := ex.Expr.(*VarRef); ok {
+			if pos, ok := positions[strings.ToLower(ref.Name)]; ok {
+				return func(row []any) (bool, error) {
+					return isNull(row[pos]) != ex.Negate, nil
+				}
+			}
+		}
+	}
+	return nil
 }

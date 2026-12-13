@@ -55,7 +55,7 @@ func (u *UnpivotClause) bind(source []string) (unpivotLayout, error) {
 // Only plain projections can apply OFFSET and LIMIT during expansion.
 // Other queries pass expanded rows to the usual filter, grouping and sort.
 func (l unpivotLayout) projection(s *Select) ([]string, []int, bool) {
-	if s.Where != nil || s.Distinct || len(s.DistinctOn) > 0 || len(s.GroupBy) > 0 || s.Having != nil || len(s.Joins) > 0 || len(s.OrderBy) > 0 || s.Union != nil || s.Pivot != nil {
+	if s.Distinct || len(s.DistinctOn) > 0 || len(s.GroupBy) > 0 || s.Having != nil || len(s.Joins) > 0 || len(s.OrderBy) > 0 || s.Union != nil || s.Pivot != nil {
 		return nil, nil, false
 	}
 	positions := make(map[string]int, len(l.names))
@@ -85,6 +85,39 @@ func (l unpivotLayout) projection(s *Select) ([]string, []int, bool) {
 		indices = append(indices, pos)
 	}
 	return names, indices, true
+}
+
+// A predicate on the label alone has the same result for every input
+// row. Keep the original measure order, including repeated labels.
+func (l *unpivotLayout) selectLabels(u *UnpivotClause, where Expr, labels []any) ([]any, bool) {
+	expr, ok := resolveRowReferences(where, func(name string) (string, bool) {
+		return u.Name, name == u.Name || name == u.Alias+"."+u.Name
+	})
+	if !ok {
+		return labels, false
+	}
+	filter := buildRowWhereFilter(expr)
+	if filter == nil {
+		return labels, false
+	}
+	row := make(Row, 1)
+	var selected []int
+	for i, label := range labels {
+		row[u.Name] = label
+		match, err := filter(row)
+		if err != nil {
+			// A measure with only NULLs might never be evaluated.
+			return labels, false
+		}
+		if match == tvTrue {
+			selected = append(selected, i)
+		}
+	}
+	for i, index := range selected {
+		l.measures[i], labels[i] = l.measures[index], labels[index]
+	}
+	l.measures = l.measures[:len(selected)]
+	return labels[:len(selected)], true
 }
 
 func executeUnpivot(env ExecEnv, s *Select, physical bool, columns *ColumnarResultSet) (*ResultSet, bool, error) {
@@ -132,6 +165,16 @@ func executeUnpivot(env ExecEnv, s *Select, physical bool, columns *ColumnarResu
 		return nil, false, err
 	}
 	names, indices, direct := layout.projection(s)
+	labels := make([]any, len(u.Columns))
+	for i, col := range u.Columns {
+		labels[i] = col.Label
+	}
+	if direct && s.Where != nil {
+		direct = env.applyOuter == nil && env.triggerRow == nil
+		if direct {
+			labels, direct = layout.selectLabels(u, s.Where, labels)
+		}
+	}
 	skip, limit := 0, -1
 	var qualified []string
 	if direct {
@@ -144,6 +187,7 @@ func executeUnpivot(env ExecEnv, s *Select, physical bool, columns *ColumnarResu
 	} else {
 		columns = nil
 		names = layout.names
+		indices = nil
 		for i, name := range names {
 			indices = append(indices, i)
 			qualified = append(qualified, u.Alias+"."+name)
@@ -153,6 +197,13 @@ func executeUnpivot(env ExecEnv, s *Select, physical bool, columns *ColumnarResu
 	// each source row contributes exactly one result per measure.
 	n, width := max(len(stored), len(rows)), len(layout.measures)
 	start := 0
+	if width == 0 {
+		if columns != nil {
+			*columns = newColumnarResult(names, 0)
+			return nil, true, nil
+		}
+		return &ResultSet{Cols: names, Rows: []Row{}}, true, nil
+	}
 	if u.IncludeNulls && skip > 0 {
 		start = min(n, skip/width)
 		skip %= width
@@ -174,10 +225,6 @@ func executeUnpivot(env ExecEnv, s *Select, physical bool, columns *ColumnarResu
 	// between consecutive measures of one input row.
 	raw := make([]any, len(source))
 	values := make([]any, len(layout.names))
-	labels := make([]any, len(u.Columns))
-	for i, col := range u.Columns {
-		labels[i] = col.Label
-	}
 	for i := start; i < n && limit != 0; i++ {
 		if i&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {

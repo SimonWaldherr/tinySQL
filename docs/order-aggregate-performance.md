@@ -815,22 +815,24 @@ GOMAXPROCS=1 go test ./internal/engine -run '^$' -benchmem -benchtime=250ms -cou
 
 ## PIVOT by category
 
-An unfiltered [PIVOT](sql-semantics.md#pivot) on a physical table with
+A [PIVOT](sql-semantics.md#pivot) on a physical table with
 a direct, unqualified value column can aggregate stored rows in one pass.
-It creates a group before testing the category, so a group with no matching
+A comparison of an unqualified column against a literal, `IS NULL` or
+`IS NOT NULL` runs directly on the source row before grouping. The engine
+creates a group before testing the category, so a group with no matching
 category still appears. Each output column uses the existing COUNT, SUM,
 AVG, MIN or MAX accumulator. Memory for the accumulators grows with the
 number of groups times the number of pivot columns.
 
-Filtered inputs, joins, value expressions and other aggregates use the
+Other filters, joins, value expressions and other aggregates use the
 general evaluator. It partitions each group into buckets and reuses the
 bucket storage for the next group. Both paths index lists of text keys or
 integer keys. Mixed types use ordinary SQL comparisons with the source
 value on the left. Duplicate categories can populate several aliases.
 
 `BenchmarkPivot` sums 16,384 in-memory sales rows. The filtered case
-uses `WHERE amount >= 0` to retain every row and exercise the general
-evaluator. The table shows medians of five alternating 250 ms samples
+uses `WHERE amount >= 0` to retain every row. The original measurements
+below predate filter pushdown and show medians of five alternating 250 ms samples
 per build against `441076c` on an Apple M2 Max with Go 1.27.5 and one
 Go worker. Parsing and fixture setup are outside the timed loop.
 
@@ -851,8 +853,11 @@ For a plain projection, `UNPIVOT` reads each source row once and can
 stop when the requested page is full. With `INCLUDE NULLS`, the number
 of output rows per source row is fixed, so `OFFSET` can skip whole
 source rows. `ExecuteColumnar` writes projected values directly to
-column slices. Filters, joins, grouping and sorting use the general
-executor after expansion.
+column slices. For a plain projection with a supported label-only
+predicate, the executor tests each label once and expands only matching
+measures. Repeated labels retain their positions. The page offset counts
+rows after label selection and NULL exclusion. Filters on values, joins,
+grouping and sorting use the general executor after expansion.
 
 The benchmark uses 1,024 rows, one ID and either 2 or 16 integer
 measures with 25% NULLs. The `UNION ALL` query has one filtered SELECT
@@ -872,6 +877,29 @@ Apple M2 Max with Go 1.27.5 and one Go worker, excluding parsing and setup.
 
 ```sh
 GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkUnpivot$' -benchmem -benchtime=180ms -count=3
+```
+
+### Filtered PIVOT and UNPIVOT
+
+The PIVOT case above retains all 16,384 rows across 16 groups and 64
+categories. The UNPIVOT cases select one of 16 measures with
+`WHERE metric = 'm1'`, returning 768 rows. The label filter avoids
+building 12,288 intermediate row maps. Its benefit depends on how many
+measures the filter retains.
+
+| Query | Time before → after | Allocated bytes/op before → after |
+| --- | ---: | ---: |
+| PIVOT | 5.562 → 0.688 ms | 6,803,514 → 285,241 |
+| UNPIVOT, rows | 2.847 → 0.128 ms | 4,577,600 → 271,656 |
+| UNPIVOT, columnar | 2.759 → 0.032 ms | 4,618,469 → 59,611 |
+
+Medians of five alternating 200 ms runs on an Apple M2 Max with Go
+1.27.5 and one worker. The baseline uses the engine from `7afa930`
+with the same benchmark cases added.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkPivot$/^groups16$/^cols64$/^filtered$' -benchmem -benchtime=200ms -count=5
+GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkUnpivot$/^16$/^Filtered' -benchmem -benchtime=200ms -count=5
 ```
 
 ## Reading a materialized CTE

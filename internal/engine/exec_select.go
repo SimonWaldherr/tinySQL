@@ -210,10 +210,14 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 	// WHERE
 	phaseEnv = cteEnv
 	phase = nil
-	if s.Where != nil {
+	where := s.Where
+	if pivoted {
+		where = nil // executeTablePivot already filtered the source rows.
+	}
+	if where != nil {
 		phaseEnv, phase = startQueryPhase(cteEnv, "FILTER", "WHERE")
 	}
-	filtered, err := applyWhereClause(phaseEnv, s.Where, cur)
+	filtered, err := applyWhereClause(phaseEnv, where, cur)
 	phase.finish(int64(len(filtered)))
 	if err != nil {
 		return nil, err
@@ -463,7 +467,7 @@ func executeSimpleCTESelectFastPath(env ExecEnv, s *Select, columns *ColumnarRes
 	predicate := s.Where
 	if star || len(s.OrderBy) > 0 || exprHasQualifiedVarRef(predicate) {
 		var valid bool
-		predicate, valid = resolveCTEFilter(predicate, resolveSource)
+		predicate, valid = resolveRowReferences(predicate, resolveSource)
 		if !valid {
 			return nil, false, nil
 		}
@@ -573,9 +577,9 @@ func executeSimpleCTESelectFastPath(env ExecEnv, s *Select, columns *ColumnarRes
 	return &ResultSet{Cols: outputCols, Rows: outRows}, true, nil
 }
 
-// Bind qualified filter references to the materialized CTE's plain keys.
+// Bind column references to the keys used by the row evaluator.
 // Copy changed nodes only: parsed/compiled statements can be shared by callers.
-func resolveCTEFilter(expr Expr, resolve func(string) (string, bool)) (Expr, bool) {
+func resolveRowReferences(expr Expr, resolve func(string) (string, bool)) (Expr, bool) {
 	switch ex := expr.(type) {
 	case nil, *Literal:
 		return expr, true
@@ -595,11 +599,11 @@ func resolveCTEFilter(expr Expr, resolve func(string) (string, bool)) (Expr, boo
 		copy.Lower = key
 		return &copy, true
 	case *Binary:
-		left, ok := resolveCTEFilter(ex.Left, resolve)
+		left, ok := resolveRowReferences(ex.Left, resolve)
 		if !ok {
 			return nil, false
 		}
-		right, ok := resolveCTEFilter(ex.Right, resolve)
+		right, ok := resolveRowReferences(ex.Right, resolve)
 		if !ok {
 			return nil, false
 		}
@@ -608,7 +612,7 @@ func resolveCTEFilter(expr Expr, resolve func(string) (string, bool)) (Expr, boo
 		}
 		return &Binary{Op: ex.Op, Left: left, Right: right}, true
 	case *Unary:
-		inner, ok := resolveCTEFilter(ex.Expr, resolve)
+		inner, ok := resolveRowReferences(ex.Expr, resolve)
 		if !ok {
 			return nil, false
 		}
@@ -616,7 +620,7 @@ func resolveCTEFilter(expr Expr, resolve func(string) (string, bool)) (Expr, boo
 		copy.Expr = inner
 		return &copy, true
 	case *InExpr:
-		inner, ok := resolveCTEFilter(ex.Expr, resolve)
+		inner, ok := resolveRowReferences(ex.Expr, resolve)
 		if !ok {
 			return nil, false
 		}
@@ -631,7 +635,7 @@ func resolveCTEFilter(expr Expr, resolve func(string) (string, bool)) (Expr, boo
 		copy.Expr = inner
 		return &copy, true
 	case *IsNull:
-		inner, ok := resolveCTEFilter(ex.Expr, resolve)
+		inner, ok := resolveRowReferences(ex.Expr, resolve)
 		if !ok {
 			return nil, false
 		}

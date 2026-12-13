@@ -105,12 +105,14 @@ func BenchmarkUnpivot(b *testing.B) {
 			count       int
 		}{
 			{"UnionAll", strings.Join(terms, " UNION ALL "), n}, {"Rows", sql, n}, {"Columnar", sql, n}, {"Limit", sql + " LIMIT 10", 10},
+			{"Filtered", sql + " WHERE metric = 'm1'", 768},
+			{"FilteredColumnar", sql + " WHERE metric = 'm1'", 768},
 		} {
 			b.Run(fmt.Sprintf("%d/%s", width, tc.name), func(b *testing.B) {
 				stmt := mustParse(tc.query)
 				b.ReportAllocs()
 				for b.Loop() {
-					if tc.name == "Columnar" {
+					if strings.HasSuffix(tc.name, "Columnar") {
 						result, err := ExecuteColumnar(b.Context(), db, "default", stmt)
 						if err != nil || result.RowCount != tc.count {
 							b.Fatal(err)
@@ -123,6 +125,33 @@ func BenchmarkUnpivot(b *testing.B) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestUnpivotLabelFilter(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	execSQL(t, db, "CREATE TABLE wide (id INT, a INT, b INT, c INT)")
+	execSQL(t, db, "INSERT INTO wide VALUES (1,10,20,NULL),(2,40,50,60)")
+	for _, tc := range []struct {
+		mode, where string
+		want        []Row
+	}{
+		{"", "u.label = 'x' LIMIT 2 OFFSET 1", []Row{{"id": 2, "v": 40}, {"id": 2, "v": 60}}},
+		{"INCLUDE NULLS", "label IN ('x','z') LIMIT 2 OFFSET 1", []Row{{"id": 1, "v": nil}, {"id": 2, "v": 40}}},
+		{"INCLUDE NULLS", "label = 'z' LIMIT 1 OFFSET 2", []Row{}},
+		{"", "label = 'x' AND v > 40", []Row{{"id": 2, "v": 60}}},
+	} {
+		sql := "SELECT id, v FROM wide UNPIVOT " + tc.mode + " (v FOR label IN (a AS 'x', b AS 'y', c AS 'x')) AS u WHERE " + tc.where
+		want := &ResultSet{Cols: []string{"id", "v"}, Rows: tc.want}
+		got := execSQL(t, db, sql)
+		if !reflect.DeepEqual(got.Rows, want.Rows) || !reflect.DeepEqual(got.Cols, want.Cols) {
+			t.Fatalf("%s: got %#v, want %#v", sql, got, want)
+		}
+		cols, err := ExecuteColumnar(t.Context(), db, "default", mustParse(sql))
+		if err != nil || !reflect.DeepEqual(*cols, columnarFromRows(want)) {
+			t.Fatalf("%s: %v, %v", sql, cols, err)
 		}
 	}
 }

@@ -50,7 +50,7 @@ func executeCTEAggregateFastPath(env ExecEnv, s *Select) (result *ResultSet, han
 	bound.GroupBy = make([]Expr, len(s.GroupBy))
 	for i, expr := range s.GroupBy {
 		var valid bool
-		bound.GroupBy[i], valid = resolveCTEFilter(expr, resolve)
+		bound.GroupBy[i], valid = resolveRowReferences(expr, resolve)
 		if !valid {
 			return nil, false, nil
 		}
@@ -60,7 +60,7 @@ func executeCTEAggregateFastPath(env ExecEnv, s *Select) (result *ResultSet, han
 		bound.Projs[i] = item
 		if _, direct := item.Expr.(*VarRef); direct {
 			var valid bool
-			bound.Projs[i].Expr, valid = resolveCTEFilter(item.Expr, resolve)
+			bound.Projs[i].Expr, valid = resolveRowReferences(item.Expr, resolve)
 			if !valid {
 				return nil, false, nil
 			}
@@ -72,7 +72,7 @@ func executeCTEAggregateFastPath(env ExecEnv, s *Select) (result *ResultSet, han
 		}
 		copy := *call
 		if len(call.Args) != 0 {
-			arg, valid := resolveCTEFilter(call.Args[0], resolve)
+			arg, valid := resolveRowReferences(call.Args[0], resolve)
 			if !valid {
 				return nil, false, nil
 			}
@@ -80,7 +80,7 @@ func executeCTEAggregateFastPath(env ExecEnv, s *Select) (result *ResultSet, han
 		}
 		bound.Projs[i].Expr = &copy
 	}
-	predicate, valid := resolveCTEFilter(s.Where, resolve)
+	predicate, valid := resolveRowReferences(s.Where, resolve)
 	if !valid || env.triggerRow != nil {
 		return nil, false, nil
 	}
