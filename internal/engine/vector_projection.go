@@ -11,7 +11,8 @@ import (
 func canProjectRetrievalSearch(env ExecEnv, s *Select, fn TableFunction) bool {
 	switch fn.(type) {
 	case *VecSearchTableFunc, *VecTopKTableFunc, *VecSearchFilteredTableFunc,
-		*FTSSearchTableFunc, *FTSSearchFilteredTableFunc, *GeoSearchTableFunc:
+		*FTSSearchTableFunc, *FTSSearchFilteredTableFunc, *GeoSearchTableFunc,
+		ragSearchFunction:
 	default:
 		return false
 	}
@@ -81,9 +82,20 @@ const (
 	vecSourceDistance = -1 - iota
 	vecSourceSimilarity
 	vecSourceRank
+	ragSourceFTSRank
+	ragSourceFTSScore
+	ragSourceRank
+	ragSourceScore
 )
 
-var vecSourceMetadata = [...]string{"_vec_distance", "_vec_similarity", "_vec_rank"}
+// bindRetrievalSourceColumns assigns negative indexes in this order.
+// Vector-only searches expose the shared prefix.
+var hybridScoreColumns = []string{
+	"_vec_distance", "_vec_similarity", "_vec_rank",
+	"_fts_rank", "_fts_score", "_rrf_rank", "_rrf_score",
+}
+
+var vecSourceMetadata = hybridScoreColumns[:3:3]
 
 // SelectForRankedVectorColumns identifies direct projections that may use
 // vector search's rank order. Source columns are bound at execution time.
@@ -134,7 +146,7 @@ func executeRankedVecSelect(env ExecEnv, s *Select, columns *ColumnarResultSet) 
 
 func projectRankedVecSelect(env ExecEnv, s *Select, table *storage.Table, hits []vecScoredRow, metric string, columns *ColumnarResultSet) (*ResultSet, bool, error) {
 	var scratch [8]retrievalSourceColumn
-	bound := bindRetrievalSourceColumns(table, s, scratch[:0], vecSourceMetadata[:], false)
+	bound := bindRetrievalSourceColumns(table, s, scratch[:0], vecSourceMetadata, false)
 	if bound == nil {
 		return nil, false, nil
 	}
@@ -250,7 +262,7 @@ func vecProjectionValue(source []any, hit vecScoredRow, index, rank int, metric 
 
 func projectVecSource(table *storage.Table, hits []vecScoredRow, metric string, s *Select) []Row {
 	var scratch [8]retrievalSourceColumn
-	cols := bindRetrievalSourceColumns(table, s, scratch[:0], vecSourceMetadata[:], false)
+	cols := bindRetrievalSourceColumns(table, s, scratch[:0], vecSourceMetadata, false)
 	if cols == nil {
 		return nil
 	}

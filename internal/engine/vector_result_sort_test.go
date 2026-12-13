@@ -97,3 +97,15 @@ func TestVectorResultSortPreservesHeapResults(t *testing.T) {
 		}
 	}
 }
+
+func TestVectorResultSortInvalidHeap(t *testing.T) {
+	// Detect a broken parent relation even after the globally ordered
+	// prefix has ended. The fallback must see the untouched heap.
+	h := vectorResultSortFixture(1025, "random")
+	h[len(h)-1].distance = math.Inf(1)
+	before := slices.Clone(h)
+	if _, ok := takeOrderedVecHeap(&h); ok {
+		t.Fatal("accepted a malformed heap")
+	}
+	assertVecResultBits(t, h, before)
+}

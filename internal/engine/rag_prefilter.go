@@ -429,7 +429,7 @@ func ragRowFilterBytes(key ragRowFilterCacheKey, rows []int) uint64 {
 	const mapSlot = uint64(unsafe.Sizeof(key) + unsafe.Sizeof((*ragRowFilter)(nil)) + 32)
 	bytes := mapSlot + uint64(unsafe.Sizeof(ragRowFilter{})) + uint64(len(key.canonical))
 	bytes += uint64(cap(rows))*uint64(unsafe.Sizeof(int(0))) + uint64(len(rows))*4
-	if len(rows) > 64 && len(rows) <= ragDirectFilteredVectorMaxRows {
+	if ragDirectVectorScope(len(rows), len(key.table.Rows)) {
 		bytes += uint64(unsafe.Sizeof(ragFilteredVectorNormMemo{})) + uint64(len(rows))*8
 	}
 	return bytes
@@ -1350,7 +1350,7 @@ func ragVecSearchCandidatesFiltered(ctx context.Context, env ExecEnv, a vecSearc
 		switch {
 		case direct && allowed <= min(64, len(table.Rows)/16):
 			rows, handled, err = ragVecTopKTableRows(searchCtx, table, vecColIdx, filter.rows, len(a.queryVec), a.k, distFn, ragVecTableScanOptions{needNorm: needNorm})
-		case direct && allowed > 64 && allowed <= min(ragDirectFilteredVectorMaxRows, len(table.Rows)/8):
+		case direct && ragDirectVectorScope(allowed, len(table.Rows)):
 			// Keep only the selected norms across requests. A legacy JSON
 			// cell falls through to the shared cache to amortize parsing.
 			rows, handled, err = ragVecTopKWithAllowedNorms(searchCtx, table, vecColIdx, filter, len(a.queryVec), a.k, distFn, needNorm)
@@ -1383,19 +1383,27 @@ func ragVecTopKAllowed(ctx context.Context, allowed []int, queryLen, k int, cach
 		return topKFromHeap(&h, k), nil
 	}
 
+	return ragParallelVectorScan(len(allowed), k, workers, func(start, end int) (vecScoredHeap, error) {
+		return ragVecTopKAllowedRange(ctx, allowed, start, end, queryLen, k, cache, distFn, needNorm, rowCount)
+	})
+}
+
+// Partition the authorized positions, never the underlying table. Wait for
+// all workers before returning any result or retrying a legacy column.
+func ragParallelVectorScan(count, k, workers int, scan func(int, int) (vecScoredHeap, error)) ([]vecScoredRow, error) {
 	results := make([]vecSearchWorkerResult, workers)
-	chunk := (len(allowed) + workers - 1) / workers
+	chunk := (count + workers - 1) / workers
 	var wg sync.WaitGroup
 	for worker := 0; worker < workers; worker++ {
 		start := worker * chunk
-		end := min(start+chunk, len(allowed))
+		end := min(start+chunk, count)
 		if start >= end {
 			continue
 		}
 		wg.Add(1)
 		run := func() {
 			defer wg.Done()
-			h, err := ragVecTopKAllowedRange(ctx, allowed, start, end, queryLen, k, cache, distFn, needNorm, rowCount)
+			h, err := scan(start, end)
 			results[worker] = vecSearchWorkerResult{heapRows: h, err: err}
 		}
 		// Use the caller as one worker instead of parking it for the whole scan.
@@ -1407,7 +1415,7 @@ func ragVecTopKAllowed(ctx context.Context, allowed []int, queryLen, k int, cach
 	}
 	wg.Wait()
 
-	return mergeVecSearchResults(results, k, len(allowed))
+	return mergeVecSearchResults(results, k, count)
 }
 
 func ragVecTopKAllowedRange(ctx context.Context, allowed []int, start, end, queryLen, k int, cache vecSearchColumnCacheEntry, distFn vecDistanceFunc, needNorm bool, rowCount int) (vecScoredHeap, error) {

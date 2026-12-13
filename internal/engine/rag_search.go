@@ -79,6 +79,10 @@ func (f *RAGSearchTableFunc) ValidateArgs(args []Expr) error {
 }
 
 func (f *RAGSearchTableFunc) Execute(ctx context.Context, args []Expr, env ExecEnv, row Row) (*ResultSet, error) {
+	return f.executeRAG(ctx, args, env, row, nil)
+}
+
+func (f *RAGSearchTableFunc) executeRAG(ctx context.Context, args []Expr, env ExecEnv, row Row, projection *Select) (*ResultSet, error) {
 	if err := f.ValidateArgs(args); err != nil {
 		return nil, err
 	}
@@ -114,7 +118,7 @@ func (f *RAGSearchTableFunc) Execute(ctx context.Context, args []Expr, env ExecE
 		}
 	}
 
-	return ragSearchExecute(ctx, env, row, vecArgsParsed, opts)
+	return ragSearchExecute(ctx, env, f, projection, vecArgsParsed, opts)
 }
 
 // ragSearchExecute is RAG_SEARCH's body once the shared (table, column,
@@ -123,7 +127,8 @@ func (f *RAGSearchTableFunc) Execute(ctx context.Context, args []Expr, env ExecE
 // string argument; HybridSearchTableFunc.Execute calls it directly with an
 // already-populated ragSearchOptions, skipping a marshal-to-JSON-just-to-
 // immediately-unmarshal-it-back round trip through this same function.
-func ragSearchExecute(ctx context.Context, env ExecEnv, row Row, vecArgsParsed vecSearchArgs, opts ragSearchOptions) (*ResultSet, error) {
+func ragSearchExecute(ctx context.Context, env ExecEnv, fn ragSearchFunction, projection *Select, vecArgsParsed vecSearchArgs, opts ragSearchOptions) (*ResultSet, error) {
+	_, fillMissing := fn.(*HybridSearchTableFunc)
 	metric := vecArgsParsed.metric
 	if opts.Metric != "" {
 		metric = normalizeVecMetric(opts.Metric)
@@ -212,6 +217,11 @@ func ragSearchExecute(ctx context.Context, env ExecEnv, row Row, vecArgsParsed v
 			// discarding one full, map-backed vector result row per hit.
 			contextHits = ragContextHitSource(table, ragRowIndexesFromVec(candidates), opts.DocIDColumn, opts.ChunkIndexColumn)
 		} else {
+			if projection != nil {
+				if rows := projectVecSource(table, candidates, metric, projection); rows != nil {
+					return &ResultSet{Rows: rows}, nil
+				}
+			}
 			result = materializeVecCandidates(table, candidates, metric)
 		}
 		sourceTable = table
@@ -246,34 +256,9 @@ func ragSearchExecute(ctx context.Context, env ExecEnv, row Row, vecArgsParsed v
 			searchCols = append(searchCols, idx)
 		}
 
-		// The vector pass and the FTS pass are independent reads with no
-		// data dependency between them: ftsArgs above does not use
-		// vecResult, and each pass hits its own cache (the vector column/
-		// IVF/HNSW/query-result caches vs. the FTS tokenized-document/
-		// query-parse caches). Running them concurrently instead of
-		// sequentially bounds this stage's latency by
-		// max(vecTime, ftsTime) instead of vecTime+ftsTime.
-		//
-		// Safety: each goroutine below writes only to its own pre-declared
-		// result/error variable, never a variable the other writes too.
-		// env and row are shared but read-only from both call sites here
-		// (verified by reading VecSearchTableFunc.Execute and
-		// FTSSearchTableFunc.Execute in full): neither writes into the row
-		// map, nor through any pointer/map field reachable from env
-		// (env.db, env.ctes, env.subqueryCache, env.statementWAL, etc. are
-		// all untouched by a pure VEC_SEARCH/FTS_SEARCH read). Every cache
-		// either side can lazily build — vecSearchColumnCache/vecIVFCache/
-		// vecHNSWCache/the opt-in vector query-result cache (vector_search.go,
-		// vector_index.go, vector_query_cache.go) and the FTS document/
-		// query-parse caches (fts.go, fts_query_cache.go) — already
-		// synchronizes itself with a mutex, RWMutex, or atomic, because
-		// concurrent callers (e.g. two simultaneous VEC_SEARCH queries from
-		// different connections) were already possible before this change.
-		// Both passes only read *storage.Table (Rows/Cols/Version); the only
-		// writers of those fields are DML statements, which take DB's
-		// exclusive content lock (see Execute's doc comment in exec.go) and
-		// therefore cannot run concurrently with the read-locked SELECT that
-		// reaches this function.
+		// Both passes read the same table under the SELECT content lock.
+		// Run vector scoring on the caller and join the text pass before
+		// inspecting either result or releasing the lock.
 		var (
 			wg             sync.WaitGroup
 			vecTable       *storage.Table
@@ -281,9 +266,13 @@ func ragSearchExecute(ctx context.Context, env ExecEnv, row Row, vecArgsParsed v
 			ftsCandidates  []ftsScored
 			vecErr, ftsErr error
 		)
-		wg.Add(2)
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			ftsCandidates, ftsErr = ragFTSSearchCandidatesFiltered(ctx, tenant, table, ftsQuery, candidateK, searchCols, rowFilter)
+		}()
+		func() {
+			defer wg.Wait()
 			if rowFilter == nil {
 				vecTable, vecCandidates, vecErr = vecSearchCandidates(ctx, env, searchArgs)
 				return
@@ -291,11 +280,6 @@ func ragSearchExecute(ctx context.Context, env ExecEnv, row Row, vecArgsParsed v
 			vecTable = table
 			vecCandidates, vecErr = ragVecSearchCandidatesFiltered(ctx, env, searchArgs, table, rowFilter)
 		}()
-		go func() {
-			defer wg.Done()
-			ftsCandidates, ftsErr = ragFTSSearchCandidatesFiltered(ctx, tenant, table, ftsQuery, candidateK, searchCols, rowFilter)
-		}()
-		wg.Wait()
 
 		if vecErr != nil {
 			if ftsErr != nil {
@@ -323,6 +307,11 @@ func ragSearchExecute(ctx context.Context, env ExecEnv, row Row, vecArgsParsed v
 			// context rows are known.
 			contextHits = ragContextHitSource(table, ragRowIndexesFromFused(fused), opts.DocIDColumn, opts.ChunkIndexColumn)
 		} else {
+			if projection != nil {
+				if rows := projectRAGFused(table, fused, metric, projection, fillMissing); rows != nil {
+					return &ResultSet{Rows: rows}, nil
+				}
+			}
 			result = materializeRAGFusedCandidates(table, fused, metric)
 		}
 		sourceTable = table
@@ -351,6 +340,12 @@ func ragSearchExecute(ctx context.Context, env ExecEnv, row Row, vecArgsParsed v
 		result = ragExpandContextFrom(source, contextHits, opts.DocIDColumn, opts.ChunkIndexColumn, opts.DocIDColumn, opts.ChunkIndexColumn, opts.ExpandBefore, opts.ExpandAfter)
 	}
 
+	if fillMissing {
+		fillHybridScores(result)
+	}
+	if projection != nil {
+		result.Rows = aliasRetrievalRows(fn, result, projection.From.Alias)
+	}
 	return result, nil
 }
 

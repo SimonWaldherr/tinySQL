@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -36,6 +37,10 @@ func (f *HybridSearchTableFunc) ValidateArgs(args []Expr) error {
 }
 
 func (f *HybridSearchTableFunc) Execute(ctx context.Context, args []Expr, env ExecEnv, row Row) (*ResultSet, error) {
+	return f.executeRAG(ctx, args, env, row, nil)
+}
+
+func (f *HybridSearchTableFunc) executeRAG(ctx context.Context, args []Expr, env ExecEnv, row Row, projection *Select) (*ResultSet, error) {
 	if err := f.ValidateArgs(args); err != nil {
 		return nil, err
 	}
@@ -116,56 +121,31 @@ func (f *HybridSearchTableFunc) Execute(ctx context.Context, args []Expr, env Ex
 		}
 	}
 
-	// Call RAG_SEARCH's shared body directly with the already-populated opts
-	// struct instead of marshaling it to a JSON string argument only to have
-	// RAGSearchTableFunc.Execute immediately unmarshal it back.
-	vecArgsParsed, err := vecParseArgs(env, []Expr{
-		&Literal{Val: tableName},
-		&Literal{Val: vectorColumn},
-		args[4],
-		args[5],
-	}, row)
-	if err != nil {
+	vecArgsParsed := vecSearchArgs{tableName: tableName, colName: vectorColumn}
+	if err := vecArgsParsed.parseQuery(env, args[4], args[5], row); err != nil {
 		return nil, fmt.Errorf("%s: %w", f.Name(), err)
 	}
-	result, err := ragSearchExecute(ctx, env, row, vecArgsParsed, opts)
+	result, err := ragSearchExecute(ctx, env, f, projection, vecArgsParsed, opts)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", f.Name(), err)
-	}
-	// RAG_SEARCH deliberately omits score keys for a row that was absent from
-	// one candidate list. HYBRID_SEARCH is a public search-box API, so expose
-	// a rectangular SQL result instead: projected score columns resolve to
-	// NULL instead of raising "unknown column" on vector-only/FTS-only rows.
-	resultColumns := make(map[string]bool, len(result.Cols))
-	for _, column := range result.Cols {
-		resultColumns[strings.ToLower(column)] = true
-	}
-	// Which of the score columns are present in this result set at all is
-	// invariant across every row below — only per-row presence in resultRow
-	// varies — so it is decided once here instead of re-testing
-	// resultColumns for all 7 fixed names on every row.
-	present := make([]string, 0, len(hybridScoreColumns))
-	for _, column := range hybridScoreColumns {
-		if resultColumns[column] {
-			present = append(present, column)
-		}
-	}
-	for _, resultRow := range result.Rows {
-		for _, column := range present {
-			if _, ok := resultRow[column]; !ok {
-				resultRow[column] = nil
-			}
-		}
 	}
 	return result, nil
 }
 
-// hybridScoreColumns are the diagnostic score columns HYBRID_SEARCH backfills
-// with NULL when a row was absent from one candidate list (see the comment
-// above) — a candidate list won't materialize any of its own score columns.
-var hybridScoreColumns = []string{
-	"_vec_rank", "_vec_distance", "_vec_similarity",
-	"_fts_rank", "_fts_score", "_rrf_rank", "_rrf_score",
+// The public hybrid API supplies SQL NULL for absent branch scores.
+// Context expansion can omit these columns altogether.
+func fillHybridScores(result *ResultSet) {
+	for _, column := range result.Cols {
+		key := strings.ToLower(column)
+		if !slices.Contains(hybridScoreColumns, key) {
+			continue
+		}
+		for _, row := range result.Rows {
+			if _, ok := row[key]; !ok {
+				row[key] = nil
+			}
+		}
+	}
 }
 
 func hybridStringArg(env ExecEnv, expr Expr, row Row, function, argument string) (string, error) {

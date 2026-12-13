@@ -489,3 +489,20 @@ func TestRAGCacheFootprint(t *testing.T) {
 	measure("vector column cache", `
 		SELECT chunk_id FROM VEC_SEARCH('rag_chunks', 'embedding', '`+ragBenchQueryVector(t)+`', 10, 'cosine', 'flat')`)
 }
+
+// A reranker consumes IDs and ranks from a wider candidate window without
+// retrieving chunk bodies or embeddings.
+func BenchmarkRAGCandidateProjection(b *testing.B) {
+	db := ragBenchCorpus(b)
+	b.Cleanup(func() { _ = db.Close() })
+	qv := ragBenchQueryVector(b)
+	for _, tc := range []struct{ name, sql string }{
+		{"vector", "SELECT chunk_id, _vec_rank FROM RAG_SEARCH('rag_chunks','embedding','" + qv + "',128)"},
+		{"hybrid", "SELECT chunk_id, _rrf_rank FROM HYBRID_SEARCH('rag_chunks','embedding','search_text','term7','" + qv + "',128) ORDER BY _rrf_rank"},
+		{"scores", "SELECT h.chunk_id, h._vec_distance, h._fts_score, h._rrf_score, h._rrf_rank FROM HYBRID_SEARCH('rag_chunks','embedding','search_text','needle42','" + qv + "',128) AS h ORDER BY h._rrf_rank"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			runRAGBench(b, db, tc.sql, 128)
+		})
+	}
+}

@@ -1,6 +1,9 @@
 package engine
 
-import "math"
+import (
+	"math"
+	"slices"
+)
 
 const vecResultSortMin = 256
 
@@ -10,21 +13,72 @@ func vecScoredRowReorderable(row vecScoredRow) bool {
 	return !math.IsNaN(row.distance) && math.Float64bits(row.distance) != uint64(1)<<63
 }
 
-// A globally worst-first heap needs only reversal, not a full heap drain.
-// Check without modifying it, and fail early on ordinary unordered heaps.
+// A globally worst-first heap needs only reversal. Otherwise validate the
+// heap before draining bottom-up so malformed inputs keep the usual pop order.
 func takeOrderedVecHeap(heap *vecScoredHeap) ([]vecScoredRow, bool) {
-	rows := []vecScoredRow(*heap)
+	rows := *heap
 	if len(rows) < vecResultSortMin || !vecScoredRowReorderable(rows[0]) {
 		return nil, false
 	}
 	for i := 1; i < len(rows); i++ {
-		if !vecScoredRowReorderable(rows[i]) || vecScoredRowLess(rows[i-1], rows[i]) {
+		if !vecScoredRowReorderable(rows[i]) {
 			return nil, false
 		}
+		if vecScoredRowLess(rows[i-1], rows[i]) {
+			// The preceding, ordered prefix already satisfies the heap property.
+			for j := i; j < len(rows); j++ {
+				if !vecScoredRowReorderable(rows[j]) || rows.Less(j, (j-1)/2) {
+					return nil, false
+				}
+			}
+			drainVecHeap(rows)
+			*heap = nil
+			return rows, true
+		}
 	}
-	for left, right := 0, len(rows)-1; left < right; left, right = left+1, right-1 {
-		rows[left], rows[right] = rows[right], rows[left]
-	}
+	slices.Reverse(rows)
 	*heap = nil
 	return rows, true
+}
+
+// Keep the distance and tie comparisons separate so the common unequal
+// case can select a child index with a conditional move.
+func (h vecScoredHeap) worseChild(left, right int) int {
+	a, b := h[left], h[right]
+	if a.distance == b.distance {
+		if a.rowIdx < b.rowIdx {
+			left = right
+		}
+	} else if a.distance < b.distance {
+		left = right
+	}
+	return left
+}
+
+// The last hit usually lands near the leaves. Move the worse child up
+// until reaching a leaf, then insert the last hit upwards along that path.
+// This avoids comparing the replacement with every child on the way down.
+func drainVecHeap(rows vecScoredHeap) {
+	for n := len(rows) - 1; n > 0; n-- {
+		last := rows[n]
+		rows[n] = rows[0]
+		i := 0
+		for i < n/2 {
+			child := 2*i + 1
+			if right := child + 1; right < n {
+				child = rows.worseChild(child, right)
+			}
+			rows[i] = rows[child]
+			i = child
+		}
+		for i > 0 {
+			parent := (i - 1) / 2
+			if !vecScoredRowLess(rows[parent], last) {
+				break
+			}
+			rows[i] = rows[parent]
+			i = parent
+		}
+		rows[i] = last
+	}
 }

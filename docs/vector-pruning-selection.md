@@ -53,11 +53,19 @@ scan, and HNSW's incremental frontier continues to be a valid heap throughout.
 
 ## Ordering complete result sets
 
-When a result heap already has every entry in worst-first order, reversing its
-backing slice replaces the final heap drain. This linear check applies to full
-results of at least 256 entries and stops at the first out-of-order pair.
-Unordered heaps retain the existing drain and ownership transfer. Partial
-drains keep their previous behavior too.
+For complete results with at least 256 hits, a heap already in worst-first
+order needs only a reversal. Otherwise, tinySQL checks the remaining parent
+and child pairs before modifying the heap. For a valid heap, each extraction
+moves the worse child up to fill the gap, then inserts the replacement from
+the bottom. This saves comparisons when the replacement belongs near a leaf.
+The output reuses the heap's backing slice. Partial drains, invalid heaps,
+NaNs and negative zero retain the original pop order.
+
+In `BenchmarkVectorResultSort`, ordering 1,024 hits with frequent distance
+ties took 42.64 → 26.76 µs. Random distances took 39.82 → 39.27 µs. Both
+cases allocated zero bytes per operation. These are medians of four
+interleaved 140 ms samples against `033cfd3` on an Apple M2 Max with Go
+1.27.5 and `GOMAXPROCS=1`. The timing covers copying and ordering the heap.
 
 Parallel scans whose combined worker results fit within `k` can sort those
 worker heaps separately and merge their ordered runs through a small frontier.

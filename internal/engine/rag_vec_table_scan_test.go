@@ -10,18 +10,29 @@ import (
 )
 
 func TestRAGMediumFilteredVectorSearch(t *testing.T) {
-	const tenant, name = "default", "rag_medium_exact_vector"
+	testRAGDirectVectorSearch(t, "rag_medium_exact_vector", 2048, 16)
+}
+
+func TestRAGParallelFilteredVectorSearch(t *testing.T) {
+	// Split an uneven number of permitted rows across workers. The last
+	// row exercises fallback after other workers have already scored hits.
+	testRAGDirectVectorSearch(t, "rag_parallel_exact_vector", 4*5003, 4)
+}
+
+func testRAGDirectVectorSearch(t *testing.T, name string, rows, stride int) {
+	t.Helper()
+	const tenant = "default"
 	cols := []storage.Column{
 		{Name: "embedding", Type: storage.VectorType},
 		{Name: "scope", Type: storage.IntType},
 	}
 	table := storage.NewTable(name, cols, false)
-	for i := range 2048 {
+	for i := range rows {
 		v := []float64{1, 0, 0, 0}
-		if i%16 == 1 {
+		if i%stride == 1 {
 			v = []float64{1, float64(i%7 - 3), 0.25, 0}
 		}
-		table.Rows = append(table.Rows, []any{v, i % 16})
+		table.Rows = append(table.Rows, []any{v, i % stride})
 	}
 	buildFilter := func() *ragRowFilter {
 		t.Helper()
@@ -74,7 +85,7 @@ func TestRAGMediumFilteredVectorSearch(t *testing.T) {
 		check(table, a)
 	}
 	if _, warm := currentVecColumnCache(cacheKey, false); warm {
-		t.Fatal("medium authorized scan built a full vector column")
+		t.Fatal("authorized scan built a full vector column")
 	}
 	memo := filter.vectorNorms.Load()
 	if memo == nil || len(memo.values) != len(filter.rows) || memo.values[0] != 0 || memo.values[1] != 0 || memo.values[2] == 0 {
@@ -112,7 +123,71 @@ func TestRAGMediumFilteredVectorSearch(t *testing.T) {
 	table.Version++
 	filter = buildFilter()
 	check(table, args)
+	if filter.vectorNorms.Load() != nil {
+		t.Fatal("legacy fallback published a partial norm memo")
+	}
 	if _, warm := currentVecColumnCache(cacheKey, true); !warm {
 		t.Fatal("legacy JSON vector did not warm the shared column")
+	}
+}
+
+func TestRAGDirectVectorNormBudget(t *testing.T) {
+	// Keep the row IDs and capacity identical. Only a scope eligible for
+	// direct cosine scans should reserve storage for a vector norm memo.
+	const count = 8192
+	table := storage.NewTable("scope", nil, false)
+	table.Rows = make([][]any, count*4)
+	key := ragRowFilterCacheKey{table: table}
+	allowed := make([]int, count)
+	withNorms := ragRowFilterBytes(key, allowed)
+	table.Rows = table.Rows[:len(table.Rows)-1]
+	withoutNorms := ragRowFilterBytes(key, allowed)
+	if withNorms < withoutNorms+count*8 {
+		t.Fatalf("norm array missing from budget: %d vs %d", withNorms, withoutNorms)
+	}
+	if ragDirectVectorScope(count+1, 4*(count+1)) {
+		t.Fatal("filter could retain more than 64 KiB of norms")
+	}
+}
+
+func TestRAGCachedCosineBatches(t *testing.T) {
+	const count, dims = 4103, 96
+	table := storage.NewTable("mixed", []storage.Column{{Name: "v", Type: storage.VectorType}}, false)
+	table.Rows = make([][]any, count*4)
+	ids := make([]int, count)
+	for i := range ids {
+		ids[i] = 4*i + 1
+		v := make([]float64, dims)
+		switch i % 37 {
+		case 0:
+			continue
+		case 1:
+			v = v[:dims-1]
+		case 2:
+			// A zero vector has no cosine similarity.
+		default:
+			v[0], v[1] = 1, float64(i%13-6)
+		}
+		table.Rows[ids[i]] = []any{v}
+	}
+	cache := buildVecColumnCache(table, 0, true)
+	query := make([]float64, dims)
+	query[0] = 1
+	distance := buildVecDistanceFunc("cosine", query, 1)
+	opts := ragVecTableScanOptions{nativeOnly: true, needNorm: true, newNorms: make([]float64, count)}
+	for _, k := range []int{6, 6, 512, count} {
+		got, handled, err := ragVecTopKTableRows(t.Context(), table, 0, ids, dims, k, distance, opts)
+		if !handled || err != nil {
+			t.Fatalf("direct cosine k=%d: handled=%t, err=%v", k, handled, err)
+		}
+		assertVecResultBits(t, got, referenceFilteredVectorScores(ids, dims, k, cache, distance, true))
+		if opts.newNorms != nil {
+			opts.cachedNorms, opts.newNorms = opts.newNorms, nil
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := ragVecTopKTableRows(ctx, table, 0, ids, dims, 6, distance, opts); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled cosine scan: %v", err)
 	}
 }

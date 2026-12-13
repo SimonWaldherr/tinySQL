@@ -98,26 +98,9 @@ func vecParseArgs(env ExecEnv, args []Expr, row Row) (vecSearchArgs, error) {
 	}
 	a.colName = colName
 
-	queryVec, err := toVec(env, args[2], row)
-	if err != nil {
-		return a, fmt.Errorf("VEC_SEARCH query_vector: %w", err)
+	if err := a.parseQuery(env, args[2], args[3], row); err != nil {
+		return a, err
 	}
-	a.queryVec = queryVec
-
-	kVal, err := evalExpr(env, args[3], row)
-	if err != nil {
-		return a, fmt.Errorf("VEC_SEARCH k: %w", err)
-	}
-	k, err := toInt(kVal)
-	if err != nil {
-		return a, fmt.Errorf("VEC_SEARCH k: %w", err)
-	}
-	if k <= 0 {
-		return a, fmt.Errorf("VEC_SEARCH: k must be > 0, got %d", k)
-	}
-	a.k = k
-
-	a.metric = "cosine"
 	if len(args) >= 5 {
 		mv, err := evalExpr(env, args[4], row)
 		if err != nil {
@@ -131,10 +114,7 @@ func vecParseArgs(env ExecEnv, args []Expr, row Row) (vecSearchArgs, error) {
 		if a.metric == "" {
 			return a, fmt.Errorf("VEC_SEARCH: unknown metric %q (supported: cosine, l2, euclidean, manhattan, l1, dot, inner_product)", ms)
 		}
-	} else {
-		a.metric = "cosine"
 	}
-	a.indexMode = "flat"
 	if len(args) == 6 {
 		iv, err := evalExpr(env, args[5], row)
 		if err != nil {
@@ -151,6 +131,32 @@ func vecParseArgs(env ExecEnv, args []Expr, row Row) (vecSearchArgs, error) {
 	}
 
 	return a, nil
+}
+
+// HYBRID_SEARCH has already evaluated its table and column arguments.
+func (a *vecSearchArgs) parseQuery(env ExecEnv, query, limit Expr, row Row) error {
+	queryVec, err := toVec(env, query, row)
+	if err != nil {
+		return fmt.Errorf("VEC_SEARCH query_vector: %w", err)
+	}
+	a.queryVec = queryVec
+
+	kVal, err := evalExpr(env, limit, row)
+	if err != nil {
+		return fmt.Errorf("VEC_SEARCH k: %w", err)
+	}
+	k, err := toInt(kVal)
+	if err != nil {
+		return fmt.Errorf("VEC_SEARCH k: %w", err)
+	}
+	if k <= 0 {
+		return fmt.Errorf("VEC_SEARCH: k must be > 0, got %d", k)
+	}
+	a.k = k
+
+	a.metric = "cosine"
+	a.indexMode = "flat"
+	return nil
 }
 
 // vecScoredRow pairs a table row index with its computed distance.

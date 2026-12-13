@@ -126,6 +126,7 @@ func BenchmarkRAGAuthorizedVectorSQL(b *testing.B) {
 		{name: "warm_medium", column: "medium_scope", modulus: 16},
 		{name: "warm_shared", column: "medium_scope", shared: true, modulus: 16},
 		{name: "cold_broad", column: "broad_scope", cold: true, modulus: 4},
+		{name: "warm_broad", column: "broad_scope", modulus: 4},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			reset()

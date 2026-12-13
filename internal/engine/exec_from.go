@@ -168,6 +168,12 @@ func resolveTableFunc(env ExecEnv, s *Select) ([]Row, error) {
 			return resolveProjectedFTSSearch(env, s, tf)
 		case *GeoSearchTableFunc:
 			return fn.resolveProjected(env, s)
+		case ragSearchFunction:
+			result, err := fn.executeRAG(env.ctx, s.From.TableFunc.Args, env, nil, s)
+			if err != nil {
+				return nil, err
+			}
+			return result.Rows, nil
 		default:
 			return resolveProjectedVecSearch(env, s, tf)
 		}

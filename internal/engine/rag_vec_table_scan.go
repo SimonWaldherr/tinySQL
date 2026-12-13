@@ -2,11 +2,19 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"runtime"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-const ragDirectFilteredVectorMaxRows = 2048
+// Keep at most 64 KiB of norms per filter. Use the same cutoff when
+// reserving cache space and when choosing whether to scan native cells.
+func ragDirectVectorScope(allowed, total int) bool {
+	return allowed > 64 && allowed <= min(8192, total/4)
+}
+
+var errLegacyVectorCell = errors.New("legacy vector cell requires column cache")
 
 // Each cached row filter owns one immutable array in allowed-row order.
 type ragFilteredVectorNormMemo struct {
@@ -61,12 +69,44 @@ type ragVecTableScanOptions struct {
 }
 
 func ragVecTopKTableRows(ctx context.Context, table *storage.Table, col int, allowed []int, dims, k int, distance vecDistanceFunc, opts ragVecTableScanOptions) ([]vecScoredRow, bool, error) {
-	h := newScoredHeap(k, len(allowed))
-	rows := table.Rows
-	for i, id := range allowed {
+	var hits []vecScoredRow
+	var err error
+	workers := vecSearchWorkerCount(len(allowed), dims)
+	// Native rows require chasing cell pointers across the table. Use
+	// shorter ranges than a packed scan for wide embeddings.
+	if workers > 1 && dims >= 64 {
+		workers = min(runtime.GOMAXPROCS(0), (len(allowed)+1023)/1024)
+	}
+	if workers > 1 {
+		hits, err = ragParallelVectorScan(len(allowed), k, workers, func(start, end int) (vecScoredHeap, error) {
+			return ragVecTableRange(ctx, table.Rows, col, allowed, start, end, dims, k, distance, opts)
+		})
+	} else {
+		var h vecScoredHeap
+		h, err = ragVecTableRange(ctx, table.Rows, col, allowed, 0, len(allowed), dims, k, distance, opts)
+		if err == nil {
+			hits = topKFromHeap(&h, k)
+		}
+	}
+	if err == errLegacyVectorCell {
+		return nil, false, nil
+	}
+	return hits, true, err
+}
+
+// Use positions in the full filter for both memo reads and writes. Workers
+// fill disjoint ranges of newNorms, published only after a successful scan.
+func ragVecTableRange(ctx context.Context, rows [][]any, col int, allowed []int, start, end, dims, k int, distance vecDistanceFunc, opts ragVecTableScanOptions) (vecScoredHeap, error) {
+	h := newScoredHeap(k, end-start)
+	if opts.cachedNorms != nil && dims >= 64 && end-start >= 128 {
+		err := ragScanCachedCosine(ctx, rows, col, allowed[start:end], opts.cachedNorms[start:end], distance, k, h)
+		return *h, err
+	}
+	for i := start; i < end; i++ {
+		id := allowed[i]
 		if i&1023 == 0 || !opts.nativeOnly {
 			if err := checkCtx(ctx); err != nil {
-				return nil, true, err
+				return nil, err
 			}
 		}
 		if id < 0 || id >= len(rows) || col >= len(rows[id]) {
@@ -79,7 +119,7 @@ func ragVecTopKTableRows(ctx context.Context, table *storage.Table, col int, all
 				continue
 			}
 			if opts.nativeOnly {
-				return nil, false, nil
+				return nil, errLegacyVectorCell
 			}
 			v, ok = vecRowValue(cell)
 		}
@@ -101,5 +141,40 @@ func ragVecTopKTableRows(ctx context.Context, table *storage.Table, col int, all
 			pushTopK(h, id, d, k)
 		}
 	}
-	return topKFromHeap(h, k), true, nil
+	return *h, nil
+}
+
+// Resolve a short run of cell pointers before reading the embeddings.
+// A nonzero memo entry was computed from a native vector of the requested
+// dimension on this exact table version. Zero covers missing, wrong-sized
+// and zero-length vectors, all excluded by cosine scoring.
+func ragScanCachedCosine(ctx context.Context, rows [][]any, col int, ids []int, norms []float64, distance vecDistanceFunc, k int, h *vecScoredHeap) error {
+	var batch [32][]float64
+	for start := 0; start < len(ids); start += len(batch) {
+		if start&1023 == 0 {
+			if err := checkCtx(ctx); err != nil {
+				return err
+			}
+		}
+		end := min(start+len(batch), len(ids))
+		for j, id := range ids[start:end] {
+			if norms[start+j] == 0 {
+				continue
+			}
+			v, ok := rows[id][col].([]float64)
+			if !ok {
+				return errLegacyVectorCell
+			}
+			batch[j] = v
+		}
+		for j, norm := range norms[start:end] {
+			if norm == 0 {
+				continue
+			}
+			if d, ok := distance(batch[j], norm); ok {
+				pushTopK(h, ids[start+j], d, k)
+			}
+		}
+	}
+	return nil
 }

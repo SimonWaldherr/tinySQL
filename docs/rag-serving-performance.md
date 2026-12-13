@@ -173,41 +173,48 @@ In `BenchmarkRetrievalSpatialPolygonWarm`, six hits are selected from
 median dropped from 6.55 to 2.82 ms and from 490,026 to 207,585 B/op.
 Timings varied between runs, while the allocation reduction was consistent.
 
-### Direct scans for medium vector filters
+### Direct scans for filtered embeddings
 
-Cold exact retrieval can also score 65 to 2,048 native vectors directly
-when they cover at most one eighth of the table. For cosine, the first
-request stores the allowed rows' norms, and repeats reuse them by table
-version, column, dimension, and authorization set. Each filter holds one
-norm array of at most 16 KiB. The 256 primary filter-cache entries can
-therefore hold up to 4 MiB of norms. The existing filter-cache key validates
-the source identity and version. A compatible warm column takes
-precedence. Legacy JSON values and broader filters use the shared column
-cache, and approximate index selection keeps its existing path.
+When a filter admits 65 to 8,192 rows and at most one quarter of a table,
+exact search can score native `VECTOR` cells directly. From 4,096 eligible
+rows, workers divide the authorized positions into disjoint ranges. They
+merge their local top-k lists using the same distance and row-ID ordering
+as the packed column scan.
 
-The SQL fixture ranks six hits among 16,384 vectors of 128 dimensions.
-The small, medium, and broad filters admit 32, 1,024, and 4,096 rows,
-respectively. The shared control explicitly warms the full column.
+For cosine distance, a cached filter can retain one array of norms in
+authorized-row order. Reuse requires the same source table, version, filter,
+column and dimension. A complete array costs up to 64 KiB per filter,
+charged against the existing filter cache budget. Cancellation or a legacy
+JSON vector prevents publishing a partial array. Legacy vectors fall back
+to the shared column cache. A compatible warm column still takes precedence.
+Explicit HNSW searches keep their existing index selection.
 
-| Workload | Median time before → after | Go B/op before → after | Allocs/op before → after |
+For repeated cosine queries with at least 64 dimensions and 128 rows per
+worker, each worker reads up to 32 vector references before scoring the
+batch. The references live only for that scan. Zero norms identify rows
+that cosine ranking can skip, including NULLs and dimension mismatches.
+
+`BenchmarkRAGAuthorizedVectorSQL` requests six hits from 16,384 embeddings
+with 128 dimensions. The medium filter admits 1,024 rows and the broad
+filter admits 4,096. Cold runs clear the filter and column caches before
+each query. Warm runs repeat the same query.
+
+| Filter | Median time before → after | Go B/op before → after | Allocs/op before → after |
 | --- | ---: | ---: | ---: |
-| Cold medium filter | 1,412.02 → 115.43 µs | 17,335,078 → 22,678 | 74 → 50 |
-| Warm medium filter | 83.89 → 60.71 µs | 5,976 → 5,976 | 35 → 35 |
-| Warm shared column | 82.06 → 84.37 µs | 5,976 → 5,976 | 35 → 35 |
-| Cold small filter | 14.02 → 14.19 µs | 6,578 → 6,578 | 54 → 54 |
-| Cold broad filter | 1,545.05 → 1,518.55 µs | 17,360,304 → 17,360,346 | 79 → 79 |
+| Cold medium | 124.35 → 138.14 µs | 20,679 → 20,680 | 37 → 37 |
+| Warm medium | 62.37 → 49.14 µs | 3,848 → 3,848 | 21 → 21 |
+| Cold broad | 1,436.92 → 323.92 µs | 17,358,952 → 70,888 | 70 → 47 |
+| Warm broad | 229.63 → 124.32 µs | 4,552 → 4,780 | 26 → 31 |
 
-The initial direct-scan comparison used five alternating 160 ms runs on
-Apple M2 Max with Go 1.27.4 and `GOMAXPROCS=2`, against `f5bf4b1`. In three
-additional alternating 140 ms runs, moving the norm memo onto the filter
-gave 107.52 µs and 22,802 B/op for the cold medium filter. The independent
-memo measured 108.74 µs and 22,690 B/op in that pair. For the warm medium
-filter, the medians were 57.70 and 60.16 µs respectively, with 5,976 B/op
-in both arms.
+The largest saving comes from skipping the initial full embedding copy.
+On repeat requests, the extra workers for wide vectors cost a few small
+allocations. These are medians of four interleaved runs against `033cfd3`
+on Apple M2 Max, Go 1.27.5. B/op measures cumulative allocations per query.
+Wall times varied substantially with system load.
 
 ```sh
-GOMAXPROCS=2 go test -p 1 -ldflags='-s -w' ./internal/engine -run '^$' \
-  -bench '^BenchmarkRAGAuthorizedVectorSQL$' -benchmem -benchtime=160ms -count=5
+GOMAXPROCS=4 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkRAGAuthorizedVectorSQL$' -benchmem -benchtime=160ms -count=4
 ```
 
 ### Spatial filters over a small subset
@@ -303,6 +310,52 @@ and from 58 to 57 allocations. With 32 source columns, it fell from 46,696 to
 Tests compare the resulting maps with the copying implementation, including
 qualified aliases, absent branch scores, context expansion, and repeated calls
 after a caller mutates its returned map.
+
+### RAG and hybrid projections
+
+For a simple column list, `RAG_SEARCH` and `HYBRID_SEARCH` copy only the
+requested fields and any extra `ORDER BY` keys into SQL rows. A reranker
+requesting IDs and ranks can skip the embedding and body fields. Retrieval
+still scores the same candidates. The calling goroutine runs vector search
+while a second goroutine runs text search against the same snapshot.
+
+An outer filter, a join or a star projection uses complete rows.
+`HYBRID_SEARCH` writes SQL NULL directly for a missing branch score.
+`RAG_SEARCH` preserves absent keys. If a source column shares the name of
+a requested branch score, the executor uses the full row so a missing
+branch leaves the stored value intact. Neighbor expansion continues to
+use physical row IDs.
+
+The SQL benchmarks use 20,000 chunks with 96-dimensional embeddings.
+The six-hit queries select IDs, text and rank. The filtered case admits
+5,000 chunks. The 128-hit queries select the chunk ID and rank. The last
+query also requests three scores for a term that matches only three chunks.
+
+| Warm query | Go B/op before → after | Allocs/op before → after |
+| --- | ---: | ---: |
+| Hybrid, 6 hits | 32,846 → 10,704 | 138 → 68 |
+| Filtered hybrid, 6 hits | 32,478 → 10,448 | 135 → 68 |
+| Vector-only RAG, 128 hits | 295,432 → 98,816 | 1,317 → 534 |
+| Hybrid, 128 hits | 606,044 → 186,116 | 1,427 → 554 |
+| Hybrid with scores, 128 hits | 578,000 → 159,872 | 1,475 → 807 |
+
+These are medians of four interleaved runs against `033cfd3` on an Apple
+M2 Max with Go 1.27.5. Wall times varied substantially under load.
+In an isolated follow-up with `GOMAXPROCS=4` and six samples of 2,000
+queries per version, the filtered six-hit query slowed from 130 to 144 µs.
+Repeated scans over scattered table cells can cost more than scanning
+a packed column. Use `VEC_WARM` to prepare the shared column explicitly.
+
+In a separate single-worker comparison, the hybrid query with scores
+used 838 → 607 µs of CPU time per query. This measures user and system
+time with `getrusage(RUSAGE_SELF)` around 300 warm executions per sample,
+taking the median of four alternating samples per version.
+
+```sh
+GOMAXPROCS=4 go test ./internal/engine -run '^$' \
+  -bench '^Benchmark(RAGHybridSearch|RAGHybridSearchPreFilterSelective|RAGCandidateProjection)$' \
+  -benchmem -benchtime=160ms -count=4
+```
 
 ### Vector projections and index builds
 
