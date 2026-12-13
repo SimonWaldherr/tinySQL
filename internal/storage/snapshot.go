@@ -95,22 +95,36 @@ func (db *DB) SnapshotForTx() (base *DB, shadow *DB) {
 	return base, shadow
 }
 
-// cloneTableMeta copies a table's identity, schema and Version but not its
-// rows. It backs the row-less snapshots — SnapshotForTx's conflict-detection
-// base and MetaSnapshot's WAL diff pre-image — where only Version and
-// existence are ever read. Cols are shared by reference: neither snapshot is
-// mutated, and any schema change bumps Version, so a stale shared header
-// cannot hide a change.
+// snapshotSchema shares the immutable name index. Writers replace it on
+// ADD or RENAME. The caller chooses whether it also needs private columns.
+func snapshotSchema(t *Table, cols []Column) *Table {
+	nt := &Table{
+		Name: t.Name, Cols: cols, IsTemp: t.IsTemp, incarnation: t.incarnation,
+		dirtyFrom: -1,
+		Version:   t.Version, structVersion: t.structVersion,
+		AutoIncrementLast: t.AutoIncrementLast,
+		CheckConstraints:  CloneCheckConstraints(t.CheckConstraints),
+	}
+	t.shareColumnIndex(nt)
+	return nt
+}
+
+// cloneTableMeta backs conflict detection and WAL diffs. Neither writes
+// to the column list, so they only need the current schema and history.
 func cloneTableMeta(t *Table) *Table {
-	nt := newTable(t.Name, t.Cols, t.IsTemp, t.incarnation)
-	nt.CheckConstraints = CloneCheckConstraints(t.CheckConstraints)
-	nt.Version = t.Version
-	nt.AutoIncrementLast = t.AutoIncrementLast
-	nt.structVersion = t.structVersion
+	if !t.colsShared.Load() {
+		t.colsShared.Store(true)
+	}
+	nt := snapshotSchema(t, t.Cols[:len(t.Cols):len(t.Cols)])
+	nt.colsShared.Store(true)
+	nt.copyRowHistory(t)
+	return nt
+}
+
+func (nt *Table) copyRowHistory(t *Table) {
 	nt.rowUpdateBase = t.rowUpdateBase
 	nt.rowUpdateLog = t.rowUpdateLog.clone()
 	nt.rowUpdateFolds = t.rowUpdateFolds[:len(t.rowUpdateFolds):len(t.rowUpdateFolds)]
-	return nt
 }
 
 func cloneTable(t *Table) *Table {
@@ -186,17 +200,9 @@ func cloneTableWithRows(t *Table, rows [][]any, copySearchIndexes bool) *Table {
 // transaction write one row of a large table without first duplicating the
 // table's indexes.
 func cloneTableCore(t *Table, rows [][]any, copySearchIndexes, borrow bool) *Table {
-	cols := make([]Column, len(t.Cols))
-	copy(cols, t.Cols)
-	nt := newTable(t.Name, cols, t.IsTemp, t.incarnation)
+	nt := snapshotSchema(t, cloneColumnsDeep(t.Cols))
+	nt.copyRowHistory(t)
 	nt.columnBindings.Store(t.columnBindings.Load())
-	nt.CheckConstraints = CloneCheckConstraints(t.CheckConstraints)
-	nt.Version = t.Version
-	nt.AutoIncrementLast = t.AutoIncrementLast
-	nt.structVersion = t.structVersion
-	nt.rowUpdateBase = t.rowUpdateBase
-	nt.rowUpdateLog = t.rowUpdateLog.clone()
-	nt.rowUpdateFolds = t.rowUpdateFolds[:len(t.rowUpdateFolds):len(t.rowUpdateFolds)]
 	if borrow {
 		nt.Indexes = borrowSecondaryIndexes(t.Indexes)
 	} else {

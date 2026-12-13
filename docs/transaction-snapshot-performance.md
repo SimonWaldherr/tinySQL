@@ -200,3 +200,50 @@ WAL writes rather than the cost of creating the savepoint snapshot.
 go test -race ./internal/storage ./internal/driver \
   -run 'Test(SavepointRestoreWritesOnlyChangedPositions|SavepointRollback|AdvancedWALExplicitTransaction)'
 ```
+
+## Column lookup and schema changes
+
+Table copies, Sync snapshots and cached inserts share the index that maps
+lowercase column names to positions. The first ADD or RENAME after a
+snapshot copies the shared index. Further edits reuse the private copy
+until the next snapshot. Metadata snapshots also share the column list,
+so a rename copies that list only if it is still shared. Writable copies
+own their foreign key definitions and mutable defaults. SQL bindings use
+the suffix of each qualified name for the unqualified lookup key.
+
+Adding a column still copies every row and adds a NULL cell. If all existing
+columns are scalar, rows share blocks of up to 64 rows and 1,024 cells. A row
+wider than that limit gets its own allocation. Each slice ends at its last
+cell so an append cannot overwrite the next row. Tables with BLOB, vector
+or JSON columns use separate allocations to avoid retaining large values
+from deleted neighbours.
+
+### Storage benchmarks
+
+The first three cases use empty tables to isolate schema costs. Bindings
+are rebuilt on each iteration. The last two cases widen 10,000 integer
+rows by one column and include table construction and row header copying.
+Times exclude SQL parsing, transaction setup and disk writes.
+
+| Operation | Original columns | Time before → after | Bytes/op before → after | Allocations/op before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Metadata snapshot | 128 | 9.21 → 0.155 µs | 8,200 → 416 | 136 → 1 |
+| Writable transaction copy | 128 | 13.74 → 4.32 µs | 22,296 → 14,512 | 141 → 6 |
+| Build column bindings | 128 | 17.40 → 12.63 µs | 20,104 → 18,696 | 262 → 7 |
+| Add one column | 8 | 1.48 → 0.71 ms | 2,563,128 → 1,483,448 | 10,018 → 175 |
+| Add one column | 128 | 17.43 → 10.87 ms | 48,675,464 → 23,441,288 | 10,137 → 1,566 |
+
+Medians of five alternating runs against `9a49e3d` with the same benchmark
+on an Apple M2 Max, Go 1.27.5, darwin/arm64. Column names use mixed case.
+Timings varied with system load. Bytes/op measures cumulative allocations
+and does not capture peak memory.
+
+A separate benchmark checks repeated edits without intervening snapshots.
+Adding 128 columns to an empty table took 25 allocations (46,104 bytes)
+in both versions. Copying a 128-column table for a transaction and renaming
+every column went from 13 allocations (21,272 bytes) to 10 (21,128 bytes).
+
+```sh
+GOMAXPROCS=1 go test ./internal/storage -run '^$' -bench '^BenchmarkTableLayout$' -benchmem -benchtime=180ms -count=5
+GOMAXPROCS=1 go test ./internal/storage -run '^$' -bench '^BenchmarkSchemaEdits$' -benchmem -benchtime=200ms -count=12
+```

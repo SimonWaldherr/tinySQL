@@ -69,10 +69,10 @@ func (db *DB) stagedInsertTableForAppend(tenant, owner string, target *Table) (*
 		stage = &Table{
 			Name:      target.Name,
 			Cols:      cols,
-			colPos:    columnPositions(cols),
 			IsTemp:    true,
 			dirtyFrom: -1,
 		}
+		target.shareColumnIndex(stage)
 		byOwner[owner] = stage
 	}
 	return stage, nil

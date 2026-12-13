@@ -140,11 +140,7 @@ func (t *Table) copySearchImages() searchImages {
 // no statement runs against the table meanwhile. The work is proportional to
 // the row count only through one memmove of the row headers (24 bytes per row).
 func takeTableSnapshot(tenant string, live *Table, token snapshotToken) *tableSnapshot {
-	snap := NewTable(live.Name, cloneColumnsDeep(live.Cols), live.IsTemp)
-	snap.CheckConstraints = CloneCheckConstraints(live.CheckConstraints)
-	snap.Version = live.Version
-	snap.AutoIncrementLast = live.AutoIncrementLast
-	snap.structVersion = live.structVersion
+	snap := snapshotSchema(live, cloneColumnsDeep(live.Cols))
 	snap.Stats = cloneTableStats(live.Stats)
 	rows := make([][]any, len(live.Rows))
 	copy(rows, live.Rows)

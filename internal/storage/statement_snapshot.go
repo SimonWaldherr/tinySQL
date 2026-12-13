@@ -862,6 +862,9 @@ func restoreTable(dst, saved *Table) {
 	dst.IsTemp = copy.IsTemp
 	dst.CheckConstraints = copy.CheckConstraints
 	dst.colPos = copy.colPos
+	dst.colPosShared.Store(copy.colPosShared.Load())
+	dst.colsShared.Store(copy.colsShared.Load())
+	dst.columnBindings.Store(copy.columnBindings.Load())
 	dst.Version = copy.Version
 	dst.AutoIncrementLast = copy.AutoIncrementLast
 	dst.autoColumn = copy.autoColumn

@@ -5,6 +5,8 @@ package storage
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -57,11 +59,14 @@ type Table struct {
 	ftsPersistedGeneration    int
 	vectorGeneration          atomic.Int64
 	vectorPersistedGeneration int
-	IsTemp                    bool
-	CheckConstraints          []CheckConstraint
-	colPos                    map[string]int
-	columnBindings            atomic.Pointer[tableColumnBindings]
-	Version                   int
+	// Snapshot readers may publish the same schema concurrently. A writer
+	// detaches each shared component once, under the content write lock.
+	colsShared       atomic.Bool
+	colPosShared     atomic.Bool
+	CheckConstraints []CheckConstraint
+	colPos           map[string]int
+	columnBindings   atomic.Pointer[tableColumnBindings]
+	Version          int
 	// Stats is populated by ANALYZE and persisted with the table. DML marks it
 	// stale rather than trying to estimate distinct values incrementally.
 	Stats *TableStats
@@ -79,6 +84,7 @@ type Table struct {
 	// oversized record, never a lost change.
 	dirtyRows      []int
 	dirtyRowsState dirtyRowsState
+	IsTemp         bool
 	// structVersion increments on every mutation that changes or removes an
 	// existing row's content (UPDATE, DELETE, a cascaded foreign-key action,
 	// or a schema change) but never on a pure append of new rows. Unlike
@@ -652,17 +658,16 @@ var tableIncarnations atomic.Uint64
 
 // NewTable creates a new Table with case-insensitive column lookup indices.
 func NewTable(name string, cols []Column, isTemp bool) *Table {
-	return newTable(name, cols, isTemp, tableIncarnations.Add(1))
-}
-
-func newTable(name string, cols []Column, isTemp bool, incarnation uint64) *Table {
-	t := &Table{Name: name, Cols: cols, colPos: columnPositions(cols), IsTemp: isTemp, incarnation: incarnation, dirtyFrom: -1, Indexes: make(map[string]*SecondaryIndex), FTSIndexes: make(map[string]*FTSIndex), VectorIndexes: make(map[string]*VectorIndex)}
-	for i := range cols {
-		if cols[i].AutoIncrement {
-			t.autoColumn = i + 1
-			break
-		}
+	t := &Table{
+		Name: name, Cols: cols, IsTemp: isTemp,
+		incarnation: tableIncarnations.Add(1), dirtyFrom: -1,
+		Indexes:       make(map[string]*SecondaryIndex),
+		FTSIndexes:    make(map[string]*FTSIndex),
+		VectorIndexes: make(map[string]*VectorIndex),
 	}
+	// The input slice may belong to a reusable CREATE TABLE statement.
+	t.colsShared.Store(cap(cols) != 0)
+	t.colPos, t.autoColumn = columnPositions(cols)
 	return t
 }
 
@@ -682,12 +687,54 @@ func (t *Table) ObserveAutoIncrement(row []any) {
 	}
 }
 
-func columnPositions(cols []Column) map[string]int {
+func columnPositions(cols []Column) (map[string]int, int) {
 	pos := make(map[string]int, len(cols))
-	for i, c := range cols {
-		pos[strings.ToLower(c.Name)] = i
+	auto := 0
+	for i := range cols {
+		pos[strings.ToLower(cols[i].Name)] = i
+		if cols[i].AutoIncrement && auto == 0 {
+			auto = i + 1
+		}
 	}
-	return pos
+	return pos, auto
+}
+
+// columnIndex also supports snapshots of tables built without NewTable.
+// A reader must not populate a missing index on the source table.
+func (t *Table) columnIndex() (map[string]int, int) {
+	if t.colPos == nil || len(t.colPos) != len(t.Cols) {
+		return columnPositions(t.Cols)
+	}
+	return t.colPos, t.autoColumn
+}
+
+// shareColumnIndex lends only the lookup map. Writable snapshots already
+// own their column descriptors and need no second copy on rename.
+func (t *Table) shareColumnIndex(dst *Table) {
+	if !t.colPosShared.Load() {
+		t.colPosShared.Store(true)
+	}
+	dst.colPos, dst.autoColumn = t.columnIndex()
+	dst.colPosShared.Store(true)
+}
+
+// prepareSchemaEdit runs after validation under the content write lock.
+func (t *Table) prepareSchemaEdit(positions map[string]int, auto int, adding bool) {
+	if t.colPosShared.Load() {
+		positions = maps.Clone(positions)
+		t.colPosShared.Store(false)
+	}
+	if t.colsShared.Load() {
+		if adding {
+			// Force append to allocate outside any shared spare capacity.
+			t.Cols = slices.Clip(t.Cols)
+		} else {
+			t.Cols = slices.Clone(t.Cols)
+		}
+		t.colsShared.Store(false)
+	}
+	t.colPos, t.autoColumn = positions, auto
+	t.columnBindings.Store(nil)
 }
 
 type tableColumnBindings struct {
@@ -721,14 +768,41 @@ func (t *Table) ColumnBindings() map[string]int {
 		names:     make([]string, len(t.Cols)),
 		positions: make(map[string]int, 2*len(t.Cols)),
 	}
-	for i, col := range t.Cols {
-		bindings.names[i] = col.Name
-		name := strings.ToLower(col.Name)
-		bindings.positions[name] = i
-		bindings.positions[table+"."+name] = i
+	// Qualified names have the same lifetime as the binding map.
+	var keys strings.Builder
+	size := (len(table) + 1) * len(t.Cols)
+	for i := range t.Cols {
+		size += len(t.Cols[i].Name)
+	}
+	keys.Grow(size)
+	for i := range t.Cols {
+		bindings.names[i] = t.Cols[i].Name
+		start := keys.Len()
+		keys.WriteString(table)
+		keys.WriteByte('.')
+		writeColumnName(&keys, t.Cols[i].Name)
+		qualified := keys.String()[start:]
+		bindings.positions[qualified[len(table)+1:]] = i
+		bindings.positions[qualified] = i
 	}
 	t.columnBindings.Store(bindings)
 	return bindings.positions
+}
+
+// Fold ASCII identifiers directly into the qualified key. Use the same
+// Unicode mapping as ColIndex for the remainder of a non-ASCII name.
+func writeColumnName(dst *strings.Builder, name string) {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 0x80 {
+			dst.WriteString(strings.ToLower(name[i:]))
+			return
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst.WriteByte(c)
+	}
 }
 
 // Analyze computes exact cardinality, null and simple range summaries for the
@@ -1339,45 +1413,43 @@ func (t *Table) ResetDirty() {
 	t.dirtyRowsState = dirtyRowsNone
 }
 
-// AddColumn appends a column to the table's schema and backfills every
-// existing row with a NULL for it.
-//
-// Cols and the lower-cased name index ColIndex answers from are two
-// representations of the same thing, and only this package can keep them in
-// step — colPos is unexported and is built once, by NewTable. A caller that
-// appends to Cols directly (which is what ALTER TABLE ADD COLUMN did) ends up
-// with a column that is present in the schema and in every row but that no
-// lookup can resolve.
-//
-// The duplicate check is case-insensitive, matching ColIndex: two columns
-// whose names differ only in case would be indistinguishable to every lookup,
-// and the second would shadow the first in colPos.
+// AddColumn appends a column and backfills existing rows with NULL.
 func (t *Table) AddColumn(col Column) error {
 	key := strings.ToLower(col.Name)
 	if key == "" {
 		return fmt.Errorf("column name cannot be empty")
 	}
-	if t.colPos == nil {
-		t.colPos = make(map[string]int, len(t.Cols)+1)
-		for i, c := range t.Cols {
-			t.colPos[strings.ToLower(c.Name)] = i
-		}
-	}
-	if _, exists := t.colPos[key]; exists {
+	positions, auto := t.columnIndex()
+	if _, exists := positions[key]; exists {
 		return fmt.Errorf("column %q already exists on table %q", col.Name, t.Name)
 	}
-	// Everything above this line only reads, so a rejected AddColumn leaves
-	// the table exactly as it found it. ALTER TABLE takes no rollback snapshot
-	// unless a write-ahead log is attached, so being all-or-nothing by
-	// construction is what makes it safe.
+	// A shared block would keep a deleted row's BLOBs, vectors or JSON
+	// alive as long as any neighbour survives. Allocate those rows singly.
+	blockRows := 1
+	if len(t.Rows) > 0 && t.onlyScalarColumns() {
+		blockRows = 64
+	}
+	t.prepareSchemaEdit(positions, auto, true)
 	t.Cols = append(t.Cols, col)
+	if col.AutoIncrement && t.autoColumn == 0 {
+		t.autoColumn = len(t.Cols)
+	}
 	t.colPos[key] = len(t.Cols) - 1
+
+	// Never append into an old row: a transaction may still read it.
+	// Limit how much a surviving row can retain after its neighbours
+	// are deleted, and clip capacity so appends cannot reach them.
+	var cells []any
 	for i, row := range t.Rows {
-		// Clip the capacity so the widened row is always a new slice, even
-		// when the stored one has spare room: a stored row may be shared with
-		// a transaction shadow (see Rows), and appending into shared spare
-		// capacity would write through to it.
-		t.Rows[i] = append(row[:len(row):len(row)], nil)
+		width := len(row) + 1
+		if len(cells) < width {
+			count := min(len(t.Rows)-i, blockRows, max(1, 1024/width))
+			cells = make([]any, count*width)
+		}
+		next := cells[:width:width]
+		cells = cells[width:]
+		copy(next, row)
+		t.Rows[i] = next
 	}
 	// Every existing row's contents changed, so a derived structure that only
 	// knows how to grow by appending rows must rebuild rather than assume it
@@ -1396,19 +1468,15 @@ func (t *Table) RenameColumn(from, to string) error {
 	if toKey == "" {
 		return fmt.Errorf("column name cannot be empty")
 	}
-	if t.colPos == nil {
-		t.colPos = make(map[string]int, len(t.Cols))
-		for i, col := range t.Cols {
-			t.colPos[strings.ToLower(col.Name)] = i
-		}
-	}
-	columnIdx, exists := t.colPos[fromKey]
+	positions, auto := t.columnIndex()
+	columnIdx, exists := positions[fromKey]
 	if !exists {
 		return fmt.Errorf("unknown column %q on table %q", from, t.Name)
 	}
-	if existing, exists := t.colPos[toKey]; exists && existing != columnIdx {
+	if existing, exists := positions[toKey]; exists && existing != columnIdx {
 		return fmt.Errorf("column %q already exists on table %q", to, t.Name)
 	}
+	t.prepareSchemaEdit(positions, auto, false)
 	t.Cols[columnIdx].Name = to
 	delete(t.colPos, fromKey)
 	t.colPos[toKey] = columnIdx

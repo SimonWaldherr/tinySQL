@@ -1,6 +1,9 @@
 package storage
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestColumnBindingsAcrossSchemaCopies(t *testing.T) {
 	source := NewTable("Items", []Column{{Name: "Location", Type: TextType}}, false)
@@ -25,5 +28,19 @@ func TestColumnBindingsAcrossSchemaCopies(t *testing.T) {
 	source.Cols = append(source.Cols, Column{Name: "Name", Type: TextType})
 	if idx, ok := source.ColumnBindings()["name"]; !ok || idx != 1 {
 		t.Fatal("column binding missed a directly appended column")
+	}
+}
+
+func TestColumnBindingNameFolding(t *testing.T) {
+	cols := []Column{{Name: "ID"}, {Name: "GroßE"}, {Name: "FooKey"}, {Name: "xİ"}, {Name: "ΠΌΛΗ"}, {Name: "B\xffY"}}
+	table := NewTable("ÖRTER", cols, false)
+	bindings := table.ColumnBindings()
+	for i, col := range cols {
+		key := strings.ToLower(col.Name)
+		for _, name := range []string{key, "örter." + key} {
+			if pos, ok := bindings[name]; !ok || pos != i {
+				t.Errorf("%q mapped to %d, %v, want %d", name, pos, ok, i)
+			}
+		}
 	}
 }
