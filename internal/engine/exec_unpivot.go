@@ -169,10 +169,20 @@ func executeUnpivot(env ExecEnv, s *Select, physical bool, columns *ColumnarResu
 	for i, col := range u.Columns {
 		labels[i] = col.Label
 	}
+	var filter func([]any) (bool, error)
 	if direct && s.Where != nil {
 		direct = env.applyOuter == nil && env.triggerRow == nil
 		if direct {
 			labels, direct = layout.selectLabels(u, s.Where, labels)
+			if !direct {
+				positions := make(map[string]int, len(layout.names)*2)
+				for i, name := range layout.names {
+					positions[name] = i
+					positions[u.Alias+"."+name] = i
+				}
+				filter = reshapeFilter(positions, s.Where)
+				direct = filter != nil
+			}
 		}
 	}
 	skip, limit := 0, -1
@@ -204,7 +214,7 @@ func executeUnpivot(env ExecEnv, s *Select, physical bool, columns *ColumnarResu
 		}
 		return &ResultSet{Cols: names, Rows: []Row{}}, true, nil
 	}
-	if u.IncludeNulls && skip > 0 {
+	if filter == nil && u.IncludeNulls && skip > 0 {
 		start = min(n, skip/width)
 		skip %= width
 	}
@@ -225,7 +235,7 @@ func executeUnpivot(env ExecEnv, s *Select, physical bool, columns *ColumnarResu
 	// between consecutive measures of one input row.
 	raw := make([]any, len(source))
 	values := make([]any, len(layout.names))
-	for i := start; i < n && limit != 0; i++ {
+	for i := start; i < n && (limit != 0 || filter != nil); i++ {
 		if i&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
 				return nil, false, err
@@ -245,17 +255,28 @@ func executeUnpivot(env ExecEnv, s *Select, physical bool, columns *ColumnarResu
 			values[j] = raw[pos]
 		}
 		for j, pos := range layout.measures {
-			if limit == 0 {
+			if limit == 0 && filter == nil {
 				break
 			}
 			if raw[pos] == nil && !u.IncludeNulls {
 				continue
 			}
+			values[len(layout.keep)], values[len(layout.keep)+1] = labels[j], raw[pos]
+			if filter != nil {
+				// WHERE precedes pagination. Later comparisons can still
+				// report type errors after the requested page is full.
+				match, err := filter(values)
+				if err != nil {
+					return nil, false, err
+				}
+				if !match || limit == 0 {
+					continue
+				}
+			}
 			if skip > 0 {
 				skip--
 				continue
 			}
-			values[len(layout.keep)], values[len(layout.keep)+1] = labels[j], raw[pos]
 			if columns != nil {
 				for k, index := range indices {
 					columns.Values[k] = append(columns.Values[k], values[index])

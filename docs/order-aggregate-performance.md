@@ -824,7 +824,7 @@ category still appears. Each output column uses the existing COUNT, SUM,
 AVG, MIN or MAX accumulator. Memory for the accumulators grows with the
 number of groups times the number of pivot columns.
 
-Other filters, joins, value expressions and other aggregates use the
+Unsupported filters, joins, value expressions and other aggregates use the
 general evaluator. It partitions each group into buckets and reuses the
 bucket storage for the next group. Both paths index lists of text keys or
 integer keys. Mixed types use ordinary SQL comparisons with the source
@@ -850,14 +850,16 @@ GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkPivot$' -benc
 ## UNPIVOT
 
 For a plain projection, `UNPIVOT` reads each source row once and can
-stop when the requested page is full. With `INCLUDE NULLS`, the number
+stop when the requested page is full if no row-dependent predicate remains.
+With `INCLUDE NULLS` and no row-dependent predicate, the number
 of output rows per source row is fixed, so `OFFSET` can skip whole
 source rows. `ExecuteColumnar` writes projected values directly to
 column slices. For a plain projection with a supported label-only
 predicate, the executor tests each label once and expands only matching
 measures. Repeated labels retain their positions. The page offset counts
-rows after label selection and NULL exclusion. Filters on values, joins,
-grouping and sorting use the general executor after expansion.
+rows after label selection and NULL exclusion. Supported filters on
+values and retained columns run during expansion.
+Joins, grouping and sorting use the general executor after expansion.
 
 The benchmark uses 1,024 rows, one ID and either 2 or 16 integer
 measures with 25% NULLs. The `UNION ALL` query has one filtered SELECT
@@ -900,6 +902,29 @@ with the same benchmark cases added.
 ```sh
 GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkPivot$/^groups16$/^cols64$/^filtered$' -benchmem -benchtime=200ms -count=5
 GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkUnpivot$/^16$/^Filtered' -benchmem -benchtime=200ms -count=5
+```
+
+### Compound filters on large tables
+
+PIVOT and plain UNPIVOT projections can combine column comparisons,
+literal IN lists and NULL tests with AND, OR and NOT. The row evaluator
+reads only referenced fields from a reusable scratch row. UNPIVOT
+applies OFFSET to matches and continues checking value predicates after
+LIMIT so that later comparison errors remain visible.
+
+`BenchmarkLargeFilteredReshape` scans 100,000 rows. PIVOT groups 37,500
+matches into 100 groups. UNPIVOT tests 200,000 candidates and returns
+1,000 values. Median of three alternating 300 ms runs with one Go worker
+on an Apple M2 Max, comparing the same working tree before and after the
+compound filter changes.
+
+| Query | Time before → after | Allocated bytes/op before → after |
+| --- | ---: | ---: |
+| PIVOT | 30.49 → 6.05 ms | 35,830,608 → 93,252 |
+| UNPIVOT | 53.07 → 10.18 ms | 76,237,444 → 599,880 |
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkLargeFilteredReshape$' -benchmem -benchtime=300ms -count=3
 ```
 
 ## Reading a materialized CTE

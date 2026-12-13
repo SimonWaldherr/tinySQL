@@ -284,7 +284,11 @@ func TestPivotSourceFilter(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	execSQL(t, db, "INSERT INTO sales VALUES ('North','Other',NULL),('South','Other',180)")
 	const tail = " PIVOT (COUNT(amount) FOR category IN ('Electronics' AS n)) ORDER BY region"
-	for _, predicate := range []string{"amount >= 180", "amount IS NULL", "amount IS NOT NULL", "region = 'missing'"} {
+	for _, predicate := range []string{
+		"amount >= 180", "amount IS NULL", "amount IS NOT NULL", "region = 'missing'",
+		"(region IN ('East','South') OR amount IS NULL) AND NOT (amount < 50)",
+		"NOT (amount < 100 OR region = 'East') OR amount IS NULL",
+	} {
 		got := execSQL(t, db, "SELECT region, n FROM sales WHERE "+predicate+tail)
 		want := execSQL(t, db, "SELECT region, n FROM (SELECT * FROM sales WHERE "+predicate+") AS src"+tail)
 		if !reflect.DeepEqual(got, want) {

@@ -141,6 +141,8 @@ func TestUnpivotLabelFilter(t *testing.T) {
 		{"", "u.label = 'x' LIMIT 2 OFFSET 1", []Row{{"id": 2, "v": 40}, {"id": 2, "v": 60}}},
 		{"INCLUDE NULLS", "label IN ('x','z') LIMIT 2 OFFSET 1", []Row{{"id": 1, "v": nil}, {"id": 2, "v": 40}}},
 		{"INCLUDE NULLS", "label = 'z' LIMIT 1 OFFSET 2", []Row{}},
+		{"INCLUDE NULLS", "u.label = 'x' AND (u.v IS NULL OR id IN (2,3)) LIMIT 2 OFFSET 1", []Row{{"id": 2, "v": 40}, {"id": 2, "v": 60}}},
+		{"INCLUDE NULLS", "NOT (v < 30 OR label = 'y')", []Row{{"id": 2, "v": 40}, {"id": 2, "v": 60}}},
 		{"", "label = 'x' AND v > 40", []Row{{"id": 2, "v": 60}}},
 	} {
 		sql := "SELECT id, v FROM wide UNPIVOT " + tc.mode + " (v FOR label IN (a AS 'x', b AS 'y', c AS 'x')) AS u WHERE " + tc.where
@@ -153,5 +155,49 @@ func TestUnpivotLabelFilter(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(*cols, columnarFromRows(want)) {
 			t.Fatalf("%s: %v, %v", sql, cols, err)
 		}
+	}
+}
+
+func BenchmarkLargeFilteredReshape(b *testing.B) {
+	db := storage.NewDB()
+	b.Cleanup(func() { _ = db.Close() })
+	table := storage.NewTable("facts", []storage.Column{{Name: "grp", Type: storage.IntType}, {Name: "cat", Type: storage.IntType}, {Name: "v", Type: storage.IntType}}, false)
+	for i := range 100000 {
+		table.Rows = append(table.Rows, []any{i % 100, i / 100 % 4, i})
+	}
+	if err := db.Put("default", table); err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, query string
+		n           int
+	}{
+		{"Pivot", "SELECT * FROM facts WHERE (cat IN (1,2) OR cat = 3) AND v >= 50000 PIVOT (SUM(v) FOR cat IN (1 AS a,2 AS b))", 100},
+		{"Unpivot", "SELECT grp, amount FROM facts UNPIVOT (amount FOR metric IN (cat,v)) WHERE metric = 'v' AND (amount >= 99000 OR amount IS NULL)", 1000},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			stmt := mustParse(tc.query)
+			b.ReportAllocs()
+			for b.Loop() {
+				rs, err := Execute(b.Context(), db, "default", stmt)
+				if err != nil || len(rs.Rows) != tc.n {
+					b.Fatalf("expected %d rows: %v", tc.n, err)
+				}
+			}
+		})
+	}
+}
+
+func TestUnpivotLimitPreservesFilterErrors(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	execSQL(t, db, "CREATE TABLE mixed (title TEXT, price INT)")
+	execSQL(t, db, "INSERT INTO mixed VALUES ('book', 12)")
+	// The first measure fills the page. The second cannot be compared
+	// with a non-numeric string, even when its row would be discarded.
+	const query = "SELECT v FROM mixed UNPIVOT (v FOR metric IN (title,price)) WHERE v < 'z' LIMIT 1"
+	_, err := Execute(t.Context(), db, "default", mustParse(query))
+	if err == nil || !strings.Contains(err.Error(), "incomparable int and string") {
+		t.Fatalf("expected comparison error after first match, got %v", err)
 	}
 }

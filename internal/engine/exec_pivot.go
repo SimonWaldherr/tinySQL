@@ -122,7 +122,7 @@ func executeTablePivot(env ExecEnv, s *Select) ([]Row, bool, error) {
 	}
 	var filter func([]any) (bool, error)
 	if s.Where != nil {
-		filter = pivotSourceFilter(positions, s.Where)
+		filter = reshapeFilter(positions, s.Where)
 		if filter == nil {
 			return nil, false, nil
 		}
@@ -192,7 +192,7 @@ func executeTablePivot(env ExecEnv, s *Select) ([]Row, bool, error) {
 
 // Use the same three-valued comparison as the row-map WHERE evaluator.
 // Whole expressions that need a row context stay on the general path.
-func pivotSourceFilter(positions map[string]int, where Expr) func([]any) (bool, error) {
+func reshapeFilter(positions map[string]int, where Expr) func([]any) (bool, error) {
 	switch ex := where.(type) {
 	case *Binary:
 		ref, column := ex.Left.(*VarRef)
@@ -214,5 +214,35 @@ func pivotSourceFilter(positions map[string]int, where Expr) func([]any) (bool, 
 			}
 		}
 	}
-	return nil
+	// Compound predicates use the normal WHERE evaluator, including its
+	// short-circuit and UNKNOWN rules. Populate only referenced fields in
+	// one execution-local row, never a map per candidate.
+	type field struct {
+		name string
+		pos  int
+	}
+	var fields []field
+	scratch := make(Row)
+	_, valid := resolveRowReferences(where, func(name string) (string, bool) {
+		pos, ok := positions[name]
+		if _, seen := scratch[name]; ok && !seen {
+			fields = append(fields, field{name, pos})
+			scratch[name] = nil
+		}
+		return name, ok
+	})
+	if !valid {
+		return nil
+	}
+	filter := buildRowWhereFilter(where)
+	if filter == nil {
+		return nil
+	}
+	return func(row []any) (bool, error) {
+		for _, f := range fields {
+			scratch[f.name] = row[f.pos]
+		}
+		result, err := filter(scratch)
+		return result == tvTrue, err
+	}
 }
