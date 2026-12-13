@@ -21,3 +21,17 @@ func (a *dmlRowArena) row(width int) []any {
 	a.remaining = a.remaining[width:]
 	return row
 }
+
+// A filtered UPDATE starts with individual rows. Recheck the fraction of
+// changed candidates at each block boundary so sparse scans stay cheap.
+func (a *dmlRowArena) updateRow(raw []any, candidate, count, changed int) []any {
+	if len(a.remaining) == 0 && changed >= 8 && a.rowsPerBlock < 64 {
+		a.rowsPerBlock = 1
+		if changed >= candidate/2 {
+			a.rowsPerBlock = min(16, count-candidate)
+		}
+	}
+	row := a.row(len(raw))
+	copy(row, raw)
+	return row
+}

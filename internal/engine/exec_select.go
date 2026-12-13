@@ -346,7 +346,7 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 // ResultSet directly. Ordering selects source rows before building the output
 // maps; ambiguous dotted source columns retain the general lookup rules.
 func executeSimpleCTESelectFastPath(env ExecEnv, s *Select, columns *ColumnarResultSet) (result *ResultSet, ok bool, err error) {
-	if s == nil || len(s.Joins) > 0 || len(s.GroupBy) > 0 || s.Having != nil ||
+	if s == nil || env.triggerRow != nil || len(s.Joins) > 0 || len(s.GroupBy) > 0 || s.Having != nil ||
 		s.Union != nil || s.reshapesRows() || s.Distinct ||
 		s.From.Table == "" || s.From.Subquery != nil || s.From.TableFunc != nil ||
 		anyAggInSelect(s.Projs) || anyWindowInSelect(s.Projs) {
@@ -611,6 +611,21 @@ func resolveCTEFilter(expr Expr, resolve func(string) (string, bool)) (Expr, boo
 		inner, ok := resolveCTEFilter(ex.Expr, resolve)
 		if !ok {
 			return nil, false
+		}
+		copy := *ex
+		copy.Expr = inner
+		return &copy, true
+	case *InExpr:
+		inner, ok := resolveCTEFilter(ex.Expr, resolve)
+		if !ok {
+			return nil, false
+		}
+		// The row filter only accepts literal lists. Never rewrite a subquery.
+		if ex.Subquery {
+			return nil, false
+		}
+		if inner == ex.Expr {
+			return ex, true
 		}
 		copy := *ex
 		copy.Expr = inner

@@ -44,7 +44,45 @@ func compileSimpleHaving(plan *simpleAggregatePlan, e Expr) simpleHavingEval {
 				return nil, err
 			}
 			// Aggregate evaluation also accepts exact DECIMAL/MONEY values.
-			return evalAggregateUnary(ExecEnv{}, &Unary{Op: ex.Op, Expr: &Literal{Val: v}}, nil)
+			return aggregateUnaryValue(ex.Op, v)
+		}
+	case *InExpr:
+		probe := compileSimpleHaving(plan, ex.Expr)
+		if probe == nil {
+			return nil
+		}
+		set := literalInSet(ex)
+		if set == nil {
+			return nil
+		}
+		return func(s *simpleAggregateState) (any, error) {
+			v, err := probe(s)
+			if err != nil {
+				return nil, err
+			}
+			tri, err := set.testLiteral(v, ex.Negate)
+			return triToValue(tri), err
+		}
+	case *BetweenExpr:
+		probe := compileSimpleHaving(plan, ex.Expr)
+		lo, hi := compileSimpleHaving(plan, ex.Lo), compileSimpleHaving(plan, ex.Hi)
+		if probe == nil || lo == nil || hi == nil {
+			return nil
+		}
+		return func(s *simpleAggregateState) (any, error) {
+			v, err := probe(s)
+			if err != nil {
+				return nil, err
+			}
+			lower, err := lo(s)
+			if err != nil {
+				return nil, err
+			}
+			upper, err := hi(s)
+			if err != nil {
+				return nil, err
+			}
+			return betweenResult(v, lower, upper, ex.Negate)
 		}
 	case *IsNull:
 		inner := compileSimpleHaving(plan, ex.Expr)

@@ -272,6 +272,11 @@ func buildRawExprFilter(colIndex map[string]int, e Expr) func([]any) (bool, erro
 			return filter
 		}
 	}
+	if in, ok := e.(*InExpr); ok {
+		if filter := compileNumericInFilter(colIndex, in); filter != nil {
+			return filter
+		}
+	}
 	if between, ok := e.(*BetweenExpr); ok {
 		if filter := buildRawFilterBetween(colIndex, between); filter != nil {
 			return filter

@@ -509,7 +509,11 @@ func evalAggregateUnary(env ExecEnv, ex *Unary, rows []Row) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	switch ex.Op {
+	return aggregateUnaryValue(ex.Op, v)
+}
+
+func aggregateUnaryValue(op string, v any) (any, error) {
+	switch op {
 	case "+":
 		if n, ok := unaryNumeric("+", v); ok {
 			return n, nil
@@ -537,7 +541,7 @@ func evalAggregateUnary(env ExecEnv, ex *Unary, rows []Row) (any, error) {
 	case "NOT":
 		return triToValue(triNot(toTri(v))), nil
 	}
-	return nil, fmt.Errorf("unknown unary operator: %s", ex.Op)
+	return nil, fmt.Errorf("unknown unary operator: %s", op)
 }
 
 func evalAggregateBinary(env ExecEnv, ex *Binary, rows []Row) (any, error) {

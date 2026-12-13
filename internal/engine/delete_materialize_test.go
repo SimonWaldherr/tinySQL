@@ -233,3 +233,42 @@ func TestCreateSelectedRowsOwnHeadersAndTempFlag(t *testing.T) {
 		}
 	}
 }
+
+func TestTempTableFromAliasedCTE(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	execSQL(t, db, "CREATE TABLE src (id INT, label TEXT)")
+	execSQL(t, db, "INSERT INTO src VALUES (1,'a'),(2,NULL),(3,'b')")
+	// A sibling CTE takes precedence over the stored table of the same name.
+	execSQL(t, db, "CREATE TABLE local_rows (id INT, label TEXT)")
+	execSQL(t, db, "INSERT INTO local_rows VALUES (99,'wrong')")
+	execSQL(t, db, `CREATE TEMP TABLE stage AS
+ WITH local_rows AS (SELECT id, label FROM src WHERE id>1),
+ swapped(txt,k) AS (SELECT label,id FROM local_rows)
+ SELECT k AS id,txt AS label FROM swapped ORDER BY k DESC`)
+	table, err := db.Get("default", "stage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !table.IsTemp || table.Cols[0].Type != storage.IntType || table.Cols[1].Type != storage.TextType ||
+		!reflect.DeepEqual(table.Rows, [][]any{{3, "b"}, {2, nil}}) {
+		t.Fatalf("unexpected stage: %v %v", table.Cols, table.Rows)
+	}
+	execSQL(t, db, `INSERT INTO stage WITH c(k,txt) AS (SELECT id,label FROM stage)
+ SELECT k,txt FROM c ORDER BY k LIMIT 1`)
+	if !reflect.DeepEqual(table.Rows, [][]any{{3, "b"}, {2, nil}, {2, nil}}) {
+		t.Fatal(table.Rows)
+	}
+}
+
+func TestCTEAliasesKeepDuplicateProjectionValues(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	execSQL(t, db, "CREATE TABLE src (a INT,b INT)")
+	execSQL(t, db, "INSERT INTO src VALUES (1,2)")
+	rs := execSQL(t, db, `WITH c(first_value,second_value) AS (SELECT a AS x,b AS x FROM src)
+ SELECT first_value,second_value FROM c`)
+	if !reflect.DeepEqual(rs.Rows, []Row{{"first_value": 2, "second_value": 2}}) {
+		t.Fatal(rs)
+	}
+}

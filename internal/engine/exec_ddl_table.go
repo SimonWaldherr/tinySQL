@@ -30,40 +30,32 @@ func executeCreateTable(env ExecEnv, s *CreateTable) (*ResultSet, error) {
 		t.CheckConstraints = storage.CloneCheckConstraints(s.CheckConstraints)
 		return nil, env.db.Put(env.tenant, t)
 	}
-	rs, err := execStmt(env, s.AsSelect)
+	source, err := materializeSelect(env, s.AsSelect)
 	if err != nil {
 		return nil, err
 	}
-	// lowerNames is computed once per column instead of once per (row,
-	// column) pair: CREATE TABLE AS SELECT's row-copy loop used to call
-	// strings.ToLower(c.Name) len(rs.Rows) times per column, recomputing the
-	// same string every time since the column set is fixed for the whole
-	// statement.
-	cols := make([]storage.Column, len(rs.Cols))
-	lowerNames := make([]string, len(rs.Cols))
-	for i, c := range rs.Cols {
-		lower := strings.ToLower(c)
-		lowerNames[i] = lower
+	cols := make([]storage.Column, len(source.names))
+	for i, name := range source.names {
 		typ := storage.TextType
-		if len(rs.Rows) > 0 {
-			typ = inferType(rs.Rows[0][lower])
+		if source.count > 0 {
+			typ = inferType(source.value(0, i))
 		}
-		cols[i] = storage.Column{Name: c, Type: typ}
+		cols[i] = storage.Column{Name: name, Type: typ}
 	}
 	t := storage.NewTable(s.Name, cols, s.IsTemp)
-	t.Rows = make([][]any, 0, len(rs.Rows))
-	arena := dmlRowArena{rowsPerBlock: min(len(rs.Rows), 64)}
-	for rowIndex, r := range rs.Rows {
-		if rowIndex&63 == 0 {
+	t.Rows = make([][]any, source.count)
+	arena := dmlRowArena{rowsPerBlock: min(source.count, 64)}
+	for i := range t.Rows {
+		if i&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
 				return nil, err
 			}
 		}
 		row := arena.row(len(cols))
-		for i, lower := range lowerNames {
-			row[i] = r[lower]
+		for j := range cols {
+			row[j] = source.value(i, j)
 		}
-		t.Rows = append(t.Rows, row)
+		t.Rows[i] = row
 	}
 	if err := checkCtx(env.ctx); err != nil {
 		return nil, err

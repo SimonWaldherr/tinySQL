@@ -303,3 +303,25 @@ go test ./internal/engine -run '^$' -bench 'BenchmarkGeoSQL|BenchmarkGeoSQLRegio
 go test ./internal/engine -run 'Fast|Canonical|BBox|WKT|GeoObjectCache|GeoPolygon|TypedIntersects|SpatialIndexParallel|RangeIndexNext'
 go test ./internal/engine -run '^$' -fuzz FuzzCanonicalGeoJSON -fuzztime 30s
 ```
+
+## Point expressions in table scans
+
+Compiled point functions decode a fixed GeoJSON text literal once per
+plan. Stored values and point parameters are read at execution time.
+Distance, radius, bearing, coordinate access and bounding-box tests use
+the same geometry routines as the interpreter. Invalid literals stay
+on the interpreter path so skipped branches do not raise errors.
+
+The [document scan benchmark](json-and-set-performance.md#reading-and-updating-json-paths)
+evaluates each expression over 10,000 GeoJSON points stored as text.
+`COUNT(expression)` consumes every non-NULL result, including false
+predicates. These measurements cover scalar evaluation during a full
+scan and exclude spatial index lookups. Preparing the evaluators adds
+three to five allocations per query in these cases.
+
+| Expression | Time before → after | Bytes/op before → after |
+| --- | ---: | ---: |
+| GEO_DISTANCE with a fixed point | 3.137 → 1.585 ms | 81,413 → 81,565 |
+| ST_DWITHIN with a fixed point and radius | 3.124 → 1.478 ms | 1,414 → 1,569 |
+| ST_X | 1.726 → 1.084 ms | 81,413 → 81,498 |
+| GEO_WITHIN_BBOX with fixed bounds | 2.079 → 0.957 ms | 1,414 → 1,520 |

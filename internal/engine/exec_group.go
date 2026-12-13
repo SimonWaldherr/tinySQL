@@ -150,6 +150,11 @@ func collectVarRefNames(e Expr) map[string]bool {
 			walk(ex.Right)
 		case *IsNull:
 			walk(ex.Expr)
+		case *InExpr:
+			walk(ex.Expr)
+			for _, item := range ex.Values {
+				walk(item)
+			}
 		case *FuncCall:
 			walk(ex.Filter)
 			for _, a := range ex.Args {

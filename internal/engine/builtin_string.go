@@ -94,7 +94,7 @@ func evalJSONExtended(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 			return nil, err
 		}
 		ps, _ := pv.(string)
-		return jsonSet(cloneJSONUpdatePath(jv, cachedJSONPath(ps)), ps, val), nil
+		return setJSONParts(jv, cachedJSONPath(ps), val, true), nil
 
 	case "JSON_EXTRACT":
 		// Alias for JSON_GET

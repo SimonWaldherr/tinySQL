@@ -3,7 +3,6 @@ package engine
 
 import (
 	"maps"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,6 +105,11 @@ func arrayIndex(p pathPart) (int, bool) {
 	if p.idx >= 0 {
 		return p.idx, true
 	}
+	// Most object keys are not indices. Avoid constructing a parse error
+	// when JSON_SET is deciding which container to create.
+	if p.key == "" || ((p.key[0] < '0' || p.key[0] > '9') && p.key[0] != '+' && p.key[0] != '-') {
+		return 0, false
+	}
 	n, err := strconv.Atoi(p.key)
 	if err != nil || n < 0 {
 		return 0, false
@@ -139,146 +143,68 @@ func jsonGetByParts(v any, parts []pathPart) any {
 	return cur
 }
 
-//nolint:gocyclo // JSON setter walks paths with mixed map/array handling.
+// jsonSet updates an owned document in place. SQL uses copyPath so a
+// result never writes into an input row or an earlier snapshot.
 func jsonSet(v any, path string, value any) any {
-	if path == "" {
-		return value
-	}
+	return setJSONParts(v, cachedJSONPath(path), value, false)
+}
 
-	parts := cachedJSONPath(path)
+// Return each updated child to its parent, including a replacement slice
+// when the last array index extends the array. Only the path is copied.
+func setJSONParts(v any, parts []pathPart, value any, copyPath bool) any {
 	if len(parts) == 0 {
 		return value
 	}
-
-	// If v is nil, create a new structure
+	p := parts[0]
 	if v == nil {
-		if parts[0].idx >= 0 {
-			v = make([]any, parts[0].idx+1)
+		if p.idx >= 0 {
+			v = make([]any, p.idx+1)
 		} else {
 			v = make(map[string]any)
 		}
+		copyPath = false
 	}
-
-	// Navigate to the parent of the target
-	cur := v
-	for i := 0; i < len(parts)-1; i++ {
-		p := parts[i]
-		switch c := cur.(type) {
-		case map[string]any:
-			if p.idx >= 0 {
-				// This should be an array access, but we have a map
-				return v
-			}
-			if c[p.key] == nil {
-				// Create next level structure
-				if nextIdx, ok := arrayIndex(parts[i+1]); ok {
-					c[p.key] = make([]any, nextIdx+1)
-				} else {
-					c[p.key] = make(map[string]any)
-				}
-			}
-			cur = c[p.key]
-		case []any:
-			idx, ok := arrayIndex(p)
-			if !ok || idx >= len(c) {
-				return v
-			}
-			if c[idx] == nil {
-				// Create next level structure
-				if nextIdx, ok := arrayIndex(parts[i+1]); ok {
-					c[idx] = make([]any, nextIdx+1)
-				} else {
-					c[idx] = make(map[string]any)
-				}
-			}
-			cur = c[idx]
-		default:
-			return v
-		}
-	}
-
-	// Set the final value
-	lastPart := parts[len(parts)-1]
-	switch c := cur.(type) {
-	case map[string]any:
-		if lastPart.idx >= 0 {
-			return v // Invalid: trying to use array index on map
-		}
-		c[lastPart.key] = value
-	case []any:
-		idx, ok := arrayIndex(lastPart)
-		if !ok {
-			return v // Invalid: trying to use a non-numeric key on array
-		}
-		// Extend array if needed
-		for len(c) <= idx {
-			c = append(c, nil)
-		}
-		c[idx] = value
-		// Update the reference in the parent
-		if len(parts) > 1 {
-			parentParts := parts[:len(parts)-1]
-			parent := v
-			for _, p := range parentParts[:len(parentParts)-1] {
-				switch pc := parent.(type) {
-				case map[string]any:
-					parent = pc[p.key]
-				case []any:
-					if pidx, ok := arrayIndex(p); ok && pidx < len(pc) {
-						parent = pc[pidx]
-					}
-				}
-			}
-			lastParentPart := parentParts[len(parentParts)-1]
-			switch pc := parent.(type) {
-			case map[string]any:
-				pc[lastParentPart.key] = c
-			case []any:
-				if pidx, ok := arrayIndex(lastParentPart); ok && pidx < len(pc) {
-					pc[pidx] = c
-				}
-			}
-		} else {
-			v = c
-		}
-	default:
-		return v
-	}
-
-	return v
-}
-
-// Clone only containers that JSON_SET may mutate. Unchanged branches can be
-// shared because each subsequent SQL update clones its own path again.
-func cloneJSONUpdatePath(v any, parts []pathPart) any {
-	if len(parts) == 0 {
-		return v
-	}
-	p := parts[0]
 	switch c := v.(type) {
 	case map[string]any:
 		if p.idx >= 0 {
 			return v
 		}
-		out := maps.Clone(c)
-		if out == nil {
-			out = make(map[string]any)
+		if copyPath {
+			c = maps.Clone(c)
 		}
-		if len(parts) > 1 {
-			out[p.key] = cloneJSONUpdatePath(c[p.key], parts[1:])
+		if c == nil {
+			c = make(map[string]any)
 		}
-		return out
+		c[p.key] = jsonChildValue(c[p.key], parts[1:], value, copyPath)
+		return c
 	case []any:
 		idx, ok := arrayIndex(p)
-		if !ok {
+		if !ok || (idx >= len(c) && len(parts) > 1) {
 			return v
 		}
-		out := slices.Clone(c)
-		if len(parts) > 1 && idx < len(c) {
-			out[idx] = cloneJSONUpdatePath(c[idx], parts[1:])
+		if copyPath || idx >= len(c) {
+			out := make([]any, max(len(c), idx+1))
+			copy(out, c)
+			c = out
 		}
-		return out
+		c[idx] = jsonChildValue(c[idx], parts[1:], value, copyPath)
+		return c
 	default:
 		return v
 	}
+}
+
+// A dotted numeric segment creates a nested array, while a numeric
+// root key is an object key unless explicitly bracketed.
+func jsonChildValue(child any, parts []pathPart, value any, copyPath bool) any {
+	if len(parts) == 0 {
+		return value
+	}
+	if child == nil {
+		if idx, ok := arrayIndex(parts[0]); ok {
+			child = make([]any, idx+1)
+		}
+		copyPath = false
+	}
+	return setJSONParts(child, parts, value, copyPath)
 }

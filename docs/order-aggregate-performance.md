@@ -901,3 +901,46 @@ five alternating 250 ms samples per build on an Apple M2 Max with Go
 ```sh
 GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkCTEProjection$' -benchmem -benchtime=250ms -count=5
 ```
+
+## WHERE and HAVING predicates
+
+For a computed numeric expression such as `id + 1 IN (...)`, the raw
+filter can probe a typed index for lists of at least 16 literals. Integer
+comparisons retain all 64 bits. Comparisons involving a floating-point
+value use a separate index that rounds integers to floating point.
+Simple column probes already have a dedicated filter.
+
+A CTE consumer can bind a qualified column in a literal `IN` predicate
+directly to the materialized rows. Eligible grouped queries can evaluate
+`IN`, `NOT IN`, `BETWEEN` and `NOT BETWEEN` against existing aggregate
+slots. For example, the following query checks the stored count once per
+group without keeping a list of input rows for each group.
+
+```sql
+SELECT grp, COUNT(*) AS n
+FROM t
+GROUP BY grp
+HAVING COUNT(*) BETWEEN 390 AND 410;
+```
+
+A missing match in a list containing NULL remains unknown, including
+under negation. Lists containing parameters or subqueries bypass the
+literal index so each execution reads current values.
+
+The benchmark uses 20,000 rows, 50 groups and parsed statements. WHERE
+queries select 20 rows with a list of 20 integers. Both HAVING queries
+return all 50 groups. The baseline includes the preceding CTE and DML
+changes. Values are medians of five alternating 200 ms samples on an
+Apple M2 Max with Go 1.27.5 and one Go worker.
+
+| Predicate | Time before → after | Bytes/op before → after | Allocations/op before → after |
+| --- | ---: | ---: | ---: |
+| WHERE id IN (control) | 0.291 → 0.273 ms | 7,749 → 7,748 | 43 → 43 |
+| WHERE id + 1 IN | 3.034 → 0.543 ms | 167,800 → 7,785 | 20,044 → 44 |
+| WHERE q.id IN, including CTE materialization | 14.992 → 5.120 ms | 13,858,462 → 6,976,057 | 80,060 → 40,069 |
+| HAVING COUNT(*) IN (300, 400, 500) | 13.823 → 0.357 ms | 14,620,264 → 28,168 | 80,902 → 248 |
+| HAVING COUNT(*) BETWEEN 390 AND 410 | 11.894 → 0.357 ms | 14,618,659 → 28,104 | 80,852 → 248 |
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkPredicateMembership$' -benchmem -benchtime=200ms -count=5
+```

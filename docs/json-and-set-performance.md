@@ -103,3 +103,32 @@ additional allocations per query for binding. The dynamic path control was
 GOMAXPROCS=2 go test ./internal/engine -run '^$' \
   -bench '^BenchmarkJSONPathSQL$' -benchtime=130ms -count=7 -benchmem
 ```
+
+## Reading and updating JSON paths
+
+A scan can read the path for `JSON_GET` or `JSON_EXTRACT` from a column.
+Literal paths are resolved once per plan. Parameter paths still use the
+interpreter so a new binding takes effect on every execution.
+
+`JSON_SET` copies the affected containers in one traversal. An array
+that grows at the final path segment gets one allocation for the new
+length. For example, `JSON_SET(doc, 'items[32]', 12)` extends a one-item
+array to 33 entries, preserving the original entry and filling the gap
+with NULLs. A missing intermediate index in an existing array still
+leaves the document unchanged.
+
+`BenchmarkDocumentScan` evaluates each expression inside `COUNT` over
+10,000 rows. The input document has one item with a numeric price. The
+baseline includes the preceding predicate optimizations. Times and
+allocated bytes are medians of five alternating 200 ms samples on an
+Apple M2 Max with Go 1.27.5 and one Go worker.
+
+| Expression | Time before → after | Bytes/op before → after |
+| --- | ---: | ---: |
+| JSON_GET with path column | 0.791 → 0.494 ms | 1,410 → 1,497 |
+| JSON_SET on items[0].price | 5.812 → 4.151 ms | 7,121,590 → 7,121,590 |
+| JSON_SET on items[32] | 12.825 → 4.013 ms | 25,441,857 → 9,361,610 |
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkDocumentScan$' -benchmem -benchtime=200ms -count=5
+```

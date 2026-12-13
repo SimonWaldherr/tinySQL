@@ -42,26 +42,12 @@ func executeInsert(env ExecEnv, s *Insert) (*ResultSet, error) {
 }
 
 func executeInsertSource(env ExecEnv, sel *Select) (insertRowSource, error) {
-	if env.applyOuter == nil && !selectReferencesCTE(env, sel) && directInsertProjections(sel.Projs) {
-		// Materialize the complete source before mutating the destination, which
-		// may be the source table itself. Simple projections can keep positional
-		// values instead of allocating a Row map per source row.
-		var result ColumnarResultSet
-		handled, err := executeSimpleColumnarSelect(env, sel, &result)
-		if err != nil {
-			return insertRowSource{}, err
-		}
-		if handled {
-			rows := insertRowSource{columnar: &result}
-			rows.prepareSlots(len(result.Cols))
-			return rows, nil
-		}
-	}
-	rs, err := execStmt(env, sel)
+	// Finish reading before the first write, including self-inserts.
+	source, err := materializeSelect(env, sel)
 	if err != nil {
 		return insertRowSource{}, err
 	}
-	return insertRowsFromResultSet(rs), nil
+	return insertRowsFromSelect(source), nil
 }
 
 func directInsertProjections(projs []SelectItem) bool {
@@ -79,23 +65,18 @@ func directInsertProjections(projs []SelectItem) bool {
 type insertRowSource struct {
 	values      [][]Expr
 	staged      [][]any
-	selected    *ResultSet
-	columnar    *ColumnarResultSet
-	columns     []string
+	selected    *materializedSelect
 	expressions []Expr
 	literals    []Literal
 }
 
 func insertRowsFromResultSet(rs *ResultSet) insertRowSource {
-	rows := insertRowSource{selected: rs}
-	if len(rs.Rows) == 0 {
-		return rows
-	}
-	rows.columns = make([]string, len(rs.Cols))
-	rows.prepareSlots(len(rs.Cols))
-	for i, column := range rs.Cols {
-		rows.columns[i] = strings.ToLower(column)
-	}
+	return insertRowsFromSelect(materializedRows(rs))
+}
+
+func insertRowsFromSelect(source materializedSelect) insertRowSource {
+	rows := insertRowSource{selected: &source}
+	rows.prepareSlots(len(source.names))
 	return rows
 }
 
@@ -114,27 +95,18 @@ func (s *insertRowSource) len() int {
 	if s.staged != nil {
 		return len(s.staged)
 	}
-	if s.columnar != nil {
-		return s.columnar.RowCount
-	}
 	if s.selected != nil {
-		return len(s.selected.Rows)
+		return s.selected.count
 	}
 	return len(s.values)
 }
 
 func (s *insertRowSource) at(i int) []Expr {
-	if s.columnar != nil {
-		for j, values := range s.columnar.Values {
-			s.literals[j].Val = values[i]
-		}
-		return s.expressions
-	}
 	if s.selected == nil {
 		return s.values[i]
 	}
-	for j, column := range s.columns {
-		s.literals[j].Val = s.selected.Rows[i][column]
+	for j := range s.literals {
+		s.literals[j].Val = s.selected.value(i, j)
 	}
 	return s.expressions
 }
@@ -149,13 +121,34 @@ func evalInsertValue(env *ExecEnv, expr Expr) (any, error) {
 	return evalExpr(*env, expr, nil)
 }
 
-func evalInsertColumnValue(env *ExecEnv, expr Expr, column storage.Column, adoptBlob bool) (any, error) {
+func evalInsertColumnValue(env *ExecEnv, expr Expr, column *storage.Column, adoptBlob bool) (any, error) {
 	var value any
 	var err error
 	ownsBlob := false
 	if literal, ok := expr.(*Literal); ok {
 		value = literal.Val
-		if literal.ownsBlob && adoptBlob && isNativeBlobColumn(column) {
+		// Native scalar literals already have their stored representation.
+		if column.Affinity == storage.AffinityDefault && !column.StrictJSON {
+			switch value.(type) {
+			case int:
+				if column.Type == storage.IntType {
+					return value, nil
+				}
+			case string:
+				if column.Type == storage.TextType {
+					return value, nil
+				}
+			case float64:
+				if column.Type == storage.FloatType {
+					return value, nil
+				}
+			case bool:
+				if column.Type == storage.BoolType {
+					return value, nil
+				}
+			}
+		}
+		if literal.ownsBlob && adoptBlob && isNativeBlobColumn(*column) {
 			// Each bound value may be transferred to only one stored cell.
 			literal.ownsBlob = false
 			ownsBlob = true
@@ -169,7 +162,7 @@ func evalInsertColumnValue(env *ExecEnv, expr Expr, column storage.Column, adopt
 	if ownsBlob {
 		value, err = coerceBlob(value, true)
 	} else {
-		value, err = coerceColumnValue(value, column)
+		value, err = coerceColumnValue(value, *column)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("column %q: %w", column.Name, err)
@@ -203,12 +196,16 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 	needsInsertRow := hasBefore || hasAfter || len(s.Returning) > 0
 	adoptBlob := compactUpsert || (!needsInsertRow && onConflictPrep == nil && !s.OnConflictDoNothing && rowCount == 1)
 	canUpdate := onConflictPrep != nil && !onConflictPrep.clause.DoNothing
+	var direct []returningColumn
 	var returningRows []Row
 	if len(s.Returning) > 0 {
+		if !hasBefore && !hasAfter && onConflictPrep == nil && env.triggerRow == nil {
+			direct = bindReturningColumns(t, s.Returning)
+		}
 		returningRows = make([]Row, 0, rowCount)
 	}
 	var keys tableRowKeys
-	if needsInsertRow || beforeUpdateRunner != nil || afterUpdateRunner != nil || (canUpdate && !onConflictPrep.directExcluded) {
+	if (needsInsertRow && direct == nil) || beforeUpdateRunner != nil || afterUpdateRunner != nil || (canUpdate && !onConflictPrep.directExcluded) {
 		keys = newTableRowKeys(t.Cols, strings.ToLower(s.Table)+".")
 	}
 	// Triggers and cascading conflict updates can change the FK target
@@ -249,7 +246,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 				if err != nil {
 					return nil, err
 				}
-				return finishInsert(env, s, t, &wal, rowCount, 0, nil)
+				return finishInsert(env, s, t, &wal, rowCount, 0, nil, nil)
 			}
 		}
 		if rows.staged != nil && !copyStaged && len(constrainedCols) == 0 && len(indexNames) == 0 && !wal.active() {
@@ -267,7 +264,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 					return nil, err
 				}
 			}
-			return finishInsert(env, s, t, &wal, rowCount, 0, nil)
+			return finishInsert(env, s, t, &wal, rowCount, 0, nil, nil)
 		}
 		if rows.staged != nil && !copyStaged && len(t.Rows) == 0 {
 			// Append reuses the staged row headers as it publishes each
@@ -300,7 +297,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 			}
 			row = arena.row(expected)
 			for i, e := range vals {
-				cv, err := evalInsertColumnValue(&env, e, t.Cols[i], adoptBlob)
+				cv, err := evalInsertColumnValue(&env, e, &t.Cols[i], adoptBlob)
 				if err != nil {
 					return nil, err
 				}
@@ -342,7 +339,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 		if err := validateInsertRow(&env, t, row, constrainedCols, fks); err != nil {
 			return nil, err
 		}
-		if needsInsertRow {
+		if needsInsertRow && direct == nil {
 			if useRawTriggerBinding {
 				if binding.newCols == nil {
 					binding.newCols = indexInsertTriggerColumns(keys)
@@ -370,12 +367,14 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 				return nil, err
 			}
 		}
-		if len(s.Returning) > 0 {
+		if direct != nil {
+			returningRows = append(returningRows, projectReturningColumns(direct, row))
+		} else if len(s.Returning) > 0 {
 			returningRows = append(returningRows, binding.newRow)
 		}
 		inserted++
 	}
-	return finishInsert(env, s, t, &wal, inserted, updated, returningRows)
+	return finishInsert(env, s, t, &wal, inserted, updated, returningRows, direct)
 }
 
 func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows *insertRowSource) (*ResultSet, error) {
@@ -408,12 +407,16 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 	needsInsertRow := hasBefore || hasAfter || len(s.Returning) > 0
 	adoptBlob := compactUpsert || (!needsInsertRow && onConflictPrep == nil && !s.OnConflictDoNothing && rowCount == 1)
 	canUpdate := onConflictPrep != nil && !onConflictPrep.clause.DoNothing
+	var direct []returningColumn
 	var returningRows []Row
 	if len(s.Returning) > 0 {
+		if !hasBefore && !hasAfter && onConflictPrep == nil && env.triggerRow == nil {
+			direct = bindReturningColumns(t, s.Returning)
+		}
 		returningRows = make([]Row, 0, rowCount)
 	}
 	var keys tableRowKeys
-	if needsInsertRow || beforeUpdateRunner != nil || afterUpdateRunner != nil || (canUpdate && !onConflictPrep.directExcluded) {
+	if (needsInsertRow && direct == nil) || beforeUpdateRunner != nil || afterUpdateRunner != nil || (canUpdate && !onConflictPrep.directExcluded) {
 		keys = newTableRowKeys(t.Cols, strings.ToLower(s.Table)+".")
 	}
 	// Triggers and cascading conflict updates can change the FK target
@@ -471,7 +474,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 			}
 		}
 		for i, idx := range colIdx {
-			cv, err := evalInsertColumnValue(&env, vals[i], t.Cols[idx], adoptBlob)
+			cv, err := evalInsertColumnValue(&env, vals[i], &t.Cols[idx], adoptBlob)
 			if err != nil {
 				return nil, err
 			}
@@ -512,7 +515,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 		if err := validateInsertRow(&env, t, row, constrainedCols, fks); err != nil {
 			return nil, err
 		}
-		if needsInsertRow {
+		if needsInsertRow && direct == nil {
 			if useRawTriggerBinding {
 				if binding.newCols == nil {
 					binding.newCols = indexInsertTriggerColumns(keys)
@@ -540,12 +543,14 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 				return nil, err
 			}
 		}
-		if len(s.Returning) > 0 {
+		if direct != nil {
+			returningRows = append(returningRows, projectReturningColumns(direct, row))
+		} else if len(s.Returning) > 0 {
 			returningRows = append(returningRows, binding.newRow)
 		}
 		inserted++
 	}
-	return finishInsert(env, s, t, &wal, inserted, updated, returningRows)
+	return finishInsert(env, s, t, &wal, inserted, updated, returningRows, direct)
 }
 
 func validateInsertRow(env *ExecEnv, t *storage.Table, row []any, constrainedCols []int, fks *fkTargetCache) error {
@@ -574,7 +579,7 @@ func appendInsertRow(env *ExecEnv, t *storage.Table, row []any, indexNames []str
 	return nil
 }
 
-func finishInsert(env ExecEnv, s *Insert, t *storage.Table, wal *walAuto, inserted, updated int, returningRows []Row) (*ResultSet, error) {
+func finishInsert(env ExecEnv, s *Insert, t *storage.Table, wal *walAuto, inserted, updated int, returningRows []Row, direct []returningColumn) (*ResultSet, error) {
 	if err := wal.commit(); err != nil {
 		return nil, err
 	}
@@ -588,6 +593,9 @@ func finishInsert(env ExecEnv, s *Insert, t *storage.Table, wal *walAuto, insert
 		t.Version++
 		t.InvalidateStats()
 		markDependentMaterializedViewsStale(env, s.Table)
+	}
+	if direct != nil {
+		return &ResultSet{Cols: returningOutputCols(t.Cols, s.Returning), Rows: returningRows}, nil
 	}
 	if len(s.Returning) > 0 {
 		return projectReturningRows(env, t.Cols, s.Returning, returningRows)

@@ -29,11 +29,7 @@ func processCTEs(env ExecEnv, s *Select) (ExecEnv, error) {
 
 	for _, cte := range s.CTEs {
 		if !cte.Recursive {
-			rs, err := evalNonRecursiveCTE(cteEnv, &cte)
-			if err != nil {
-				return env, err
-			}
-			rs, err = applyCTEColumnAliases(&cte, rs)
+			rs, err := executeCTESource(cteEnv, &cte, cte.Select)
 			if err != nil {
 				return env, err
 			}
@@ -55,49 +51,51 @@ func processCTEs(env ExecEnv, s *Select) (ExecEnv, error) {
 	return cteEnv, nil
 }
 
-// evalNonRecursiveCTE evaluates a simple (non-recursive) CTE and returns its ResultSet.
-func evalNonRecursiveCTE(env ExecEnv, cte *CTE) (*ResultSet, error) {
-	if cte.Select == nil {
+// A declared column list replaces the SELECT names by position. Bind the
+// final keys once and build only the maps the CTE's readers will share.
+func executeCTESource(env ExecEnv, cte *CTE, s *Select) (*ResultSet, error) {
+	if s == nil {
 		return nil, fmt.Errorf("CTE %s: missing select", cte.Name)
 	}
-	rs, err := executeSelect(env, cte.Select)
-	if err != nil {
-		return nil, fmt.Errorf("CTE %s: %v", cte.Name, err)
+	var rs *ResultSet
+	var source materializedSelect
+	var err error
+	if len(cte.Columns) == 0 {
+		rs, err = executeSelect(env, s)
+	} else {
+		source, err = materializeSelect(env, s)
 	}
-	return rs, nil
-}
-
-// applyCTEColumnAliases implements WITH c(alias1, ...) AS (...) by remapping
-// the result columns by position. The returned rows contain both unqualified
-// and CTE-qualified keys so subsequent CTEs, aliases, and recursive steps use
-// the same lookup rules as regular tables.
-func applyCTEColumnAliases(cte *CTE, rs *ResultSet) (*ResultSet, error) {
-	if rs == nil || len(cte.Columns) == 0 {
+	if err != nil {
+		if cte.Recursive {
+			return nil, fmt.Errorf("CTE %s anchor: %w", cte.Name, err)
+		}
+		return nil, fmt.Errorf("CTE %s: %w", cte.Name, err)
+	}
+	if len(cte.Columns) == 0 {
 		return rs, nil
 	}
-	if len(cte.Columns) != len(rs.Cols) {
-		return nil, fmt.Errorf("CTE %s declares %d column aliases for %d result columns", cte.Name, len(cte.Columns), len(rs.Cols))
+	if len(cte.Columns) != len(source.names) {
+		return nil, fmt.Errorf("CTE %s declares %d column aliases for %d result columns", cte.Name, len(cte.Columns), len(source.names))
 	}
-	cols := append([]string(nil), cte.Columns...)
-	// Bind source/output keys once, rather than allocating qualified names
-	// and normalizing the same column names for every row.
-	sources := make([]string, len(cols))
-	targets := make([]string, len(cols))
-	qualified := make([]string, len(cols))
-	for i := range cols {
-		sources[i] = strings.ToLower(rs.Cols[i])
-		targets[i] = strings.ToLower(cols[i])
-		qualified[i] = strings.ToLower(cte.Name + "." + cols[i])
+	cols := slices.Clone(cte.Columns)
+	targets := make([]derivedKeys, len(cols))
+	for i, name := range cols {
+		targets[i] = derivedKeys{plain: strings.ToLower(name), qualified: strings.ToLower(cte.Name + "." + name)}
 	}
-	rows := make([]Row, len(rs.Rows))
-	for rowIdx, row := range rs.Rows {
-		out := make(Row, len(cols)*2)
-		for i, source := range sources {
-			value := row[source]
-			out[targets[i]] = value
-			out[qualified[i]] = value
+	rows := make([]Row, source.count)
+	for i := range rows {
+		if i&63 == 0 {
+			if err := checkCtx(env.ctx); err != nil {
+				return nil, err
+			}
 		}
-		rows[rowIdx] = out
+		out := make(Row, len(cols)*2)
+		for j, key := range targets {
+			value := source.value(i, j)
+			out[key.plain] = value
+			out[key.qualified] = value
+		}
+		rows[i] = out
 	}
 	return &ResultSet{Cols: cols, Rows: rows}, nil
 }
@@ -189,11 +187,7 @@ func evalRecursiveCTE(env ExecEnv, cte *CTE) (*ResultSet, error) {
 		return nil, fmt.Errorf("recursive CTE %s missing recursive part", cte.Name)
 	}
 
-	accRs, err := executeSelect(env, &anchor)
-	if err != nil {
-		return nil, fmt.Errorf("CTE %s anchor: %v", cte.Name, err)
-	}
-	accRs, err = applyCTEColumnAliases(cte, accRs)
+	accRs, err := executeCTESource(env, cte, &anchor)
 	if err != nil {
 		return nil, err
 	}

@@ -50,7 +50,11 @@ func executeGeneralUpdate(env ExecEnv, s *Update) (*ResultSet, error) {
 	if hasAfter {
 		afterRunner = &triggerListRunner{triggers: afterTriggers}
 	}
-	needsNewRow := hasAfter || len(s.Returning) > 0
+	var direct []returningColumn
+	if !hasBefore && !hasAfter && env.triggerRow == nil {
+		direct = bindReturningColumns(t, s.Returning)
+	}
+	needsNewRow := hasAfter || (len(s.Returning) > 0 && direct == nil)
 	// The index set cannot change mid-statement, so its sorted name list is
 	// computed once here instead of being rebuilt and re-sorted twice per row
 	// (once for the before key, once for the after key).
@@ -74,6 +78,23 @@ func executeGeneralUpdate(env ExecEnv, s *Update) (*ResultSet, error) {
 	if candidateCount >= 64 {
 		compareRow = bindUpdateComparison(keys, s.Where)
 	}
+	// A simple assignment reads the current bindings synchronously. When
+	// RETURNING owns a separate projection no consumer retains this map.
+	var scratch Row
+	if direct != nil && candidateCount > 1 && (s.Where == nil || compareRow != nil) {
+		reusable := true
+		for _, set := range sets {
+			if !isSimpleRawExpr(set.expr) {
+				reusable = false
+				break
+			}
+		}
+		if reusable {
+			scratch = make(Row, 2*len(t.Cols))
+		}
+	}
+	validate := hasBefore || hasAfter || updateNeedsValidation(t, sets)
+	var arena dmlRowArena
 	for candidate := 0; candidate < candidateCount; candidate++ {
 		ri := candidate
 		if candidates != nil {
@@ -93,7 +114,12 @@ func executeGeneralUpdate(env ExecEnv, s *Update) (*ResultSet, error) {
 				continue
 			}
 		}
-		row := buildTableRow(keys, r)
+		row := scratch
+		if row == nil {
+			row = buildTableRow(keys, r)
+		} else {
+			fillTableRow(row, keys, r)
+		}
 		ok := true
 		if s.Where != nil && !comparisonBound {
 			v, err := evalExpr(env, s.Where, row)
@@ -146,17 +172,21 @@ func executeGeneralUpdate(env ExecEnv, s *Update) (*ResultSet, error) {
 			// but need not validate, rewrite indexes, dirty the row or enter WAL.
 			if len(changedCols) == 0 && !hasBefore && !hasAfter {
 				n++
-				if len(s.Returning) > 0 {
+				if direct != nil {
+					returningRows = append(returningRows, projectReturningColumns(direct, r))
+				} else if len(s.Returning) > 0 {
 					returningRows = append(returningRows, row)
 				}
 				continue
 			}
-			nextRow := append([]any(nil), t.Rows[ri]...)
+			nextRow := arena.updateRow(t.Rows[ri], candidate, candidateCount, mutated)
 			for i, set := range sets {
 				nextRow[set.col] = values[i]
 			}
-			if err := validateRowConstraints(env, t, nextRow, ri, changedCols); err != nil {
-				return nil, err
+			if validate {
+				if err := validateRowConstraints(env, t, nextRow, ri, changedCols); err != nil {
+					return nil, err
+				}
 			}
 			if len(indexNames) > 0 {
 				if err := t.CheckSecondaryIndexConstraints(nextRow, ri); err != nil {
@@ -178,8 +208,10 @@ func executeGeneralUpdate(env ExecEnv, s *Update) (*ResultSet, error) {
 					return nil, err
 				}
 			}
-			if err := wal.logUpdate(env, ri, before, nextRow, t.Cols); err != nil {
-				return nil, err
+			if wal.active() {
+				if err := wal.logUpdate(env, ri, before, nextRow, t.Cols); err != nil {
+					return nil, err
+				}
 			}
 			var newRow Row
 			if needsNewRow {
@@ -190,7 +222,9 @@ func executeGeneralUpdate(env ExecEnv, s *Update) (*ResultSet, error) {
 					return nil, err
 				}
 			}
-			if len(s.Returning) > 0 {
+			if direct != nil {
+				returningRows = append(returningRows, projectReturningColumns(direct, nextRow))
+			} else if len(s.Returning) > 0 {
 				returningRows = append(returningRows, newRow)
 			}
 			n++
@@ -212,6 +246,9 @@ func executeGeneralUpdate(env ExecEnv, s *Update) (*ResultSet, error) {
 		// non-append. Forcing MarkDirtyFrom(-1) here as well would discard the
 		// row list they built and send the whole table to the WAL.
 		markDependentMaterializedViewsStale(env, s.Table)
+	}
+	if direct != nil {
+		return &ResultSet{Cols: returningOutputCols(t.Cols, s.Returning), Rows: returningRows}, nil
 	}
 	if len(s.Returning) > 0 {
 		return projectReturningRows(env, t.Cols, s.Returning, returningRows)
@@ -356,6 +393,21 @@ type simpleUpdateSet struct {
 	expr Expr
 }
 
+// CHECK can depend on any column. Other constraints only need validation
+// if at least one of their columns appears in SET.
+func updateNeedsValidation(t *storage.Table, sets []simpleUpdateSet) bool {
+	if len(t.CheckConstraints) > 0 {
+		return true
+	}
+	for _, set := range sets {
+		col := &t.Cols[set.col]
+		if col.NotNull || col.Constraint != storage.NoConstraint {
+			return true
+		}
+	}
+	return false
+}
+
 func executeSimpleUpdateFastPath(env ExecEnv, s *Update) (*ResultSet, bool, error) {
 	if len(s.Returning) > 0 {
 		return nil, false, nil
@@ -404,10 +456,9 @@ func executeSimpleUpdateFastPath(env ExecEnv, s *Update) (*ResultSet, bool, erro
 			setValues[i] = value
 		}
 	}
+	validate := updateNeedsValidation(plan.table, plan.sets)
 	arena := dmlRowArena{rowsPerBlock: 1}
 	if plan.where == nil {
-		// Only pack whole-table updates: a selective predicate must not
-		// reserve a block of rows for an isolated point update.
 		arena.rowsPerBlock = min(candidateCount, 64)
 	}
 	for candidate := 0; candidate < candidateCount; candidate++ {
@@ -472,13 +523,14 @@ func executeSimpleUpdateFastPath(env ExecEnv, s *Update) (*ResultSet, bool, erro
 			updated++
 			continue
 		}
-		nextRow := arena.row(len(raw))
-		copy(nextRow, raw)
+		nextRow := arena.updateRow(raw, candidate, candidateCount, mutated)
 		for i, set := range plan.sets {
 			nextRow[set.col] = values[i]
 		}
-		if err := validateRowConstraints(env, plan.table, nextRow, ri, changedCols); err != nil {
-			return nil, true, err
+		if validate {
+			if err := validateRowConstraints(env, plan.table, nextRow, ri, changedCols); err != nil {
+				return nil, true, err
+			}
 		}
 		if len(indexNames) > 0 {
 			if err := plan.table.CheckSecondaryIndexConstraints(nextRow, ri); err != nil {
@@ -495,8 +547,10 @@ func executeSimpleUpdateFastPath(env ExecEnv, s *Update) (*ResultSet, bool, erro
 				return nil, true, err
 			}
 		}
-		if err := wal.logUpdate(env, ri, before, nextRow, plan.table.Cols); err != nil {
-			return nil, true, err
+		if wal.active() {
+			if err := wal.logUpdate(env, ri, before, nextRow, plan.table.Cols); err != nil {
+				return nil, true, err
+			}
 		}
 		updated++
 		mutated++

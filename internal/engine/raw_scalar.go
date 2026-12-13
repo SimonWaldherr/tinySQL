@@ -106,8 +106,12 @@ func compileRawScalar(columns map[string]int, call *FuncCall) rawValueEvaluator 
 		}
 	case "TRIM", "LTRIM", "RTRIM":
 		return compileRawTrim(columns, call)
-	case "JSON_GET", "JSON_EXTRACT":
-		if len(call.Args) != 2 {
+	case "GEO_LON", "GEO_X", "ST_X", "GEO_LAT", "GEO_Y", "ST_Y",
+		"GEO_DISTANCE", "ST_DISTANCE", "HAVERSINE", "GEO_DWITHIN", "ST_DWITHIN",
+		"GEO_BEARING", "ST_AZIMUTH", "GEO_WITHIN_BBOX", "ST_WITHIN_BBOX":
+		return compilePointScalar(columns, call)
+	case "JSON_SET":
+		if len(call.Args) != 3 {
 			return nil
 		}
 		literal, ok := call.Args[1].(*Literal)
@@ -115,20 +119,65 @@ func compileRawScalar(columns map[string]int, call *FuncCall) rawValueEvaluator 
 			return nil
 		}
 		path, ok := literal.Val.(string)
-		if !ok || path == "" {
+		if !ok {
+			return nil
+		}
+		doc, value := compileRawValue(columns, call.Args[0]), compileRawValue(columns, call.Args[2])
+		if doc == nil || value == nil {
+			return nil
+		}
+		parts := cachedJSONPath(path)
+		return func(raw []any) (any, error) {
+			d, err := doc(raw)
+			if err != nil {
+				return nil, err
+			}
+			v, err := value(raw)
+			if err != nil {
+				return nil, err
+			}
+			return setJSONParts(d, parts, v, true), nil
+		}
+	case "JSON_GET", "JSON_EXTRACT":
+		if len(call.Args) != 2 {
 			return nil
 		}
 		doc := compileRawValue(columns, call.Args[0])
 		if doc == nil {
 			return nil
 		}
-		parts := cachedJSONPath(path)
+		if literal, ok := call.Args[1].(*Literal); ok {
+			if literal.Parameter {
+				return nil
+			}
+			path, ok := literal.Val.(string)
+			if !ok || path == "" {
+				return nil
+			}
+			parts := cachedJSONPath(path)
+			return func(raw []any) (any, error) {
+				value, err := doc(raw)
+				if err != nil {
+					return nil, err
+				}
+				return jsonGetByParts(value, parts), nil
+			}
+		}
+		path := compileRawValue(columns, call.Args[1])
+		if path == nil {
+			return nil
+		}
 		return func(raw []any) (any, error) {
 			value, err := doc(raw)
 			if err != nil {
 				return nil, err
 			}
-			return jsonGetByParts(value, parts), nil
+			key, err := path(raw)
+			if err != nil {
+				return nil, err
+			}
+			text, _ := key.(string)
+			return jsonGet(value, text), nil
 		}
 	}
 	if date := compileRawDateComponent(columns, call); date != nil {

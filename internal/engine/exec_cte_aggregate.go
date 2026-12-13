@@ -81,7 +81,11 @@ func executeCTEAggregateFastPath(env ExecEnv, s *Select) (result *ResultSet, han
 		bound.Projs[i].Expr = &copy
 	}
 	predicate, valid := resolveCTEFilter(s.Where, resolve)
-	if !valid || (predicate != nil && buildRowWhereFilter(predicate) == nil) {
+	if !valid || env.triggerRow != nil {
+		return nil, false, nil
+	}
+	filter := buildRowWhereFilter(predicate)
+	if predicate != nil && filter == nil {
 		return nil, false, nil
 	}
 	// Borrow only callback-free values, checking before any evaluation. Host
@@ -123,9 +127,13 @@ func executeCTEAggregateFastPath(env ExecEnv, s *Select) (result *ResultSet, han
 			phase.finish(rows)
 		}()
 	}
-	rows, filterErr := applyWhereClause(env, predicate, source.Rows)
-	if filterErr != nil {
-		return nil, true, filterErr
+	rows := source.Rows
+	if filter != nil {
+		var filterErr error
+		rows, filterErr = filterBoundRows(env, filter, rows)
+		if filterErr != nil {
+			return nil, true, filterErr
+		}
 	}
 	rows, columns, ok, aggregateErr := processAggregateQueryFastPath(env, &bound, rows)
 	if aggregateErr != nil {
@@ -228,6 +236,14 @@ func cteAggregateLiteralsSafe(expr Expr) bool {
 		return cteAggregateLiteralsSafe(expr.Expr)
 	case *IsNull:
 		return cteAggregateLiteralsSafe(expr.Expr)
+	case *InExpr:
+		for _, item := range expr.Values {
+			lit, ok := item.(*Literal)
+			if !ok || !cteAggregateValueSafe(lit.Val) {
+				return false
+			}
+		}
+		return !expr.Subquery && cteAggregateLiteralsSafe(expr.Expr)
 	default:
 		return false
 	}

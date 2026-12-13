@@ -49,7 +49,7 @@ The CTAS parser also accepts WITH directly after AS, using the same parser as
 INSERT SELECT and views. This additive syntax works for ordinary and TEMP
 tables, including IF NOT EXISTS. Existing table persistence rules are unchanged.
 
-## Measurements
+## Earlier measurements against `82577b9`
 
 Apple M2 Max, Go 1.27.3, darwin/arm64, GOMAXPROCS=12. Three serialized 300 ms
 samples, medians below. Queries reuse parsed statements and in-memory storage;
@@ -79,6 +79,38 @@ go test ./internal/engine -run '^$' \
   -benchmem -benchtime=300ms -count=3
 go test ./internal/engine -run 'Test(DeleteReturning|CTE.*Qualified|SelectedInsertCursor|CreateSelectedRows)' -count=1
 make wasm-smoke
+```
+
+## Positional materialization
+
+`CREATE TABLE AS SELECT`, `INSERT SELECT` and CTEs with explicit column
+lists now share a reader for row and columnar results. When the SELECT
+can produce columns directly, CTAS copies cells into the destination
+blocks without creating a map per source row. A CTE such as
+`WITH c(k, category, amount) AS (SELECT id, grp, val FROM t)` builds
+the final maps under the declared names. Duplicate output names keep the
+row executor's overwrite rules. The source still finishes before any
+destination writes, including when a table reads from itself.
+
+The following medians compare the same benchmarks on `7b4de4b` and the
+updated executor. Each build ran five alternating 200 ms samples on an
+Apple M2 Max with Go 1.27.5 and GOMAXPROCS=1. Each query reads 10,000
+in-memory rows. CTAS timings include dropping the table. Allocated bytes
+measure cumulative allocation per operation, not peak memory.
+
+| Query | Time before → after | Bytes/op before → after | Allocations/op before → after |
+| --- | ---: | ---: | ---: |
+| CREATE TABLE AS, two columns | 2.447 → 0.444 ms | 4,051,216 → 936,975 | 20,170 → 172 |
+| CREATE TEMP TABLE AS, two columns | 2.400 → 0.465 ms | 4,051,218 → 936,974 | 20,170 → 172 |
+| Three CTE aliases, return 20 rows | 4.251 → 2.521 ms | 6,892,011 → 3,941,711 | 40,059 → 20,062 |
+| TEMP table from that CTE, filter to 5,000 rows | 5.889 → 3.184 ms | 8,912,387 → 4,404,941 | 50,110 → 20,114 |
+| INSERT SELECT control | 0.921 → 0.908 ms | 1,014,041 → 1,014,153 | 9,912 → 9,913 |
+
+The INSERT control already used direct columns. The shared reader adds
+one allocation per statement in that case.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^Benchmark(CTEMaterialization|CreateSelectedRows|InsertSelectedRows)$' -benchmem -benchtime=200ms -count=5
 ```
 
 ## Staged-load example

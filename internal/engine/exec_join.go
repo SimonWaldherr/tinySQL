@@ -413,28 +413,12 @@ func applyWhereClause(env ExecEnv, where Expr, rows []Row) ([]Row, error) {
 		return rows, nil
 	}
 	var filter rowWhereTriFilter
-	if env.applyOuter == nil {
+	if env.applyOuter == nil && env.triggerRow == nil {
 		filter = buildRowWhereFilter(where)
 	}
 	if filter != nil {
-		filtered := make([]Row, 0, len(rows)/2)
-		for i, r := range rows {
-			if i&63 == 0 {
-				if err := checkCtx(env.ctx); err != nil {
-					return nil, err
-				}
-			}
-			t, err := filter(r)
-			if err != nil {
-				return nil, err
-			}
-			if t == tvTrue {
-				filtered = append(filtered, r)
-			}
-		}
-		return filtered, nil
+		return filterBoundRows(env, filter, rows)
 	}
-
 	filtered := make([]Row, 0, len(rows)/2) // Estimate half will match
 	for i, r := range rows {
 		// Check context cancellation every 64 rows to reduce channel-select overhead.
@@ -448,6 +432,25 @@ func applyWhereClause(env ExecEnv, where Expr, rows []Row) ([]Row, error) {
 			return nil, err
 		}
 		if toTri(v) == tvTrue {
+			filtered = append(filtered, r)
+		}
+	}
+	return filtered, nil
+}
+
+func filterBoundRows(env ExecEnv, filter rowWhereTriFilter, rows []Row) ([]Row, error) {
+	filtered := make([]Row, 0, len(rows)/2)
+	for i, r := range rows {
+		if i&63 == 0 {
+			if err := checkCtx(env.ctx); err != nil {
+				return nil, err
+			}
+		}
+		t, err := filter(r)
+		if err != nil {
+			return nil, err
+		}
+		if t == tvTrue {
 			filtered = append(filtered, r)
 		}
 	}
@@ -491,6 +494,26 @@ func buildRowWhereFilter(where Expr) rowWhereTriFilter {
 			return triNot(t), nil
 		}
 
+	case *InExpr:
+		ref, ok := ex.Expr.(*VarRef)
+		if !ok {
+			return nil
+		}
+		set := literalInSet(ex)
+		if set == nil {
+			return nil
+		}
+		key := ref.Lower
+		if key == "" {
+			key = strings.ToLower(ref.Name)
+		}
+		return func(r Row) (int, error) {
+			v, ok := r[key]
+			if !ok {
+				return tvFalse, unknownColumnErr(ref.Name, columnSuggestionFromRow(ref.Name, r))
+			}
+			return set.testLiteral(v, ex.Negate)
+		}
 	case *IsNull:
 		ref, ok := ex.Expr.(*VarRef)
 		if !ok {

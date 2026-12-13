@@ -94,3 +94,28 @@ func BenchmarkCreateSelectedRows(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkCTEMaterialization(b *testing.B) {
+	db := setupPerfTable(b, 10000)
+	defer db.Close()
+	const source = "WITH c(k, category, amount) AS (SELECT id, grp, val FROM t) "
+	b.Run("Aliases", func(b *testing.B) {
+		runBench(b, db, source+"SELECT k FROM c LIMIT 20")
+	})
+	b.Run("Temp", func(b *testing.B) {
+		stmt := mustParse("CREATE TEMP TABLE stage AS " + source + "SELECT k, amount FROM c WHERE k>=5000")
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := Execute(b.Context(), db, "default", stmt); err != nil {
+				b.Fatal(err)
+			}
+			table, err := db.Get("default", "stage")
+			if err != nil || !table.IsTemp || len(table.Rows) != 5000 {
+				b.Fatalf("expected 5000 temporary rows: %v", err)
+			}
+			if err := db.Drop("default", "stage"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

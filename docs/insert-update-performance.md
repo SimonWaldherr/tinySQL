@@ -299,3 +299,40 @@ check every index against one rebuilt from the rows. The benchmarks:
 GOMAXPROCS=2 go test ./internal/engine -run '^$' -bench 'Delete(ReplacedSource|100Sources)$' -benchtime=15x -count=3
 GOMAXPROCS=2 go test ./internal/engine -run '^$' -bench 'ReplaceSourceCycle|DeleteLowSelectivity' -benchtime=10x -count=3
 ```
+
+## Direct RETURNING columns and filtered UPDATEs
+
+For plain columns and `RETURNING *`, triggerless INSERT and UPDATE can
+bind output names to column positions once per statement. Each match gets
+its own result map, including unchanged UPDATE matches. Expressions,
+unresolved names, trigger bindings and conflict updates retain deferred
+projection. The UPDATE predicate and assignments still use the general
+evaluator for RETURNING, including its mixed-type comparison errors.
+
+Filtered updates initially allocate each replacement separately. After
+eight writes, dense scans can pack up to 16 replacement rows per block.
+The executor rechecks the match rate at block boundaries. Every slice
+has its own capacity limit, and rollback retains the original rows.
+CHECK expressions still run for changed rows even when none of the
+assigned columns has a column constraint.
+
+The comparison starts from the working tree with the CTE and temporary
+table optimizations already applied. The table shows medians of five
+alternating 150 ms samples on an Apple M2 Max with Go 1.27.5 and
+GOMAXPROCS=1. These are the results of a focused rerun after high
+system load affected the first run. Timings are indicative.
+
+| Operation | Time before → after | Bytes/op before → after | Allocations/op before → after |
+| --- | ---: | ---: | ---: |
+| INSERT 1,000 rows, return two columns | 0.503 → 0.226 ms | 791,399 → 446,970 | 4,030 → 2,023 |
+| UPDATE 15,000 of 20,000 rows, return two columns | 21.722 → 8.264 ms | 28,102,247 → 8,141,161 | 180,524 → 51,151 |
+| UPDATE 200 of 20,000 rows, return two columns | 0.683 → 0.539 ms | 851,544 → 585,973 | 2,433 → 656 |
+| UPDATE 15,000 of 20,000 rows without RETURNING | 2.356 → 2.043 ms | 2,449,846 → 2,529,846 | 30,504 → 21,129 |
+
+For the last query, packing reduces object count but increases allocated
+bytes by about 3%. These figures measure cumulative allocations, not
+peak memory or durable write throughput.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^Benchmark(InsertBatchReturning|UpdateDense|UpdateReturningSelective)$' -benchmem -benchtime=150ms -count=5
+```
