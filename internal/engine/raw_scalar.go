@@ -65,6 +65,26 @@ func compileRawScalar(columns map[string]int, call *FuncCall) rawValueEvaluator 
 			}
 			return isNull(v), nil
 		}
+	case "INSTR":
+		if len(call.Args) != 2 {
+			return nil
+		}
+		text, search := compileRawValue(columns, call.Args[0]), compileRawValue(columns, call.Args[1])
+		if text == nil || search == nil {
+			return nil
+		}
+		return func(raw []any) (any, error) {
+			v, err := text(raw)
+			if err != nil {
+				return nil, err
+			}
+			// Raw calls evaluate both arguments before applying NULL semantics.
+			needle, err := search(raw)
+			if err != nil || v == nil || needle == nil {
+				return nil, err
+			}
+			return instrPosition(valueText(v), valueText(needle)), nil
+		}
 	case "NULLIF":
 		if len(call.Args) != 2 {
 			return nil

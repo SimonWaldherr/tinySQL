@@ -24,6 +24,7 @@ func TestCompiledRawScalarMatchesEvaluator(t *testing.T) {
 		"TRIM(a)", "LTRIM(a,b)", "RTRIM(a,b)", "TRIM(a,CAST(b AS TEXT))",
 		"LENGTH(TRIM(a,b))", "LENGTH(a)", "LEN(a)", "CHAR_LENGTH(a)", "LOWER(a)", "UPPER(a)",
 		"LOWER(UPPER(a))", "UPPER(LOWER(a))", "UPPER(UPPER(a))",
+		"INSTR(a,b)", "INSTR(LOWER(a),'🙂')", "INSTR('α🙂 x',b)",
 		"LEFT(a,2)", "RIGHT(a,2)", "SUBSTR(a,2)", "SUBSTRING(a,0,2)", "SUBSTR(a,99,0)",
 		"COALESCE(a,LENGTH(LOWER(b)),0)", "COALESCE(TRIM(a),b)",
 		"(a+1) BETWEEN b AND c", "COALESCE(a,b) BETWEEN b AND c",
@@ -63,6 +64,7 @@ func TestCompiledRawScalarLazinessAndFallback(t *testing.T) {
 		"TRIM(a,missing)", "IF(a,7,ABS(a))", "COALESCE(a,LOWER(NOW()))",
 		"NULLIF(a,NOW())", "LENGTH(unknown_function(a))", "(a+1) BETWEEN 0 AND missing",
 		"ISNULL(CONVERT(DATE,a,a))",
+		"INSTR(a)", "INSTR(a,a,a)", "INSTR(a,missing)",
 		"LEFT(a,a)", "SUBSTR(a,1,1/0)",
 	} {
 		expr := mustParse("SELECT " + sql).(*Select).Projs[0].Expr
@@ -74,6 +76,7 @@ func TestCompiledRawScalarLazinessAndFallback(t *testing.T) {
 		sql  string
 		want any
 	}{
+		{"INSTR(NULL,'x')", nil}, {"INSTR('ä🙂x','x')", 3},
 		{"TRIM(NULL,1/0)", nil}, {"COALESCE(0,LENGTH(1/0))", 0},
 		{"IF(FALSE,1/0,7)", 7}, {"IIF(TRUE,7,1/0)", 7}, {"ISNULL(NULL)", true},
 	} {
@@ -84,7 +87,7 @@ func TestCompiledRawScalarLazinessAndFallback(t *testing.T) {
 			t.Fatalf("%s: %v / %v, want %v", tc.sql, got, err, tc.want)
 		}
 	}
-	for _, sql := range []string{"NULLIF(NULL,1/0)", "COALESCE(NULL,1) BETWEEN NULL AND 1/0", "TRY_CONVERT(INT,1/0)"} {
+	for _, sql := range []string{"INSTR(NULL,1/0)", "NULLIF(NULL,1/0)", "COALESCE(NULL,1) BETWEEN NULL AND 1/0", "TRY_CONVERT(INT,1/0)"} {
 		expr := mustParse("SELECT " + sql).(*Select).Projs[0].Expr
 		if _, err := compileRawValue(columns, expr)(nil); err == nil {
 			t.Fatal("operand error was hidden", sql)
@@ -117,7 +120,7 @@ func TestNullifRejectsInvalidDecimalComparisons(t *testing.T) {
 func TestCompiledRawScalarParameters(t *testing.T) {
 	columns := map[string]int{"a": 0}
 	plan := &simpleSelectPlan{colIndex: columns}
-	for _, sql := range []string{"TRIM(a,'x')", "NULLIF(a,'x')", "IF(a,'x',7)", "COALESCE(a,'x') BETWEEN 0 AND 10"} {
+	for _, sql := range []string{"INSTR(a,'x')", "TRIM(a,'x')", "NULLIF(a,'x')", "IF(a,'x',7)", "COALESCE(a,'x') BETWEEN 0 AND 10"} {
 		expr := mustParse("SELECT " + sql).(*Select).Projs[0].Expr
 		var parameter *Literal
 		switch ex := expr.(type) {

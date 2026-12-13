@@ -33,6 +33,20 @@ consume these bound expressions. This lets nested COALESCE expressions retain
 their short-circuit behavior while avoiding repeated interpretation of text
 and NULL-function operands.
 
+### Substring positions
+
+The raw compiler also binds both arguments of `INSTR(text, needle)` when
+their expressions are supported. It reads prepared parameters on every
+execution. The evaluator preserves one-based character positions for Unicode
+text, zero for a missing substring and SQL NULL for a NULL argument. As in
+other raw calls, an error in the second argument still propagates when the
+first argument is NULL.
+
+For literal substring matching in either direction, a prepared filter such
+as `WHERE INSTR(name, ?) OR INSTR(?, name)` avoids creating per-row wildcard
+patterns. This predicate scans the candidates. An equality index on the full
+name cannot resolve arbitrary substrings.
+
 ## Measurements
 
 Measured on 2026-11-10 with Go 1.27.3, darwin/arm64, Apple M2 Max and

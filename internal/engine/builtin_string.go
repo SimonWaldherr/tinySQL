@@ -691,13 +691,15 @@ func evalInstr(env ExecEnv, args []Expr, row Row) (any, error) {
 	if searchVal == nil {
 		return nil, nil
 	}
-	search := valueText(searchVal)
+	return instrPosition(str, valueText(searchVal)), nil
+}
 
+func instrPosition(str, search string) int {
 	idx := strings.Index(str, search)
 	if idx == -1 {
-		return 0, nil
+		return 0
 	}
-	return utf8.RuneCountInString(str[:idx]) + 1, nil // 1-based character index
+	return utf8.RuneCountInString(str[:idx]) + 1 // 1-based character index
 }
 
 func evalReverse(env ExecEnv, args []Expr, row Row) (any, error) {
