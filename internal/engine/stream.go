@@ -243,6 +243,10 @@ type CompletedSelectRow struct {
 	singleValue bool
 	hasValue    bool
 	ready       bool
+
+	// OwnsScalar is true only for a direct projection from a private decoded
+	// row. Other scalar results may still reference a table or a bound value.
+	OwnsScalar bool
 }
 
 // ScalarValue reports whether the result uses an inline value. hasRow
@@ -257,6 +261,7 @@ func (r *CompletedSelectRow) ReleaseRow() {
 	r.Row = nil
 	r.value = nil
 	r.hasValue = false
+	r.OwnsScalar = false
 }
 
 // ExecuteStream starts a statement and returns as soon as its result columns
@@ -611,8 +616,11 @@ func produceStreamTail(stream *ResultStream, plan *simpleSelectPlan, st simpleSc
 // streamSmallPagedSelect resolves a complete unique key against the immutable
 // index roots. The synchronous stream has at most one row to buffer.
 func streamSmallPagedSelect(ctx context.Context, db *storage.DB, tenant string, sel *Select, plan *simpleSelectPlan, buffer int, result *CompletedSelectRow) (*ResultStream, error) {
-	row, scanned, err := lookupPagedSelectRow(ctx, db, plan)
+	row, scanned, err := lookupPagedSelectRow(ctx, db, plan, result)
 	recordAudit(ctx, db, tenant, sel, err)
+	if result != nil && result.ready {
+		return nil, nil
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
@@ -626,7 +634,7 @@ func streamSmallPagedSelect(ctx context.Context, db *storage.DB, tenant string, 
 	return completedResultStream(ctx, plan.outputCols, out, scanned, nil, buffer, result), nil
 }
 
-func lookupPagedSelectRow(ctx context.Context, db *storage.DB, plan *simpleSelectPlan) (row Row, scanned uint64, err error) {
+func lookupPagedSelectRow(ctx context.Context, db *storage.DB, plan *simpleSelectPlan, result *CompletedSelectRow) (row Row, scanned uint64, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("internal error executing streamed statement: %v", recovered)
@@ -657,6 +665,16 @@ func lookupPagedSelectRow(ctx context.Context, db *storage.DB, plan *simpleSelec
 		}
 	}
 	if plan.offset != nil && *plan.offset > 0 {
+		return nil, 1, nil
+	}
+	// LookupUniqueRow copies inline BLOBs out of the pinned page and owns
+	// overflow buffers. A single direct column can transfer that ownership
+	// after the WHERE and OFFSET checks, without building a projected map.
+	if result != nil && len(plan.projs) == 1 && len(plan.outputCols) == 1 && plan.projs[0].colIdx >= 0 {
+		*result = CompletedSelectRow{
+			Cols: plan.outputCols, value: raw[plan.projs[0].colIdx],
+			singleValue: true, hasValue: true, ready: true, OwnsScalar: true,
+		}
 		return nil, 1, nil
 	}
 	row, err = projectRawRowPooled(plan, raw)

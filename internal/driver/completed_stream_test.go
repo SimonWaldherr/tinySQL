@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"io"
+	"path/filepath"
 	"strconv"
 	"testing"
 
@@ -223,5 +224,77 @@ func BenchmarkDriverCompletedSelect(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestPagedScalarBlobOwnership(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "paged")
+	cfgDB := storage.StorageConfig{Path: dir, Mode: storage.ModePagedIndex, MaxMemoryBytes: 2 << 20}
+	writer, err := storage.OpenDB(cfgDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The selected column precedes other data in the overflow buffer.
+	table := storage.NewTable("files", []storage.Column{
+		{Name: "payload", Type: storage.BlobType},
+		{Name: "id", Type: storage.IntType},
+		{Name: "label", Type: storage.TextType},
+	}, false)
+	values := [][]byte{{42}, bytes.Repeat([]byte{7}, 96<<10), {}, nil}
+	for i, value := range values {
+		var payload any
+		if value != nil {
+			payload = value
+		}
+		table.Rows = append(table.Rows, []any{payload, i, "other column"})
+	}
+	if err := table.CreateSecondaryIndex("files_id", []string{"id"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Put("default", table); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfgDB.ReadOnly = true
+	db, err := storage.OpenDB(cfgDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c := &conn{srv: newServer(db, cfg{tenant: "default"}), tenant: "default"}
+	for _, id := range []int{0, 1, 2, 3, 0, 1} {
+		stmt, err := engine.NewParser("SELECT payload AS data FROM files WHERE id = " + strconv.Itoa(id)).ParseStatement()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := c.queryStatement(t.Context(), stmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r, ok := rows.(*completedScalarRows); !ok || !r.owned {
+			t.Fatalf("id %d: expected an owned scalar, got %T", id, rows)
+		}
+		dest := make([]driver.Value, 1)
+		if err := rows.Next(dest); err != nil {
+			t.Fatal(err)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if values[id] == nil {
+			if dest[0] != nil {
+				t.Fatal("SQL NULL became a BLOB")
+			}
+			continue
+		}
+		got, ok := dest[0].([]byte)
+		if !ok || got == nil || !bytes.Equal(got, values[id]) || cap(got) != len(got) {
+			t.Fatalf("id %d: invalid BLOB type, contents or capacity (%T, %d/%d)", id, dest[0], len(got), cap(got))
+		}
+		if len(got) > 0 {
+			got[0] ^= 0xff // Must not affect another read, including inline pages.
+		}
 	}
 }

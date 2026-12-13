@@ -64,7 +64,8 @@ type PageBufferPool struct {
 	tail *PageFrame
 }
 
-// pageLoad is published under PageBufferPool.mu and completed by closing done.
+// pageLoad is published under PageBufferPool.mu. Only a second reader needs
+// a notification channel, so uncontended misses leave done nil.
 // Waiters reserve a pin on the result before the leader publishes it. They
 // can then take the same buffer even if the leader unpins before they wake.
 type pageLoad struct {
@@ -580,16 +581,20 @@ func (p *Pager) readPageCached(id PageID) ([]byte, error) {
 		return f.buf, nil
 	}
 	if loading := p.pool.loads[id]; loading != nil {
+		if loading.done == nil {
+			loading.done = make(chan struct{})
+		}
 		loading.waiters++
+		done := loading.done
 		p.pool.mu.Unlock()
-		<-loading.done
+		<-done
 		if loading.err != nil {
 			return nil, loading.err
 		}
 		p.cacheHits.Add(1)
 		return loading.buf, nil
 	}
-	loading := &pageLoad{done: make(chan struct{})}
+	loading := &pageLoad{}
 	p.pool.loads[id] = loading
 	p.pool.mu.Unlock()
 
@@ -646,7 +651,9 @@ func (p *Pager) finishPageLoadLocked(id PageID, loading *pageLoad, buf []byte, e
 	loading.buf = buf
 	loading.err = err
 	delete(p.pool.loads, id)
-	close(loading.done)
+	if loading.done != nil {
+		close(loading.done)
+	}
 }
 
 // UnpinPage decrements the pin count.

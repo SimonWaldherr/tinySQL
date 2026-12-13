@@ -80,3 +80,42 @@ func TestPagedArtifactBuilderLimitsRetainedPageCache(t *testing.T) {
 		}
 	}
 }
+
+func TestPagedIndexLocatorCatalogLifetime(t *testing.T) {
+	b, err := NewPagedIndexBackend(t.TempDir(), 2<<20, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	save := func(tenant, value string) {
+		t.Helper()
+		table := NewTable("items", []Column{{Name: "id", Type: IntType}, {Name: "value", Type: TextType}}, false)
+		table.Rows = [][]any{{1, value}}
+		if err := table.CreateSecondaryIndex("by_id", []string{"id"}, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.SaveTable(tenant, table); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lookup := func(tenant, want string) *PagedIndexLocator {
+		t.Helper()
+		locator, ok, err := b.LocateIndex(tenant, "items", "BY_ID")
+		if err != nil || !ok {
+			t.Fatalf("locate %s: %v, %v", tenant, ok, err)
+		}
+		row, ok, err := locator.LookupUniqueRow(CanonicalIndexKey([]any{1}))
+		if err != nil || !ok || len(row) != 2 || row[1] != want {
+			t.Fatalf("lookup %s: %v, %v, %v", tenant, row, ok, err)
+		}
+		return locator
+	}
+	save("first", "one")
+	save("second", "two")
+	first := lookup("first", "one")
+	second := lookup("second", "two")
+	save("first", "changed")
+	if first == lookup("first", "changed") || second != lookup("second", "two") {
+		t.Fatal("saving one table should invalidate only its own locators")
+	}
+}

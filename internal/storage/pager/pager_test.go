@@ -11,6 +11,7 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"testing/synctest"
 )
 
 func TestPageHeader_MarshalRoundTrip(t *testing.T) {
@@ -405,6 +406,36 @@ func TestPagerReadOnlyRequiresExistingFile(t *testing.T) {
 	if err != nil || len(files) != 0 {
 		t.Fatalf("read-only open left entries %v, err=%v", files, err)
 	}
+}
+
+func TestPagerConcurrentColdReadError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const id PageID = 9
+		p := &Pager{pool: newPageBufferPool(1, true)}
+		// Hold the leader at the I/O boundary until both readers are waiting.
+		load := &pageLoad{}
+		p.pool.loads[id] = load
+		errs := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := p.readPageCached(id)
+				errs <- err
+			}()
+		}
+		synctest.Wait()
+		if load.waiters != 2 || load.done == nil {
+			t.Fatalf("expected two waiting readers, got %d", load.waiters)
+		}
+		p.finishPageLoad(id, load, nil, os.ErrClosed)
+		for range 2 {
+			if err := <-errs; !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("waiter got %v, want closed error", err)
+			}
+		}
+		if len(p.pool.loads) != 0 {
+			t.Fatal("failed load still registered")
+		}
+	})
 }
 
 func TestPager_ReadOnlyConcurrentColdReadSingleflight(t *testing.T) {

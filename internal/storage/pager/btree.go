@@ -1183,6 +1183,10 @@ func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scra
 			pid, err = bt.readContiguousOverflowTail(next, targetSize, &result, &pages)
 			if scratch != nil {
 				scratch.pages = pages
+			} else {
+				// Point reads keep no scratch. The tail buffer never aliases
+				// the result, even if a partial read failed validation.
+				recycleReadOnlyPageBuffer(pages)
 			}
 			if err != nil {
 				return nil, err
@@ -1216,6 +1220,11 @@ func (bt *BTree) readContiguousOverflowTail(pid PageID, targetSize int, result, 
 		if inResult {
 			batchPages = min(batchPages, remaining/pageSize)
 			readBuffer = (*result)[len(*result):targetSize:targetSize]
+		} else if batchPages == 1 && cap(readBuffer) < pageSize {
+			// A partial tail needs one physical page beyond the output space.
+			// Keep it separate from the result and reusable even on read errors.
+			readBuffer = takeReadOnlyPageBuffer(pageSize)
+			*scratch = readBuffer
 		}
 		buf, err := bt.pager.readContiguousPagesRaw(pid, batchPages, readBuffer)
 		if err != nil {

@@ -174,6 +174,41 @@ func TestExecuteStreamPagedUniqueKeyWithNoBuffer(t *testing.T) {
 	}
 }
 
+func TestPagedScalarRespectsFilterAndBounds(t *testing.T) {
+	db := openReadOnlyPagedStreamDB(t, 128)
+	const query = "SELECT id AS item FROM paged_stream_rows WHERE name = 'row' AND id = "
+	for _, tc := range []struct {
+		predicate string
+		wantRow   bool
+	}{
+		{"64 AND id > 10", true},
+		{"64 AND id > 100", false},
+		{"64 LIMIT 0", false},
+		{"64 LIMIT 1 OFFSET 1", false},
+		{"200", false},
+	} {
+		t.Run(tc.predicate, func(t *testing.T) {
+			stmt := SelectForStreaming(mustParsePagedSQL(t, query+tc.predicate))
+			stream, row, err := stmt.ExecuteOrRow(t.Context(), db, "default")
+			if err != nil || row.Err != nil {
+				t.Fatalf("query failed: %v, row error: %v", err, row.Err)
+			}
+			if stream != nil {
+				stream.Close()
+				t.Fatal("expected synchronous unique lookup")
+			}
+			defer row.ReleaseRow()
+			value, present, _ := row.ScalarValue()
+			if row.Row != nil || present != tc.wantRow || row.OwnsScalar != present {
+				t.Fatalf("unexpected result %+v", row)
+			}
+			if present && expectAsInt(t, value) != 64 {
+				t.Fatalf("got %v, want 64", value)
+			}
+		})
+	}
+}
+
 func TestExecuteStreamPagedCancellationStopsBlockedConsumer(t *testing.T) {
 	db := openReadOnlyPagedStreamDB(t, 256)
 	ctx, cancel := context.WithCancel(context.Background())

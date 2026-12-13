@@ -32,7 +32,7 @@ type PagedIndexBackend struct {
 	// metadata caches index roots and the catalog schema. Only SQL callers
 	// that request a schema need to construct a Table.
 	metadataMu sync.RWMutex
-	metadata   map[string]*pagedIndexTableMetadata
+	metadata   map[tableKey]*pagedIndexTableMetadata
 
 	// pool caches whole *Table objects (rows included) loaded via LoadTable,
 	// as a bounded, evictable lease — mirroring HybridBackend's BufferPool.
@@ -46,15 +46,14 @@ type PagedIndexBackend struct {
 	// mirroring DiskBackend.versions, so IsDirty can tell whether a pooled
 	// table needs to be re-saved.
 	versionsMu sync.Mutex
-	versions   map[string]int
+	versions   map[tableKey]int
 }
 
 type pagedIndexTableMetadata struct {
-	tableRoot pager.PageID
-	indexRoot map[string]pager.PageID
-	schema    sync.Once
-	entry     *pager.CatalogEntry // owned by schema.Do until converted to table
-	table     *Table
+	locators map[string]*PagedIndexLocator
+	schema   sync.Once
+	entry    *pager.CatalogEntry // owned by schema.Do until converted to table
+	table    *Table
 }
 
 const pagedIndexFilename = "tinysql.pages"
@@ -117,9 +116,9 @@ func newPagedIndexBackend(cfg StorageConfig, artifactPageSize int) (*PagedIndexB
 		page:             pb,
 		path:             path,
 		memoryLimitBytes: maxMemoryBytes,
-		metadata:         make(map[string]*pagedIndexTableMetadata),
+		metadata:         make(map[tableKey]*pagedIndexTableMetadata),
 		pool:             pool,
-		versions:         make(map[string]int),
+		versions:         make(map[tableKey]int),
 	}
 	// A pool eviction (triggered from within LoadTable on an unrelated
 	// table) must not silently drop a dirty table that was mutated in place
@@ -460,12 +459,15 @@ func (b *PagedIndexBackend) indexCatalog(tenant, name string) (*pagedIndexTableM
 		return nil, err
 	}
 	metadata := &pagedIndexTableMetadata{
-		tableRoot: entry.RootPageID,
-		indexRoot: make(map[string]pager.PageID, len(entry.Indexes)),
-		entry:     entry,
+		locators: make(map[string]*PagedIndexLocator, len(entry.Indexes)),
+		entry:    entry,
 	}
 	for _, index := range entry.Indexes {
-		metadata.indexRoot[strings.ToLower(index.Name)] = index.RootPageID
+		if index.RootPageID != pager.InvalidPageID {
+			metadata.locators[strings.ToLower(index.Name)] = &PagedIndexLocator{
+				page: b.page, tableRoot: entry.RootPageID, indexRoot: index.RootPageID, indexName: index.Name,
+			}
+		}
 	}
 	b.metadataMu.Lock()
 	if existing := b.metadata[key]; existing != nil {
@@ -481,15 +483,11 @@ func (b *PagedIndexBackend) indexCatalog(tenant, name string) (*pagedIndexTableM
 // on-disk index and returns only matching rows. The caller owns the returned
 // slices and can safely project/copy BLOBs without exposing page-cache memory.
 func (b *PagedIndexBackend) LookupIndexRows(tenant, table, indexName string, values []any) ([][]any, bool, error) {
-	metadata, err := b.indexCatalog(tenant, table)
-	if err != nil || metadata == nil {
+	locator, ok, err := b.LocateIndex(tenant, table, indexName)
+	if err != nil || !ok {
 		return nil, false, err
 	}
-	root, ok := metadata.indexRoot[strings.ToLower(indexName)]
-	if !ok || root == pager.InvalidPageID {
-		return nil, false, nil
-	}
-	return b.page.LookupIndexRowsByRoot(metadata.tableRoot, root, indexName, CanonicalIndexKey(values))
+	return b.page.LookupIndexRowsByRoot(locator.tableRoot, locator.indexRoot, indexName, CanonicalIndexKey(values))
 }
 
 // PagedIndexLocator is an immutable resolved table/index pair. It is valid for
@@ -508,11 +506,10 @@ func (b *PagedIndexBackend) LocateIndex(tenant, table, indexName string) (*Paged
 	if err != nil || metadata == nil {
 		return nil, false, err
 	}
-	root, ok := metadata.indexRoot[strings.ToLower(indexName)]
-	if !ok || root == pager.InvalidPageID {
-		return nil, false, nil
-	}
-	return &PagedIndexLocator{page: b.page, tableRoot: metadata.tableRoot, indexRoot: root, indexName: indexName}, true, nil
+	// Locators share the lifetime of the catalog entry. Publishing a new
+	// table drops the entire metadata entry, including its resolved roots.
+	locator, ok := metadata.locators[strings.ToLower(indexName)]
+	return locator, ok, nil
 }
 
 // LookupUniqueRow decodes the row selected by a complete unique key.
@@ -749,6 +746,6 @@ func (b *PagedIndexBackend) dropMetadata(tenant, name string) {
 	b.metadataMu.Unlock()
 }
 
-func pagedMetadataKey(tenant, name string) string {
-	return strings.ToLower(tenant) + "\x00" + strings.ToLower(name)
+func pagedMetadataKey(tenant, name string) tableKey {
+	return tableKey{tenant: strings.ToLower(tenant), table: strings.ToLower(name)}
 }

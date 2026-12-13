@@ -215,6 +215,50 @@ go test ./benchmarks -run '^$' \
 go test ./internal/engine -run 'ExecuteStream' -race -count=1
 ```
 
+### Read-only paged point reads
+
+A complete unique key in `paged_index` identifies at most one row. Once the
+remaining predicates and bounds pass, the driver can return one directly
+selected column without building a row map. Inline BLOBs have already been
+copied from the pinned page. Overflow BLOBs belong to the decoded row, so the
+driver can transfer the slice with its capacity limited to the selected bytes.
+Shared in-memory values still need a defensive copy.
+
+The catalog keeps resolved index roots per tenant and table until invalidation.
+Concurrent readers share a page load and allocate a notification channel only
+when a second reader arrives. The last partial overflow page can reuse a
+default-size read buffer after its payload has been copied into the row.
+
+Each operation below uses two prepared queries, first resolving a tile ID from
+its coordinates and then scanning the image into `[]byte`. The table shows
+medians of five runs per revision on an Apple M2 Max, macOS arm64, Go 1.27.5,
+`GOMAXPROCS=6`. The baseline was `c3c2ebd`.
+
+| Workload | µs/op before → after | B/op before → after | Allocs/op before → after |
+| --- | ---: | ---: | ---: |
+| Warm, 1 KiB, 10,000 tiles, 32 MiB cache | 4.02 → 3.71 | 4,871 → 3,670 | 57 → 48 |
+| Random, 16 KiB, 1,024 tiles, 64 KiB cache | 30.48 → 27.06 | 63,616 → 37,780 | 86 → 66 |
+| Same random workload in parallel | 27.94 → 20.94 | 64,646 → 38,484 | 98 → 74 |
+
+Parallel µs/op measures elapsed time divided by total operations. The median
+of the per-run parallel p95 latencies fell from 345 to 274 µs. The serial
+random test still read 11 pages per operation. The OS file cache was left
+intact. Results depend on the artifact layout, cache budget and host.
+
+A separate cold-open benchmark includes opening and closing a fresh handle
+per request. With a 1 MiB BLOB, allocations fell from 3,179,083 to 2,121,234
+bytes per request while the pager still read 134 pages. These are medians
+of three runs with 25 opens each.
+
+```sh
+GOMAXPROCS=6 go test ./internal/driver -run '^$' -benchmem -count=5 \
+  -bench '^BenchmarkReadOnlyPagedIndexMBTilesLikeTwoPointReadsWarm$' -benchtime=450ms
+GOMAXPROCS=6 go test ./internal/driver -run '^$' -benchmem -count=5 \
+  -bench '^BenchmarkPagedTilesRandomReads$' -benchtime=10000x
+GOMAXPROCS=6 go test ./internal/driver -run '^$' -benchmem -count=3 \
+  -bench '^BenchmarkPagedTilesColdOpen$' -benchtime=25x
+```
+
 ## JOINs and subqueries (2026-10-18)
 
 Raw equi-JOINs index right-side row positions instead of allocating a separate

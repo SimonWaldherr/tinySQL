@@ -22,7 +22,10 @@ type completedRows struct {
 
 func newCompletedRows(result engine.CompletedSelectRow) driver.Rows {
 	if value, present, inline := result.ScalarValue(); inline {
-		return &completedScalarRows{col: [1]string{result.Cols[0]}, value: value, present: present, err: result.Err}
+		return &completedScalarRows{
+			col: [1]string{result.Cols[0]}, value: value, present: present,
+			err: result.Err, owned: result.OwnsScalar,
+		}
 	}
 	r := &completedRows{row: result.Row, err: result.Err}
 	if len(result.Cols) == 1 {
@@ -83,6 +86,7 @@ type completedScalarRows struct {
 	value   any
 	err     error
 	present bool
+	owned   bool
 }
 
 func (r *completedScalarRows) Columns() []string { return r.col[:] }
@@ -113,6 +117,12 @@ func (r *completedScalarRows) Next(dest []driver.Value) error {
 			return r.err
 		}
 		return io.EOF
+	}
+	// An overflow BLOB can be a subslice of an encoded row. Don't expose
+	// following columns through its capacity. Keep the usual empty/NULL rules.
+	if blob, ok := value.([]byte); ok && r.owned && len(blob) > 0 {
+		dest[0] = blob[:len(blob):len(blob)]
+		return nil
 	}
 	var err error
 	dest[0], err = driverResultValue(value, r.col[0])

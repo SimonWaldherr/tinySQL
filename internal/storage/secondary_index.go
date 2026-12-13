@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -776,6 +777,9 @@ func appendCanonicalIndexValue(dst []byte, value any) []byte {
 }
 
 func appendIndexPayload(dst []byte, tag byte, payload []byte) []byte {
+	// Reserve the complete component before writing its tag and length.
+	// A short key should not need separate allocations for header and data.
+	dst = slices.Grow(dst, 5+len(payload))
 	dst = append(dst, tag)
 	var lenBuf [4]byte
 	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(payload)))

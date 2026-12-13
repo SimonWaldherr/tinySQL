@@ -587,14 +587,16 @@ whole table the way the `ModeIndex`/`ModeHybrid` GOB codec does:
 tinysqld -data /srv/tiles -storage paged_index -tiles
 ```
 
-Two caveats matter before relying on this path:
+Size the page budget for the hot zoom levels. Read-only handles reuse a bounded
+reserve of default-size buffers and share in-flight page loads. A miss can still
+require I/O. Large BLOBs also need space to assemble the row and to return the
+caller's copy when scanning into `[]byte`. See the
+[paged point read measurements](driver-engine-performance.md#read-only-paged-point-reads).
 
-- Each page-cache **miss** allocates a fresh page buffer, so a working set far
-  larger than `max_memory_bytes` allocates ~11 KB per lookup. Size the page
-  budget to the hot zoom levels rather than the whole tileset.
-- Only *equality* predicates take the per-record path today. A range predicate on
-  a paged table falls back to the full-table compatibility path, so the range
-  seeks described above do not yet apply to `ModePagedIndex`.
+For one tile per coordinate, use a unique index on the complete key so a
+single-column query can finish synchronously. Read-only streaming queries also
+support indexed ranges on eligible integer and real columns. They recheck the
+predicate on candidate rows. Other range predicates may require a table scan.
 
 `importer.OpenMBTiles` remains the option when you would rather query an existing
 `.mbtiles` in place; its `Zooms` and `WithoutTileData` options read only the zoom
