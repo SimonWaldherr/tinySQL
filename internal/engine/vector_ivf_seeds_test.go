@@ -19,12 +19,14 @@ func TestIVFSeedsStratificationAndOwnership(t *testing.T) {
 			table.Rows = append(table.Rows, []any{[]float64{float64(i), 1}})
 		}
 		cache := buildVecColumnCache(table, 0, true)
-		rows := validVectorRows(cache, 2)
-		original := slices.Clone(rows)
+		rows, err := validVectorRows(t.Context(), cache, 2)
+		if err != nil || rows.count != count || rows.ids != nil {
+			t.Fatalf("dense training rows = %v, err = %v", rows, err)
+		}
 		lists := chooseIVFListCount(count)
 		centroids := seedIVFCentroids(rows, lists, cache)
-		if !reflect.DeepEqual(centroids, seedIVFCentroids(rows, lists, cache)) || !slices.Equal(rows, original) {
-			t.Fatal("seeding is not repeatable or changed row order")
+		if !reflect.DeepEqual(centroids, seedIVFCentroids(rows, lists, cache)) {
+			t.Fatal("seeding is not repeatable")
 		}
 		start := 0
 		for c, centroid := range centroids {

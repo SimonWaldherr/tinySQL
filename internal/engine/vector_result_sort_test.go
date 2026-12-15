@@ -104,7 +104,7 @@ func TestVectorResultSortInvalidHeap(t *testing.T) {
 	h := vectorResultSortFixture(1025, "random")
 	h[len(h)-1].distance = math.Inf(1)
 	before := slices.Clone(h)
-	if _, ok := takeOrderedVecHeap(&h); ok {
+	if orderLargeVecHeap(h) {
 		t.Fatal("accepted a malformed heap")
 	}
 	assertVecResultBits(t, h, before)

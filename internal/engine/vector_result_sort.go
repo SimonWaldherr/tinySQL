@@ -13,32 +13,41 @@ func vecScoredRowReorderable(row vecScoredRow) bool {
 	return !math.IsNaN(row.distance) && math.Float64bits(row.distance) != uint64(1)<<63
 }
 
+// Full result sets and HNSW beams already own a max heap. Place each
+// extracted row directly at its final position in the same buffer.
+func sortVecResultHeap(rows vecScoredHeap) {
+	if len(rows) >= vecResultSortMin && orderLargeVecHeap(rows) {
+		return
+	}
+	for n := len(rows) - 1; n > 0; n-- {
+		rows[0], rows[n] = rows[n], rows[0]
+		vecScoredHeapDown(rows[:n], 0)
+	}
+}
+
 // A globally worst-first heap needs only reversal. Otherwise validate the
 // heap before draining bottom-up so malformed inputs keep the usual pop order.
-func takeOrderedVecHeap(heap *vecScoredHeap) ([]vecScoredRow, bool) {
-	rows := *heap
-	if len(rows) < vecResultSortMin || !vecScoredRowReorderable(rows[0]) {
-		return nil, false
+func orderLargeVecHeap(rows vecScoredHeap) bool {
+	if !vecScoredRowReorderable(rows[0]) {
+		return false
 	}
 	for i := 1; i < len(rows); i++ {
 		if !vecScoredRowReorderable(rows[i]) {
-			return nil, false
+			return false
 		}
 		if vecScoredRowLess(rows[i-1], rows[i]) {
 			// The preceding, ordered prefix already satisfies the heap property.
 			for j := i; j < len(rows); j++ {
 				if !vecScoredRowReorderable(rows[j]) || rows.Less(j, (j-1)/2) {
-					return nil, false
+					return false
 				}
 			}
 			drainVecHeap(rows)
-			*heap = nil
-			return rows, true
+			return true
 		}
 	}
 	slices.Reverse(rows)
-	*heap = nil
-	return rows, true
+	return true
 }
 
 // Keep the distance and tie comparisons separate so the common unequal

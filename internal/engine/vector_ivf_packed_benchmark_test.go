@@ -28,7 +28,10 @@ func BenchmarkIVFValidRows(b *testing.B) {
 			_, cache := ivfPackedFixture(shape[0], shape[1], 2)
 			b.ReportAllocs()
 			for b.Loop() {
-				rows := validVectorRows(cache, 2)
+				rows, err := validVectorRows(b.Context(), cache, 2)
+				if err != nil {
+					b.Fatal(err)
+				}
 				runtime.KeepAlive(rows)
 			}
 		})

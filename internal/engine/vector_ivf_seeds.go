@@ -6,21 +6,21 @@ import "math/rand/v2"
 // Jitter breaks the fixed stride's alignment with periodically interleaved
 // documents, while stratification still covers insertion-sorted collections.
 // A private, fixed seed makes cold builds reproducible without global RNG state.
-func seedIVFCentroids(rows []int, nlist int, cache vecSearchColumnCacheEntry) [][]float64 {
+func seedIVFCentroids(rows ivfTrainingRows, nlist int, cache vecSearchColumnCacheEntry) [][]float64 {
 	centroids := make([][]float64, nlist)
 	// validVectorRows has already selected a common dimension. Keep the
 	// copied coordinates together, with each centroid owning a bounded slice.
-	dims := len(cache.vector(rows[0]))
+	dims := len(cache.vector(rows.at(0)))
 	coordinates := make([]float64, nlist*dims)
 	rng := rand.New(rand.NewPCG(0, 1))
-	width, remainder := len(rows)/nlist, len(rows)%nlist
+	width, remainder := rows.count/nlist, rows.count%nlist
 	start := 0
 	for i := range centroids {
 		size := width
 		if i < remainder {
 			size++
 		}
-		row := rows[start+rng.IntN(size)]
+		row := rows.at(start + rng.IntN(size))
 		if dims != 0 {
 			end := (i + 1) * dims
 			centroids[i] = coordinates[i*dims : end : end]

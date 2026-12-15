@@ -262,6 +262,7 @@ type vecSearchColumnCacheEntry struct {
 	structVersion int
 	rows          int
 	shape         *vecColumnShapeCache
+	direct        *vecDirectColumn
 	segments      []vecColumnSegment
 	// overrides hold UPDATE-only row deltas. They keep large immutable base
 	// segments reusable instead of recopying an entire embedding column.
@@ -302,22 +303,13 @@ func (c vecSearchColumnCacheEntry) segmentFor(row int) *vecColumnSegment {
 }
 
 func (c vecSearchColumnCacheEntry) vector(row int) []float64 {
-	if override, ok := c.overrides[row]; ok {
-		return override.vector
-	}
-	segment := c.segmentFor(row)
-	if segment == nil {
-		return nil
-	}
-	return segment.vectors[row-segment.start]
+	vec, _, _ := c.resolveRow(row, false)
+	return vec
 }
 
 func (c vecSearchColumnCacheEntry) validAt(row int) bool {
-	if override, ok := c.overrides[row]; ok {
-		return override.valid
-	}
-	segment := c.segmentFor(row)
-	return segment != nil && segment.valid[row-segment.start]
+	_, _, valid := c.resolveRow(row, false)
+	return valid
 }
 
 func (c vecSearchColumnCacheEntry) normAt(row int) float64 {
@@ -331,16 +323,11 @@ func (c vecSearchColumnCacheEntry) normAt(row int) float64 {
 	return segment.norms[row-segment.start]
 }
 
-// resolveRow resolves row's validity, vector, and (when needNorm is set) its
-// norm with a single override/segment lookup. validAt/vector/normAt each
-// redo the same overrides-map probe and segmentFor binary search
-// independently, so a caller that needs all three for the same row — the
-// flat-scan hot loops in vecSearchTopKRange/ragVecTopKAllowedRange — used to
-// pay for that lookup three times per row, plus a fourth time inside the
-// cosine distFn closure (which used to call cache.validAt/cache.normAt
-// itself). needNorm lets a non-cosine caller skip norm resolution entirely,
-// since its distance function never reads the value.
+// resolveRow returns the vector and optional cosine norm in one lookup.
 func (c vecSearchColumnCacheEntry) resolveRow(row int, needNorm bool) (vec []float64, norm float64, valid bool) {
+	if c.direct != nil {
+		return c.resolveDirect(row, needNorm)
+	}
 	if override, ok := c.overrides[row]; ok {
 		if !needNorm {
 			return override.vector, 0, override.valid
@@ -1207,15 +1194,8 @@ func topKFromHeap(heapRows *vecScoredHeap, k int) []vecScoredRow {
 		return nil
 	}
 	if k == heapRows.Len() {
-		if rows, ok := takeOrderedVecHeap(heapRows); ok {
-			return rows
-		}
-		// Pop already moves each worst entry to the end of the backing slice.
-		// Draining the whole heap therefore sorts that storage best-first.
-		rows := []vecScoredRow(*heapRows)
-		for heapRows.Len() > 0 {
-			vecScoredHeapPop(heapRows)
-		}
+		rows := *heapRows
+		sortVecResultHeap(rows)
 		// Transfer ownership: a later push must not overwrite returned rows.
 		*heapRows = nil
 		return rows
@@ -1373,6 +1353,7 @@ func (scan vecFlatScan) topK(ctx context.Context, rowCount, queryLen, k int) ([]
 
 func (scan vecFlatScan) topKParallel(ctx context.Context, rowCount, queryLen, k, workers int) ([]vecScoredRow, error) {
 	results := make([]vecSearchWorkerResult, workers)
+	rank := rankVecWorkers(rowCount, k, workers)
 	var wg sync.WaitGroup
 	chunk := (rowCount + workers - 1) / workers
 
@@ -1396,7 +1377,7 @@ func (scan vecFlatScan) topKParallel(ctx context.Context, rowCount, queryLen, k,
 				}
 			}()
 			h, err := scan.scanRange(ctx, start, end, queryLen, k)
-			results[worker] = vecSearchWorkerResult{heapRows: h, err: err}
+			results[worker].finish(h, err, rank)
 		}
 		// Use the caller as one worker instead of parking it for the whole scan.
 		if worker == workers-1 {
@@ -1407,6 +1388,9 @@ func (scan vecFlatScan) topKParallel(ctx context.Context, rowCount, queryLen, k,
 	}
 	wg.Wait()
 
+	if rank {
+		return mergeRankedVecWorkers(results, k)
+	}
 	return mergeVecSearchResults(results, k, rowCount)
 }
 
@@ -1609,7 +1593,7 @@ func findVecSearchCandidates(ctx context.Context, env ExecEnv, a vecSearchArgs, 
 		scoredRowsOrdered, cacheHit = getVecQueryCache(key)
 	}
 	if !cacheHit {
-		cache := getVecColumnCache(tenant, table, vecColIdx, a.metric == "cosine")
+		cache := vecColumnForSearch(tenant, table, vecColIdx, len(a.queryVec), a.metric == "cosine")
 		if allowConcurrent && !cacheEnabled && a.indexMode == vecIndexFlat &&
 			largeVecScan(cache.rows, len(a.queryVec)) && storage.ResidentTable(env.db, tenant, a.tableName) == table {
 			table, scoredRowsOrdered, err = rankVecSearchAlongsideWrites(searchCtx, env, tenant, a, queryNorm, table, vecColIdx, cache)

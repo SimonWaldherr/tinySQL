@@ -19,9 +19,17 @@ func largeVecScan(rows, dims int) bool {
 }
 
 // rankVecSearchAlongsideWrites is used only by a top-level SELECT that owns
-// its read lock. Scoring reads immutable packed vectors (and the captured
-// row count). Materialization and any fallback still run under the lock.
+// its read lock. Scoring needs immutable packed vectors or a pinned
+// table. Materialization and any fallback still run under the lock.
 func rankVecSearchAlongsideWrites(ctx context.Context, env ExecEnv, tenant string, a vecSearchArgs, queryNorm float64, table *storage.Table, col int, cache vecSearchColumnCacheEntry) (*storage.Table, []vecScoredRow, error) {
+	if cache.direct != nil {
+		release, ok := env.db.PinTableForStream(table)
+		if !ok {
+			hits, err := vecSearchTopKWithIndex(ctx, tenant, table, col, a, queryNorm, cache)
+			return table, hits, err
+		}
+		defer release()
+	}
 	rows := table.Rows
 	limit := a.k + min(vecConcurrentSpareHits, max(0, cache.rows-a.k))
 	hits, err := func() ([]vecScoredRow, error) {
@@ -55,7 +63,7 @@ func rankVecSearchAlongsideWrites(ctx context.Context, env ExecEnv, tenant strin
 	if err != nil {
 		return nil, nil, err
 	}
-	cache = getVecColumnCache(tenant, current, currentCol, a.metric == "cosine")
+	cache = vecColumnForSearch(tenant, current, currentCol, len(a.queryVec), a.metric == "cosine")
 	hits, err = vecSearchTopKWithIndex(ctx, tenant, current, currentCol, a, queryNorm, cache)
 	return current, hits, err
 }

@@ -89,7 +89,7 @@ Returned values must never alias scratch that another operation can reuse.
 |---|---|
 | Stream row maps | Clear keys and values; retain maps with at most 256 keys, counting qualified keys. |
 | HNSW candidate/result/selection arrays | Retain at most 8 MiB of combined backing capacity per scratch instance. |
-| HNSW visited state | Dense `uint32` epochs through 4,194,304 rows, then a bitmap and touched-word list; retain at most 16 MiB combined capacity. |
+| HNSW visited state | Dense epochs or a bitmap and touched-word list up to 16 MiB combined capacity. Sparse maps are retained through 16,384 touched words. |
 | Routing arrays and heap | Retain at most 64 MiB of combined backing capacity, in either the hot slot or pool. |
 
 Oversized numeric buffers are detached while their small wrapper remains
@@ -123,14 +123,27 @@ on subsequent requests rather than kept idle in the pools.
 
 ## Large datasets
 
-Dense visited-array growth stops at the retention budget. Larger HNSW corpora
-use one bit per row and record which bitmap words a traversal changes. Reset
-clears those words, so a sparse search does not clear the entire corpus-sized
-bitmap. For ten million rows the initial bitmap has about 1.88 MB of capacity
-(including growth room), plus its touched-word list. It is reusable across
-searches instead of allocating a new approximately 60 MB epoch array each
-time. Segment compaction also clears discarded headers so old packed vectors
-and norm buffers do not stay reachable through slice capacity.
+HNSW uses one 32-bit epoch per row through 4,194,304 rows. Larger corpora
+use a bitmap with a list of words changed by the traversal. Reset clears
+only those words. At ten million rows the bitmap reserves about 1.88 MB
+including growth room, plus its touched-word list.
+
+Once the bitmap alone would reserve 16 MiB including growth room (about
+89.5 million rows), HNSW stores only the 64-bit words it visits in a map.
+Each layer starts empty. Maps that grew beyond 16,384 words are discarded
+on reset or release. A wide traversal can use more memory while active.
+
+`BenchmarkVecVisitedLargeCorpus` visits 1,000 scattered IDs twice per
+traversal. With a warm pool, allocations fell from 16,802,492 to 0 B/op
+for a 100-million-ID range and from 31,277,832 to 0 B/op for 250 million
+IDs. These are synthetic ID ranges without stored embeddings or a graph.
+Measurements use five runs of 32 traversals against `896c408` with Go 1.27.5
+on an Apple M2 Max and one Go worker.
+
+For [columns larger than the vector cache](rag-serving-performance.md#vector-columns-larger-than-the-cache),
+flat scans and warm ANN searches read vectors from the source table.
+Segment compaction clears discarded headers so old packed vectors and norm
+buffers do not stay reachable through slice capacity.
 
 Fresh checkpoint, disk-table, and replication decoders transfer ownership of
 secondary indexes, full-text postings, and statistics to the restored table.

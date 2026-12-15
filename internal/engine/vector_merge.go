@@ -1,10 +1,28 @@
 package engine
 
-const vecFullMergeMin = 1024
+const (
+	vecFullMergeMin = 1024
+	vecMergeMaxRuns = 64
+)
 
 type vecSearchWorkerResult struct {
 	heapRows vecScoredHeap
 	err      error
+}
+
+// When most candidates are requested, sort each private heap on the
+// worker that scored it. For smaller k the merge can reuse a worker heap
+// and reject many candidates without ordering them.
+func rankVecWorkers(count, k, workers int) bool {
+	return workers >= 2 && workers <= vecMergeMaxRuns && k >= vecFullMergeMin &&
+		k >= count/2 && k > (count+workers-1)/workers
+}
+
+func (result *vecSearchWorkerResult) finish(rows vecScoredHeap, err error, rank bool) {
+	if rank && err == nil {
+		sortVecResultHeap(rows)
+	}
+	result.heapRows, result.err = rows, err
 }
 
 // Worker heaps belong to this request. When one already has enough capacity,
@@ -49,7 +67,7 @@ type vecMergeHead struct {
 // Reserve exactly the union's size, and only use this path when the previous
 // merge would also allocate: retain its zero-allocation worker-buffer reuse.
 func mergeFullVecHeaps(results []vecSearchWorkerResult, k, capacity int) ([]vecScoredRow, bool) {
-	if len(results) < 2 || len(results) > 64 || cap(results[0].heapRows) >= capacity {
+	if len(results) < 2 || len(results) > vecMergeMaxRuns || cap(results[0].heapRows) >= capacity {
 		return nil, false
 	}
 	total := 0
@@ -62,7 +80,7 @@ func mergeFullVecHeaps(results []vecSearchWorkerResult, k, capacity int) ([]vecS
 	if total < vecFullMergeMin {
 		return nil, false
 	}
-	var bounds [64]struct{ low, high int }
+	var bounds [vecMergeMaxRuns]struct{ low, high int }
 	for worker, result := range results {
 		for pos, row := range result.heapRows {
 			if !vecScoredRowReorderable(row) || pos > 0 && result.heapRows.Less(pos, (pos-1)/2) {
@@ -86,47 +104,65 @@ func mergeFullVecHeaps(results []vecSearchWorkerResult, k, capacity int) ([]vecS
 			}
 		}
 	}
-	var runs [64][]vecScoredRow
-	var headStorage [64]vecMergeHead
+	for i := range results {
+		sortVecResultHeap(results[i].heapRows)
+	}
+	rows, err := mergeRankedVecWorkers(results, total)
+	return rows, err == nil
+}
+
+// Consume best-first runs. Each worker heap is private to the scan, so
+// only the final prefix needs a destination buffer.
+func mergeRankedVecWorkers(results []vecSearchWorkerResult, k int) ([]vecScoredRow, error) {
+	var runs [vecMergeMaxRuns][]vecScoredRow
+	var headStorage [vecMergeMaxRuns]vecMergeHead
 	heads := headStorage[:0]
-	for worker := range results {
-		runs[worker] = topKFromHeap(&results[worker].heapRows, len(results[worker].heapRows))
-		if len(runs[worker]) != 0 {
-			heads = append(heads, vecMergeHead{row: runs[worker][0], worker: worker})
+	total := 0
+	for worker, result := range results {
+		if result.err != nil {
+			return nil, result.err
+		}
+		run := result.heapRows
+		results[worker].heapRows = nil
+		if len(run) != 0 {
+			total += len(run)
+			runs[worker] = run
+			heads = append(heads, vecMergeHead{row: run[0], worker: worker})
 		}
 	}
-	// One or two active runs need no frontier heap.
-	if len(heads) <= 2 {
-		if len(heads) == 1 {
-			run := runs[heads[0].worker]
-			if cap(run) == len(run) {
-				// Transfer only a tight buffer. Clear empty worker headers too:
-				// their spare capacity may alias the returned run.
-				for worker := range results {
-					results[worker].heapRows = nil
-				}
-				return run, true
-			}
-			rows := make([]vecScoredRow, total)
-			copy(rows, run)
-			return rows, true
+	if len(heads) == 0 {
+		return nil, nil
+	}
+	n := min(k, total)
+	if len(heads) == 1 {
+		run := runs[heads[0].worker]
+		if cap(run) == n {
+			return run, nil
 		}
-		rows := make([]vecScoredRow, total)
+		rows := make([]vecScoredRow, n)
+		copy(rows, run)
+		return rows, nil
+	}
+	rows := make([]vecScoredRow, n)
+	if len(heads) == 2 {
 		mergeVecRuns(rows, runs[heads[0].worker], runs[heads[1].worker])
-		return rows, true
+	} else {
+		mergeVecRunHeads(rows, runs[:len(results)], heads)
 	}
-	rows := make([]vecScoredRow, total)
-	mergeVecRunHeads(rows, runs[:len(results)], heads)
-	return rows, true
+	return rows, nil
 }
 
 func mergeVecRunHeads(rows []vecScoredRow, runs [][]vecScoredRow, heads []vecMergeHead) {
-	var positions [64]int
+	var positions [vecMergeMaxRuns]int
 	for parent := len(heads)/2 - 1; parent >= 0; parent-- {
 		vecMergeHeadDown(heads, parent)
 	}
 	for pos := range rows {
 		head := heads[0]
+		if len(heads) == 1 {
+			copy(rows[pos:], runs[head.worker][positions[head.worker]:])
+			return
+		}
 		rows[pos] = head.row
 		positions[head.worker]++
 		if next := positions[head.worker]; next < len(runs[head.worker]) {
@@ -141,7 +177,7 @@ func mergeVecRunHeads(rows []vecScoredRow, runs [][]vecScoredRow, heads []vecMer
 
 func mergeVecRuns(rows, left, right []vecScoredRow) {
 	pos := 0
-	for len(left) != 0 && len(right) != 0 {
+	for pos < len(rows) && len(left) != 0 && len(right) != 0 {
 		if vecScoredRowLess(right[0], left[0]) {
 			rows[pos] = right[0]
 			right = right[1:]

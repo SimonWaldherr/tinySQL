@@ -67,27 +67,56 @@ cases allocated zero bytes per operation. These are medians of four
 interleaved 140 ms samples against `033cfd3` on an Apple M2 Max with Go
 1.27.5 and `GOMAXPROCS=1`. The timing covers copying and ordering the heap.
 
-Parallel scans whose combined worker results fit within `k` can sort those
-worker heaps separately and merge their ordered runs through a small frontier.
-This path requires at least 1,024 candidates, 2–64 workers and disjoint physical
-row ranges. Counts and worker errors are checked before examining or changing
-any heap. The output reserves exactly the combined result size, reducing
-unused capacity when NULLs, filters or mixed dimensions exclude source rows.
-If the previous merge could reuse its first worker buffer without allocation,
-that reuse still takes priority.
+### Parallel ordering for large result sets
 
-One active worker run transfers its buffer when capacity equals length; empty
-worker headers are cleared too, so their spare capacity cannot overwrite the
-returned result. Oversized buffers are copied into a tightly sized output.
-Two active runs use a direct two-way merge followed by a block copy of the
-remaining tail. Larger worker sets continue to use the frontier heap.
+When a flat or filtered scan requests at least half the candidate rows,
+the workers can sort their own heaps before joining. This requires
+2–64 workers and a limit of at least 1,024 that exceeds one worker's
+chunk size. Each worker owns a separate buffer. After all workers finish,
+the merge takes at most `k` hits, ordered by distance and then physical
+row ID. A request for all but one row no longer builds a second large heap.
 
-The frontier, run slices and positions use bounded local arrays. Multiple runs
-need one output allocation; transferring a single tight buffer needs none.
-There is no per-row state beyond existing scored rows. NaNs,
-negative zero, invalid heaps and overlapping row ranges use the previous merge
-to retain its bit-level behavior and avoid reordering aliased worker buffers.
-These changes do not alter distance calculations or select fewer candidates.
+A single nonempty run can transfer its storage if the buffer fits exactly.
+Two runs use a direct merge. For more runs, the merge keeps one head per
+active worker in a small heap and copies the remaining tail when only one
+run is left. Worker errors take priority in the original range order.
+
+Smaller selections still reuse the first worker's buffer when possible.
+If filtering leaves at least 1,024 valid hits that all fit within `k`,
+the coordinator can also sort and merge disjoint heaps after checking
+their layout. This fallback validates the buffers before changing them.
+
+### Sorting benchmarks
+
+The comparison uses identical inputs before and after the ordering changes,
+with the large-column optimizations enabled in both builds. Values are
+medians of five alternating 100 ms runs per build on an Apple M2 Max with
+Go 1.27.5 and `GOMAXPROCS=4`. The ranking benchmark rotates through 64
+heaps. The wide scan includes L2 scoring and merging over 65,536 vectors
+with eight dimensions. The SQL queries return 20 of 8,192 hits at offset
+2,040, including a page boundary inside a distance tie.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Order a heap of 20 hits | 195 ns | 136 ns |
+| Order a heap of 1,024 hits | 52.51 µs | 52.23 µs |
+| HNSW, first 10 of 40 candidates | 301 ns | 306 ns |
+| Flat scan, 49,152 hits | 7.34 ms | 2.55 ms |
+| Flat scan, 65,535 hits | 7.13 ms | 2.58 ms |
+| Flat scan, 65,536 hits | 6.31 ms | 2.53 ms |
+| SQL page, `ORDER BY _vec_rank DESC` | 4.30 ms | 0.26 ms |
+| SQL page, `ORDER BY _vec_distance DESC` | 4.42 ms | 0.30 ms |
+
+The wide scans retained 12 allocations per operation. Both SQL pages
+dropped from about 6.12 MB to 271 kB per operation. Smaller requests
+showed mixed timings. In the 8,192-row merge control at `k=400`, the
+unfiltered scan took 144 → 154 µs and the filtered scan took 88 → 85 µs.
+
+```sh
+go test ./internal/engine -run '^$' -cpu=4 -count=5 -benchmem \
+  -bench '^Benchmark(VectorRanking|VectorWideTopK|VectorParallelHeapMerge|VecReverseProjection)$' \
+  -benchtime=100ms
+```
 
 ## Verification
 

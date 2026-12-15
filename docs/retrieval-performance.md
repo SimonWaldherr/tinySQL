@@ -26,9 +26,9 @@ The measurements below describe the earlier common search-path changes.
   the weights to the authorized corpus as before. Document-length normalization
   is computed once per document, and recursive evaluation shares the immutable
   cache by pointer.
-- Parallel vector and lexical searches merge worker heaps directly. Only the
-  final winners need ordering; intermediate result slices and local sorts are
-  eliminated. Worker-count thresholds remain unchanged.
+- Parallel lexical searches and small vector selections merge worker heaps
+  directly. [Wide vector selections](vector-pruning-selection.md#parallel-ordering-for-large-result-sets)
+  can sort each worker's results while the other workers are still running.
 - Spatial grids record whether rows occur in multiple cells. Point layers can
   concatenate candidate lists without deduplication. Broad polygon queries use
   a bitmap; small windows retain a sparse set. Queries covering the complete

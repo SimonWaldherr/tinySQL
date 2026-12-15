@@ -29,10 +29,14 @@ func legacyIVFSeedCentroids(rows []int, nlist int, cache vecSearchColumnCacheEnt
 func TestIVFCentroidStoragePreservesValuesAndBoundaries(t *testing.T) {
 	for _, dims := range []int{1, 7, 64, 129} {
 		_, cache := ivfConvergenceFixture(1031, dims, false)
-		rows := validVectorRows(cache, dims)
-		lists := chooseIVFListCount(len(rows))
+		rows, err := validVectorRows(t.Context(), cache, dims)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lists := chooseIVFListCount(rows.count)
 		got := seedIVFCentroids(rows, lists, cache)
-		want := legacyIVFSeedCentroids(rows, lists, cache)
+		reference := legacyIVFValidRows(cache, dims)
+		want := legacyIVFSeedCentroids(reference, lists, cache)
 		for c := range got {
 			if len(got[c]) != dims || cap(got[c]) != dims {
 				t.Fatalf("dimension %d: centroid %d has len=%d cap=%d", dims, c, len(got[c]), cap(got[c]))
@@ -50,7 +54,7 @@ func TestIVFCentroidStoragePreservesValuesAndBoundaries(t *testing.T) {
 			}
 		}
 		got[0][0] = math.NaN()
-		for _, row := range rows {
+		for _, row := range reference {
 			if math.IsNaN(cache.vector(row)[0]) {
 				t.Fatal("centroid storage aliases the source cache")
 			}

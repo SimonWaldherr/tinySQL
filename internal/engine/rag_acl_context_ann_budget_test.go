@@ -35,7 +35,7 @@ func TestRAGACLFilterEvictionReleasesContextAndANN(t *testing.T) {
 	source := ragSourceFromTable(tenant, table)
 	source.rowFilter = filter
 	contextKey := ragContextCacheKey(source, "doc", "chunk")
-	annKey := ragFilteredANNKey{tenant: tenant, table: table, version: table.Version, colIdx: 2, metric: "l2", filter: filter}
+	annKey := ragFilteredANNKey{tenant: tenant, table: table, version: table.Version, colIdx: 2, dims: 2, metric: "l2", filter: filter}
 	get := func() ([]ragContextRow, []vecScoredRow) {
 		t.Helper()
 		neighbours := getRAGContextIndex(source, "doc", "chunk").find("doc", 2, 2, 2)

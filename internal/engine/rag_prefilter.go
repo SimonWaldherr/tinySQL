@@ -1332,14 +1332,14 @@ func ragVecSearchCandidatesFiltered(ctx context.Context, env ExecEnv, a vecSearc
 			key := vecSearchColumnCacheKey{source: table, tenant: tenant, table: table.Name, colIdx: vecColIdx}
 			cache, _ = currentVecColumnCache(key, false)
 		} else {
-			cache = getVecColumnCache(tenant, table, vecColIdx, needNorm)
+			cache = vecColumnForSearch(tenant, table, vecColIdx, len(a.queryVec), needNorm)
 		}
 		idx, buildErr := getRAGFilteredANNIndex(searchCtx, tenant, table, vecColIdx, a.metric, len(a.queryVec), filter, cache)
 		if buildErr != nil {
 			return nil, buildErr
 		}
 		if idx.filteredCache == nil && cache.table == nil {
-			cache = getVecColumnCache(tenant, table, vecColIdx, needNorm)
+			cache = vecColumnForSearch(tenant, table, vecColIdx, len(a.queryVec), needNorm)
 		}
 		index = "filter-hnsw"
 		rows, err = idx.searchFiltered(searchCtx, a.queryVec, queryNorm, a.k, cache, filter)
@@ -1363,7 +1363,7 @@ func ragVecSearchCandidatesFiltered(ctx context.Context, env ExecEnv, a vecSearc
 		}
 		if !handled {
 			if !warm {
-				cache = getVecColumnCache(tenant, table, vecColIdx, needNorm)
+				cache = vecColumnForSearch(tenant, table, vecColIdx, len(a.queryVec), needNorm)
 			}
 			rows, err = ragVecTopKAllowed(searchCtx, filter.rows, len(a.queryVec), a.k, cache, distFn, needNorm)
 		}
@@ -1398,6 +1398,7 @@ func ragVecTopKAllowed(ctx context.Context, allowed []int, queryLen, k int, cach
 // all workers before returning any result or retrying a legacy column.
 func ragParallelVectorScan(count, k, workers int, scan func(int, int) (vecScoredHeap, error)) ([]vecScoredRow, error) {
 	results := make([]vecSearchWorkerResult, workers)
+	rank := rankVecWorkers(count, k, workers)
 	chunk := (count + workers - 1) / workers
 	var wg sync.WaitGroup
 	for worker := 0; worker < workers; worker++ {
@@ -1408,18 +1409,22 @@ func ragParallelVectorScan(count, k, workers int, scan func(int, int) (vecScored
 		}
 		// Score the final range here without allocating a worker closure.
 		if end == count {
-			results[worker].heapRows, results[worker].err = scan(start, end)
+			h, err := scan(start, end)
+			results[worker].finish(h, err, rank)
 			break
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			h, err := scan(start, end)
-			results[worker] = vecSearchWorkerResult{heapRows: h, err: err}
+			results[worker].finish(h, err, rank)
 		}()
 	}
 	wg.Wait()
 
+	if rank {
+		return mergeRankedVecWorkers(results, k)
+	}
 	return mergeVecSearchResults(results, k, count)
 }
 

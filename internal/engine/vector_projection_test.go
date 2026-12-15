@@ -71,6 +71,45 @@ func TestVecSearchProjectedSQLMatchesGeneralPath(t *testing.T) {
 	}
 }
 
+func TestVecReverseProjection(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() {
+		purgeVectorCachesFor("default", "reverse_hits")
+		_ = db.Close()
+	})
+	execSQL(t, db, `CREATE TABLE reverse_hits (id INT, v VECTOR, region INT)`)
+	execSQL(t, db, `INSERT INTO reverse_hits VALUES
+		(1, '[1,0]', 1), (2, '[-1,0]', 1), (3, '[0,1]', 1), (4, '[-1,0]', 1),
+		(5, '[0,1]', 1), (6, '[-1,0]', 1), (7, '[1,0]', 1), (8, '[0,1]', 2)`)
+	const search = `VEC_SEARCH('reverse_hits', 'v', '[1,0]', 8) AS hits`
+	const filtered = `VEC_SEARCH_FILTERED('reverse_hits', 'v', '[1,0]', 8,
+		'{"pre_filter":{"equals":{"region":1}},"max_distance":1}') AS hits`
+	for _, tc := range []struct{ source, projection, order string }{
+		{search, "id, _vec_rank", "_vec_rank DESC LIMIT 4 OFFSET 1"},
+		{search, "id, _vec_rank", "hits._vec_distance DESC LIMIT 4 OFFSET 1"},
+		{search, "id, _vec_rank, _vec_similarity AS score", "score ASC LIMIT 2 OFFSET 3"},
+		{search, "id, _vec_distance", "_vec_distance DESC"},
+		{search, "id", "_vec_rank DESC OFFSET 8"},
+		{search, "id", "_vec_distance DESC LIMIT 0"},
+		{search, "id AS _vec_rank", "_vec_rank DESC LIMIT 4"},
+		{filtered, "id, _vec_rank, _vec_similarity", "hits._vec_similarity ASC LIMIT 2 OFFSET 1"},
+	} {
+		from := "SELECT " + tc.projection + " FROM " + tc.source
+		order := " ORDER BY " + tc.order
+		query := from + order
+		// WHERE forces materialization and the general stable SQL sort.
+		want := execSQL(t, db, from+" WHERE 1 = 1"+order)
+		got := execSQL(t, db, query)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: got %v, want %v", query, got, want)
+		}
+		columns, err := ExecuteColumnar(t.Context(), db, "default", mustParse(query))
+		if err != nil || !reflect.DeepEqual(*columns, columnarFromRows(want)) {
+			t.Fatalf("%s: got columns %v/%v, want %v", query, columns, err, want)
+		}
+	}
+}
+
 func BenchmarkVecSearchSQLProjection(b *testing.B) {
 	for _, tc := range []struct{ width, k int }{{4, 20}, {36, 200}} {
 		b.Run(fmt.Sprintf("columns=%d/k=%d", tc.width, tc.k), func(b *testing.B) {

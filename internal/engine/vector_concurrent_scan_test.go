@@ -32,6 +32,7 @@ func TestVecFlatRankingAllowsConcurrentWrites(t *testing.T) {
 	for _, test := range []struct {
 		name, metric string
 		fallback     bool
+		oversized    bool
 		writes       []string
 	}{
 		{name: "metadata", metric: "l2", writes: []string{`UPDATE vec_docs SET id = 1000 WHERE id = 0`}},
@@ -44,6 +45,7 @@ func TestVecFlatRankingAllowsConcurrentWrites(t *testing.T) {
 			`UPDATE vec_docs SET embedding = NULL WHERE id = 3`,
 			`INSERT INTO vec_docs VALUES (1000, '[1,0,0,0]'), (1001, '[1,0,0,0]')`,
 		}},
+		{name: "oversized column", metric: "cosine", oversized: true, writes: []string{`UPDATE vec_docs SET embedding = '[1,0,0,0]' WHERE id = 2`}},
 		{name: "reserve exhausted", metric: "l2", fallback: true, writes: []string{`DELETE FROM vec_docs WHERE id < 40`}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -60,7 +62,13 @@ func TestVecFlatRankingAllowsConcurrentWrites(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cache := getVecColumnCache(tenant, table, col, needNorm)
+			if test.oversized {
+				isolateVecColumnCacheForBudgetTest(t, 1)
+			}
+			cache := vecColumnForSearch(tenant, table, col, len(args.queryVec), needNorm)
+			if (cache.direct != nil) != test.oversized {
+				t.Fatal("unexpected column layout")
+			}
 			resume := make(chan struct{})
 			resumeScan := sync.OnceFunc(func() { close(resume) })
 			defer resumeScan()
@@ -101,9 +109,15 @@ func TestVecFlatRankingAllowsConcurrentWrites(t *testing.T) {
 			}
 			resumeScan()
 			got := <-read
+			if db.IsTablePinnedForStream(table) {
+				t.Fatal("ranking left a stream pin on the source table")
+			}
 			current, col, err := vecSearchSource(db, tenant, args)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if test.oversized && current == table {
+				t.Fatal("writer modified the direct scan's table in place")
 			}
 			key := vecSearchColumnCacheKey{source: current, tenant: tenant, table: current.Name, colIdx: col}
 			if _, refreshed := currentVecColumnCache(key, needNorm); refreshed != test.fallback {

@@ -8,7 +8,7 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-func isolateVecColumnCacheForBudgetTest(t *testing.T, limit uint64) {
+func isolateVecColumnCacheForBudgetTest(t testing.TB, limit uint64) {
 	t.Helper()
 	vecSearchColumnCacheMu.Lock()
 	savedEntries, savedSnapshot := vecSearchColumnCache, vecSearchColumnCacheSnapshot.Load()

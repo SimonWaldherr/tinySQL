@@ -186,6 +186,27 @@ func (hits *rankedSearchRows) orderedBy(index int, desc bool) bool {
 	return desc && index == vecSourceSimilarity || !desc && (index == vecSourceRank || index == vecSourceDistance)
 }
 
+// Reverse score order by group. The general SQL sort preserves the original
+// rank within ties, including when OFFSET or LIMIT splits a group.
+func (hits *rankedSearchRows) vectorTieBounds(i, column int) (int, int) {
+	value := func(pos int) float64 {
+		d := hits.vectors[pos].distance
+		if column == vecSourceSimilarity {
+			return vecSimilarityFromDistance(hits.metric, d)
+		}
+		return d
+	}
+	key := value(i)
+	lo, hi := i, i+1
+	for lo > 0 && value(lo-1) == key {
+		lo--
+	}
+	for hi < len(hits.vectors) && value(hi) == key {
+		hi++
+	}
+	return lo, hi
+}
+
 func (hits *rankedSearchRows) project(env ExecEnv, s *Select, table *storage.Table, columns *ColumnarResultSet) (*ResultSet, bool, error) {
 	metadata, count := vecSourceMetadata, len(hits.vectors)
 	if hits.text {
@@ -220,6 +241,7 @@ func (hits *rankedSearchRows) project(env ExecEnv, s *Select, table *storage.Tab
 		names = append(names, name)
 		projections = append(projections, retrievalSourceColumn{key: output, index: index})
 	}
+	var reverseKey int
 	if len(s.OrderBy) == 1 {
 		order := s.OrderBy[0]
 		key := strings.ToLower(order.Col)
@@ -234,7 +256,10 @@ func (hits *rankedSearchRows) project(env ExecEnv, s *Select, table *storage.Tab
 			return nil, false, nil
 		}
 		if !hits.orderedBy(col.index, order.Desc) {
-			return nil, false, nil
+			if hits.text || !hits.orderedBy(col.index, !order.Desc) {
+				return nil, false, nil
+			}
+			reverseKey = col.index
 		}
 		// Row-shaped results also carry an unprojected ORDER BY key.
 		if projected < 0 && columns == nil {
@@ -261,30 +286,37 @@ func (hits *rankedSearchRows) project(env ExecEnv, s *Select, table *storage.Tab
 	if s.Limit != nil {
 		end = start + min(end-start, *s.Limit)
 	}
+	var result *ResultSet
 	if columns != nil {
 		*columns = newColumnarResult(names, end-start)
-		for i := start; i < end; i++ {
-			if (i-start)&63 == 0 {
-				if err := checkCtx(env.ctx); err != nil {
-					return nil, true, err
-				}
-			}
-			row := table.Rows[hits.rowID(i)]
-			for c, col := range projections {
-				columns.Values[c] = append(columns.Values[c], hits.value(row, i, col.index))
-			}
-		}
 		columns.RowCount = end - start
-		return nil, true, nil
+	} else {
+		result = &ResultSet{Cols: names, Rows: make([]Row, 0, end-start)}
 	}
-	result := &ResultSet{Cols: names, Rows: make([]Row, 0, end-start)}
-	for i := start; i < end; i++ {
-		if (i-start)&63 == 0 {
+	lo, hi := count, count
+	for pos := start; pos < end; pos++ {
+		if (pos-start)&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
 				return nil, true, err
 			}
 		}
+		i := pos
+		if reverseKey != 0 {
+			i = count - 1 - pos
+			if reverseKey != vecSourceRank {
+				if i < lo {
+					lo, hi = hits.vectorTieBounds(i, reverseKey)
+				}
+				i = lo + (hi - 1 - i)
+			}
+		}
 		source := table.Rows[hits.rowID(i)]
+		if columns != nil {
+			for c, col := range projections {
+				columns.Values[c] = append(columns.Values[c], hits.value(source, i, col.index))
+			}
+			continue
+		}
 		row := make(Row, len(projections))
 		for _, col := range projections {
 			row[col.key] = hits.value(source, i, col.index)

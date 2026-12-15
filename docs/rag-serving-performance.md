@@ -113,11 +113,9 @@ to an unsigned decimal byte count at startup. Zero disables retention.
 The estimate includes packed vector capacity, row metadata, norms and
 update overrides. Warm lookups read the immutable snapshot without locking.
 
-An oversized column remains available to the request that built it and
-waiting callers that need the same table version and compatible norms.
-Later requests can rebuild it. This budget applies to published column
-entries. Builds use private memory, and a compact graph can hold shared
-packed vectors after their column cache entry is evicted.
+The budget limits published entries. A packed build that exceeds its estimate
+can still serve the builder and waiting callers with compatible requests.
+A compact graph can retain borrowed vectors after the source column is evicted.
 
 In the pressure benchmark, sixteen SQL searches visit distinct 4,096-row
 corpora with 64-dimensional vectors. With an 8 MiB budget, retained columns
@@ -137,13 +135,68 @@ TINYSQL_RAG_CACHE_VECTOR_COLUMN_BYTES=8388608 GOMAXPROCS=2 \
   -bench '^BenchmarkVecColumnCachePressure$' -benchmem -benchtime=200ms -count=5
 ```
 
+### Vector columns larger than the cache
+
+When a native `VECTOR` column is unlikely to fit, tinySQL reads the table
+directly. It estimates the space for a dense column from the row count,
+query width, a small sample of stored widths and per-row metadata. This
+avoids a full counting pass before a warm ANN lookup. Sparse or mixed-width
+columns can be overestimated or underestimated. The setting does not cap
+total memory used by a query.
+
+- Exact searches still score every eligible row. A concurrent flat scan
+  pins the source table while its read lock is released. If a writer
+  replaces the table, ranking runs again against the current version.
+  Backends without snapshot pins keep the read lock.
+- A warm HNSW or IVF index reads just the vectors needed for scoring.
+  `VEC_WARM` can still build the index and report dimensions. It scans
+  the direct column for statistics and leaves no packed copy behind.
+- A fresh HNSW build borrows vector slices and computes cosine norms once
+  per admitted row. Its temporary headers, validity flags and optional
+  norms cost 25 or 33 bytes per row on 64-bit systems. The graph and any
+  persisted topology have separate memory costs.
+- IVF uses physical positions directly when all rows have the requested
+  dimension. For sparse or mixed columns it allocates an ID list sized to
+  the matching rows. The final inverted lists still store physical IDs.
+
+The figures below measure Go bytes allocated per operation, excluding
+source data setup and SQL projection. They are medians of five runs
+against `896c408` on an Apple M2 Max with Go 1.27.5 and four Go workers.
+Flat uses the default 256 MiB budget. The smaller ANN fixtures use a
+1 MiB column budget to exercise the same decision.
+
+| Workload | Previous B/op | Current B/op |
+| --- | ---: | ---: |
+| First exact cosine top 10, 1,000,000 × 32 | 289,051,408 | 3,168 |
+| Five exact searches, same corpus, per search | 289,040,163 | 2,464 |
+| Warm HNSW, 8,192 × 96, changing queries | 6,587,557 | 192 |
+| Warm IVF, same queries | 6,563,397 | 192 |
+| First HNSW build and search, 4,096 × 384 | 14,391,984 | 1,803,776 |
+
+Median time per exact search in the five-query runs fell from 62.5 to
+15.9 ms. Timings varied with host load. With both the default and 1 MiB
+budgets, recall@20 on 64 held-out queries against 12,000 × 128 vectors
+remained 100% for IVF and 99.69% for HNSW against the exact results.
+
+```sh
+go test ./internal/engine -run '^$' -cpu=4 -count=5 -benchmem \
+  -bench '^BenchmarkVecOversized(Flat|HNSWBuild)$' -benchtime=1x
+go test ./internal/engine -run '^$' -cpu=4 -count=5 -benchmem \
+  -bench '^BenchmarkVecOversizedFlat$' -benchtime=5x
+go test ./internal/engine -run '^$' -cpu=4 -count=5 -benchmem \
+  -bench '^BenchmarkVecOversizedANN$' -benchtime=100x
+TINYSQL_RAG_CACHE_VECTOR_COLUMN_BYTES=1048576 go test ./internal/engine \
+  -run '^$' -cpu=4 -bench '^BenchmarkVecSearchRecallByIndex$' -benchtime=64x
+```
+
 ## Selective vector filters
 
 An exact `RAG_SEARCH` or `VEC_SEARCH_FILTERED` on a native `VECTOR` column
 can score the eligible rows directly. The small-filter path applies when
 the filter admits at most 64 rows and at most one sixteenth of the table.
 A current column cache still takes precedence. Applications that
-repeatedly query the same corpus can use `VEC_WARM` to amortize cosine norms.
+repeatedly query a column that fits the cache can use `VEC_WARM` to amortize
+cosine norms.
 
 `BenchmarkRAGSparseVectorSQL` retrieves six hits from 8,192 vectors of 128
 dimensions. An already resolved, indexed region filter admits 32 rows. The
@@ -193,7 +246,7 @@ authorized-row order. Reuse requires the same source table, version, filter,
 column and dimension. A complete array costs up to 64 KiB per filter,
 charged against the existing filter cache budget. Cancellation or a legacy
 JSON vector prevents publishing a partial array. Legacy vectors fall back
-to the shared column cache. A compatible warm column still takes precedence.
+to the regular column lookup. A compatible warm column still takes precedence.
 Explicit HNSW searches keep their existing index selection.
 
 For repeated cosine queries with at least 64 dimensions and 128 rows per
@@ -355,7 +408,7 @@ runs on an Apple M2 Max with Go 1.27.5. Wall times varied under load.
 In an isolated follow-up with `GOMAXPROCS=4` and six samples of 2,000
 queries per version, the filtered six-hit query slowed from 130 to 144 µs.
 Repeated scans over scattered table cells can cost more than scanning
-a packed column. Use `VEC_WARM` to prepare the shared column explicitly.
+a packed column. Use `VEC_WARM` to prepare a shared column that fits the cache.
 
 In a separate single-worker comparison, the hybrid query with scores
 used 838 → 607 µs of CPU time per query. This measures user and system
@@ -380,11 +433,13 @@ GOMAXPROCS=4 go test ./internal/engine -run '^$' \
 
 Direct column projections from `VEC_SEARCH`, `VEC_TOP_K`, and
 `VEC_SEARCH_FILTERED` can materialize only the requested page. The executor
-uses the search order for ascending `_vec_rank` or `_vec_distance` and
-descending `_vec_similarity`, including when the SELECT aliases that column.
-Ranks count from the start of the search results. The SQL driver receives
-these projections in columnar form. Queries with other sorts, expressions or
-an outer filter use the general projection path.
+can read the hits in either direction for a single `ORDER BY` key on
+`_vec_rank`, `_vec_distance` or `_vec_similarity`, including aliases.
+Reversing the score order preserves the original ranks within each tie,
+even when `OFFSET` or `LIMIT` cuts through the group. Rank numbers always
+refer to the original search. The SQL driver receives the same page in
+columnar form. Other sort keys, expressions and outer filters use the
+general projection path. See the [sorting benchmarks](vector-pruning-selection.md#sorting-benchmarks).
 
 Flat cosine scans with cached, bounded norms can compare the dot product
 against a conservative cutoff before dividing. An outward rounding step
@@ -917,10 +972,13 @@ limit across databases. Set `TINYSQL_RAG_CACHE_FILTERED_ANN_BYTES` to an
 unsigned decimal byte count at startup. Zero disables retention.
 
 The estimate includes graph headers and link capacities, the authorization
-filter, and the graph's vector storage. A cold compact graph owns its packed
-vectors. A warm compact graph is charged for each source segment it touches
-and each borrowed update payload, including any spare backing capacity.
-Graphs sharing a segment can each be charged for it.
+filter, and the graph's vector storage. A cold compact graph packs the
+allowed vectors when they fit the column budget. Otherwise it uses the
+graph's physical row IDs to read the allowed cells directly. A compact graph
+built from a warm column is charged for each source segment it touches and
+each borrowed update payload, including spare capacity. Graphs sharing a
+segment can each be charged for it. Different query dimensions use separate
+graphs even for the same filter and metric.
 
 An oversized graph serves its caller and compatible requests already waiting
 for that build. Publishing or bypassing a new version retires obsolete
@@ -1036,12 +1094,10 @@ in contiguous stretches. Only a changed row needs an override lookup.
 single update. At 64 dimensions the median went from 6.46 to 4.62 ms at 320
 B/op and one allocation in both runs. The timing samples varied considerably.
 
-IVF construction counts admitted row IDs before allocating their temporary
-list when the cache has complete adjacent segments and no overrides. Sparse
-or empty vector columns therefore allocate for valid vectors rather than the
-whole corpus. Final centroid assignments use bytes (at most 64 centroids), then
-scatter physical row IDs stably into disjoint, capacity-clipped slices of one
-integer arena. Training arithmetic, centroid assignments, nil empty lists and
+IVF construction counts admitted rows before allocating a temporary
+ID list. Dense and empty inputs need no list. Final centroid assignments
+use bytes (at most 64 centroids), then scatter physical row IDs stably into
+disjoint, capacity-clipped slices of one integer arena. Training arithmetic, centroid assignments, nil empty lists and
 query ordering remain unchanged. Row collection from noncanonical caches keeps
 the existing resolver path.
 HNSW validation also resolves each row once, using direct contiguous reads
@@ -1067,8 +1123,9 @@ control still copies its override map, with the same added summary-state cost.
 
 The IVF build fixture uses eight dimensions and excludes column-cache setup.
 The row-ID collector alone changes from 8,003,584 to 8,192 B/op for the sparse
-million-row case, and to zero for an empty column. Its dense-million-row control
-retains the same 8,003,584 B/op. Row validation remains allocation-free.
+million-row case, and to zero for an empty column. The dense-million-row control
+at that revision used 8,003,584 B/op. The current collector skips that
+allocation.
 
 The repeated flat warm-statistics helper excludes cache construction, its first
 summary scan, ANN work and SQL result maps. With a million four-dimensional

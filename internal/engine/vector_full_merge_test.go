@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -224,5 +225,58 @@ func TestVectorFullMergeFallbacks(t *testing.T) {
 			}
 			assertVecResultBits(t, got, want)
 		})
+	}
+}
+
+func TestVectorRankedWorkerPrefixes(t *testing.T) {
+	const count = 8195
+	input := vectorHeapTestRows(count)
+	want := slices.Clone(input)
+	slices.SortFunc(want, func(a, b vecScoredRow) int {
+		if order := cmp.Compare(a.distance, b.distance); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.rowIdx, b.rowIdx)
+	})
+	for _, workers := range []int{2, 3, 8, vecMergeMaxRuns, vecMergeMaxRuns + 1} {
+		for _, k := range []int{count / 2, count * 3 / 4, count - 1, count, math.MaxInt} {
+			t.Run(fmt.Sprintf("workers%d/k%d", workers, k), func(t *testing.T) {
+				got, err := ragParallelVectorScan(count, k, workers, func(start, end int) (vecScoredHeap, error) {
+					h := newScoredHeap(k, end-start)
+					for _, row := range input[start:end] {
+						pushTopK(h, row.rowIdx, row.distance, k)
+					}
+					return *h, nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertVecResultBits(t, got, want[:min(k, count)])
+			})
+		}
+	}
+}
+
+func TestVectorRankedWorkerErrorsAndEmptyRuns(t *testing.T) {
+	const count, k, workers = 8192, 7000, 4
+	first := errors.New("first worker error")
+	got, err := ragParallelVectorScan(count, k, workers, func(start, end int) (vecScoredHeap, error) {
+		switch start {
+		case 0:
+			return vecScoredHeap{{rowIdx: 1}}, nil
+		case count / workers:
+			return nil, first
+		default:
+			return nil, errors.New("later worker error")
+		}
+	})
+	if err != first || got != nil {
+		t.Fatalf("got %v, %v, want the first worker error", got, err)
+	}
+	got, err = ragParallelVectorScan(count, k, workers, func(start, end int) (vecScoredHeap, error) {
+		return make(vecScoredHeap, 0, end-start), nil
+	})
+	if err != nil || got != nil {
+		t.Fatalf("empty runs returned %v, %v", got, err)
 	}
 }

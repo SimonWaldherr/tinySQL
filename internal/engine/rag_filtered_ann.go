@@ -25,6 +25,7 @@ type ragFilteredANNKey struct {
 	table   *storage.Table
 	version int
 	colIdx  int
+	dims    int
 	metric  string
 	filter  *ragRowFilter
 }
@@ -60,7 +61,7 @@ func ragFilteredANNCacheLimit() uint64 {
 }
 
 func getRAGFilteredANNIndex(ctx context.Context, tenant string, table *storage.Table, colIdx int, metric string, dims int, filter *ragRowFilter, cache vecSearchColumnCacheEntry) (*vecHNSWIndex, error) {
-	key := ragFilteredANNKey{tenant: tenant, table: table, version: table.Version, colIdx: colIdx, metric: metric, filter: filter}
+	key := ragFilteredANNKey{tenant: tenant, table: table, version: table.Version, colIdx: colIdx, dims: dims, metric: metric, filter: filter}
 	ragFilteredANNCache.RLock()
 	idx := ragFilteredANNCache.entries[key].idx
 	ragFilteredANNCache.RUnlock()
@@ -184,7 +185,9 @@ func ragFilteredANNBytes(key ragFilteredANNKey, idx *vecHNSWIndex, source vecSea
 			bytes += uint64(cap(segment.data))*8 + uint64(cap(segment.vectors))*uint64(unsafe.Sizeof([]float64(nil))) +
 				uint64(cap(segment.norms))*8 + uint64(cap(segment.valid))
 		}
-		if source.table != nil {
+		if local.direct != nil {
+			bytes += uint64(unsafe.Sizeof(*local.direct))
+		} else if source.table != nil {
 			bytes += ragFilteredANNBorrowedBytes(source, idx.filteredRows)
 		}
 	}
@@ -237,8 +240,13 @@ func buildColdRAGFilteredANNIndex(ctx context.Context, tenant string, table *sto
 	}
 	needNorm := metricNeedsNorms(metric)
 	if !compact {
-		cache := getVecColumnCache(tenant, table, colIdx, needNorm)
+		cache := vecColumnForSearch(tenant, table, colIdx, dims, needNorm)
 		return buildRAGFilteredANNIndex(ctx, table, metric, dims, cache, filter)
+	}
+	if vecColumnOverBudget(table, colIdx, dims, needNorm, filter.rows) {
+		local := directVecColumn(table, colIdx, len(filter.rows))
+		idx.filteredCache = &local
+		return idx.buildFilteredGraph(ctx, vecSearchColumnCacheEntry{}, filter.rows)
 	}
 	// Gather row headers only. The usual segment builder then owns its packed
 	// vector payloads and computes norms only for the allowed rows.
@@ -266,8 +274,12 @@ func (idx *vecHNSWIndex) buildFilteredGraph(ctx context.Context, buildCache vecS
 	if compact {
 		buildCache = *idx.filteredCache
 		idx.filteredRows = append([]int(nil), rows...)
+		if buildCache.direct != nil {
+			buildCache.direct.ids = idx.filteredRows
+		}
 		arena = &hnswBuildArena{batchLayers: true}
 	}
+	build := buildCache.forGraphBuild(idx.metric)
 	idx.levels = make([]int, buildCache.rowCount())
 	idx.neighbors = make([][][]int, buildCache.rowCount())
 	visited := acquireVisited(buildCache.rowCount())
@@ -283,8 +295,8 @@ func (idx *vecHNSWIndex) buildFilteredGraph(ctx context.Context, buildCache vecS
 		if compact {
 			rowIdx = pos
 		}
-		if validCacheRow(buildCache, rowIdx, idx.dims) {
-			idx.insertHNSWNodeWithArena(rowIdx, buildCache, visited, scratch, arena)
+		if build.loadGraphRow(&buildCache, rowIdx, idx.dims) {
+			idx.insertHNSWNodeWithArena(rowIdx, build, visited, scratch, arena)
 		}
 	}
 	return idx, nil
@@ -317,6 +329,10 @@ func compactRAGFilterCache(ctx context.Context, cache vecSearchColumnCacheEntry,
 	compact, err := canCompactRAGFilter(ctx, rows, cache.rowCount())
 	if !compact || err != nil {
 		return nil, err
+	}
+	if cache.direct != nil {
+		local := directVecColumn(cache.table, cache.direct.col, len(rows))
+		return &local, nil
 	}
 	segment := vecColumnSegment{vectors: make([][]float64, len(rows)), valid: make([]bool, len(rows))}
 	if needNorm {

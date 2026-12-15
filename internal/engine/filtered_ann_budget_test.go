@@ -33,7 +33,7 @@ func TestFilteredANNBudgetChargesOwnedAndBorrowedCapacity(t *testing.T) {
 		table.Rows = append(table.Rows, []any{[]float64{float64(id + 1), 1}})
 	}
 	filter := &ragRowFilter{rows: []int{0, 4, 8, 24}}
-	key := ragFilteredANNKey{table: table, metric: "l2", filter: filter}
+	key := ragFilteredANNKey{table: table, dims: 2, metric: "l2", filter: filter}
 	source := vecSearchColumnCacheEntry{
 		table: table, rows: len(table.Rows),
 		segments: []vecColumnSegment{
@@ -81,7 +81,7 @@ func TestFilteredANNByteBudgetRetiresGenerationsAndEvicts(t *testing.T) {
 	}
 	old := lookup(a, cacheA, filterA)
 	other := lookup(b, cacheB, filterB)
-	otherKey := ragFilteredANNKey{tenant: tenant, table: b, version: b.Version, metric: "l2", filter: filterB}
+	otherKey := ragFilteredANNKey{tenant: tenant, table: b, version: b.Version, dims: 2, metric: "l2", filter: filterB}
 	ragFilteredANNCache.Lock()
 	otherCharge := ragFilteredANNCache.entries[otherKey].bytes
 	limit := ragFilteredANNCache.bytes
@@ -112,7 +112,7 @@ func TestFilteredANNByteBudgetRetiresGenerationsAndEvicts(t *testing.T) {
 	ragFilteredANNCache.maxBytes = limit - 1
 	ragFilteredANNCache.Unlock()
 	next := lookup(c, cacheC, filterC)
-	nextKey := ragFilteredANNKey{tenant: tenant, table: c, version: c.Version, metric: "l2", filter: filterC}
+	nextKey := ragFilteredANNKey{tenant: tenant, table: c, version: c.Version, dims: 2, metric: "l2", filter: filterC}
 	ragFilteredANNCache.Lock()
 	record := ragFilteredANNCache.entries[nextKey]
 	if len(ragFilteredANNCache.entries) != 1 || record.idx != next || ragFilteredANNCache.bytes != record.bytes {

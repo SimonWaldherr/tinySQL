@@ -123,12 +123,14 @@ func TestIVFValidRowsMatchesLegacyLayouts(t *testing.T) {
 				}
 				for _, dims := range []int{0, 2, 3, 4} {
 					want := legacyIVFValidRows(view, dims)
-					got := validVectorRows(view, dims)
-					if !reflect.DeepEqual(got, want) {
-						t.Fatalf("dims%d: rows=%v, want %v", dims, got, want)
+					got, err := validVectorRows(t.Context(), view, dims)
+					if err != nil || got.count != len(want) || cap(got.ids) != len(got.ids) {
+						t.Fatalf("dims%d: rows=%v, want %v, err = %v", dims, got, want, err)
 					}
-					if view.directScanSegments(0, view.rows) && cap(got) != len(got) {
-						t.Fatalf("direct collection retained capacity %d for %d valid rows", cap(got), len(got))
+					for i, row := range want {
+						if got.at(i) != row {
+							t.Fatalf("dims%d: row %d = %d, want %d", dims, i, got.at(i), row)
+						}
 					}
 				}
 			})

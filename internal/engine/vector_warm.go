@@ -130,7 +130,7 @@ func (f *VecWarmTableFunc) Execute(ctx context.Context, args []Expr, env ExecEnv
 	}, nil
 }
 
-// warmVectorStructures builds the column cache, norms (cosine), and the
+// warmVectorStructures prepares the column (packed when it fits) and the
 // requested ANN index for the given column. It returns basic statistics,
 // including how many distinct vector lengths were seen among valid rows
 // (distinctDims) and how many otherwise-valid rows were excluded from the
@@ -138,7 +138,7 @@ func (f *VecWarmTableFunc) Execute(ctx context.Context, args []Expr, env ExecEnv
 // (excludedRows) — e.g. when old and new embedding dimensionalities briefly
 // coexist in the same column during a migration.
 func warmVectorStructures(ctx context.Context, tenant string, table *storage.Table, colIdx int, metric, indexMode string) (rowCount, vectorCount, dims, distinctDims, excludedRows int, err error) {
-	cache := getVecColumnCache(tenant, table, colIdx, metricNeedsNorms(metric))
+	cache := vecColumnForSearch(tenant, table, colIdx, 0, metricNeedsNorms(metric))
 	rowCount = cache.rowCount()
 	shape := cache.columnShape()
 	vectorCount, dims, distinctDims, excludedRows = shape.vectors, shape.dims, shape.distinctDims, shape.excluded
