@@ -77,6 +77,19 @@ func TestRetrievalPreFilterRunsBeforeVectorFTSAndRRF(t *testing.T) {
 		}
 	}
 
+	// Reuse the text ranking with a wider window and two different embeddings.
+	// Only the lexical hit should stay fixed when the vector order reverses.
+	for i, vector := range []string{"[1,0]", "[0,1]"} {
+		result := execSQL(t, db, `SELECT chunk_id, _vec_rank, _fts_rank
+			FROM HYBRID_SEARCH('acl_chunks','embedding','body','secret','`+vector+`',2,
+				'{"candidate_k":2,"pre_filter":{"equals":{"tenant_id":"acme"}}}')
+			ORDER BY _vec_rank`)
+		if len(result.Rows) != 2 || result.Rows[i]["chunk_id"] != "allowed-hit" || result.Rows[i]["_fts_rank"] != 1 ||
+			result.Rows[1-i]["chunk_id"] != "allowed-next" || result.Rows[1-i]["_fts_rank"] != nil {
+			t.Fatalf("embedding %s: unexpected ranks %v", vector, result.Rows)
+		}
+	}
+
 	// Context expansion must obey exactly the same boundary. blocked-best is a
 	// neighboring chunk in doc-a and would previously be added after a correct
 	// retrieval hit unless the expansion source were restricted too.

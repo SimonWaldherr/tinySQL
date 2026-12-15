@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"math"
 	"reflect"
 	"testing"
 
@@ -17,6 +18,21 @@ func TestRAGParallelFilteredVectorSearch(t *testing.T) {
 	// Split an uneven number of permitted rows across workers. The last
 	// row exercises fallback after other workers have already scored hits.
 	testRAGDirectVectorSearch(t, "rag_parallel_exact_vector", 4*5003, 4)
+}
+
+func TestRAGCanceledScanSkipsLegacyFallback(t *testing.T) {
+	table := storage.NewTable("mixed", []storage.Column{{Name: "v", Type: storage.VectorType}}, false)
+	table.Rows = [][]any{{[]float64{1}}, {"[2]"}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	distance := func([]float64, float64) (float64, bool) {
+		cancel()
+		return 0, true
+	}
+	hits, handled, err := ragVecTopKTableRows(ctx, table, 0, []int{0, 1}, 1, 1, distance, ragVecTableScanOptions{nativeOnly: true})
+	if !handled || !errors.Is(err, context.Canceled) || len(hits) != 0 {
+		t.Fatalf("canceled before legacy cell: handled=%t, hits=%v, err=%v", handled, hits, err)
+	}
 }
 
 func testRAGDirectVectorSearch(t *testing.T, name string, rows, stride int) {
@@ -165,6 +181,14 @@ func TestRAGCachedCosineBatches(t *testing.T) {
 			v = v[:dims-1]
 		case 2:
 			// A zero vector has no cosine similarity.
+		case 3:
+			v[0], v[1] = math.MaxFloat64, math.MaxFloat64
+		case 4:
+			v[0] = math.SmallestNonzeroFloat64
+		case 5:
+			v[0] = math.NaN()
+		case 6:
+			v[0], v[1] = 1, float64(i%32)*0x1p-30
 		default:
 			v[0], v[1] = 1, float64(i%13-6)
 		}
@@ -172,15 +196,24 @@ func TestRAGCachedCosineBatches(t *testing.T) {
 	}
 	cache := buildVecColumnCache(table, 0, true)
 	query := make([]float64, dims)
-	query[0] = 1
-	distance := buildVecDistanceFunc("cosine", query, 1)
-	opts := ragVecTableScanOptions{nativeOnly: true, needNorm: true, newNorms: make([]float64, count)}
-	for _, k := range []int{6, 6, 512, count} {
-		got, handled, err := ragVecTopKTableRows(t.Context(), table, 0, ids, dims, k, distance, opts)
+	opts := ragVecTableScanOptions{nativeOnly: true, needNorm: true, newNorms: make([]float64, count), query: query}
+	// Reuse only the row norms across changes in query direction, scale and k.
+	var distance vecDistanceFunc
+	for _, tc := range []struct {
+		x, y float64
+		k    int
+	}{
+		{1, 0, 6}, {1, 0, 6}, {-1, 2, 1}, {1, -3, 512}, {1, 0, count},
+		{0, 0, 6}, {1e-200, 0, 7}, {1e200, 1e200, 7},
+	} {
+		query[0], query[1] = tc.x, tc.y
+		opts.queryNorm = vectorL2Norm(query)
+		distance = buildVecDistanceFunc("cosine", query, opts.queryNorm)
+		got, handled, err := ragVecTopKTableRows(t.Context(), table, 0, ids, dims, tc.k, distance, opts)
 		if !handled || err != nil {
-			t.Fatalf("direct cosine k=%d: handled=%t, err=%v", k, handled, err)
+			t.Fatalf("direct cosine %+v: handled=%t, err=%v", tc, handled, err)
 		}
-		assertVecResultBits(t, got, referenceFilteredVectorScores(ids, dims, k, cache, distance, true))
+		assertVecResultBits(t, got, referenceFilteredVectorScores(ids, dims, tc.k, cache, distance, true))
 		if opts.newNorms != nil {
 			opts.cachedNorms, opts.newNorms = opts.newNorms, nil
 		}

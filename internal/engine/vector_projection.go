@@ -97,20 +97,21 @@ var hybridScoreColumns = []string{
 
 var vecSourceMetadata = hybridScoreColumns[:3:3]
 
-// SelectForRankedVectorColumns identifies direct projections that may use
-// vector search's rank order. Source columns are bound at execution time.
-func SelectForRankedVectorColumns(s *Select) bool {
-	return rankedVecSelectFunction(s) != nil
+// SelectForRankedSearchColumns identifies projections that can use the
+// search engine's rank order. Source columns are bound at execution time.
+func SelectForRankedSearchColumns(s *Select) bool {
+	return rankedSearchFunction(s) != nil
 }
 
-func rankedVecSelectFunction(s *Select) TableFunction {
+func rankedSearchFunction(s *Select) TableFunction {
 	if s == nil || s.From.TableFunc == nil || s.From.Subquery != nil || s.Distinct || len(s.OrderBy) > 1 ||
 		(s.Limit != nil && *s.Limit < 0) {
 		return nil
 	}
 	fn, _ := GetTableFunc(s.From.TableFunc.Name)
 	switch fn.(type) {
-	case *VecSearchTableFunc, *VecTopKTableFunc, *VecSearchFilteredTableFunc:
+	case *VecSearchTableFunc, *VecTopKTableFunc, *VecSearchFilteredTableFunc,
+		*FTSSearchTableFunc, *FTSSearchFilteredTableFunc:
 		if canProjectRetrievalSearch(ExecEnv{}, s, fn) {
 			return fn
 		}
@@ -118,14 +119,13 @@ func rankedVecSelectFunction(s *Select) TableFunction {
 	return nil
 }
 
-// executeRankedVecSelect can project the requested page directly when the
-// executor can use the order returned by vector search. If column binding
-// needs the general resolver, pass it the existing hits without re-ranking.
-func executeRankedVecSelect(env ExecEnv, s *Select, columns *ColumnarResultSet) (*ResultSet, []Row, bool, error) {
+// Project a page directly from ranked hits. If binding or ordering needs
+// the general resolver, pass it the same hits without repeating the search.
+func executeRankedSearch(env ExecEnv, s *Select, columns *ColumnarResultSet) (*ResultSet, []Row, bool, error) {
 	if env.applyOuter != nil || env.triggerRow != nil {
 		return nil, nil, false, nil
 	}
-	fn := rankedVecSelectFunction(s)
+	fn := rankedSearchFunction(s)
 	if fn == nil {
 		return nil, nil, false, nil
 	}
@@ -133,20 +133,66 @@ func executeRankedVecSelect(env ExecEnv, s *Select, columns *ColumnarResultSet) 
 	if err := fn.ValidateArgs(call.Args); err != nil {
 		return nil, nil, true, fmt.Errorf("%s: %v", call.Name, err)
 	}
-	table, hits, metric, err := projectedVecCandidates(env, s, fn)
+	var table *storage.Table
+	var hits rankedSearchRows
+	var err error
+	switch fn.(type) {
+	case *FTSSearchTableFunc, *FTSSearchFilteredTableFunc:
+		hits.text = true
+		table, hits.fts, err = projectedFTSCandidates(env, s, fn)
+	default:
+		table, hits.vectors, hits.metric, err = projectedVecCandidates(env, s, fn)
+	}
 	if err != nil {
 		return nil, nil, true, err
 	}
-	result, ok, err := projectRankedVecSelect(env, s, table, hits, metric, columns)
+	result, ok, err := hits.project(env, s, table, columns)
 	if ok || err != nil {
 		return result, nil, true, err
 	}
-	return nil, projectedVecSourceRows(s, fn, table, hits, metric), true, nil
+	if hits.text {
+		return nil, projectedFTSSourceRows(s, fn, table, hits.fts), true, nil
+	}
+	return nil, projectedVecSourceRows(s, fn, table, hits.vectors, hits.metric), true, nil
 }
 
-func projectRankedVecSelect(env ExecEnv, s *Select, table *storage.Table, hits []vecScoredRow, metric string, columns *ColumnarResultSet) (*ResultSet, bool, error) {
+// Keep the native hit slices, including the distinction between an empty
+// full-text result and an empty vector result when binding score columns.
+type rankedSearchRows struct {
+	text    bool
+	fts     []ftsScored
+	vectors []vecScoredRow
+	metric  string
+}
+
+func (hits *rankedSearchRows) rowID(i int) int {
+	if hits.text {
+		return hits.fts[i].rowIdx
+	}
+	return hits.vectors[i].rowIdx
+}
+
+func (hits *rankedSearchRows) value(row []any, i, index int) any {
+	if hits.text {
+		return ftsProjectionValue(row, hits.fts[i], index, i+1)
+	}
+	return vecProjectionValue(row, hits.vectors[i], index, i+1, hits.metric)
+}
+
+func (hits *rankedSearchRows) orderedBy(index int, desc bool) bool {
+	if hits.text {
+		return desc && index == ftsSourceScore || !desc && index == ftsSourceRank
+	}
+	return desc && index == vecSourceSimilarity || !desc && (index == vecSourceRank || index == vecSourceDistance)
+}
+
+func (hits *rankedSearchRows) project(env ExecEnv, s *Select, table *storage.Table, columns *ColumnarResultSet) (*ResultSet, bool, error) {
+	metadata, count := vecSourceMetadata, len(hits.vectors)
+	if hits.text {
+		metadata, count = ftsSourceMetadata, len(hits.fts)
+	}
 	var scratch [8]retrievalSourceColumn
-	bound := bindRetrievalSourceColumns(table, s, scratch[:0], vecSourceMetadata, false)
+	bound := bindRetrievalSourceColumns(table, s, scratch[:0], metadata, hits.text)
 	if bound == nil {
 		return nil, false, nil
 	}
@@ -187,7 +233,7 @@ func projectRankedVecSelect(env ExecEnv, s *Select, table *storage.Table, hits [
 		} else {
 			return nil, false, nil
 		}
-		if order.Desc && col.index != vecSourceSimilarity || !order.Desc && col.index != vecSourceRank && col.index != vecSourceDistance {
+		if !hits.orderedBy(col.index, order.Desc) {
 			return nil, false, nil
 		}
 		// Row-shaped results also carry an unprojected ORDER BY key.
@@ -197,17 +243,18 @@ func projectRankedVecSelect(env ExecEnv, s *Select, table *storage.Table, hits [
 	}
 	// The general executor validates all hits before LIMIT/OFFSET. Check
 	// legacy rows with missing cells even if they fall outside the page.
-	for i, hit := range hits {
+	for i := range count {
 		if i&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
 				return nil, true, err
 			}
 		}
-		if uint(hit.rowIdx) >= uint(len(table.Rows)) || maxSourceIndex >= len(table.Rows[hit.rowIdx]) {
+		id := hits.rowID(i)
+		if uint(id) >= uint(len(table.Rows)) || maxSourceIndex >= len(table.Rows[id]) {
 			return nil, false, nil
 		}
 	}
-	start, end := 0, len(hits)
+	start, end := 0, count
 	if s.Offset != nil {
 		start = min(end, max(0, *s.Offset))
 	}
@@ -222,9 +269,9 @@ func projectRankedVecSelect(env ExecEnv, s *Select, table *storage.Table, hits [
 					return nil, true, err
 				}
 			}
-			hit := hits[i]
+			row := table.Rows[hits.rowID(i)]
 			for c, col := range projections {
-				columns.Values[c] = append(columns.Values[c], vecProjectionValue(table.Rows[hit.rowIdx], hit, col.index, i+1, metric))
+				columns.Values[c] = append(columns.Values[c], hits.value(row, i, col.index))
 			}
 		}
 		columns.RowCount = end - start
@@ -237,10 +284,10 @@ func projectRankedVecSelect(env ExecEnv, s *Select, table *storage.Table, hits [
 				return nil, true, err
 			}
 		}
-		hit := hits[i]
+		source := table.Rows[hits.rowID(i)]
 		row := make(Row, len(projections))
 		for _, col := range projections {
-			row[col.key] = vecProjectionValue(table.Rows[hit.rowIdx], hit, col.index, i+1, metric)
+			row[col.key] = hits.value(source, i, col.index)
 		}
 		result.Rows = append(result.Rows, row)
 	}

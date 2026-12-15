@@ -9,6 +9,48 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
+func ragPostingGapFixture(tb testing.TB) (ftsDocCacheEntry, ftsIDFFunc, []int32) {
+	tb.Helper()
+	table := storage.NewTable("posting_gaps", []storage.Column{{Name: "body", Type: storage.TextType}}, false)
+	tb.Cleanup(func() { purgeRAGPreFilterCachesFor(table.Name) })
+	filter := &ragRowFilter{}
+	for i := range 32768 {
+		body := "common"
+		// Alternate hits and misses across long gaps, then run past the
+		// last authorized row. Vary frequencies to expose misaligned scores.
+		if i%1023 == 0 {
+			body += strings.Repeat(" rare", 1+(i/1023)%5)
+		}
+		table.Rows = append(table.Rows, []any{body})
+		if i%2 == 0 && i < 31000 {
+			filter.rows = append(filter.rows, i)
+		}
+	}
+	var index storage.FTSIndex
+	ftsExtendPersistent(table, []int{0}, &index)
+	cache, idf := ragFilteredFTSStatistics(table, "0", ftsCacheFromPersistent(table, &index), filter)
+	return cache, idf, filter.int32Rows()
+}
+
+func TestRAGFilteredPostingGaps(t *testing.T) {
+	cache, idf, allowed := ragPostingGapFixture(t)
+	node := ftsBindIDF(ftsParseQuery("rare"), idf, cache.termIDs)
+	for _, k := range []int{3, 24} {
+		got, err := ftsDisjunctionTopK(t.Context(), cache, node, k, allowed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := ftsScanRange(t.Context(), cache, node, nil, allowed, true, 0, len(allowed), k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := ftsTopKFromHeap(&h, k)
+		if len(want) != min(k, 16) || !reflect.DeepEqual(got, want) {
+			t.Fatalf("k=%d: got %v, want %v", k, got, want)
+		}
+	}
+}
+
 func TestRAGFilteredPostingsMatchAuthorizedScan(t *testing.T) {
 	table := storage.NewTable("posting_intersection", []storage.Column{{Name: "body", Type: storage.TextType}}, false)
 	for i := 0; i < 4096; i++ {

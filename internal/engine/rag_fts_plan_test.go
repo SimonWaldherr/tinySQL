@@ -2,10 +2,12 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -86,6 +88,104 @@ func TestFilteredFTSPlanMatchesAuthorizedCorpus(t *testing.T) {
 	got, err := ragFTSSearchCandidatesFiltered(t.Context(), "other", other, "alpha OR beta", 10, []int{0}, filters[0])
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("table isolation: got=%v want=%v err=%v", got, want, err)
+	}
+}
+
+func setupFilteredFTSPlanCache(t *testing.T, tenant, table string) {
+	t.Helper()
+	limit := ragFilteredFTSQueryCacheMaxBytes
+	ragFilteredFTSQueryCacheMaxBytes = ragFilteredFTSQueryCacheDefaultBytes
+	t.Cleanup(func() {
+		ragFilteredFTSQueryCacheMaxBytes = limit
+		purgeRAGPreFilterCachesFor(table)
+		purgeFTSCachesFor(tenant, table)
+	})
+}
+
+func TestFilteredFTSRankedPrefix(t *testing.T) {
+	const tenant, query = "default", "alpha"
+	table := storage.NewTable("fts_prefix", []storage.Column{{Name: "body", Type: storage.TextType}}, false)
+	filter := &ragRowFilter{}
+	for i := range 256 {
+		table.Rows = append(table.Rows, []any{query})
+		if i%2 == 0 {
+			filter.rows = append(filter.rows, i)
+		}
+	}
+	key := ragFilteredFTSQueryCacheKey{table: table, version: table.Version, cols: "0", query: query, filter: filter}
+	setupFilteredFTSPlanCache(t, tenant, table.Name)
+	search := func(k int) []ftsScored {
+		t.Helper()
+		hits, err := ragFTSSearchCandidatesFiltered(t.Context(), tenant, table, query, k, []int{0}, filter)
+		if err != nil || len(hits) != k || cap(hits) != k {
+			t.Fatalf("k=%d: len=%d cap=%d err=%v", k, len(hits), cap(hits), err)
+		}
+		for i, hit := range hits {
+			if hit.rowIdx != filter.rows[i] {
+				t.Fatalf("k=%d: rank %d returned row %d", k, i, hit.rowIdx)
+			}
+		}
+		return hits
+	}
+	search(4)
+	initial, ok := key.lookup()
+	if !ok || initial.hits != nil {
+		t.Fatal("first search should retain just the plan")
+	}
+	base := ragFilteredFTSQueryCacheBytes
+	const hitBytes = uint64(unsafe.Sizeof(ftsScored{}))
+	ragFilteredFTSQueryCacheMaxBytes = base + 4*hitBytes
+	first := search(4)
+	search(8) // Too large for the remaining budget.
+	if &search(2)[0] != &first[0] || ragFilteredFTSQueryCacheBytes != base+4*hitBytes {
+		t.Fatal("larger request displaced the cached prefix or exceeded its budget")
+	}
+	ragFilteredFTSQueryCacheMaxBytes = ragFilteredFTSQueryCacheDefaultBytes
+	larger := search(8)
+	search(ragFilteredFTSMaxHits + 1)
+	plan, _ := key.lookup()
+	if &search(4)[0] != &larger[0] || len(plan.hits) != 8 || plan.bytes != initial.bytes+8*hitBytes || ragFilteredFTSQueryCacheBytes != base+8*hitBytes {
+		t.Fatal("replacing the prefix must charge only its current backing array")
+	}
+	purgeRAGPreFilterCachesFor(table.Name)
+	ragCacheFilteredFTSHits(key, plan.node, larger, 8)
+	if _, ok := key.lookup(); ok || ragFilteredFTSQueryCacheBytes != base-initial.bytes {
+		t.Fatal("a late result republished the plan or leaked its charge")
+	}
+}
+
+func TestFilteredFTSRankedHitsAfterDocEviction(t *testing.T) {
+	const tenant = "default"
+	table := storage.NewTable("fts_evicted", []storage.Column{{Name: "body", Type: storage.TextType}}, false)
+	table.Rows = [][]any{{"alpha"}, {"alpha"}, {"alpha"}}
+	setupFilteredFTSPlanCache(t, tenant, table.Name)
+	filter := &ragRowFilter{rows: []int{0, 2}}
+	search := func(ctx context.Context) ([]ftsScored, error) {
+		return ragFTSSearchCandidatesFiltered(ctx, tenant, table, "alpha", 1, []int{0}, filter)
+	}
+	for range 2 {
+		if got, err := search(t.Context()); err != nil || len(got) != 1 || got[0].rowIdx != 0 {
+			t.Fatalf("warm-up: hits=%v err=%v", got, err)
+		}
+	}
+	docKey := ftsDocCacheKey{tenant: tenant, table: table.Name, cols: "0"}
+	deleteFTSDocCacheEntry(docKey)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := search(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled cached search: %v", err)
+	}
+	if got, err := search(t.Context()); err != nil || len(got) != 1 || got[0].rowIdx != 0 {
+		t.Fatalf("cached prefix: hits=%v err=%v", got, err)
+	}
+	if _, warm := currentFTSDocCache(docKey, table); warm {
+		t.Fatal("reading ranked hits rehydrated the document cache")
+	}
+	table.Rows[0][0] = "beta"
+	table.Version++
+	table.MarkRowUpdated(0)
+	if got, err := search(t.Context()); err != nil || len(got) != 1 || got[0].rowIdx != 2 {
+		t.Fatalf("new table version: hits=%v err=%v", got, err)
 	}
 }
 

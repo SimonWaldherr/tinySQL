@@ -25,6 +25,8 @@ func retrievalTxAnswers(t *testing.T, q retrievalTxQuerier) [][]string {
 		`SELECT id, _fts_score FROM FTS_SEARCH('docs', 'zeta', 10, 'content')`,
 		`SELECT id, _vec_distance FROM VEC_SEARCH('docs', 'embedding', '[1, 0.5, 0.25]', 6, 'cosine')`,
 		`SELECT id, _vec_distance FROM VEC_SEARCH('docs', 'embedding', '[0.1, 0.9, 0.4]', 6, 'l2')`,
+		`SELECT id, _fts_rank AS position FROM FTS_SEARCH_FILTERED('docs', 'alpha OR gamma', 10,
+			'{"pre_filter":{"equals":{"loaded_at":1}}}', 'content') ORDER BY position LIMIT 3 OFFSET 2`,
 		`SELECT id, _vec_distance FROM VEC_SEARCH('docs', 'embedding', '[1, 0.5, 0.25]', 6, 'cosine', 'hnsw')`,
 	}
 	var out [][]string
@@ -90,7 +92,7 @@ func TestRetrievalStructuresAcrossTransactions(t *testing.T) {
 	}
 	live := retrievalTxLoad(t, "retr_tx_live", docs)
 	base := retrievalTxAnswers(t, live)
-	for _, i := range []int{0, 2, 3} { // the "zeta" query matches nothing yet
+	for _, i := range []int{0, 2, 3, 4} { // the "zeta" query matches nothing yet
 		a := base[i]
 		if len(a) == 0 {
 			t.Fatalf("setup: an answer is empty: %v", base)
@@ -155,8 +157,11 @@ func TestRetrievalStructuresAcrossTransactions(t *testing.T) {
 	}
 	cold := retrievalTxLoad(t, "retr_tx_cold", docs)
 	want := retrievalTxAnswers(t, cold)
-	if got := retrievalTxAnswers(t, live); !reflect.DeepEqual(got[:4], want[:4]) {
-		t.Fatalf("after commit the answers differ from a cold database:\n got %v\nwant %v", got[:4], want[:4])
+	// The last query uses an approximate HNSW graph. Compare all exact
+	// rankings, including the filtered page, with the freshly loaded copy.
+	exact := len(want) - 1
+	if got := retrievalTxAnswers(t, live); !reflect.DeepEqual(got[:exact], want[:exact]) {
+		t.Fatalf("after commit the answers differ from a cold database:\n got %v\nwant %v", got[:exact], want[:exact])
 	}
 	// A rollback after the commit still leaves the committed state.
 	tx, err = live.Begin()
@@ -168,7 +173,7 @@ func TestRetrievalStructuresAcrossTransactions(t *testing.T) {
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if got := retrievalTxAnswers(t, live); !reflect.DeepEqual(got[:4], want[:4]) {
-		t.Fatalf("after commit and rollback the answers differ from a cold database:\n got %v\nwant %v", got[:4], want[:4])
+	if got := retrievalTxAnswers(t, live); !reflect.DeepEqual(got[:exact], want[:exact]) {
+		t.Fatalf("after commit and rollback the answers differ from a cold database:\n got %v\nwant %v", got[:exact], want[:exact])
 	}
 }

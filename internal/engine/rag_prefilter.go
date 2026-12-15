@@ -970,9 +970,15 @@ func ragRowsForAllowedIDs(table *storage.Table, column string, pos int, values [
 	if idx != nil {
 		rows := make([]int, 0, len(values))
 		for _, value := range values {
-			// Prefix lookup intentionally supports an index such as
-			// (chunk_id, version), not only an index consisting of id alone.
-			ids, err := table.LookupSecondaryIndexPrefix(idx, []any{value})
+			var ids []int
+			var err error
+			if len(idx.Columns) == 1 {
+				// Copy the index's read-only run straight into the ACL.
+				ids, err = table.LookupSecondaryIndexPoint(idx, []any{value})
+			} else {
+				// Include every suffix of a key such as (doc_id, chunk).
+				ids, err = table.LookupSecondaryIndexPrefix(idx, []any{value})
+			}
 			if err != nil {
 				return nil, fmt.Errorf("pre_filter.allowed_row_ids index %q: %w", idx.Name, err)
 			}
@@ -1353,7 +1359,7 @@ func ragVecSearchCandidatesFiltered(ctx context.Context, env ExecEnv, a vecSearc
 		case direct && ragDirectVectorScope(allowed, len(table.Rows)):
 			// Keep only the selected norms across requests. A legacy JSON
 			// cell falls through to the shared cache to amortize parsing.
-			rows, handled, err = ragVecTopKWithAllowedNorms(searchCtx, table, vecColIdx, filter, len(a.queryVec), a.k, distFn, needNorm)
+			rows, handled, err = ragVecTopKWithAllowedNorms(searchCtx, table, vecColIdx, filter, a.queryVec, queryNorm, a.k, distFn, needNorm)
 		}
 		if !handled {
 			if !warm {
@@ -1400,18 +1406,17 @@ func ragParallelVectorScan(count, k, workers int, scan func(int, int) (vecScored
 		if start >= end {
 			continue
 		}
+		// Score the final range here without allocating a worker closure.
+		if end == count {
+			results[worker].heapRows, results[worker].err = scan(start, end)
+			break
+		}
 		wg.Add(1)
-		run := func() {
+		go func() {
 			defer wg.Done()
 			h, err := scan(start, end)
 			results[worker] = vecSearchWorkerResult{heapRows: h, err: err}
-		}
-		// Use the caller as one worker instead of parking it for the whole scan.
-		if worker == workers-1 {
-			run()
-		} else {
-			go run()
-		}
+		}()
 	}
 	wg.Wait()
 
@@ -1520,6 +1525,16 @@ func ragFTSSearchCandidatesFiltered(ctx context.Context, tenant string, table *s
 		return nil, nil
 	}
 	colsKey := ftsColsCacheKey(searchCols)
+	key := ragFilteredFTSQueryCacheKey{table: table, version: table.Version, cols: colsKey, query: query, filter: filter}
+	prepared, reused := key.lookup()
+	// Ranked row IDs and scores outlive the document cache. An exact
+	// versioned hit needs no postings, even after the corpus was evicted.
+	if hits, ok := prepared.rankedHits(k); ok {
+		if err := checkCtx(ctx); err != nil {
+			return nil, fmt.Errorf("FTS_SEARCH: %w", err)
+		}
+		return hits, nil
+	}
 	docKey := ftsDocCacheKey{tenant: tenant, table: table.Name, cols: colsKey}
 	cache, warm := currentFTSDocCache(docKey, table)
 	if !warm {
@@ -1531,28 +1546,48 @@ func ragFTSSearchCandidatesFiltered(ctx context.Context, tenant string, table *s
 		}
 		cache = getFTSDocCacheKeyed(tenant, table, colsKey, searchCols)
 	}
-	prepared := ragPrepareFilteredFTSQuery(tenant, table, colsKey, query, cache, filter)
+	if !reused {
+		prepared = ragPrepareFilteredFTSQuery(tenant, key, cache)
+	}
 	if len(prepared.rows) == 0 {
 		return nil, nil
 	}
+	results, err := prepared.topK(ctx, cache, k)
+	if err != nil {
+		return nil, fmt.Errorf("FTS_SEARCH: %w", err)
+	}
+	// Keep one-off queries at the cost of the plan alone.
+	if reused && k > 0 && k <= ragFilteredFTSMaxHits {
+		if err := checkCtx(ctx); err != nil {
+			return nil, fmt.Errorf("FTS_SEARCH: %w", err)
+		}
+		ragCacheFilteredFTSHits(key, prepared.node, results, k)
+	}
+	return results[:len(results):len(results)], nil
+}
+
+// Smaller windows share the immutable prefix. A larger window needs another
+// scan unless the previous scorer exhausted all matches before reaching k.
+func (prepared ragFilteredFTSQuery) rankedHits(k int) ([]ftsScored, bool) {
+	if k <= 0 || !prepared.complete && k > len(prepared.hits) {
+		return nil, false
+	}
+	n := min(k, len(prepared.hits))
+	return prepared.hits[:n:n], true
+}
+
+func (prepared ragFilteredFTSQuery) topK(ctx context.Context, cache ftsDocCacheEntry, k int) ([]ftsScored, error) {
 	// Only the immutable token/postings arena is shared with the full corpus.
 	// Ranking uses the cached plan's authorized N, average length, and IDF.
 	cache.numDocs = prepared.stats.numDocs
 	cache.avgDocLen = prepared.stats.avgDocLen
-	var results []ftsScored
-	var err error
 	if len(prepared.rows) >= 256 && ftsCanRankPostings(prepared.node, k) {
 		// Tiny candidate sets are cheaper to scan than to intersect and merge.
 		// These rows are sorted and unique. Score authorized postings directly,
 		// using the same ACL-local IDFs and average length as the scan fallback.
-		results, err = ftsDisjunctionTopK(ctx, cache, prepared.node, k, prepared.rows)
-	} else {
-		results, err = ftsScanTopK(ctx, cache, prepared.node, nil, prepared.rows, true, k)
+		return ftsDisjunctionTopK(ctx, cache, prepared.node, k, prepared.rows)
 	}
-	if err != nil {
-		return nil, fmt.Errorf("FTS_SEARCH: %w", err)
-	}
-	return results, nil
+	return ftsScanTopK(ctx, cache, prepared.node, nil, prepared.rows, true, k)
 }
 
 // Cache the authorization-specific query plan alongside its candidate rows.
@@ -1563,6 +1598,7 @@ func ragFTSSearchCandidatesFiltered(ctx context.Context, tenant string, table *s
 const (
 	ragFilteredFTSQueryCacheMaxEntries   = 256
 	ragFilteredFTSQueryCacheDefaultBytes = 32 << 20
+	ragFilteredFTSMaxHits                = 64
 )
 
 type ragFilteredFTSQueryCacheKey struct {
@@ -1574,10 +1610,12 @@ type ragFilteredFTSQueryCacheKey struct {
 }
 
 type ragFilteredFTSQuery struct {
-	rows  []int32
-	node  *ftsQueryNode
-	stats ragFilteredFTSStats
-	bytes uint64
+	rows     []int32
+	node     *ftsQueryNode
+	stats    ragFilteredFTSStats
+	bytes    uint64
+	hits     []ftsScored // immutable, best first
+	complete bool        // fewer matches than requested
 }
 
 var (
@@ -1610,17 +1648,15 @@ var (
 	ragFilteredFTSStatsCache   = make(map[ragFilteredFTSStatsCacheKey]ragFilteredFTSStats)
 )
 
-func ragPrepareFilteredFTSQuery(tenant string, table *storage.Table, colsKey string, query string, cache ftsDocCacheEntry, filter *ragRowFilter) ragFilteredFTSQuery {
-	key := ragFilteredFTSQueryCacheKey{
-		table: table, version: table.Version, cols: colsKey, query: query, filter: filter,
-	}
+func (key ragFilteredFTSQueryCacheKey) lookup() (ragFilteredFTSQuery, bool) {
 	ragFilteredFTSQueryCacheMu.RLock()
 	cached, ok := ragFilteredFTSQueryCache[key]
 	ragFilteredFTSQueryCacheMu.RUnlock()
-	if ok {
-		return cached
-	}
+	return cached, ok
+}
 
+func ragPrepareFilteredFTSQuery(tenant string, key ragFilteredFTSQueryCacheKey, cache ftsDocCacheEntry) ragFilteredFTSQuery {
+	table, colsKey, query, filter := key.table, key.cols, key.query, key.filter
 	node, candidates := ragFilteredFTSBasePlan(tenant, table, colsKey, query, cache, filter)
 	if node == nil {
 		return ragFilteredFTSQuery{}
@@ -1679,6 +1715,29 @@ func ragPrepareFilteredFTSQuery(tenant string, table *storage.Table, colsKey str
 func deleteRAGFilteredFTSQueryLocked(key ragFilteredFTSQueryCacheKey, entry ragFilteredFTSQuery) {
 	delete(ragFilteredFTSQueryCache, key)
 	ragFilteredFTSQueryCacheBytes -= entry.bytes
+}
+
+// Scoring transfers its heap storage to the caller. Keep the longest ranked
+// prefix that fits without evicting another plan. A concurrent purge or a
+// larger search can finish while this request is scoring.
+func ragCacheFilteredFTSHits(key ragFilteredFTSQueryCacheKey, node *ftsQueryNode, hits []ftsScored, k int) {
+	ragFilteredFTSQueryCacheMu.Lock()
+	defer ragFilteredFTSQueryCacheMu.Unlock()
+	plan, ok := ragFilteredFTSQueryCache[key]
+	if !ok || plan.node != node || plan.complete || len(plan.hits) >= k || !key.filter.mayRetain() {
+		return
+	}
+	const hitSize = uint64(unsafe.Sizeof(ftsScored{}))
+	old, next := uint64(cap(plan.hits))*hitSize, uint64(cap(hits))*hitSize
+	total := ragFilteredFTSQueryCacheBytes - old + next
+	if total > ragFilteredFTSQueryCacheMaxBytes {
+		return
+	}
+	plan.hits, plan.complete = hits, len(hits) < k
+	plan.bytes = plan.bytes - old + next
+	key.query = strings.Clone(key.query)
+	ragFilteredFTSQueryCache[key] = plan
+	ragFilteredFTSQueryCacheBytes = total
 }
 
 func ragFilteredFTSBasePlan(tenant string, table *storage.Table, colsKey string, query string, cache ftsDocCacheEntry, filter *ragRowFilter) (*ftsQueryNode, ftsCandidates) {

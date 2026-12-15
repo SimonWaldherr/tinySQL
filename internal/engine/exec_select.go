@@ -180,7 +180,7 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 		handled = pivoted
 	}
 	if !handled && s.From.TableFunc != nil && cteEnv.profile == nil {
-		result, leftRows, handled, err = executeRankedVecSelect(phaseEnv, s, columns)
+		result, leftRows, handled, err = executeRankedSearch(phaseEnv, s, columns)
 		if handled && (err != nil || result != nil || leftRows == nil) {
 			return result, err
 		}

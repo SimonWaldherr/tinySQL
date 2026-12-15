@@ -40,8 +40,15 @@ default.
 
 Filter entries account for the canonical ACL key, row-ID backing storage, and
 the possible lazy FTS row IDs and cosine norms. A filtered FTS plan charges its
-bound query tree and any candidate buffer it owns. The shared corpus index
-remains under the table's usual lifecycle.
+bound query tree, any candidate buffer it owns and up to 64
+[ranked hits](rag-filtered-postings-performance.md#repeated-queries).
+The shared corpus index remains under the table's usual lifecycle.
+
+For `allowed_row_ids`, a single-column secondary index supplies matching
+rows directly to the filter. A composite index still uses prefix lookups
+to include every matching suffix. In `BenchmarkRAGIndexedAllowedIDs`, looking
+up 512 IDs among 16,384 text keys dropped from 514 to 2 allocations and
+from 8,208 to 4,112 B/op compared with `6303867`.
 
 An oversized filter can still serve the current request. Its FTS plans,
 statistics, cold hits, context indexes, and ANN graphs are private to the
@@ -193,6 +200,9 @@ For repeated cosine queries with at least 64 dimensions and 128 rows per
 worker, each worker reads up to 32 vector references before scoring the
 batch. The references live only for that scan. Zero norms identify rows
 that cosine ranking can skip, including NULLs and dimension mismatches.
+Each worker carries the packed scan's cosine cutoff across batches and
+converts only the winning positions back to physical row IDs. The filter
+is sorted by row ID, so distance ties keep the same order.
 
 `BenchmarkRAGAuthorizedVectorSQL` requests six hits from 16,384 embeddings
 with 128 dimensions. The medium filter admits 1,024 rows and the broad
@@ -316,8 +326,9 @@ after a caller mutates its returned map.
 For a simple column list, `RAG_SEARCH` and `HYBRID_SEARCH` copy only the
 requested fields and any extra `ORDER BY` keys into SQL rows. A reranker
 requesting IDs and ranks can skip the embedding and body fields. Retrieval
-still scores the same candidates. The calling goroutine runs vector search
-while a second goroutine runs text search against the same snapshot.
+still scores the same candidates. The calling goroutine runs vector search.
+Hybrid queries start a text worker on the same snapshot unless the filtered
+plan already holds the requested ranked hits.
 
 An outer filter, a join or a star projection uses complete rows.
 `HYBRID_SEARCH` writes SQL NULL directly for a missing branch score.
@@ -339,8 +350,8 @@ query also requests three scores for a term that matches only three chunks.
 | Hybrid, 128 hits | 606,044 → 186,116 | 1,427 → 554 |
 | Hybrid with scores, 128 hits | 578,000 → 159,872 | 1,475 → 807 |
 
-These are medians of four interleaved runs against `033cfd3` on an Apple
-M2 Max with Go 1.27.5. Wall times varied substantially under load.
+The table compares `033cfd3` and `6303867` using medians of four interleaved
+runs on an Apple M2 Max with Go 1.27.5. Wall times varied under load.
 In an isolated follow-up with `GOMAXPROCS=4` and six samples of 2,000
 queries per version, the filtered six-hit query slowed from 130 to 144 µs.
 Repeated scans over scattered table cells can cost more than scanning
@@ -351,10 +362,18 @@ used 838 → 607 µs of CPU time per query. This measures user and system
 time with `getrusage(RUSAGE_SELF)` around 300 warm executions per sample,
 taking the median of four alternating samples per version.
 
+With the filtered text prefix and the shared cosine cutoff, the filtered
+six-hit query used 8,820 B/op and 58 allocations, down from 10,482 B/op
+and 68 allocations at `6303867`. In six alternating samples of 2,000 queries
+per version with four Go workers, median time fell from 123 to 99 µs.
+Shorter 200 ms runs varied enough to reverse the timing comparison.
+
 ```sh
 GOMAXPROCS=4 go test ./internal/engine -run '^$' \
   -bench '^Benchmark(RAGHybridSearch|RAGHybridSearchPreFilterSelective|RAGCandidateProjection)$' \
   -benchmem -benchtime=160ms -count=4
+GOMAXPROCS=4 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkRAGHybridSearchPreFilterSelective$' -benchmem -benchtime=2000x -count=6
 ```
 
 ### Vector projections and index builds
@@ -1535,6 +1554,36 @@ sequential build samples. The warm ranking control uses
 For eligible column-list SELECTs over `FTS_SEARCH`, the resolver fetches only
 the fields requested by SELECT and ORDER BY after ranking. Queries that
 require complete rows use the full materializer on the same candidates.
+
+For `FTS_SEARCH` and `FTS_SEARCH_FILTERED`, a simple column list can use
+the native hit order directly. This includes `ORDER BY _fts_rank` and
+`ORDER BY _fts_score DESC`, also through aliases. The executor checks
+the requested columns on all hits, then materializes only the page selected
+by `LIMIT` and `OFFSET`. Ranks remain one-based within the original result.
+The SQL driver can read the page in columnar form. Other sort orders reuse
+the same scored hits in the general executor.
+
+`BenchmarkFilteredFTSPage` returns ranks 201–210 of 512 hits. The table
+has 4,096 rows and the filter admits 1,024. The requested 512 candidates
+exceed the 64-hit cache limit, so every iteration runs the scorer.
+
+| Filtered search | Time before → after | Go B/op before → after | Allocs/op before → after |
+| --- | ---: | ---: | ---: |
+| 10-row page | 263.8 → 36.0 µs | 377,602 → 12,356 | 2,831 → 38 |
+| Same page, columnar | 246.6 → 36.6 µs | 378,266 → 9,522 | 2,837 → 22 |
+| All 200 hits, 36 source columns | 67.6 → 35.4 µs | 150,016 → 74,392 | 1,012 → 607 |
+| Repeated text query, 24 hits | 19.1 → 4.0 µs | 18,880 → 9,072 | 137 → 79 |
+
+These are medians of four interleaved runs against `6303867` on Apple M2
+Max with Go 1.27.5. Only the 24-hit query reuses cached text scores.
+
+```sh
+GOMAXPROCS=4 go test ./internal/engine -run '^$' \
+  -bench '^Benchmark(FilteredFTSPage|FilteredRetrievalSQLProjection|RAGFTSFilteredBranch)$' \
+  -benchmem -benchtime=200ms -count=4
+```
+
+### Earlier projection benchmarks
 
 On Apple M2 Max with Go 1.27.4 and one Go worker, warm SQL queries used these
 median times and Go allocation volumes.

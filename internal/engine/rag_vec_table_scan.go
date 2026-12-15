@@ -35,7 +35,8 @@ func (filter *ragRowFilter) hasCachedSource(table *storage.Table, version int) b
 	return bound
 }
 
-func ragVecTopKWithAllowedNorms(ctx context.Context, table *storage.Table, col int, filter *ragRowFilter, dims, k int, distance vecDistanceFunc, needNorm bool) ([]vecScoredRow, bool, error) {
+func ragVecTopKWithAllowedNorms(ctx context.Context, table *storage.Table, col int, filter *ragRowFilter, query []float64, queryNorm float64, k int, distance vecDistanceFunc, needNorm bool) ([]vecScoredRow, bool, error) {
+	dims := len(query)
 	opts := ragVecTableScanOptions{needNorm: needNorm, nativeOnly: true}
 	version := table.Version
 	if !needNorm || !filter.hasCachedSource(table, version) {
@@ -44,6 +45,7 @@ func ragVecTopKWithAllowedNorms(ctx context.Context, table *storage.Table, col i
 	prior := filter.vectorNorms.Load()
 	if prior != nil && prior.col == col && prior.dims == dims {
 		opts.cachedNorms = prior.values
+		opts.query, opts.queryNorm = query, queryNorm
 	} else {
 		opts.newNorms = make([]float64, len(filter.rows))
 	}
@@ -66,6 +68,8 @@ func ragVecTopKWithAllowedNorms(ctx context.Context, table *storage.Table, col i
 type ragVecTableScanOptions struct {
 	needNorm, nativeOnly  bool
 	cachedNorms, newNorms []float64
+	query                 []float64
+	queryNorm             float64
 }
 
 func ragVecTopKTableRows(ctx context.Context, table *storage.Table, col int, allowed []int, dims, k int, distance vecDistanceFunc, opts ragVecTableScanOptions) ([]vecScoredRow, bool, error) {
@@ -89,19 +93,21 @@ func ragVecTopKTableRows(ctx context.Context, table *storage.Table, col int, all
 		}
 	}
 	if err == errLegacyVectorCell {
+		if err := checkCtx(ctx); err != nil {
+			return nil, true, err
+		}
 		return nil, false, nil
 	}
 	return hits, true, err
 }
 
-// Use positions in the full filter for both memo reads and writes. Workers
-// fill disjoint ranges of newNorms, published only after a successful scan.
+// The filter visits physical rows in ascending order, so an equal distance
+// cannot displace an earlier hit. Workers write disjoint ranges of newNorms.
 func ragVecTableRange(ctx context.Context, rows [][]any, col int, allowed []int, start, end, dims, k int, distance vecDistanceFunc, opts ragVecTableScanOptions) (vecScoredHeap, error) {
-	h := newScoredHeap(k, end-start)
-	if opts.cachedNorms != nil && dims >= 64 && end-start >= 128 {
-		err := ragScanCachedCosine(ctx, rows, col, allowed[start:end], opts.cachedNorms[start:end], distance, k, h)
-		return *h, err
+	if opts.cachedNorms != nil && len(opts.query) == dims && dims >= 64 && end-start >= 128 && k > 0 {
+		return ragScanCachedCosine(ctx, rows, col, allowed[start:end], opts.cachedNorms[start:end], opts.query, opts.queryNorm, k)
 	}
+	h := newScoredHeap(k, end-start)
 	for i := start; i < end; i++ {
 		id := allowed[i]
 		if i&1023 == 0 || !opts.nativeOnly {
@@ -138,7 +144,7 @@ func ragVecTableRange(ctx context.Context, rows [][]any, col int, allowed []int,
 			}
 		}
 		if d, ok := distance(v, norm); ok {
-			pushTopK(h, id, d, k)
+			pushAscendingVecTopK(h, id, d, k)
 		}
 	}
 	return *h, nil
@@ -148,33 +154,32 @@ func ragVecTableRange(ctx context.Context, rows [][]any, col int, allowed []int,
 // A nonzero memo entry was computed from a native vector of the requested
 // dimension on this exact table version. Zero covers missing, wrong-sized
 // and zero-length vectors, all excluded by cosine scoring.
-func ragScanCachedCosine(ctx context.Context, rows [][]any, col int, ids []int, norms []float64, distance vecDistanceFunc, k int, h *vecScoredHeap) error {
+func ragScanCachedCosine(ctx context.Context, rows [][]any, col int, ids []int, norms, query []float64, queryNorm float64, k int) (vecScoredHeap, error) {
+	top := newVecCosineTopK(query, queryNorm, k, len(ids))
 	var batch [32][]float64
+	var valid [len(batch)]bool
 	for start := 0; start < len(ids); start += len(batch) {
-		if start&1023 == 0 {
-			if err := checkCtx(ctx); err != nil {
-				return err
-			}
-		}
 		end := min(start+len(batch), len(ids))
 		for j, id := range ids[start:end] {
-			if norms[start+j] == 0 {
+			valid[j] = norms[start+j] != 0
+			if !valid[j] {
 				continue
 			}
 			v, ok := rows[id][col].([]float64)
 			if !ok {
-				return errLegacyVectorCell
+				return nil, errLegacyVectorCell
 			}
 			batch[j] = v
 		}
-		for j, norm := range norms[start:end] {
-			if norm == 0 {
-				continue
-			}
-			if d, ok := distance(batch[j], norm); ok {
-				pushTopK(h, ids[start+j], d, k)
-			}
+		if err := top.scan(ctx, start, batch[:end-start], valid[:end-start], norms[start:end]); err != nil {
+			return nil, err
 		}
 	}
-	return nil
+	// Authorized positions have the same tie order as their physical IDs.
+	// Translate only the winners, preserving the worker's heap order.
+	h := top.heap()
+	for i := range h {
+		h[i].rowIdx = ids[h[i].rowIdx]
+	}
+	return h, nil
 }

@@ -266,11 +266,23 @@ func ragSearchExecute(ctx context.Context, env ExecEnv, fn ragSearchFunction, pr
 			ftsCandidates  []ftsScored
 			vecErr, ftsErr error
 		)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ftsCandidates, ftsErr = ragFTSSearchCandidatesFiltered(ctx, tenant, table, ftsQuery, candidateK, searchCols, rowFilter)
-		}()
+		// A repeated lexical query can supply its entire candidate window
+		// even when the embedding changes. Only start a worker on a miss.
+		var ranked bool
+		if rowFilter != nil {
+			key := ragFilteredFTSQueryCacheKey{table: table, version: table.Version, cols: ftsColsCacheKey(searchCols), query: ftsQuery, filter: rowFilter}
+			plan, _ := key.lookup()
+			ftsCandidates, ranked = plan.rankedHits(candidateK)
+		}
+		if ranked {
+			ftsErr = checkCtx(ctx)
+		} else {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ftsCandidates, ftsErr = ragFTSSearchCandidatesFiltered(ctx, tenant, table, ftsQuery, candidateK, searchCols, rowFilter)
+			}()
+		}
 		func() {
 			defer wg.Wait()
 			if rowFilter == nil {

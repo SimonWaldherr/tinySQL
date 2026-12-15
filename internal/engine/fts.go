@@ -1660,6 +1660,9 @@ func deleteFTSDocCacheEntry(key ftsDocCacheKey) {
 }
 
 func ftsColsCacheKey(cols []int) string {
+	if len(cols) == 1 {
+		return strconv.Itoa(cols[0])
+	}
 	var b strings.Builder
 	for i, c := range cols {
 		if i > 0 {
@@ -2733,30 +2736,48 @@ func ftsSearchCandidates(ctx context.Context, tenant string, table *storage.Tabl
 }
 
 func resolveProjectedFTSSearch(env ExecEnv, s *Select, fn TableFunction) ([]Row, error) {
-	var table *storage.Table
-	var hits []ftsScored
-	var err error
-	if filtered, ok := fn.(*FTSSearchFilteredTableFunc); ok {
-		table, hits, err = filtered.searchCandidates(env.ctx, s.From.TableFunc.Args, env, nil)
-	} else {
-		table, hits, err = ftsSearchTableCandidates(env.ctx, s.From.TableFunc.Args, env, nil)
-	}
+	table, hits, err := projectedFTSCandidates(env, s, fn)
 	if err != nil {
 		return nil, err
 	}
-	if rows := projectFTSSource(table, hits, s); rows != nil {
-		return rows, nil
+	return projectedFTSSourceRows(s, fn, table, hits), nil
+}
+
+func projectedFTSCandidates(env ExecEnv, s *Select, fn TableFunction) (*storage.Table, []ftsScored, error) {
+	if filtered, ok := fn.(*FTSSearchFilteredTableFunc); ok {
+		return filtered.searchCandidates(env.ctx, s.From.TableFunc.Args, env, nil)
 	}
-	return aliasRetrievalRows(fn, materializeFTSCandidates(table, hits), s.From.Alias), nil
+	return ftsSearchTableCandidates(env.ctx, s.From.TableFunc.Args, env, nil)
+}
+
+func projectedFTSSourceRows(s *Select, fn TableFunction, table *storage.Table, hits []ftsScored) []Row {
+	if rows := projectFTSSource(table, hits, s); rows != nil {
+		return rows
+	}
+	return aliasRetrievalRows(fn, materializeFTSCandidates(table, hits), s.From.Alias)
+}
+
+var ftsSourceMetadata = []string{"_fts_score", "_fts_rank"}
+
+const (
+	ftsSourceScore = -1 - iota
+	ftsSourceRank
+)
+
+func ftsProjectionValue(source []any, hit ftsScored, index, rank int) any {
+	switch index {
+	case ftsSourceScore:
+		return hit.score
+	case ftsSourceRank:
+		return rank
+	default:
+		return source[index]
+	}
 }
 
 func projectFTSSource(table *storage.Table, hits []ftsScored, s *Select) []Row {
-	const (
-		scoreColumn = -1 - iota
-		rankColumn
-	)
 	var scratch [8]retrievalSourceColumn
-	cols := bindRetrievalSourceColumns(table, s, scratch[:0], []string{"_fts_score", "_fts_rank"}, true)
+	cols := bindRetrievalSourceColumns(table, s, scratch[:0], ftsSourceMetadata, true)
 	if cols == nil {
 		return nil
 	}
@@ -2765,17 +2786,10 @@ func projectFTSSource(table *storage.Table, hits []ftsScored, s *Select) []Row {
 		source := table.Rows[hit.rowIdx]
 		row := make(Row, len(cols))
 		for _, col := range cols {
-			switch col.index {
-			case scoreColumn:
-				row[col.key] = hit.score
-			case rankColumn:
-				row[col.key] = rank + 1
-			default:
-				if col.index >= len(source) {
-					return nil
-				}
-				row[col.key] = source[col.index]
+			if col.index >= len(source) {
+				return nil
 			}
+			row[col.key] = ftsProjectionValue(source, hit, col.index, rank+1)
 		}
 		rows = append(rows, row)
 	}

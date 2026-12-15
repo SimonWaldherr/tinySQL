@@ -1062,6 +1062,9 @@ func ftsFilteredTermPostingTopK(ctx context.Context, cache *ftsDocCacheEntry, te
 	detail := cache.postingDetail(term)
 	frequencies, blocks := detail.Counts, detail.Blocks
 	postings := cache.postings[term]
+	// A rare term in an OR query can span the whole authorization set.
+	// Seek only on that side so pi stays aligned with posting metadata.
+	sparse := len(postings) <= len(allowed)/16
 	allowedPos := 0
 	nextContextCheck := 1024
 	for pi := 0; pi < len(postings); pi++ {
@@ -1074,6 +1077,10 @@ func ftsFilteredTermPostingTopK(ctx context.Context, cache *ftsDocCacheEntry, te
 		row := postings[pi]
 		for allowedPos < len(allowed) && allowed[allowedPos] < row {
 			allowedPos++
+			if sparse {
+				allowedPos += retrievalLowerBound(allowed[allowedPos:], int64(row))
+				break
+			}
 		}
 		if allowedPos == len(allowed) {
 			break
