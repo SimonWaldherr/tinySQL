@@ -22,10 +22,39 @@ func TestWALBlobChecksumPreservesByteStream(t *testing.T) {
 	for _, blob := range [][]byte{nil, {}, payload[:1], payload[:99], payload[:], zeros[:8], zeros[:9], zeros[:], mixed} {
 		var got bytes.Buffer
 		var scratch [40]byte
-		hashWALValue(&got, blob, &scratch)
+		hashWALValue(&got, blob, scratch[:])
 		want := fmt.Sprintf("%T%v;", blob, blob)
 		if got.String() != want {
 			t.Fatalf("BLOB length %d changed checksum input", len(blob))
+		}
+		var writer walChecksumWriter
+		hashWALValue(&writer, blob, writer.scratch[:])
+		if writer.crc != crc32.Checksum([]byte(want), walCRCTable) {
+			t.Fatalf("BLOB length %d changed checksum", len(blob))
+		}
+	}
+}
+
+func TestWALTextAndTimeChecksumPreservesByteStream(t *testing.T) {
+	var scratch [40]byte
+	shortLimit := len(scratch) - len("string;")
+	for _, value := range []any{
+		"", strings.Repeat("x", shortLimit), strings.Repeat("x", shortLimit+1),
+		strings.Repeat("é\x00;", 512), time.Unix(-1, 0), time.Unix(0, 0), time.Unix(1700000000, 123),
+	} {
+		want := fmt.Sprintf("%T%v;", value, value)
+		if instant, ok := value.(time.Time); ok {
+			want = fmt.Sprintf("t%d;", instant.UnixNano())
+		}
+		var got bytes.Buffer
+		hashWALValue(&got, value, scratch[:])
+		if got.String() != want {
+			t.Fatalf("changed checksum bytes for %T", value)
+		}
+		var writer walChecksumWriter
+		hashWALValue(&writer, value, writer.scratch[:])
+		if writer.crc != crc32.Checksum([]byte(want), walCRCTable) {
+			t.Fatalf("changed checksum for %T", value)
 		}
 	}
 }
@@ -52,8 +81,8 @@ func referenceWALChecksum(record *WALRecord) uint32 {
 	// is handed to h.Write (an interface method) escapes to the heap, so one
 	// shared, heap-allocated-once buffer beats one fresh escape per value.
 	var scratch [40]byte
-	hashWALImage(h, record.BeforeImage, &scratch)
-	hashWALImage(h, record.AfterImage, &scratch)
+	hashWALImage(h, record.BeforeImage, scratch[:])
+	hashWALImage(h, record.AfterImage, scratch[:])
 	// One buffer + one Write per column instead of five separate calls
 	// (three of them single-byte literals, one a dynamic-string conversion):
 	// each separate call to h.Write on the interface is a distinct potential

@@ -44,7 +44,7 @@ func TestWALVectorChecksumByteStream(t *testing.T) {
 
 			var got bytes.Buffer
 			var scratch [40]byte
-			hashWALValue(&got, value, &scratch)
+			hashWALValue(&got, value, scratch[:])
 			if !bytes.Equal(got.Bytes(), want) {
 				t.Fatalf("vector length %d changed the historical WAL bytes", n)
 			}

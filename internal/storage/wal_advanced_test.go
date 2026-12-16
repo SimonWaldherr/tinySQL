@@ -30,7 +30,7 @@ func TestHashWALValueMatchesFallbackFormat(t *testing.T) {
 	var scratch [40]byte
 	for _, v := range values {
 		var got bytes.Buffer
-		hashWALValue(&got, v, &scratch)
+		hashWALValue(&got, v, scratch[:])
 		want := fmt.Sprintf("%T%v;", v, v)
 		if got.String() != want {
 			t.Errorf("hashWALValue(%#v) = %q, want %q (must match %%T%%v; fallback)", v, got.String(), want)

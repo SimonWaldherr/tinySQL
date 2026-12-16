@@ -135,8 +135,7 @@ type AdvancedWAL struct {
 	writeRecordScratch WALRecord
 
 	// Checksum scratch for writes, recovery and feed reads under mu.
-	checksum      walChecksumWriter
-	checksumBytes [64]byte
+	checksum walChecksumWriter
 
 	// Next LSN to assign
 	nextLSN LSN
@@ -1299,7 +1298,8 @@ var walBlobZeroTokens = bytes.Repeat([]byte(" 0"), 256)
 // did not cover, so image corruption previously went undetected. The caller
 // holds w.mu while using the shared scratch.
 func (w *AdvancedWAL) calculateChecksum(record *WALRecord) uint32 {
-	h, scratch := &w.checksum, &w.checksumBytes
+	h := &w.checksum
+	scratch := &h.scratch
 	h.crc = 0
 	// The fixed fields and names form one contiguous CRC fragment. Ordinary
 	// identifiers fit in the scratch buffer; oversized names grow without truncation.
@@ -1314,9 +1314,8 @@ func (w *AdvancedWAL) calculateChecksum(record *WALRecord) uint32 {
 	b = binary.LittleEndian.AppendUint64(b, uint64(record.Timestamp.UnixNano()))
 	_, _ = h.Write(b)
 	// Header, row scalars and descriptors reuse the same scratch buffer.
-	valueScratch := (*[40]byte)(scratch[:40])
-	hashWALImage(h, record.BeforeImage, valueScratch)
-	hashWALImage(h, record.AfterImage, valueScratch)
+	hashWALImage(h, record.BeforeImage, scratch[:])
+	hashWALImage(h, record.AfterImage, scratch[:])
 	for _, c := range record.Columns {
 		b := append(scratch[:0], 'c')
 		b = append(b, c.Name...)
@@ -1328,10 +1327,11 @@ func (w *AdvancedWAL) calculateChecksum(record *WALRecord) uint32 {
 	return h.crc
 }
 
-// Unlike hash/crc32's digest, this writer accepts strings without a temporary
-// byte-slice allocation. Update consumes the bytes synchronously and retains
-// none of them. The checksum stream and durable format remain unchanged.
-type walChecksumWriter struct{ crc uint32 }
+// walChecksumWriter reuses scratch for record fields and string fragments.
+type walChecksumWriter struct {
+	crc     uint32
+	scratch [1024]byte
+}
 
 func (h *walChecksumWriter) Write(p []byte) (int, error) {
 	h.crc = crc32.Update(h.crc, walCRCTable, p)
@@ -1339,15 +1339,21 @@ func (h *walChecksumWriter) Write(p []byte) (int, error) {
 }
 
 func (h *walChecksumWriter) WriteString(s string) (int, error) {
-	h.crc = crc32.Update(h.crc, walCRCTable, []byte(s))
-	return len(s), nil
+	size := len(s)
+	for len(s) > 0 {
+		n := copy(h.scratch[:], s)
+		h.crc = crc32.Update(h.crc, walCRCTable, h.scratch[:n])
+		s = s[n:]
+	}
+	return size, nil
 }
 
 // hashWALImage writes a canonical byte representation of a row image.
 // The encoding must be identical before writing and after a gob round-trip:
 // time.Time loses its monotonic clock reading in gob, so it is hashed via
 // UnixNano, and maps are hashed in sorted key order.
-func hashWALImage(h io.Writer, image []any, scratch *[40]byte) {
+// Scratch must hold at least one eight-byte vector element.
+func hashWALImage(h io.Writer, image []any, scratch []byte) {
 	if image == nil {
 		_, _ = h.Write(walTildeMarker)
 		return
@@ -1359,12 +1365,15 @@ func hashWALImage(h io.Writer, image []any, scratch *[40]byte) {
 	_, _ = h.Write(walCloseBracket)
 }
 
-func hashWALValue(h io.Writer, v any, scratch *[40]byte) {
+func hashWALValue(h io.Writer, v any, scratch []byte) {
 	switch t := v.(type) {
 	case nil:
 		_, _ = io.WriteString(h, "n;")
 	case time.Time:
-		_, _ = fmt.Fprintf(h, "t%d;", t.UnixNano())
+		b := append(scratch[:0], 't')
+		b = strconv.AppendInt(b, t.UnixNano(), 10)
+		b = append(b, ';')
+		_, _ = h.Write(b)
 	// Fast paths for the scalar kinds that make up the overwhelming majority
 	// of logged column values, avoiding fmt.Fprintf's reflection overhead on
 	// every value of every row image of every WAL record. These must produce
@@ -1388,11 +1397,14 @@ func hashWALValue(h io.Writer, v any, scratch *[40]byte) {
 		b = append(b, ';')
 		_, _ = h.Write(b)
 	case string:
-		// append(dst, t...) copies t's bytes directly (a compiler-recognized
-		// idiom), unlike io.WriteString(h, t) which — since crc32's digest
-		// doesn't implement io.StringWriter — falls back to a fresh []byte(t)
-		// allocation the compiler cannot elide through the h.Write interface
-		// call.
+		// Short strings fit in one checksum fragment. Stream longer values
+		// through StringWriter to avoid allocating a full-size temporary buffer.
+		if len(t) > len(scratch)-len("string;") {
+			_, _ = io.WriteString(h, "string")
+			_, _ = io.WriteString(h, t)
+			_, _ = io.WriteString(h, ";")
+			return
+		}
 		b := append(scratch[:0], "string"...)
 		b = append(b, t...)
 		b = append(b, ';')
@@ -1493,24 +1505,18 @@ func hashWALValue(h io.Writer, v any, scratch *[40]byte) {
 		b = append(b, ']', ';')
 		_, _ = h.Write(b)
 	case []float64:
-		_, _ = io.WriteString(h, "V")
-		// Hash the same little-endian bytes in batches. The shared scratch
-		// holds five values, reducing per-value CRC updates without allocating
-		// a separate buffer or changing the durable checksum stream.
-		for len(t) >= 5 {
-			binary.LittleEndian.PutUint64(scratch[0:8], math.Float64bits(t[0]))
-			binary.LittleEndian.PutUint64(scratch[8:16], math.Float64bits(t[1]))
-			binary.LittleEndian.PutUint64(scratch[16:24], math.Float64bits(t[2]))
-			binary.LittleEndian.PutUint64(scratch[24:32], math.Float64bits(t[3]))
-			binary.LittleEndian.PutUint64(scratch[32:40], math.Float64bits(t[4]))
-			_, _ = h.Write(scratch[:])
-			t = t[5:]
-		}
-		if len(t) > 0 {
-			for i, f := range t {
-				binary.LittleEndian.PutUint64(scratch[i*8:i*8+8], math.Float64bits(f))
+		b := append(scratch[:0], 'V')
+		for {
+			count := min(len(t), (len(scratch)-len(b))/8)
+			for _, value := range t[:count] {
+				b = binary.LittleEndian.AppendUint64(b, math.Float64bits(value))
 			}
-			_, _ = h.Write(scratch[:len(t)*8])
+			_, _ = h.Write(b)
+			if count == len(t) {
+				break
+			}
+			t = t[count:]
+			b = scratch[:0]
 		}
 	case []any:
 		_, _ = io.WriteString(h, "[")

@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // benchWALCols is a representative row shape: an int id, a string name, and a
@@ -45,6 +47,19 @@ func BenchmarkAdvancedWALCalculateChecksum(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = wal.calculateChecksum(record)
+	}
+}
+
+func BenchmarkAdvancedWALEventChecksum(b *testing.B) {
+	wal := &AdvancedWAL{}
+	record := &WALRecord{
+		LSN: 1, TxID: 1, OpType: WALOpInsert, Tenant: "default", Table: "events", RowID: 1,
+		AfterImage: []any{int64(1), time.Unix(1700000000, 123), strings.Repeat("event message ", 64)},
+		Columns:    []Column{{Name: "id", Type: IntType}, {Name: "created_at", Type: DateTimeType}, {Name: "message", Type: TextType}},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		wal.calculateChecksum(record)
 	}
 }
 

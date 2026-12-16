@@ -26,6 +26,23 @@ reusable scratch for headers, values, and column descriptors. A checksum writer
 accepts strings directly. WAL format, locking, transaction ownership, flush
 policy, and checkpoint behavior remain unchanged.
 
+AdvancedWAL reuses a 1 KiB buffer for record fields, text fragments and
+vector batches. It writes timestamps as decimal Unix nanoseconds. Tests
+compare the encoded fields and CRC with the historical checksum stream.
+
+On an Apple M2 Max with Go 1.27.5, five paired 200 ms runs with `-cpu=1`
+measured 382 → 217 ns and 1,032 → 0 allocated bytes per event checksum
+for an integer ID, a timestamp and 896 bytes of text. The 768-dimensional
+vector case took 1.80 → 1.15 µs in a separate run. The checksum scratch
+grew from 64 bytes to 1 KiB per WAL. Short scalar and padded BLOB
+checksums took 202 → 209 ns and 292 → 308 ns respectively.
+
+```sh
+go test ./internal/storage -run '^$' \
+  -bench '^BenchmarkAdvancedWAL(EventChecksum|CalculateChecksum(Blob|PaddedBlob|Vector)?)$' \
+  -benchmem -cpu=1 -benchtime=200ms -count=5
+```
+
 ## Recursive CTEs
 
 Recursive CTEs prepare their positional column mapping once per execution and
