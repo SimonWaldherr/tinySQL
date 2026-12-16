@@ -103,6 +103,20 @@ func (p *namedParameters) order(args []driver.NamedValue) ([]driver.NamedValue, 
 		}
 		return args, nil
 	}
+	if len(args) == len(p.names) {
+		inOrder := true
+		for i, arg := range args {
+			if arg.Name != p.names[i] {
+				inOrder = false
+				break
+			}
+		}
+		if inOrder {
+			// Both binders read values by slice position. Reuse the
+			// supplied slice once every name matches its slot.
+			return args, nil
+		}
+	}
 	ordered := make([]driver.NamedValue, len(p.names))
 	for _, arg := range args {
 		if arg.Name == "" {

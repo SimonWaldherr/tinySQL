@@ -381,6 +381,17 @@ when the caller retains the rows handle. The detached source pointers also
 serve as the close marker. Releasing a prepared execution clears its bound
 literal values before reuse.
 
+When named arguments arrive in the order their names first appear in SQL,
+the driver binds values directly from the supplied slice. In a prepared
+point lookup with two named arguments, median allocation fell from 784 to
+715 bytes and from 16 to 15 allocations per query. Five alternating
+300 ms samples used Go 1.27.5 on an Apple M2 Max with `-cpu=1`.
+
+```sh
+go test ./driver -run '^$' \
+  -bench '^BenchmarkNamedPreparedQuery$' -benchmem -cpu=1 -benchtime=300ms -count=5
+```
+
 On Apple M2 Max with Go 1.27.4, `BenchmarkRowsNext` saved 16 bytes per
 1,024-row result. `BenchmarkPreparedStmtParallel` went from 920 to 888
 bytes and from 11 to 10 allocations per query. Five alternating samples

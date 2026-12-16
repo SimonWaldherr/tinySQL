@@ -2,10 +2,50 @@ package driver_test
 
 import (
 	"bytes"
+	"database/sql"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/testutil"
 )
+
+func BenchmarkNamedPreparedQuery(b *testing.B) {
+	db := testutil.Open(b)
+	for _, query := range []string{
+		"CREATE TABLE named_items (id INT, kind TEXT, label TEXT)",
+		"CREATE UNIQUE INDEX named_items_key ON named_items (id, kind)",
+		"INSERT INTO named_items VALUES (42, 'book', 'one')",
+	} {
+		if _, err := db.ExecContext(b.Context(), query); err != nil {
+			b.Fatal(err)
+		}
+	}
+	stmt, err := db.PrepareContext(b.Context(), "SELECT label FROM named_items WHERE id = :id AND kind = :kind")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer stmt.Close()
+	id, kind := sql.Named("id", 42), sql.Named("kind", "book")
+	for _, sample := range []struct {
+		name string
+		args []any
+	}{
+		{"ordered", []any{id, kind}},
+		{"reversed", []any{kind, id}},
+	} {
+		b.Run(sample.name, func(b *testing.B) {
+			var label string
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := stmt.QueryRowContext(b.Context(), sample.args...).Scan(&label); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if label != "one" {
+				b.Fatalf("label = %q, want one", label)
+			}
+		})
+	}
+}
 
 func BenchmarkNumberedDriverQuery(b *testing.B) {
 	for _, q := range []struct{ name, sql string }{
