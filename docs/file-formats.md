@@ -173,6 +173,21 @@ GOMAXPROCS=2 go test ./tinystore -run '^$' -bench '^BenchmarkSnapshotNullableNum
 GOMAXPROCS=2 go test ./internal/exporter -run '^$' -bench '^Benchmark(StreamingExports|BinaryExports|AliasedExports|GeometryExports|ManifestFingerprint)$' -benchmem -count=4 -benchtime=250ms
 ```
 
+## CSV text fields
+
+The CSV and TSV writers use optimized byte searches to decide whether long
+text fields need quoting. The benchmark exports 1,000 rows to `io.Discard`
+and puts a delimiter and a quote near the end of every tenth text field.
+Median export time fell from 362 to 138 µs with 256-byte fields and from
+3.98 to 0.43 ms with 4,096-byte fields. The 32-byte case measured about
+144 µs in both versions. Five paired 250 ms samples used Go 1.27.5 on an
+Apple M2 Max with `-cpu=1`.
+
+```sh
+go test ./internal/exporter -run '^$' \
+  -bench '^BenchmarkCSVTextFields$' -benchmem -cpu=1 -benchtime=250ms -count=5
+```
+
 ## Large worksheets, compact snapshots, and the pager WAL
 
 The XLSX reader decodes one worksheet row at a time into the import grid.

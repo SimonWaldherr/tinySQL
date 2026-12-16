@@ -55,6 +55,28 @@ func BenchmarkStreamingExports(b *testing.B) {
 	}
 }
 
+func BenchmarkCSVTextFields(b *testing.B) {
+	for _, width := range []int{32, 256, 4096} {
+		b.Run(fmt.Sprintf("bytes=%d", width), func(b *testing.B) {
+			rs := benchmarkResultSet(1000)
+			body := strings.Repeat("x", width-8)
+			for i, row := range rs.Rows {
+				if i%10 == 0 {
+					row["name"] = fmt.Sprintf("%s,%06d\"", body, i)
+				} else {
+					row["name"] = fmt.Sprintf("%s-%07d", body, i)
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := ExportCSV(io.Discard, rs, Options{}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkBinaryExports(b *testing.B) {
 	rs := benchmarkResultSet(1000)
 	rs.Cols = append(rs.Cols, "payload")

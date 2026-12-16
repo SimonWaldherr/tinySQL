@@ -68,9 +68,17 @@ func (f *textFields) write(out textWriter, v any) error {
 func writeCSVText(out textWriter, s string, delimiter byte) error {
 	first, _ := utf8.DecodeRuneInString(s)
 	quote := s == `\.` || unicode.IsSpace(first)
-	for i := 0; !quote && i < len(s); i++ {
-		c := s[i]
-		quote = c == delimiter || c == '"' || c == '\r' || c == '\n'
+	if len(s) < 64 {
+		for i := 0; !quote && i < len(s); i++ {
+			c := s[i]
+			quote = c == delimiter || c == '"' || c == '\r' || c == '\n'
+		}
+	} else if !quote {
+		// Use the runtime's optimized byte searches for long fields.
+		quote = strings.IndexByte(s, delimiter) >= 0 ||
+			strings.IndexByte(s, '"') >= 0 ||
+			strings.IndexByte(s, '\r') >= 0 ||
+			strings.IndexByte(s, '\n') >= 0
 	}
 	if !quote {
 		_, err := out.WriteString(s)

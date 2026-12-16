@@ -22,6 +22,9 @@ func TestDelimitedOutputMatchesCSVWriter(t *testing.T) {
 		" leading", "\u2002leading", "\r\n", "a,b\t;c|d", "a\"b\"\"", "\\.", "\\\\.", "\xff\xfe", "é日",
 		[]byte{}, bytes.Repeat([]byte{1, 2, 3, 4}, 2049),
 	}
+	for _, suffix := range []string{"", ",\t;|", "\"", "\r", "\n"} {
+		values = append(values, strings.Repeat("é", 80)+suffix)
+	}
 	rs := &engine.ResultSet{Cols: []string{"Col", "Tail"}}
 	for _, v := range values {
 		rs.Rows = append(rs.Rows, engine.Row{"col": v, "tail": "x"})
