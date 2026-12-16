@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"math/bits"
 )
 
 // Batches reference the original rows. Filtering precedes column extraction,
@@ -28,7 +27,9 @@ func (input aggregateBatchInput) value(row []any) any {
 type aggregateBatchColumn struct {
 	aggregateBatchInput
 	numberSlot int // numeric scratch index + 1, or zero when no SUM or AVG reads this input
-	valid      [aggregateBatchSize / 64]uint64
+	// Ungrouped inputs without SUM or AVG store their non-NULL count in
+	// the first word. Other inputs store a per-row validity bitmap.
+	valid [aggregateBatchSize / 64]uint64
 }
 
 type aggregateBatchNumbers struct {
@@ -303,7 +304,7 @@ func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *sim
 				}
 				scalar = true
 			} else {
-				scalar = !extractAggregateColumns(batch, cols, numbers)
+				scalar = !extractAggregateColumns(batch, cols, numbers, whole == nil)
 			}
 			if scalar {
 				// Materialize shared states before the first scalar row. COUNT(x)
@@ -410,9 +411,24 @@ func copyAggregateBatchStates(states []*simpleAggregateState, ops []aggregateBat
 	}
 }
 
-func extractAggregateColumns(rows [][]any, cols []aggregateBatchColumn, numbers []aggregateBatchNumbers) bool {
+func extractAggregateColumns(rows [][]any, cols []aggregateBatchColumn, numbers []aggregateBatchNumbers, grouped bool) bool {
 	for c := range cols {
 		col := &cols[c]
+		if !grouped && col.numberSlot == 0 {
+			// A whole-table COUNT needs the batch's total. MIN/MAX read
+			// the original values and benefit from the same shape check.
+			count := 0
+			for _, row := range rows {
+				if col.column >= len(row) {
+					return false
+				}
+				if row[col.column] != nil {
+					count++
+				}
+			}
+			col.valid[0] = uint64(count)
+			continue
+		}
 		clear(col.valid[:])
 		var typed *aggregateBatchNumbers
 		if col.numberSlot != 0 {
@@ -462,12 +478,8 @@ func accumulateWholeBatch(state *simpleAggregateState, n int, cols []aggregateBa
 	}
 	col := &cols[op.column]
 	if op.kind == aggCount {
-		// Extraction already built one validity bitmap for every projection
-		// of this column. Count its words instead of rescanning each row.
-		// Unused bits in a partial batch are zeroed during extraction.
-		for _, word := range col.valid[:(n+63)/64] {
-			*countSlot += bits.OnesCount64(word)
-		}
+		// COUNT on a numeric input shares the SUM or AVG state.
+		*countSlot += int(col.valid[0])
 		return
 	}
 	typed := &numbers[col.numberSlot-1]

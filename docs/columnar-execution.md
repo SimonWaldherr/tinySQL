@@ -22,6 +22,17 @@ Repeated `COUNT(*)` shares its counter. In the 131,072-row
 `BenchmarkAggregateKernelAblation/multi/typed_batches` fixture with two
 numeric inputs, allocated bytes fell from 10,488 to 5,880 per query.
 
+Ungrouped `COUNT(column)` counts non-NULL cells during extraction when the
+input has no `SUM` or `AVG` projection. Grouped counts use per-row validity
+bitmaps. In five paired 200 ms runs with Go 1.27.5 on an Apple M2 Max and
+`-cpu=1`, the 131,072-row fixture took 257 → 128 µs for one counted
+column and 519 → 220 µs for multiple counts.
+
+```sh
+go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkAggregateCountBatches$' -benchmem -cpu=1 -benchtime=200ms -count=5
+```
+
 Grouped queries keep existing key semantics and first-seen group order. HAVING,
 sorting, LIMIT/OFFSET, decimal promotion, and floating-point accumulation order
 retain the ordinary executor's behavior. Each `SUM` or `AVG` accumulator
