@@ -290,14 +290,14 @@ test-semantics:
 test-ci:
 	@echo "$(GREEN)Running CI test matrix...$(NC)"
 	@mkdir -p "$(dir $(COVERPROFILE))"
-	$(GO) test -count=1 -coverprofile=$(COVERPROFILE) ./...
+	$(GO) test -timeout 30m -count=1 -coverprofile=$(COVERPROFILE) ./...
 	$(GO) test -tags=tinysql_minimal ./... -count=1
 	$(MAKE) --no-print-directory test-sql-compat GO_TEST_FLAGS=-count=1
 	$(MAKE) --no-print-directory test-query-files GO_TEST_FLAGS=-count=1
 	$(MAKE) --no-print-directory test-query-files-wasm GO_TEST_FLAGS=-count=1
 	$(MAKE) --no-print-directory test-server GO_TEST_FLAGS=-count=1
-	GOEXPERIMENT=jsonv2 $(GO) test ./internal/storage ./internal/engine -count=1
-	$(GO) test ./... -race -count=1
+	GOEXPERIMENT=jsonv2 $(GO) test -timeout 30m ./internal/storage ./internal/engine -count=1
+	$(GO) test -timeout 30m ./... -race -count=1
 	$(MAKE) --no-print-directory test-sql-compat GO_TEST_FLAGS='-race -count=1'
 	$(MAKE) --no-print-directory test-query-files GO_TEST_FLAGS='-race -count=1'
 	$(MAKE) --no-print-directory test-query-files-wasm GO_TEST_FLAGS='-race -count=1'

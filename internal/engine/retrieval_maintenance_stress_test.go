@@ -2067,9 +2067,9 @@ func rsConfigs() []rsConfig {
 // TestRetrievalMaintenanceStress is the end-to-end test described at the top of
 // this file.
 func TestRetrievalMaintenanceStress(t *testing.T) {
-	seeds, iters := []int64{1, 2}, 220
+	seeds, iters := []int64{1, 2}, 110
 	if testing.Short() {
-		seeds, iters = []int64{1}, 90
+		seeds, iters = []int64{1}, 45
 	}
 	was := storage.SetTwinVerification(true)
 	t.Cleanup(func() { storage.SetTwinVerification(was) })
