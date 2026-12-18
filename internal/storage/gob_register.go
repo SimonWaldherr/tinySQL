@@ -6,12 +6,14 @@ import (
 	"math/big"
 	"time"
 
+	"github.com/SimonWaldherr/tinySQL/internal/bson"
 	"github.com/google/uuid"
 )
 
 func init() {
 	// Register common storage types used in serialized snapshots. Full Go's
 	// gob supports both value and pointer registrations.
+	safeGobRegister(bson.Value{})
 	safeGobRegister(diskTable{})
 	safeGobRegister(&diskTable{})
 	safeGobRegister(Table{})

@@ -33,7 +33,15 @@ type diskColumn struct {
 	PointerTable  string
 }
 
+type diskBSONCell struct {
+	Row, Column int
+	Type        byte
+	Raw         []byte
+}
+
 type diskTable struct {
+	BSONCells []diskBSONCell `json:",omitempty"`
+
 	Tenant            string
 	Name              string
 	Cols              []diskColumn

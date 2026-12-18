@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -22,7 +23,7 @@ import (
 // ============================================================================
 
 // ImportFile detects the file format and imports it into a tinySQL table.
-// Supports: CSV, TSV, JSON, XML and common map data formats
+// Supports: CSV, TSV, JSON, BSON, XML and common map data formats
 // (GeoJSON, KML, Shapefile, OSM XML, GeoPackage, MBTiles, routing graph
 // JSON/CSV/NDJSON).
 //
@@ -125,6 +126,8 @@ func ImportFile(
 	case ".xlsx":
 		return importXLSXFile(ctx, db, tenant, tableName, f, opts)
 
+	case ".bson":
+		return ImportBSON(ctx, db, tenant, tableName, f, opts)
 	case ".json":
 		if isRoutingGraphJSON {
 			return ImportRoutingGraph(ctx, db, tenant, tableName, f, opts)
@@ -304,25 +307,33 @@ func sanitizeTableName(name string) string {
 // JSON Import
 // ============================================================================
 
-// ImportJSON imports JSON data from a reader into a tinySQL table.
-// Supports:
-//   - Array of objects: [{"id": 1, "name": "Alice"}, ...]
-//   - JSON Lines format: {"id": 1, "name": "Alice"}\n{"id": 2, "name": "Bob"}
-//   - Single object: {"id": 1, "name": "Alice"} (creates single-row table)
-//
+// A destination may be reused once the previous record has been consumed.
+type documentReader func(dst map[string]any) (map[string]any, error)
+
 // streamJSONRecords returns a pull-based decoder for JSON arrays, single
 // objects and NDJSON. ImportJSON can therefore retain only its inference
 // sample and current insert batch instead of materializing the whole input.
-func streamJSONRecords(src io.Reader, result *ImportResult, maxRecordBytes int) (func() (map[string]any, error), error) {
+func streamJSONRecords(src io.Reader, result *ImportResult, maxRecordBytes int) (documentReader, error) {
 	br := bufio.NewReader(src)
-	peek, err := br.Peek(512)
-	if err != nil && err != io.EOF {
-		return nil, err
+	// Peek only the first non-whitespace byte so a live stream can yield
+	// its first record without waiting for a full buffer.
+	var first byte
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			return nil, fmt.Errorf("read JSON input: %w", err)
+		}
+		if b != ' ' && b != '\r' && b != '\t' && b != '\n' {
+			first = b
+			if err := br.UnreadByte(); err != nil {
+				return nil, err
+			}
+			break
+		}
 	}
-	trimmed := strings.TrimSpace(string(peek))
-
-	if strings.HasPrefix(trimmed, "[") {
+	if first == '[' {
 		dec := json.NewDecoder(br)
+		dec.UseNumber()
 		tok, err := dec.Token()
 		if err != nil {
 			return nil, fmt.Errorf("read JSON array token: %w", err)
@@ -331,7 +342,7 @@ func streamJSONRecords(src io.Reader, result *ImportResult, maxRecordBytes int) 
 			return nil, fmt.Errorf("expected JSON array")
 		}
 		closed := false
-		return func() (map[string]any, error) {
+		return func(rec map[string]any) (map[string]any, error) {
 			if closed {
 				return nil, io.EOF
 			}
@@ -342,26 +353,26 @@ func streamJSONRecords(src io.Reader, result *ImportResult, maxRecordBytes int) 
 				closed = true
 				return nil, io.EOF
 			}
-			var rec map[string]any
+			clear(rec)
 			if err := dec.Decode(&rec); err != nil {
 				return nil, fmt.Errorf("decode JSON record: %w", err)
 			}
 			return rec, nil
 		}, nil
 	}
-	if strings.HasPrefix(trimmed, "{") {
+	if first == '{' {
 		scanner := bufio.NewScanner(br)
 		if maxRecordBytes > 0 {
 			scanner.Buffer(nil, maxRecordBytes)
 		}
-		return func() (map[string]any, error) {
+		return func(rec map[string]any) (map[string]any, error) {
 			for scanner.Scan() {
 				line := bytes.TrimSpace(scanner.Bytes())
 				if len(line) == 0 {
 					continue
 				}
-				var rec map[string]any
-				if err := json.Unmarshal(line, &rec); err != nil {
+				clear(rec)
+				if err := decodeJSONLine(line, &rec); err != nil {
 					result.Errors = append(result.Errors, fmt.Sprintf("decode record: %v", err))
 					continue
 				}
@@ -374,6 +385,31 @@ func streamJSONRecords(src io.Reader, result *ImportResult, maxRecordBytes int) 
 		}, nil
 	}
 	return nil, fmt.Errorf("unsupported JSON format")
+}
+
+// The ordinary unmarshal path avoids a decoder allocation per line. Only
+// integers of 16 or more digits can exceed float64's exact integer range.
+func decodeJSONLine(line []byte, rec *map[string]any) error {
+	digits := 0
+	for _, c := range line {
+		if c < '0' || c > '9' {
+			digits = 0
+			continue
+		}
+		digits++
+		if digits == 16 {
+			dec := json.NewDecoder(bytes.NewReader(line))
+			dec.UseNumber()
+			if err := dec.Decode(rec); err != nil {
+				return err
+			}
+			if int(dec.InputOffset()) != len(line) {
+				return errors.New("trailing data after JSON object")
+			}
+			return nil
+		}
+	}
+	return json.Unmarshal(line, rec)
 }
 
 // buildJSONSampleData converts JSON records to sample data for type inference
@@ -392,7 +428,13 @@ func buildJSONSampleData(records []map[string]any, colNames []string) [][]string
 }
 
 func jsonImportValue(val any) string {
-	switch val.(type) {
+	switch v := val.(type) {
+	case float64:
+		// Keep integral NDJSON values in decimal notation for INT inference.
+		if v == float64(int64(v)) {
+			return strconv.FormatInt(int64(v), 10)
+		}
+
 	case map[string]any, []any:
 		body, err := json.Marshal(val)
 		if err == nil {
@@ -406,6 +448,8 @@ func jsonImportValue(val any) string {
 // while keeping common JSON, YAML and XML scalars out of the formatter.
 func scalarImportText(val any) string {
 	switch v := val.(type) {
+	case json.Number:
+		return string(v)
 	case string:
 		return v
 	case bool:
@@ -458,6 +502,10 @@ func ImportJSON(
 		return nil, err
 	}
 
+	return importDocuments(ctx, db, tenant, tableName, opts, result, nextRecord, "JSON")
+}
+
+func importDocuments(ctx context.Context, db *storage.DB, tenant, tableName string, opts *ImportOptions, result *ImportResult, nextRecord documentReader, format string) (*ImportResult, error) {
 	// Buffer only the bounded inference sample. These records are inserted
 	// before pulling the rest of the stream.
 	sampleRecords := make([]map[string]any, 0, opts.SampleRecords)
@@ -465,8 +513,8 @@ func ImportJSON(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		rec, err := nextRecord()
-		if errors.Is(err, io.EOF) {
+		rec, err := nextRecord(nil)
+		if err == io.EOF {
 			break
 		}
 		if err != nil {
@@ -475,27 +523,39 @@ func ImportJSON(
 		sampleRecords = append(sampleRecords, rec)
 	}
 	if len(sampleRecords) == 0 {
-		return nil, fmt.Errorf("no records found in JSON")
+		return nil, fmt.Errorf("no records found in %s", format)
 	}
 
-	// Extract column names from first record
-	colNames := make([]string, 0, len(sampleRecords[0]))
-	for key := range sampleRecords[0] {
+	// Use the full inference sample and a stable order for sparse documents.
+	fields := make(map[string]struct{})
+	for _, record := range sampleRecords {
+		for key := range record {
+			fields[key] = struct{}{}
+		}
+	}
+	colNames := make([]string, 0, len(fields))
+	for key := range fields {
 		colNames = append(colNames, key)
 	}
-	sanitizeColumnNames(colNames)
+	slices.Sort(colNames)
+	if len(colNames) == 0 {
+		return nil, fmt.Errorf("no fields found in %s sample", format)
+	}
 	result.ColumnNames = colNames
 
 	var sampleData [][]string
-	if opts.TypeInference {
-		sampleData = buildJSONSampleData(sampleRecords, colNames)
-	}
-
-	// Infer types
-	colTypes := inferOrDefaultColumnTypes(sampleData, len(colNames), opts)
-	for i, col := range colNames {
-		if jsonCompositeColumn(sampleRecords, col) {
-			colTypes[i] = storage.JsonType
+	var colTypes []storage.ColType
+	if format == "BSON" {
+		colTypes = bsonColumnTypes(sampleRecords, colNames)
+	} else {
+		if opts.TypeInference {
+			sampleData = buildJSONSampleData(sampleRecords, colNames)
+		}
+		colTypes = inferOrDefaultColumnTypes(sampleData, len(colNames), opts)
+		for i, col := range colNames {
+			if jsonCompositeColumn(sampleRecords, col) {
+				colTypes[i] = storage.JsonType
+			}
 		}
 	}
 	result.ColumnTypes = colTypes
@@ -535,14 +595,20 @@ func ImportJSON(
 		valid := true
 		for j, col := range colNames {
 			if val, ok := rec[col]; ok && val != nil {
-				var text string
-				if sampleRow == nil {
-					text = jsonImportValue(val)
+				var converted any
+				var err error
+				if format == "BSON" {
+					converted, err = bsonCell(val, colTypes[j])
 				} else {
-					text = sampleRow[j]
+					var text string
+					if sampleRow == nil {
+						text = jsonImportValue(val)
+					} else {
+						text = sampleRow[j]
+					}
+					converted, err = convertValue(text, colTypes[j], opts.DateTimeFormats, nulls)
 				}
-				converted, err := convertValue(text, colTypes[j], opts.DateTimeFormats, nulls)
-				if err != nil && opts.StrictTypes {
+				if err != nil && (opts.StrictTypes || format == "BSON") {
 					result.Errors = append(result.Errors,
 						fmt.Sprintf("row %d, col %s: %v", recordNumber, col, err))
 					result.RowsSkipped++
@@ -553,7 +619,7 @@ func ImportJSON(
 				// the generic importer uses int64. Keep an imported integer primary
 				// key in the engine's native representation so later SQL writes
 				// compare it as the same key.
-				if j == primaryKeyColumn {
+				if j == primaryKeyColumn && format != "BSON" {
 					if n, ok := converted.(int64); ok && int64(int(n)) == n {
 						converted = int(n)
 					}
@@ -565,7 +631,9 @@ func ImportJSON(
 			return nil
 		}
 		batch = append(batch, row)
-		if len(batch) == opts.BatchSize {
+		// XML historically validated the entire document before creating or
+		// truncating a table. Stage converted rows until the closing root tag.
+		if format != "XML" && len(batch) == opts.BatchSize {
 			if err := flush(); err != nil {
 				return err
 			}
@@ -581,9 +649,11 @@ func ImportJSON(
 			return nil, err
 		}
 	}
+	reuse := sampleRecords[0]
 	for {
-		rec, err := nextRecord()
-		if errors.Is(err, io.EOF) {
+		rec, err := nextRecord(reuse)
+		reuse = rec
+		if err == io.EOF {
 			break
 		}
 		if err != nil {
@@ -652,91 +722,116 @@ func ImportXML(
 		Errors:   make([]string, 0),
 	}
 
-	var root XMLRecord
-	if err := xml.NewDecoder(src).Decode(&root); err != nil {
-		return nil, fmt.Errorf("decode XML: %w", err)
-	}
-
-	records := xmlRecords(root)
-	if len(records) == 0 {
-		return nil, fmt.Errorf("no records found in XML")
-	}
-
-	colNames := make([]string, 0, len(records[0]))
-	for key := range records[0] {
-		colNames = append(colNames, key)
-	}
-	sanitizeColumnNames(colNames)
-	result.ColumnNames = colNames
-
-	var sampleData [][]string
-	if opts.TypeInference {
-		sampleData = buildJSONSampleData(records, colNames)
-	}
-	colTypes := inferOrDefaultColumnTypes(sampleData, len(colNames), opts)
-	result.ColumnTypes = colTypes
-
-	if opts.CreateTable {
-		if err := createTable(ctx, db, tenant, tableName, colNames, colTypes); err != nil {
-			return nil, err
-		}
-	}
-	if opts.Truncate {
-		if err := truncateTable(ctx, db, tenant, tableName); err != nil {
-			return nil, err
-		}
-	}
-
-	tbl, err := db.Get(tenant, tableName)
+	next, err := streamXMLRecords(src)
 	if err != nil {
-		return nil, fmt.Errorf("get table: %w", err)
+		return nil, err
 	}
-
-	nulls := newNullMatcher(opts.NullLiterals)
-	for i, rec := range records {
-		select {
-		case <-ctx.Done():
-			return result, ctx.Err()
-		default:
-		}
-
-		row := make([]any, len(colNames))
-		for j, col := range colNames {
-			if val, ok := rec[col]; ok {
-				converted, err := convertValue(scalarImportText(val), colTypes[j], opts.DateTimeFormats, nulls)
-				if err != nil && opts.StrictTypes {
-					result.Errors = append(result.Errors,
-						fmt.Sprintf("row %d, col %s: %v", i+1, col, err))
-					result.RowsSkipped++
-					continue
-				}
-				row[j] = converted
-			}
-		}
-		tbl.Rows = append(tbl.Rows, row)
-		result.RowsInserted++
-	}
-
-	return result, nil
+	return importDocuments(ctx, db, tenant, tableName, opts, result, next, "XML")
 }
 
-func xmlRecords(root XMLRecord) []map[string]any {
-	records := make([]map[string]any, 0, len(root.Nodes))
-	for _, node := range root.Nodes {
-		record := xmlElementMap(node)
-		if len(record) > 0 {
-			records = append(records, record)
+// Consume direct children one at a time. Attribute-only rows do not need a
+// reflected XMLRecord tree. Keep the root as a fallback for single values.
+func streamXMLRecords(src io.Reader) (documentReader, error) {
+	dec := xml.NewDecoder(src)
+	var root xml.StartElement
+	for {
+		token, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("decode XML root: %w", err)
+		}
+		if start, ok := token.(xml.StartElement); ok {
+			root = start
+			break
 		}
 	}
-	if len(records) > 0 {
-		return records
-	}
+	var text strings.Builder
+	var emptyNames []string
+	found, done := false, false
+	return func(dst map[string]any) (map[string]any, error) {
+		if done {
+			return nil, io.EOF
+		}
+		if dst == nil {
+			dst = make(map[string]any)
+		} else {
+			clear(dst)
+		}
+		for {
+			token, err := dec.Token()
+			if err != nil {
+				return nil, fmt.Errorf("decode XML: %w", err)
+			}
+			switch t := token.(type) {
+			case xml.CharData:
+				if !found && len(emptyNames) == 0 && len(root.Attr) == 0 {
+					text.Write(t)
+				}
+			case xml.StartElement:
+				if err := readXMLRow(dec, t, dst); err != nil {
+					return nil, fmt.Errorf("decode XML row %s: %w", t.Name.Local, err)
+				}
+				if len(dst) > 0 {
+					if !found {
+						found = true
+						emptyNames = nil
+						text.Reset()
+					}
+					return dst, nil
+				}
+				if !found {
+					emptyNames = append(emptyNames, t.Name.Local)
+				}
+			case xml.EndElement:
+				done = true
+				if found {
+					return nil, io.EOF
+				}
+				for _, a := range root.Attr {
+					dst[a.Name.Local] = a.Value
+				}
+				for _, name := range emptyNames {
+					dst[uniqueXMLFieldName(dst, name)] = ""
+				}
+				if value := strings.TrimSpace(text.String()); value != "" && len(dst) == 0 {
+					dst["value"] = value
+				}
+				if len(dst) == 0 {
+					return nil, io.EOF
+				}
+				return dst, nil
+			}
+		}
+	}, nil
+}
 
-	record := xmlElementMap(root)
-	if len(record) == 0 {
-		return nil
+func readXMLRow(dec *xml.Decoder, start xml.StartElement, dst map[string]any) error {
+	for _, a := range start.Attr {
+		dst[a.Name.Local] = a.Value
 	}
-	return []map[string]any{record}
+	var text strings.Builder
+	for {
+		token, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch t := token.(type) {
+		case xml.StartElement:
+			var child XMLRecord
+			if err := dec.DecodeElement(&child, &t); err != nil {
+				return err
+			}
+			dst[uniqueXMLFieldName(dst, t.Name.Local)] = xmlElementValue(child)
+		case xml.CharData:
+			if len(dst) == 0 {
+				text.Write(t)
+			}
+		case xml.EndElement:
+			if value := strings.TrimSpace(text.String()); value != "" && len(dst) == 0 {
+				dst["value"] = value
+			}
+			return nil
+		}
+	}
 }
 
 func xmlElementMap(node XMLRecord) map[string]any {

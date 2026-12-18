@@ -304,6 +304,12 @@ func fillCompactGobColumn[T any](rows [][]any, column int, nulls []byte, values 
 }
 
 func fillCompactGobText(rows [][]any, column int, nulls []byte, values []string) {
+	// Only build a dictionary when a short sample shows recurring labels.
+	// Runs and high-cardinality columns use the original single-value path.
+	if len(values) >= 256 && repeatedGobLabels(values[:32]) {
+		fillGobLabels(rows, column, nulls, values)
+		return
+	}
 	// Reuse the boxed string across runs of equal values. This also lets
 	// duplicate string data from the decoder die when the block is reset.
 	var last string
@@ -316,5 +322,41 @@ func fillCompactGobText(rows [][]any, column int, nulls []byte, values []string)
 			row[column] = boxed
 			values = values[1:]
 		}
+	}
+}
+
+func repeatedGobLabels(sample []string) bool {
+	var seen [8]string
+	n := 0
+	for _, s := range sample {
+		if slices.Contains(seen[:n], s) {
+			continue
+		}
+		if n == len(seen) {
+			return false
+		}
+		seen[n] = s
+		n++
+	}
+	return n > 1
+}
+
+func fillGobLabels(rows [][]any, column int, nulls []byte, values []string) {
+	// Limit retention even if the remaining rows differ from the sample.
+	labels := make(map[string]any, 16)
+	for i, row := range rows {
+		if len(nulls) != 0 && nulls[i/8]&(1<<(i%8)) != 0 {
+			continue
+		}
+		v := values[0]
+		values = values[1:]
+		boxed, ok := labels[v]
+		if !ok {
+			boxed = v
+			if len(labels) < 16 {
+				labels[v] = boxed
+			}
+		}
+		row[column] = boxed
 	}
 }

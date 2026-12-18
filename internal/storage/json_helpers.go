@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math/big"
 
+	"github.com/SimonWaldherr/tinySQL/internal/bson"
 	"github.com/google/uuid"
 )
 
@@ -23,7 +24,9 @@ func normalizeForJSON(v any) any {
 // normalizeJSONRows classifies the entire row set before encoding. A custom
 // marshaler in one row can mutate a container in another, so eager isolation
 // must cover all rows whenever any value has unknown marshaling behavior.
-func normalizeJSONRows(rows [][]any) [][]any {
+func normalizeJSONRows(rows [][]any) [][]any { return normalizeDiskRows(rows, nil) }
+
+func normalizeDiskRows(rows [][]any, dt *diskTable) [][]any {
 	if rows == nil {
 		return make([][]any, 0)
 	}
@@ -31,7 +34,7 @@ func normalizeJSONRows(rows [][]any) [][]any {
 	for i, row := range rows {
 		value, changed, safe := normalizeJSONSlice(row)
 		if !safe {
-			return normalizeJSONRowsEager(rows)
+			return normalizeDiskRowsEager(rows, dt)
 		}
 		if changed {
 			if copied == nil {
@@ -46,10 +49,20 @@ func normalizeJSONRows(rows [][]any) [][]any {
 	return rows
 }
 
-func normalizeJSONRowsEager(rows [][]any) [][]any {
+// BSON cells trigger eager normalization. Store their wire bytes separately
+// from ordinary JSON, so no user-supplied JSON object can be mistaken for BSON.
+func normalizeDiskRowsEager(rows [][]any, dt *diskTable) [][]any {
 	normalized := make([][]any, len(rows))
 	for i, row := range rows {
 		normalized[i] = normalizeJSONEager(row).([]any)
+		if dt != nil {
+			for j, v := range row {
+				if b, ok := v.(bson.Value); ok {
+					dt.BSONCells = append(dt.BSONCells, diskBSONCell{Row: i, Column: j, Type: b.Type, Raw: []byte(b.Raw)})
+					normalized[i][j] = nil
+				}
+			}
+		}
 	}
 	return normalized
 }
@@ -65,11 +78,11 @@ func normalizeJSONTable(dt diskTable) diskTable {
 		default:
 			// Do not traverse structured defaults: they may contain cycles,
 			// which the JSON encoder must report instead of this normalizer.
-			dt.Rows = normalizeJSONRowsEager(dt.Rows)
+			dt.Rows = normalizeDiskRowsEager(dt.Rows, &dt)
 			return dt
 		}
 	}
-	dt.Rows = normalizeJSONRows(dt.Rows)
+	dt.Rows = normalizeDiskRows(dt.Rows, &dt)
 	return dt
 }
 

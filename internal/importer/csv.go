@@ -61,8 +61,8 @@ type ImportOptions struct {
 	// decompression.
 	MaxInputBytes int64
 
-	// MaxRecordBytes caps an individual NDJSON record. Zero uses the scanner's
-	// standard limit. CSV records remain governed by encoding/csv.
+	// MaxRecordBytes caps each NDJSON line or BSON document (including its header).
+	// Zero uses the scanner default for NDJSON and 16 MiB for BSON. CSV records remain governed by encoding/csv.
 	MaxRecordBytes int
 
 	// Encoding selects the source text encoding. Empty or "auto" accepts a

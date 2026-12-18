@@ -5,7 +5,10 @@ package storage
 import (
 	"encoding/json"
 	"math/big"
+	"slices"
 	"sort"
+
+	"github.com/SimonWaldherr/tinySQL/internal/bson"
 )
 
 func tableToDisk(tn string, t *Table) diskTable {
@@ -116,6 +119,29 @@ func hasDiskJSONColumns(cols []diskColumn) bool {
 	return false
 }
 
+// A snapshot owns its row directory but can share immutable stored rows.
+// Only JSON cells requiring serialization justify copying an entire row.
+// The general disk conversion below still gives mutable callers private rows.
+func snapshotJSONRows(cols []diskColumn, rows [][]any) [][]any {
+	out := slices.Clone(rows)
+	for i, row := range rows {
+		for j, col := range cols[:min(len(cols), len(row))] {
+			if col.Type != JsonType || row[j] == nil {
+				continue
+			}
+			if !col.StrictJSON {
+				switch row[j].(type) {
+				case string, bson.Value:
+					continue
+				}
+			}
+			out[i] = diskRowFromTable(cols, row)
+			break
+		}
+	}
+	return out
+}
+
 func diskRowsFromTable(cols []diskColumn, rows [][]any) [][]any {
 	out := make([][]any, len(rows))
 	for i, row := range rows {
@@ -140,7 +166,7 @@ func diskRowFromTable(cols []diskColumn, r []any) []any {
 				continue
 			}
 			switch vv := v.(type) {
-			case string:
+			case bson.Value, string:
 				row[j] = vv
 			default:
 				b, _ := JSONMarshal(v)

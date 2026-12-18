@@ -1092,3 +1092,27 @@ func TestReplHandleMeta_Unknown(t *testing.T) {
 		t.Errorf("expected 'unknown' in error, got: %v", err)
 	}
 }
+
+func TestExecuteBSONRoundTrip(t *testing.T) {
+	db := setupTestDB(t)
+	cfg := &Config{Tenant: "default", Mode: ModeBSON}
+	var out bytes.Buffer
+	if _, err := execute(t.Context(), db, cfg, "SELECT id, name FROM users", &out); err != nil {
+		t.Fatal(err)
+	}
+	result, err := tsql.ImportBSON(t.Context(), db, "default", "copies", &out, &tsql.ImportOptions{SampleRecords: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RowsInserted != 2 {
+		t.Fatal(result)
+	}
+	cfg.Mode = ModeJSON
+	if _, err := execute(t.Context(), db, cfg, "SELECT name FROM copies ORDER BY id", &out); err != nil {
+		t.Fatal(err)
+	}
+	var rows []struct{ Name string }
+	if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) != 2 || rows[0].Name != "Alice" || rows[1].Name != "Bob" {
+		t.Fatalf("output %s: %v", out.String(), err)
+	}
+}

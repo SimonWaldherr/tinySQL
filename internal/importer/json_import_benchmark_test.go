@@ -30,7 +30,7 @@ func BenchmarkJSONRecordParsing(b *testing.B) {
 			}
 			count := 0
 			for {
-				_, err := next()
+				_, err := next(nil)
 				if err == io.EOF {
 					break
 				}

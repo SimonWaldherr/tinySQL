@@ -98,7 +98,7 @@ func parseFlags() (Config, error) {
 	flag.StringVar(&config.Delimiter, "delimiter", "auto", "CSV delimiter: auto, comma, semicolon, tab, pipe, or single-char")
 	flag.BoolVar(&config.Interactive, "interactive", false, "Run in interactive mode")
 	flag.BoolVar(&config.Verbose, "verbose", false, "Verbose output with timing and statistics")
-	flag.StringVar(&config.Output, "output", "table", "Output format: table, json, csv")
+	flag.StringVar(&config.Output, "output", "table", "Output format: table, json, bson, csv")
 	flag.BoolVar(&config.FuzzyImport, "fuzzy", true, "Enable fuzzy import for malformed files")
 	flag.BoolVar(&config.CacheEnabled, "cache", true, "Enable query caching for better performance")
 	flag.IntVar(&config.CacheSize, "cache-size", defaultCacheSize, "Query cache size (ignored when -cache=false)")
@@ -108,7 +108,7 @@ func parseFlags() (Config, error) {
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "tinySQL query_files\n\n")
-		fmt.Fprintf(os.Stderr, "Query CSV/JSON files with SQL from CLI or interactive mode.\n\n")
+		fmt.Fprintf(os.Stderr, "Query CSV/JSON/BSON files with SQL from CLI or interactive mode.\n\n")
 		fmt.Fprintf(os.Stderr, "Usage:\n")
 		fmt.Fprintf(os.Stderr, "  %s [options] <file-or-dir> [more files/dirs]\n\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "Examples:\n")
@@ -134,9 +134,9 @@ func normalizeConfig(config *Config) error {
 	config.Delimiter = strings.TrimSpace(config.Delimiter)
 
 	switch config.Output {
-	case "table", "json", "csv":
+	case "table", "json", "bson", "csv":
 	default:
-		return fmt.Errorf("invalid output format %q (valid: table, json, csv)", config.Output)
+		return fmt.Errorf("invalid output format %q (valid: table, json, bson, csv)", config.Output)
 	}
 
 	if config.MaxWorkers <= 0 {
@@ -457,7 +457,7 @@ func expandInputPath(path string) ([]string, error) {
 
 func isSupportedFile(path string) bool {
 	switch strings.ToLower(filepath.Ext(path)) {
-	case ".csv", ".tsv", ".txt", ".json", ".jsonl", ".ndjson":
+	case ".csv", ".tsv", ".txt", ".json", ".jsonl", ".ndjson", ".bson":
 		return true
 	default:
 		return false
@@ -474,7 +474,7 @@ func (r *Runner) loadFile(filename, tableName string) error {
 	ctx := context.Background()
 	ext := strings.ToLower(filepath.Ext(filename))
 
-	if r.config.FuzzyImport {
+	if r.config.FuzzyImport && ext != ".bson" {
 		opts := &tinysql.FuzzyImportOptions{
 			ImportOptions: &tinysql.ImportOptions{
 				CreateTable:   true,
@@ -504,7 +504,7 @@ func (r *Runner) loadFile(filename, tableName string) error {
 		case ".json", ".jsonl", ".ndjson":
 			result, err = tinysql.FuzzyImportJSON(ctx, r.db, r.tenant, tableName, file, opts)
 		default:
-			return fmt.Errorf("unsupported file format %s (supported: .csv, .tsv, .txt, .json, .jsonl, .ndjson)", ext)
+			return fmt.Errorf("unsupported file format %s (supported: .csv, .tsv, .txt, .json, .jsonl, .ndjson, .bson)", ext)
 		}
 		if err != nil {
 			return err
@@ -542,10 +542,12 @@ func (r *Runner) loadFile(filename, tableName string) error {
 	switch ext {
 	case ".csv", ".tsv", ".txt":
 		result, err = tinysql.ImportCSV(ctx, r.db, r.tenant, tableName, file, opts)
+	case ".bson":
+		result, err = tinysql.ImportBSON(ctx, r.db, r.tenant, tableName, file, opts)
 	case ".json", ".jsonl", ".ndjson":
 		result, err = tinysql.ImportJSON(ctx, r.db, r.tenant, tableName, file, opts)
 	default:
-		return fmt.Errorf("unsupported file format %s (supported: .csv, .tsv, .txt, .json, .jsonl, .ndjson)", ext)
+		return fmt.Errorf("unsupported file format %s (supported: .csv, .tsv, .txt, .json, .jsonl, .ndjson, .bson)", ext)
 	}
 	if err != nil {
 		return err
@@ -706,6 +708,8 @@ func showTables(r *Runner) {
 
 func outputResults(result *tinysql.ResultSet, format string) error {
 	switch format {
+	case "bson":
+		return exporter.ExportBSON(os.Stdout, result, exporter.Options{})
 	case "json":
 		return outputJSON(result)
 	case "csv":

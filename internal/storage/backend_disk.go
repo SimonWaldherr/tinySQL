@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/SimonWaldherr/tinySQL/internal/bson"
 )
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -871,6 +873,18 @@ func (b *DiskBackend) readTableFile(path, tenant, name string) (*Table, error) {
 				}
 			}
 		}
+		for _, c := range dt.BSONCells {
+			if c.Row < 0 || c.Row >= len(dt.Rows) || c.Column < 0 || c.Column >= len(dt.Rows[c.Row]) || dt.Rows[c.Row][c.Column] != nil {
+				return nil, errors.New("invalid BSON cell position")
+			}
+			v := bson.Value{Type: c.Type, Raw: string(c.Raw)}
+			if err := v.Validate(); err != nil {
+				return nil, fmt.Errorf("restore BSON cell: %w", err)
+			}
+			dt.Rows[c.Row][c.Column] = v
+		}
+		dt.BSONCells = nil
+
 	} else {
 		// Own the read-ahead buffer so GOB cannot hide trailing bytes.
 		stream, ok := r.(flate.Reader)

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SimonWaldherr/tinySQL/internal/bson"
 	"github.com/SimonWaldherr/tinySQL/internal/engine/sqlval"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -172,7 +173,15 @@ func triOr(a, b int) int {
 	return tvUnknown
 }
 
+func comparisonValue(v any) any {
+	if x, ok := v.(bson.Value); ok {
+		return x.SQLValue()
+	}
+	return v
+}
+
 func compare(a, b any) (int, error) {
+	a, b = comparisonValue(a), comparisonValue(b)
 	if a == nil || b == nil {
 		return 0, errors.New("cannot compare with NULL")
 	}

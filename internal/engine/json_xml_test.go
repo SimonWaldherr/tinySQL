@@ -7,8 +7,34 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/SimonWaldherr/tinySQL/internal/bson"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
+
+func TestBSONPath(t *testing.T) {
+	binary := bson.NewBinary(0x80, []byte{0, 255})
+	items := make([]any, 128)
+	items[127] = map[string]any{"payload": binary}
+	data, err := bson.Encode(nil, []string{"items", "01"}, []any{items, "key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := bson.Value{Type: 3, Raw: string(data)}
+	for path, want := range map[string]any{
+		"items[127].payload":   binary,
+		"items.0127.payload":   binary,
+		"items[127].absent":    nil,
+		"items[127].payload.x": nil,
+		"items[0]":             nil,
+		"items[128]":           nil,
+		"items.bad":            nil,
+		"01":                   "key",
+	} {
+		if got := jsonGet(doc, path); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: got %#v, want %#v", path, got, want)
+		}
+	}
+}
 
 func TestJSONPathCacheCompatibility(t *testing.T) {
 	for _, path := range []string{"", "a", "a.b[0].c", "a.0.c", "[0]", "a..b", "a[bad]", "a[-1]", "a[", ".[]", "a[1].b", strings.Repeat("long.", 1000)} {

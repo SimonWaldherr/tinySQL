@@ -60,6 +60,7 @@ const (
 	ModeCSV      OutputMode = "csv"
 	ModeJSON     OutputMode = "json"
 	ModeJSONL    OutputMode = "jsonl"
+	ModeBSON     OutputMode = "bson"
 	ModeNDJSON   OutputMode = "ndjson"
 	ModeTable    OutputMode = "table"
 	ModeGeoJSON  OutputMode = "geojson"
@@ -132,7 +133,7 @@ func runCLI(args []string) (runErr error) {
 
 	var (
 		tenant  = fs.String("tenant", "default", "Tenant/schema name")
-		mode    = fs.String("mode", "column", "Output mode: column|list|csv|json|jsonl|ndjson|table|geojson|topojson")
+		mode    = fs.String("mode", "column", "Output mode: column|list|csv|json|jsonl|ndjson|bson|table|geojson|topojson")
 		headers = fs.Bool("header", true, "Include column headers")
 		echo    = fs.Bool("echo", false, "Echo SQL before execution")
 		cmd     = fs.String("cmd", "", "Run specific SQL and exit")
@@ -277,10 +278,10 @@ func printVersion(out io.Writer) error {
 func parseOutputMode(raw string) (OutputMode, error) {
 	mode := OutputMode(strings.ToLower(strings.TrimSpace(raw)))
 	switch mode {
-	case ModeColumn, ModeList, ModeCSV, ModeJSON, ModeJSONL, ModeNDJSON, ModeTable, ModeGeoJSON, ModeTopoJSON:
+	case ModeColumn, ModeList, ModeCSV, ModeJSON, ModeJSONL, ModeNDJSON, ModeBSON, ModeTable, ModeGeoJSON, ModeTopoJSON:
 		return mode, nil
 	default:
-		return "", fmt.Errorf("unknown output mode %q (valid: column, list, csv, json, jsonl, ndjson, table, geojson, topojson)", raw)
+		return "", fmt.Errorf("unknown output mode %q (valid: column, list, csv, json, jsonl, ndjson, bson, table, geojson, topojson)", raw)
 	}
 }
 
@@ -684,8 +685,8 @@ func printHelp(out io.Writer) {
 .exit                  Exit this program
 .headers on|off        Turn display of headers on or off
 .help                  Show this message
-.import FILE [TABLE]   Import a file into a table (CSV, TSV, JSON, GeoJSON, TopoJSON, KML, OSM XML, ...)
-.mode MODE             Set output mode (column, list, csv, json, jsonl/ndjson, table, geojson, topojson)
+.import FILE [TABLE]   Import a file into a table (CSV, TSV, JSON, BSON, GeoJSON, TopoJSON, KML, OSM XML, ...)
+.mode MODE             Set output mode (column, list, csv, json, jsonl/ndjson, bson, table, geojson, topojson)
 .nullvalue STRING      Use STRING in place of NULL values
 .read FILENAME         Execute SQL in FILENAME
 .save FILE [--compact] Write a snapshot (compact for memory, wal, and advanced_wal)
@@ -996,7 +997,7 @@ func printProfileStages(out io.Writer, stages []tsql.QueryStage) {
 
 func isStreamingOutputMode(mode OutputMode) bool {
 	switch mode {
-	case ModeList, ModeCSV, ModeJSON, ModeJSONL, ModeNDJSON:
+	case ModeList, ModeCSV, ModeJSON, ModeJSONL, ModeNDJSON, ModeBSON:
 		return true
 	default:
 		return false
@@ -1063,6 +1064,8 @@ func printResultStream(out io.Writer, stream *tsql.ResultStream, cfg *Config) er
 		return printListStream(out, stream, cols, cfg)
 	case ModeCSV:
 		return printCSVStream(out, stream, cols, cfg)
+	case ModeBSON:
+		return exporter.ExportBSONStream(out, stream)
 	case ModeJSON:
 		return printJSONStream(out, stream, cols, false)
 	case ModeJSONL, ModeNDJSON:
@@ -1237,6 +1240,8 @@ func getPrinter(mode OutputMode) Printer {
 		return &CSVPrinter{}
 	case ModeJSON:
 		return &JSONPrinter{}
+	case ModeBSON:
+		return &BSONPrinter{}
 	case ModeJSONL, ModeNDJSON:
 		return &JSONLPrinter{}
 	case ModeGeoJSON:
@@ -1333,6 +1338,13 @@ type JSONPrinter struct{}
 
 func (jp *JSONPrinter) Print(out io.Writer, rs *tsql.ResultSet, cfg *Config) error {
 	return exporter.ExportJSON(out, rs, exporter.Options{PrettyJSON: true})
+}
+
+// BSONPrinter writes concatenated BSON documents.
+type BSONPrinter struct{}
+
+func (*BSONPrinter) Print(out io.Writer, rs *tsql.ResultSet, _ *Config) error {
+	return exporter.ExportBSON(out, rs, exporter.Options{})
 }
 
 // JSONLPrinter writes one independently valid JSON object per row. ndjson is

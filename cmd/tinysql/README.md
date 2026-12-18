@@ -34,7 +34,7 @@ the first argument, so they too must precede their flags.
 | Flag | Description | Default |
 |------|-------------|---------|
 | `-tenant` | Tenant/schema name | `default` |
-| `-mode` | Output mode: `column`, `list`, `csv`, `json`, `jsonl`/`ndjson`, `table`, `geojson`, `topojson` | `column` |
+| `-mode` | Output mode: `column`, `list`, `csv`, `json`, `jsonl`/`ndjson`, `bson`, `table`, `geojson`, `topojson` | `column` |
 | `-header` | Include column headers | `true` |
 | `-echo` | Echo SQL before execution | `false` |
 | `-profile` | Report elapsed statement time and execution stages on stderr | `false` |
@@ -65,9 +65,48 @@ interactive shell. The separate `cmd/repl` binary remains available for
 existing automation, but new scripts and documentation should prefer the main
 `tinysql` tool.
 
+## BSON and JSON imports
+
+Use `.import items.bson items` in the shell or call `tinysql.ImportBSON`
+from Go. Each row is a length-prefixed BSON document. Concatenate documents
+without separators. Redirect binary output to a file.
+
+```sh
+./tinysql -mode bson :memory: "SELECT 42 AS id" > items.bson
+(cd cmd/query_files && go run . -output json -query 'SELECT * FROM items' ../../items.bson)
+```
+
+The standard JSON and BSON importers use the union of keys from the first
+`SampleRecords` documents (default 500), sorted by key. Missing fields become
+SQL NULL. Keys first seen after the sample are ignored. Increase the sample
+for sparse data. JSON integer literals within the signed 64-bit range retain
+their precision in INT columns.
+
+The BSON codec uses only the Go standard library. Direct projections and
+aliases preserve BSON type tags and payloads, including all binary subtypes,
+ObjectIDs, Decimal128, timestamps, regular expressions and embedded documents.
+For example, `SELECT JSON_EXTRACT(doc, 'photo') AS photo FROM items` retains
+the subtype of a binary field. A cast, a computed replacement or a conversion
+through ordinary JSON can discard the original type. SQL determines the output
+field order and names, so whole documents may differ from their input bytes.
+
+In Go, generic binary (subtype 0) is a `[]byte`. Other binary subtypes and
+BSON-specific types use `tinysql.BSONValue`. Its `Type` is the wire type,
+and `Raw` is the original value payload stored as an immutable byte string.
+Use `value.Binary()` to retrieve the bytes, subtype and success flag.
+Construct a typed binary cell with `tinysql.NewBSONBinary(0x80, data)`.
+SQL comparisons expose ObjectIDs as hexadecimal and Decimal128 as text.
+A type mismatch after sampling skips the row and appears in
+`ImportResult.Errors`.
+
+The default BSON document limit is 16 MiB.
+Set `ImportOptions.MaxRecordBytes` to change it. `MaxInputBytes` limits the
+entire stream. From Go, use `exporter.ExportBSON` for a result set or
+`exporter.ExportBSONStream` for an open result stream.
+
 ## Streaming output
 
-For `SELECT` statements, `-mode list`, `csv`, `json`, `jsonl`, and `ndjson`
+For `SELECT` statements, `-mode list`, `csv`, `json`, `jsonl`, `ndjson`, and `bson`
 consume the engine stream directly. `jsonl` and `ndjson` emit one complete JSON
 object per line, which is ideal for pipes and long-running exports. `json`
 emits one valid JSON array while rows arrive. `list` writes each row in one

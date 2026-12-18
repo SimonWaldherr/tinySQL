@@ -1,11 +1,50 @@
 package engine
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/SimonWaldherr/tinySQL/internal/bson"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
+
+func BenchmarkBSONPath(b *testing.B) {
+	fields := make(map[string]any, 64)
+	for i := range 64 {
+		fields["field"+strconv.Itoa(i)] = i
+	}
+	items := make([]any, 256)
+	for i := range items {
+		items[i] = i
+	}
+	for _, tc := range []struct {
+		name, path string
+		input      any
+		want       int
+	}{
+		{"object", "field42", fields, 42},
+		{"array", "[127]", items, 127},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			data, err := bson.Encode(nil, []string{"doc"}, []any{tc.input})
+			if err != nil {
+				b.Fatal(err)
+			}
+			row := make(map[string]any)
+			if err := bson.Decode(data, row); err != nil {
+				b.Fatal(err)
+			}
+			doc, parts := row["doc"], cachedJSONPath(tc.path)
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := jsonGetByParts(doc, parts); got != tc.want {
+					b.Fatalf("got %v, want %d", got, tc.want)
+				}
+			}
+		})
+	}
+}
 
 func BenchmarkJSONXML(b *testing.B) {
 	doc := map[string]any{"order": map[string]any{"items": []any{map[string]any{"price": 12.5}}}}

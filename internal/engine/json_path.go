@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/SimonWaldherr/tinySQL/internal/bson"
 )
 
 // Cache only path syntax, never document values. Both entry count and retained
@@ -128,6 +130,16 @@ func jsonGetByParts(v any, parts []pathPart) any {
 	cur := v
 	for _, p := range parts {
 		switch c := cur.(type) {
+		case bson.Value:
+			key := p.key
+			if c.Type == 4 {
+				idx, ok := arrayIndex(p)
+				if !ok {
+					return nil
+				}
+				key = strconv.Itoa(idx)
+			}
+			cur = bson.Lookup(c, key)
 		case map[string]any:
 			cur = c[p.key]
 		case []any:
@@ -152,6 +164,9 @@ func jsonSet(v any, path string, value any) any {
 // Return each updated child to its parent, including a replacement slice
 // when the last array index extends the array. Only the path is copied.
 func setJSONParts(v any, parts []pathPart, value any, copyPath bool) any {
+	if doc, ok := v.(bson.Value); ok {
+		v, _ = doc.Container()
+	}
 	if len(parts) == 0 {
 		return value
 	}

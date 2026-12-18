@@ -30,6 +30,16 @@ func ExportTSV(w io.Writer, rs *tinysql.ResultSet, opts Options) error {
 	return ie.ExportCSV(w, rs, opts)
 }
 
+// ExportBSON writes a stream of concatenated BSON documents.
+func ExportBSON(w io.Writer, rs *tinysql.ResultSet, opts Options) error {
+	return ie.ExportBSON(w, rs, opts)
+}
+
+// ExportBSONStream writes one document per row. The caller must close the stream.
+func ExportBSONStream(w io.Writer, stream *tinysql.ResultStream) error {
+	return ie.ExportBSONStream(w, stream)
+}
+
 // ExportJSON writes ResultSet rows as a JSON array of objects.
 func ExportJSON(w io.Writer, rs *tinysql.ResultSet, opts Options) error {
 	return ie.ExportJSON(w, rs, opts)

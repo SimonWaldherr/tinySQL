@@ -1280,28 +1280,28 @@ func buildStringCmpFilter(colIdx int, op string, lit string) func([]any) (bool, 
 	switch op {
 	case "<":
 		return func(raw []any) (bool, error) {
-			if s, ok := raw[colIdx].(string); ok {
+			if s, ok := comparisonValue(raw[colIdx]).(string); ok {
 				return s < lit, nil
 			}
 			return false, nil
 		}
 	case "<=":
 		return func(raw []any) (bool, error) {
-			if s, ok := raw[colIdx].(string); ok {
+			if s, ok := comparisonValue(raw[colIdx]).(string); ok {
 				return s <= lit, nil
 			}
 			return false, nil
 		}
 	case ">":
 		return func(raw []any) (bool, error) {
-			if s, ok := raw[colIdx].(string); ok {
+			if s, ok := comparisonValue(raw[colIdx]).(string); ok {
 				return s > lit, nil
 			}
 			return false, nil
 		}
 	case ">=":
 		return func(raw []any) (bool, error) {
-			if s, ok := raw[colIdx].(string); ok {
+			if s, ok := comparisonValue(raw[colIdx]).(string); ok {
 				return s >= lit, nil
 			}
 			return false, nil

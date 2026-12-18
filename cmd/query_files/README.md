@@ -3,7 +3,7 @@
 Part of [tinySQL](../../README.md). See the root guide for SQL features,
 import/export behavior, and project limitations.
 
-Query CSV, JSON, and XML files with SQL, either one-shot from the command line
+Query CSV, JSON, BSON, and XML files with SQL, either one-shot from the command line
 or in an interactive shell.
 
 ## Build
@@ -21,8 +21,11 @@ go build -o query_files .
 # Join across files and formats
 ./query_files -query "SELECT u.name, o.amount FROM users u JOIN orders o ON u.id = o.user_id" users.csv orders.json
 
-# Output formats: table (default), json, csv
+# Output formats: table (default), json, bson, csv
 ./query_files -query "SELECT name, age FROM users" -output json users.csv
+
+# Keep BSON binary subtypes when projecting a collection dump
+./query_files -query "SELECT _id, payload FROM items" -output bson items.bson > selected.bson
 
 # Explicit CSV delimiter
 ./query_files -query "SELECT * FROM data" -delimiter ";" data.csv

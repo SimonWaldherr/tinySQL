@@ -53,6 +53,8 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+
+	"github.com/SimonWaldherr/tinySQL/internal/bson"
 )
 
 var rowBlockMagic = [8]byte{0, 'T', 'S', 'Q', 'L', 'R', 'B', '1'}
@@ -107,6 +109,8 @@ func estimateCellBytes(v any, depth int) int {
 	switch x := v.(type) {
 	case nil:
 		return 1
+	case bson.Value:
+		return len(x.Raw) + 9
 	case string:
 		return len(x) + 2
 	case []float64:

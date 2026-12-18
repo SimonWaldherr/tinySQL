@@ -247,7 +247,13 @@ func SaveToWriter(db *DB, w io.Writer, extra ...any) error {
 	if _, ok := w.(*bytes.Buffer); ok {
 		return encodeSnapshot(w, dump, catalog, false, false, extra)
 	}
-	bw := bufio.NewWriterSize(w, serializationBufferSize)
+	// Preserve NewWriterSize's behavior for an existing large buffer,
+	// including flushing it on success. Never return a caller's writer to the pool.
+	bw, ok := w.(*bufio.Writer)
+	if !ok || bw.Size() < serializationBufferSize {
+		bw = borrowDiskWriter(w)
+		defer releaseDiskWriter(bw)
+	}
 	if err := encodeSnapshot(bw, dump, catalog, false, false, extra); err != nil {
 		return err
 	}
@@ -270,7 +276,7 @@ func encodeSnapshot(w io.Writer, dump []diskTable, catalog diskCatalog, compact,
 			for i := range dump {
 				table := &dump[i]
 				if hasDiskJSONColumns(table.Cols) {
-					table.Rows = diskRowsFromTable(table.Cols, table.Rows)
+					table.Rows = snapshotJSONRows(table.Cols, table.Rows)
 				}
 			}
 		}
@@ -313,7 +319,7 @@ func snapshotForCheckpointLocked(db *DB, borrowedRows bool) ([]diskTable, diskCa
 			if borrowedRows {
 				table.Rows = t.Rows
 			} else if hasDiskJSONColumns(table.Cols) {
-				table.Rows = diskRowsFromTable(table.Cols, t.Rows)
+				table.Rows = snapshotJSONRows(table.Cols, t.Rows)
 			} else {
 				// Stored rows are immutable. Copy the row headers so later
 				// statements can replace rows while this image is encoded.
@@ -348,6 +354,13 @@ func detachDiskColumnReferences(cols []diskColumn) {
 // ReadCheckpointWatermark's "predates this field: nothing to fill in"
 // behavior rather than erroring.
 func LoadFromReader(r io.Reader, extra ...any) (*DB, error) {
+	// snapshotDecoder needs one byte of lookahead to recognize compact
+	// snapshots. Files already have a pooled reader. Reuse one for pipes too.
+	if _, ok := r.(io.ByteScanner); !ok {
+		br := borrowDiskReader(r)
+		defer releaseDiskReader(br)
+		r = br
+	}
 	snapshot, err := readSnapshot(r, extra, nil)
 	if err != nil {
 		return nil, err

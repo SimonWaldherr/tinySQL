@@ -16,7 +16,7 @@ import (
 // and []byte BLOBs).
 // rawEqual forwards to sqlval.RawEqual; see the forwarder note on valueText
 // (coerce.go) for why the implementation lives outside this package.
-func rawEqual(a, b any) bool { return sqlval.RawEqual(a, b) }
+func rawEqual(a, b any) bool { return sqlval.RawEqual(comparisonValue(a), comparisonValue(b)) }
 
 func projectRawRow(plan *simpleSelectPlan, raw []any) (Row, error) {
 	out := make(Row, plan.rowMapCap)

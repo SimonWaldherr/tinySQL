@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"slices"
+
+	"github.com/SimonWaldherr/tinySQL/internal/bson"
 )
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -34,6 +36,7 @@ import (
 //   0x08 — long []byte (uint32 LE length prefix + raw), for len > 65535
 //   0x09 — JSON (uint32 LE length prefix + JSON)
 //   0x0a — compact int64 (signed varint of at most 7 bytes)
+//   0x0b — BSON (uint32 LE length, type byte, raw payload)
 //
 // Total overhead per row: 2 + N*(1 + payload).  For a typical 3-column row
 // (int, string, float64) this is ~30 bytes vs ~60+ for JSON.
@@ -54,6 +57,7 @@ const (
 	tagLongBytes  byte = 0x08
 	tagJSON       byte = 0x09
 	tagCompactInt byte = 0x0a
+	tagBSON       byte = 0x0b
 )
 
 // A signed varint spends one bit on the sign and uses seven bits per byte.
@@ -136,6 +140,11 @@ func marshalRow(row []any, buf []byte, compactIntegers bool) []byte {
 				binary.LittleEndian.PutUint64(e[:], math.Float64bits(f))
 				buf = append(buf, e[:]...)
 			}
+		case bson.Value:
+			buf = append(buf, tagBSON)
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(val.Raw)+1))
+			buf = append(buf, val.Type)
+			buf = append(buf, val.Raw...)
 		case map[string]any, []any:
 			data, err := json.Marshal(val)
 			if err != nil {
@@ -299,7 +308,7 @@ func unmarshalRowInto(data []byte, copyBytes bool, row []any, exactIntegers bool
 				off += 8
 			}
 			row[i] = vec
-		case tagLongString, tagJSON:
+		case tagLongString, tagJSON, tagBSON:
 			if off+4 > len(data) {
 				return nil, fmt.Errorf("truncated long string len at column %d", i)
 			}
@@ -308,7 +317,13 @@ func unmarshalRowInto(data []byte, copyBytes bool, row []any, exactIntegers bool
 			if slen < 0 || slen > MaxValueBytes || off+slen > len(data) {
 				return nil, fmt.Errorf("truncated long string data at column %d", i)
 			}
-			if tag == tagJSON {
+			if tag == tagBSON {
+				v, err := decodeBSONCell(data[off : off+slen])
+				if err != nil {
+					return nil, err
+				}
+				row[i] = v
+			} else if tag == tagJSON {
 				if err := json.Unmarshal(data[off:off+slen], &row[i]); err != nil {
 					return nil, fmt.Errorf("invalid JSON at column %d: %w", i, err)
 				}
@@ -411,8 +426,8 @@ func rowColumnPayload(data []byte, column int, shortTag, longTag byte) ([]byte, 
 				return nil, rowIntegerError(tag, i)
 			}
 			off += size
-		case tagString, tagBytes, tagLongString, tagLongBytes, tagJSON:
-			wide := tag == tagLongString || tag == tagLongBytes || tag == tagJSON
+		case tagString, tagBytes, tagLongString, tagLongBytes, tagJSON, tagBSON:
+			wide := tag == tagLongString || tag == tagLongBytes || tag == tagJSON || tag == tagBSON
 			payload, next, err := readRowPayload(data, off, i, wide)
 			if err != nil || want {
 				return payload, err
@@ -626,7 +641,7 @@ func unmarshalRowColumnValue(data []byte, column int, copyBytes, exactIntegers b
 				return vector, nil
 			}
 			off += n * 8
-		case tagLongString, tagLongBytes, tagJSON:
+		case tagLongString, tagLongBytes, tagJSON, tagBSON:
 			if off+4 > len(data) {
 				return nil, fmt.Errorf("truncated long value len at column %d", i)
 			}
@@ -638,6 +653,9 @@ func unmarshalRowColumnValue(data []byte, column int, copyBytes, exactIntegers b
 			payload := data[off : off+length]
 			off += length
 			if want {
+				if tag == tagBSON {
+					return decodeBSONCell(payload)
+				}
 				if tag == tagJSON {
 					var value any
 					if err := json.Unmarshal(payload, &value); err != nil {
@@ -658,4 +676,12 @@ func unmarshalRowColumnValue(data []byte, column int, copyBytes, exactIntegers b
 		}
 	}
 	return nil, fmt.Errorf("row column %d was not decoded", column)
+}
+
+func decodeBSONCell(data []byte) (any, error) {
+	if len(data) == 0 {
+		return nil, fmt.Errorf("empty BSON cell")
+	}
+	v := bson.Value{Type: data[0], Raw: string(data[1:])}
+	return v, v.Validate()
 }

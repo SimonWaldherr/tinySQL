@@ -4,7 +4,7 @@
 
 Use `tinysql.ImportFile`, `importer.OpenFile`, or `.import` in the `tinysql`
 shell to load data files. The Go `exporter` package writes query results to an
-`io.Writer`. The `tinysql` CLI exposes CSV, JSON, JSONL/NDJSON, GeoJSON, and
+`io.Writer`. The `tinysql` CLI exposes CSV, JSON, JSONL/NDJSON, BSON, GeoJSON, and
 TopoJSON as output modes.
 
 | Format | Read | Write | Details |
@@ -12,12 +12,30 @@ TopoJSON as output modes.
 | CSV and TSV (`.csv`, `.tsv`, `.tab`) | Import | Export | Delimiter, header, and type inference. The reader also accepts gzip-compressed CSV and TSV. |
 | JSON (`.json`) | Import | Export | Object or array of objects. `ExportTableJSON` exports a database table directly. |
 | JSON Lines (`.jsonl`, `.ndjson`) | Import | Export | One JSON object per line. |
+| BSON (`.bson`) | Import | Export | Concatenated documents. Direct projections keep BSON types and binary subtypes. See the [CLI guide](../cmd/tinysql/README.md#bson-and-json-imports). |
 | YAML (`.yaml`, `.yml`) | Import | Legacy `cmd/repl` output | A mapping or a sequence of mappings. YAML import requires the regular build. |
 | XML (`.xml`) | Import | Export | Row-oriented documents with attributes and child elements. |
 | Excel (`.xlsx`) | Import | Export | Import reads one worksheet, selected by name or defaulting to the first. Export writes one worksheet. |
 | SQL scripts (`.sql`) | Run | Export | Run with `.read`, piped input, or `ExecScript`. `ExportSQL` writes `INSERT` statements. |
 | GOB result sets | — | Export | `ExportGOB` serializes query results. Database snapshots use the APIs below. |
 | Table manifests (JSON) | — | Export | Schema metadata, row count, and a SHA-256 data fingerprint. |
+
+The standard JSON, BSON and XML readers infer columns from the union of
+fields in the first `SampleRecords` records (default 500), ordered by name.
+Missing fields become SQL NULL. Increase the sample to capture fields that
+first appear later. The XML importer parses each child of the root separately
+and stages converted rows until the root closes. A malformed record cannot
+truncate the destination during parsing. Staging still takes memory
+proportional to the converted rows. With `StrictTypes`, a conversion failure
+skips the entire row.
+
+`ExportGOB` writes a single result with `Cols []string` and
+`Rows []map[string]any`. A separate Go decoder needs the concrete cell
+types registered with `encoding/gob`. Importing the tinySQL exporter registers
+`json.RawMessage`, `time.Time` and the tinySQL BSON value type. For example,
+a projected binary value with a custom subtype retains its subtype in GOB.
+CSV, TSV, XML and XLSX represent its bytes using the selected base64 or hex
+encoding. SQL writes a hexadecimal literal. These text formats omit the subtype.
 
 ## Geospatial files
 
@@ -218,4 +236,47 @@ measurements on arm64, encoding the two compressible page samples takes about
 GOMAXPROCS=2 go test ./internal/importer -run '^$' -bench '^BenchmarkReadXLSXWorksheet$' -benchmem -benchtime=250ms -count=4
 GOMAXPROCS=2 go test ./internal/storage -run '^$' -bench '^BenchmarkLargeCompactSnapshot$/^load$' -benchmem -benchtime=250ms -count=5
 GOMAXPROCS=2 go test ./internal/storage/pager -run '^$' -bench '^BenchmarkAppendWALPages$' -benchmem -benchtime=250ms -count=4
+```
+
+## GOB snapshots, projected results and XML records
+
+The following medians compare three 250 ms samples per version on an Apple
+M2 Max with Go 1.27.5 and `GOMAXPROCS=12`. Bytes measure total Go allocations
+per operation. These figures do not measure peak memory or file size.
+
+| Workload | Time before → after | Bytes before → after |
+| --- | ---: | ---: |
+| GOB snapshot, one row, write to `io.Discard` | 49.1 → 43.1 µs | 79,864 → 14,228 |
+| GOB snapshot, one row, read without a byte scanner | 102.1 → 96.6 µs | 151,616 → 85,937 |
+| Capture 8,192 rows with JSON already stored as text | 165.0 → 62.7 µs | 459,586 → 197,440 |
+| Fill one compact GOB column, 8,192 rows cycling through eight labels | 100.7 → 67.3 µs | 131,072 → 1,320 |
+| GOB export with display aliases, 1,000 rows | 1.127 → 1.098 ms | 890,462 → 547,730 |
+| XML import, 500 attribute-based records | 1.104 → 0.786 ms | 1,091,846 → 654,180 |
+
+The snapshot reader and writer reuse 64 KiB buffers. This fixed saving
+matters most for small snapshots. Compact text decoding samples each column
+before sharing repeated labels. Projected GOB exports reuse cleared maps
+for up to 2,048 rows and eight columns. The maps stay private to each export.
+The snapshot and result layouts are unchanged. XML and XLSX write plain
+ASCII fields directly and still use `encoding/xml` for escaping.
+
+```sh
+go test ./internal/storage -run '^$' -bench '^Benchmark(GobSnapshotIO|CompactGobText)$' -benchmem -count=3 -benchtime=250ms
+go test ./internal/exporter ./internal/importer -run '^$' -bench '^Benchmark(AliasedExports|StreamingExports|ImportStructuredFormats)$/(gob|xml|xlsx)$' -benchmem -count=3 -benchtime=250ms
+```
+
+## BSON path lookups
+
+`JSON_GET` and `JSON_EXTRACT` validate the entire BSON container and decode
+only matching fields. The benchmark measures one lookup with a precompiled
+path. Each row compares the previous full-container decode with the selective
+lookup, using medians from five 250 ms runs on an Apple M2 Max with Go 1.27.5.
+
+| Lookup | Time before → after | Allocations before → after |
+| --- | ---: | ---: |
+| `field42` in a 64-field object | 5.595 → 1.306 µs | 76 → 1 |
+| `[127]` in a 256-element array | 9.850 → 5.103 µs | 414 → 2 |
+
+```sh
+go test ./internal/engine -run '^$' -bench '^BenchmarkBSONPath$' -benchmem -count=5 -benchtime=250ms
 ```

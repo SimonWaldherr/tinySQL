@@ -78,7 +78,7 @@ func writeCompactSnapshotTables(enc *gob.Encoder, dump []diskTable, borrowedRows
 		for i, span := range spans {
 			blockRows := rows[span.start:span.end]
 			if normalizeJSON {
-				blockRows = diskRowsFromTable(table.Cols, blockRows)
+				blockRows = snapshotJSONRows(table.Cols, blockRows)
 			}
 			block := packer.pack(blockRows, len(table.Cols))
 			if err := enc.Encode(block); err != nil {

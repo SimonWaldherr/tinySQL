@@ -13,8 +13,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/SimonWaldherr/tinySQL/internal/bson"
 	"github.com/SimonWaldherr/tinySQL/internal/engine"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -22,6 +24,7 @@ import (
 func init() {
 	// Register common concrete types stored in engine.Row (used as interface{}).
 	gob.Register(time.Time{})
+	gob.Register(json.RawMessage{})
 }
 
 // Options controls exporter behavior.
@@ -184,6 +187,10 @@ func valueToString(v any, binaryEncoding string) string {
 		return ""
 	}
 	switch t := v.(type) {
+	case bson.Value:
+		return valueToString(t.SQLValue(), binaryEncoding)
+	case json.RawMessage:
+		return string(t)
 	case string:
 		return t
 	case bool:
@@ -555,6 +562,9 @@ func ExportSQL(w io.Writer, rs *engine.ResultSet, tableName string) error {
 				stmt = append(stmt, ", "...)
 			}
 			value := r[key]
+			if typed, ok := value.(bson.Value); ok {
+				value = typed.SQLValue()
+			}
 			if blob, ok := value.([]byte); ok && len(blob) > chunkBytes {
 				stmt = append(stmt, "X'"...)
 				for chunk := range slices.Chunk(blob, chunkBytes) {
@@ -692,6 +702,48 @@ func ExportXML(w io.Writer, rs *engine.ResultSet) error {
 	return out.Flush()
 }
 
+// Keep only small projection maps. Aliased results must retain all their
+// maps until Encode returns because the legacy wire format is one message.
+// Never pool caller-owned rows or let a previous export retain cell data.
+type gobProjection struct{ rows []engine.Row }
+
+var gobProjections = sync.Pool{New: func() any { return new(gobProjection) }}
+
+func (p *gobProjection) release(n int) {
+	for _, row := range p.rows[:n] {
+		clear(row)
+	}
+	gobProjections.Put(p)
+}
+
+func (p *gobProjection) project(rs *engine.ResultSet, keys []string) []engine.Row {
+	if len(p.rows) < len(rs.Rows) {
+		p.rows = slices.Grow(p.rows, len(rs.Rows)-len(p.rows))
+	}
+	for len(p.rows) < len(rs.Rows) {
+		p.rows = append(p.rows, make(engine.Row, len(keys)))
+	}
+	rows := p.rows[:len(rs.Rows)]
+	for i, src := range rs.Rows {
+		for j, name := range rs.Cols {
+			rows[i][name] = src[keys[j]]
+		}
+	}
+	return rows
+}
+
+// encoding/gob trusts the writer's byte count. Preserve an explicit
+// short-write error even when the underlying writer returns nil.
+type gobWriter struct{ io.Writer }
+
+func (w gobWriter) Write(b []byte) (int, error) {
+	n, err := w.Writer.Write(b)
+	if n != len(b) && err == nil {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+
 // ExportGOB encodes the ResultSet.Rows using gob to w.
 func ExportGOB(w io.Writer, rs *engine.ResultSet) error {
 	keys := resultColumnKeys(rs.Cols)
@@ -699,22 +751,28 @@ func ExportGOB(w io.Writer, rs *engine.ResultSet) error {
 	// the source map happens to have the same size as the projection.
 	reuse := slices.Equal(keys, rs.Cols) && distinctColumns(keys)
 	rows := rs.Rows
-	copied := false
-	for i, r := range rs.Rows {
-		if reuse && gobRowMatchesColumns(r, keys) {
-			continue
+	if !reuse && len(rows) > 0 && len(rows) <= 2048 && len(keys) <= 8 {
+		p := gobProjections.Get().(*gobProjection)
+		rows = p.project(rs, keys)
+		defer p.release(len(rows))
+	} else {
+		copied := false
+		for i, r := range rs.Rows {
+			if reuse && gobRowMatchesColumns(r, keys) {
+				continue
+			}
+			if !copied {
+				rows = slices.Clone(rs.Rows)
+				copied = true
+			}
+			m := make(engine.Row, len(keys))
+			for j, col := range rs.Cols {
+				m[col] = r[keys[j]]
+			}
+			rows[i] = m
 		}
-		if !copied {
-			rows = slices.Clone(rs.Rows)
-			copied = true
-		}
-		m := make(engine.Row, len(keys))
-		for j, col := range rs.Cols {
-			m[col] = r[keys[j]]
-		}
-		rows[i] = m
 	}
-	return gob.NewEncoder(w).Encode(struct {
+	return gob.NewEncoder(gobWriter{w}).Encode(struct {
 		Cols []string
 		Rows []engine.Row
 	}{rs.Cols, rows})

@@ -27,7 +27,7 @@ func TestJSONLineRecordsOwnDecodedStrings(t *testing.T) {
 	}
 	var records []map[string]any
 	for {
-		record, err := next()
+		record, err := next(nil)
 		if err == io.EOF {
 			break
 		}

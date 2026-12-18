@@ -35,6 +35,11 @@ func ImportCSV(ctx context.Context, db *tinysql.DB, tenant, tableName string, sr
 	return ii.ImportCSV(ctx, db, tenant, tableName, src, opts)
 }
 
+// ImportBSON reads a stream of concatenated BSON documents.
+func ImportBSON(ctx context.Context, db *tinysql.DB, tenant, tableName string, src io.Reader, opts *ImportOptions) (*ImportResult, error) {
+	return ii.ImportBSON(ctx, db, tenant, tableName, src, opts)
+}
+
 // ImportJSON imports JSON or NDJSON-like data from src.
 // JSON null and missing fields become SQL NULL, including in strict mode.
 func ImportJSON(ctx context.Context, db *tinysql.DB, tenant, tableName string, src io.Reader, opts *ImportOptions) (*ImportResult, error) {

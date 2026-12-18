@@ -8,10 +8,17 @@ import (
 	"io"
 	"strings"
 
+	"github.com/SimonWaldherr/tinySQL/internal/bson"
 	internalexporter "github.com/SimonWaldherr/tinySQL/internal/exporter"
 	"github.com/SimonWaldherr/tinySQL/internal/importer"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
+
+// BSONValue retains a BSON type byte and its original wire payload.
+type BSONValue = bson.Value
+
+// NewBSONBinary returns a BSON binary cell with a specific subtype.
+func NewBSONBinary(subtype byte, data []byte) BSONValue { return bson.NewBinary(subtype, data) }
 
 // ImportOptions re-exports importer.ImportOptions for convenience.
 // Configure import behavior including type inference, batching, and null handling.
@@ -93,7 +100,7 @@ type GeoPackageLayer = importer.GeoPackageLayer
 // Supported formats:
 //   - CSV (.csv) - Comma-separated values with auto-detected delimiters
 //   - TSV (.tsv, .tab) - Tab-separated values
-//   - JSON (.json), JSON Lines (.jsonl, .ndjson)
+//   - JSON (.json), JSON Lines (.jsonl, .ndjson), BSON (.bson)
 //   - YAML (.yaml, .yml) - Sequence of mappings or a single mapping
 //   - XML (.xml) - Simple row-based XML (limited support)
 //   - Excel workbooks (.xlsx)
@@ -150,6 +157,11 @@ func ImportFile(ctx context.Context, db *DB, tenant, tableName, filePath string,
 // Returns ImportResult with metadata and any error encountered.
 func ImportCSV(ctx context.Context, db *DB, tenant, tableName string, src io.Reader, opts *ImportOptions) (*ImportResult, error) {
 	return importer.ImportCSV(ctx, db, tenant, tableName, src, opts)
+}
+
+// ImportBSON reads a stream of concatenated BSON documents.
+func ImportBSON(ctx context.Context, db *DB, tenant, tableName string, src io.Reader, opts *ImportOptions) (*ImportResult, error) {
+	return importer.ImportBSON(ctx, db, tenant, tableName, src, opts)
 }
 
 // ImportJSON imports JSON data from a reader into a table.

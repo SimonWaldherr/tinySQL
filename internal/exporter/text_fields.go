@@ -10,6 +10,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/SimonWaldherr/tinySQL/internal/bson"
 )
 
 type textWriter interface {
@@ -27,10 +29,22 @@ type textFields struct {
 }
 
 func (f *textFields) write(out textWriter, v any) error {
+	if typed, ok := v.(bson.Value); ok {
+		v = typed.SQLValue()
+	}
 	b := f.buf[:0]
 	switch t := v.(type) {
 	case nil:
 		return nil
+	case string:
+		if f.delimiter != 0 {
+			return writeCSVText(out, t, f.delimiter)
+		}
+		if plainXMLText(t) {
+			_, err := out.WriteString(t)
+			return err
+		}
+		return writeEscapedXML(out, t, b)
 	case []byte:
 		return writeBlob(out, t, b, f.hex)
 	case time.Time:
@@ -42,26 +56,42 @@ func (f *textFields) write(out textWriter, v any) error {
 		if f.delimiter != 0 {
 			return writeCSVText(out, s, f.delimiter)
 		}
-		// Do not split valid UTF-8 across calls to EscapeText. A malformed
-		// continuation byte must still be escaped individually.
-		for len(s) > cap(b) {
-			n := cap(b)
-			if !utf8.RuneStart(s[n]) {
-				// A rune crossing the boundary starts in the last three bytes.
-				n -= utf8.UTFMax - 1
-				for n < cap(b) && !utf8.RuneStart(s[n]) {
-					n++
-				}
-			}
-			if err := xml.EscapeText(out, append(b, s[:n]...)); err != nil {
-				return err
-			}
-			s = s[n:]
-		}
-		return xml.EscapeText(out, append(b, s...))
+		return writeEscapedXML(out, s, b)
 	}
 	_, err := out.Write(b)
 	return err
+}
+
+// For ordinary ASCII fields XML and XLSX can write the original string.
+// Leave all Unicode, controls and entity escaping to encoding/xml.
+func plainXMLText(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x80 || c == '&' || c == '<' || c == '>' || c == '\'' || c == '"' {
+			return false
+		}
+	}
+	return true
+}
+
+func writeEscapedXML(out textWriter, s string, b []byte) error {
+	// Do not split valid UTF-8 across calls to EscapeText. A malformed
+	// continuation byte must still be escaped individually.
+	for len(s) > cap(b) {
+		n := cap(b)
+		if !utf8.RuneStart(s[n]) {
+			// A rune crossing the boundary starts in the last three bytes.
+			n -= utf8.UTFMax - 1
+			for n < cap(b) && !utf8.RuneStart(s[n]) {
+				n++
+			}
+		}
+		if err := xml.EscapeText(out, append(b, s[:n]...)); err != nil {
+			return err
+		}
+		s = s[n:]
+	}
+	return xml.EscapeText(out, append(b, s...))
 }
 
 // Match encoding/csv's LF mode, including PostgreSQL's end marker.
