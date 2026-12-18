@@ -2,7 +2,7 @@ module github.com/SimonWaldherr/tinySQL
 
 go 1.27.3
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect

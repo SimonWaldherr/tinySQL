@@ -6,7 +6,7 @@ SHELL := /usr/bin/env bash
 .PHONY: build-wasm-browser build-wasm-node build-studio build-tinysqlpage build-migrate
 .PHONY: build-query-files build-query-files-wasm build-fsql run-query-files-demo
 .PHONY: build-gh-pages-demo check-gh-pages-demo update-gh-pages push-gh-pages
-.PHONY: test-all test-unit test-integration test-jsonv2 test-semantics test-ci coverage build-check wasm-check wasm-smoke tinygo-wasm ci verify verify-ci
+.PHONY: test-all test-unit test-integration test-jsonv2 test-semantics test-ci coverage build-check wasm-check wasm-smoke tinygo-deps tinygo-wasm vulncheck ci verify verify-ci
 .PHONY: test-query-files test-query-files-wasm test-query-files-browser test-fsql test-gorm test-sqlpackages test-sql-compat test-server
 .PHONY: run-wasm-browser run-wasm-node-demo deps deps-all update-deps tidy tidy-all modules-tidy-check modules-verify bench bench-engine bench-hotpaths bench-compare bench-stream bench-stream-guard release-check script-lint docker-build info
 .DEFAULT_GOAL := help
@@ -34,11 +34,11 @@ STREAM_FIRST_ROW_MAX_NS ?= 50000000
 STREAM_FIRST_ROW_MAX_B ?= 262144
 WASM_BROWSER_SCRIPT := ./$(CMD_DIR)/wasm_browser/build.sh
 WASM_NODE_SCRIPT := ./$(CMD_DIR)/wasm_node/build.sh
-# TinyGo 0.42 adds support for the Go 1.27 toolchain used by this module.
 TINYGO_IMAGE ?= tinygo/tinygo:0.45.0
 TINYGO_STACK_SIZE ?= 1MB
 TINYGO_PATH := /usr/local/tinygo/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 TINYGO_DOCKER_USER := $(shell id -u):$(shell id -g)
+GOVULNCHECK_VERSION ?= v1.11.0
 QUERY_FILES_DIR := ./$(CMD_DIR)/query_files
 QUERY_FILES_WASM_DIR := ./$(CMD_DIR)/query_files_wasm
 QUERY_FILES_WASM_SCRIPT := $(QUERY_FILES_WASM_DIR)/build.sh
@@ -47,7 +47,8 @@ GH_PAGES_WORKTREE ?= .gh-pages-worktree
 GH_PAGES_COMMIT_MESSAGE ?= Update gh-pages demo
 GH_PAGES_SCRIPT := ./scripts/gh-pages.sh
 GH_PAGES_REMOTE ?= origin
-GO_MOD_FILES := $(shell git ls-files -- 'go.mod' ':(glob)**/go.mod' | LC_ALL=C sort)
+# Nested modules replace tinySQL with this checkout. Update the root first.
+GO_MOD_FILES := go.mod $(filter-out go.mod,$(shell git ls-files -- ':(glob)**/go.mod' | LC_ALL=C sort))
 
 # Color output
 GREEN := \033[0;32m
@@ -135,7 +136,7 @@ build-wasm-node:
 	@$(WASM_NODE_SCRIPT) --build-only
 
 ## wasm-check: Compile every WebAssembly target without leaving build artifacts behind
-wasm-check:
+wasm-check: tinygo-deps
 	@echo "$(GREEN)Checking WebAssembly targets...$(NC)"
 	@set -eu; tmpdir="$$(mktemp -d "$${TMPDIR:-/tmp}/tinysql-wasm.XXXXXX")"; \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
@@ -147,6 +148,16 @@ wasm-check:
 ## wasm-smoke: Check full/minimal WASM dependencies, sizes and JavaScript APIs
 wasm-smoke:
 	@bash scripts/check-wasm.sh
+
+## tinygo-deps: Catch unsupported TinyGo imports with the standard Go toolchain
+tinygo-deps:
+	@set -eu; \
+	importers="$$(GOOS=js GOARCH=wasm $(GO) list -deps -tags=tinygo,tinygo.wasm,tinysql_minimal \
+		-f '{{range .Imports}}{{if eq . "hash/maphash"}}{{$$.ImportPath}}{{end}}{{end}}' ./cmd/wasm_node ./cmd/wasm_browser)"; \
+	if [[ -n "$$importers" ]]; then \
+		echo "TinyGo cannot compile hash/maphash (Go 1.27 internal/runtime/maps). Check these imports:" >&2; \
+		echo "$$importers" >&2; exit 1; \
+	fi
 
 ## tinygo-wasm: Build and smoke-test the Node WASM bundle with the pinned TinyGo Docker image
 tinygo-wasm:
@@ -318,14 +329,18 @@ test-fsql:
 	@echo "$(GREEN)Running fsql tests...$(NC)"
 	cd ./$(CMD_DIR)/fsql && $(GO) test $(GO_TEST_FLAGS) ./...
 
+# Go's WASM runtime shares 8 KiB between argv and env. Keep the compiler's
+# environment intact and pass only the runner's paths into the guest.
 ## test-query-files-wasm: Run tests for cmd/query_files_wasm module
 test-query-files-wasm:
 	@echo "$(GREEN)Running query_files_wasm tests...$(NC)"
 	cd $(QUERY_FILES_WASM_DIR) && $(GO) test $(GO_TEST_FLAGS) ./...
 	@if command -v node >/dev/null 2>&1; then \
+		node_dir="$$(dirname "$$(command -v node)")"; \
+		wasm_exec="$$($(GO) env GOROOT)/lib/wasm/go_js_wasm_exec"; \
 		cd $(QUERY_FILES_WASM_DIR) && node --test ./*.test.cjs && \
 		GOOS=js GOARCH=wasm $(GO) test $(filter-out -race,$(GO_TEST_FLAGS)) -tags no_http \
-			-exec "$$($(GO) env GOROOT)/lib/wasm/go_js_wasm_exec" ./...; \
+			-exec "env -i 'PATH=$$node_dir:/usr/bin:/bin' 'TMPDIR=$${TMPDIR:-/tmp}' '$$wasm_exec'" ./...; \
 	else echo "$(YELLOW)node not installed; skipping query_files_wasm JavaScript and WASM tests$(NC)"; fi
 
 ## test-query-files-browser: Run browser workspace integration tests (requires npm ci and Playwright Chromium)
@@ -453,6 +468,18 @@ vet:
 	@echo "$(GREEN)Running go vet...$(NC)"
 	$(GO) vet ./...
 
+## vulncheck: Scan the root and server modules with the same scanner as CI
+vulncheck:
+	@set -eu; tmpdir="$$(mktemp -d)"; \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	GOBIN="$$tmpdir" $(GO) install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION); \
+	status=0; \
+	for module in . $(CMD_DIR)/server; do \
+		echo "Scanning $$module"; \
+		(cd "$$module" && $(GO) version && "$$tmpdir/govulncheck" ./...) || status=$$?; \
+	done; \
+	exit "$$status"
+
 ## build-check: Ensure all Go packages compile
 build-check:
 	@echo "$(GREEN)Building all Go packages...$(NC)"
@@ -478,7 +505,7 @@ tidy-all:
 ## modules-tidy-check: Verify every tracked Go module is tidy without modifying it
 modules-tidy-check:
 	@echo "$(GREEN)Checking tracked Go modules are tidy...$(NC)"
-	@for mod in $(GO_MOD_FILES); do \
+	@set -eu; for mod in $(GO_MOD_FILES); do \
 		dir="$$(dirname "$$mod")"; \
 		echo "$(GREEN)→ $$dir$(NC)"; \
 		(cd "$$dir" && $(GO) mod tidy -diff); \
@@ -498,7 +525,7 @@ verify: fmt vet lint test
 	@echo "$(GREEN)✓ All verifications passed$(NC)"
 
 ## verify-ci: CI-safe verification (non-mutating)
-verify-ci: fmt-check vet build-check test-all
+verify-ci: fmt-check tinygo-deps modules-tidy-check vulncheck vet build-check test-all
 	@echo "$(GREEN)✓ CI verification passed$(NC)"
 
 ## ci: Run the complete standard-Go CI matrix

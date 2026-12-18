@@ -1,0 +1,21 @@
+name: Set up patched Go
+description: Use the latest patch of the Go toolchain selected by the root module
+inputs:
+  cache-dependency-path:
+    description: Module checksums used for the Go cache
+    default: '**/go.sum'
+runs:
+  using: composite
+  steps:
+    - id: version
+      shell: bash
+      run: |
+        # A tilde range keeps the module's patch floor and excludes the next minor.
+        version=$(awk '$1 == "go" {v=$2} $1 == "toolchain" && $2 ~ /^go[0-9]/ {v=substr($2,3); exit} END {print v}' go.mod)
+        [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+        echo "range=~$version" >> "$GITHUB_OUTPUT"
+    - uses: actions/setup-go@v6
+      with:
+        go-version: ${{ steps.version.outputs.range }}
+        check-latest: true
+        cache-dependency-path: ${{ inputs.cache-dependency-path }}

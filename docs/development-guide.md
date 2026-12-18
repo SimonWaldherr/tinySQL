@@ -1,8 +1,15 @@
 # Development Guide
 
-Go **1.27.3** remains the minimum supported version. The `toolchain` directive
-in `go.mod` selects **Go 1.27.4**, the security patch used by CI and release
-builds; their Go setup reads that directive.
+Go **1.27.3** remains the minimum supported version. Use the latest Go 1.27
+patch for builds. The root and server modules recommend Go 1.27.5. CI and
+release builds use the [shared Go setup](../.github/actions/setup-go/action.yml)
+to select the latest patch in the root module's toolchain series.
+
+After updating dependencies in the root module, run `make tidy-all` to
+refresh the nested modules that use the local checkout. Before pushing,
+run `make tinygo-deps modules-tidy-check vulncheck`. The two vulnerability
+scans print the active Go version. For standard library findings, check
+that version against the fixed version in the report.
 
 ## Tests
 
@@ -70,7 +77,9 @@ is dispatched manually; use focused local benchmarks when comparing a change.
 | `make test-query-files-wasm` | Tests inside `cmd/query_files_wasm`. |
 | `make test-query-files-browser` | Real Chromium import, snapshot recovery and workspace-switching tests; requires the browser test dependencies described in the module README. |
 | `make wasm-check` | Compile the standard-Go browser, Node, and query-files WebAssembly targets without retaining artifacts. |
+| `make tinygo-deps` | Check the minimal browser and Node import graphs for TinyGo-incompatible imports using standard Go. |
 | `make tinygo-wasm` | Build and execute the Node WASM smoke test using the pinned TinyGo Docker image. |
+| `make vulncheck` | Run the CI version of `govulncheck` against the root and server modules with the live Go vulnerability database. |
 | `make ci` | Standard-Go validation: formatting, documentation, module verification, native/WASM builds, vet, tests, race detection, and coverage. |
 | `make build-c` | Build the C ABI (`libtinysql.a`, shared library, `tinysql.h`) into `bindings/c/build`. |
 | `make test-c` / `make test-python` / `make test-rust` | Test the C ABI (race detector plus a C program), the Python package, or the Rust crate. |
@@ -88,7 +97,7 @@ is dispatched manually; use focused local benchmarks when comparing a change.
 | `make vet` | `go vet ./...`. |
 | `make lint` | `golangci-lint`; must be installed locally. |
 | `make verify` | Mutating local check: fmt, vet, lint, tests. Runs `make fmt`, so it may rewrite tracked Go files. |
-| `make verify-ci` | Non-mutating local gate: formatting, vet, host builds, and `test-all` including root race detection and coverage. |
+| `make verify-ci` | Check formatting, TinyGo dependencies, module tidiness, vulnerabilities, vet, host builds and `test-all` including root race detection and coverage. |
 | `make run-repl` / `make run-server` / `make run-demo` | Build and start the corresponding demo. |
 | `make info` | Print build version, Go version, configured paths. |
 

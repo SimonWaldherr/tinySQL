@@ -7,8 +7,7 @@ WebAssembly apps needing a real SQL engine without a separate service.
 TinyGo build constraints are applied automatically — no fork, no special import
 path.
 
-Use TinyGo 0.45.0 or newer with the repository's Go 1.27 toolchain. TinyGo
-0.41.1 supports Go only through 1.26; the Docker smoke test pins 0.42.0.
+The Docker smoke test pins TinyGo 0.45.0 with Go 1.27.
 
 ## Smoke test
 
@@ -45,10 +44,11 @@ The repository's reproducible Docker smoke test uses the pinned TinyGo image:
 make tinygo-wasm
 ```
 
-It explicitly preserves the image's TinyGo and Go binary paths, avoiding
-shell-profile differences between local Docker and GitHub Actions runners.
-The smoke test asserts query results, transactions and snapshot round trips,
-and verifies the expected errors for features unavailable on TinyGo.
+The smoke test checks query results, transactions, snapshot round trips
+and expected errors for unavailable features. For a quick dependency check
+without Docker, run `make tinygo-deps`. Go 1.27's `hash/maphash` imports
+runtime internals that TinyGo lacks. TinyGo uses the general aggregation
+executor for ranked text groups. Standard Go retains the specialized path.
 
 The smallest supported embedded integration: create an in-memory database,
 parse SQL, execute a query.

@@ -29,9 +29,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v6
+      - uses: ./.github/actions/setup-go
         with:
-          go-version-file: go.mod
           cache-dependency-path: |
             go.sum
             cmd/query_files_wasm/go.sum

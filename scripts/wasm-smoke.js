@@ -92,6 +92,10 @@ async function main() {
     assert.equal(bulk.count, limit);
     assert.equal(typeof bulk.elapsed_ms, 'number');
   }
+  // Ranked text groups use the general aggregation path on TinyGo.
+  assert.deepEqual(success(db.query(`SELECT label, SUM(id) AS total FROM bulk_transfer
+    GROUP BY label ORDER BY total DESC LIMIT 3 OFFSET 2`)).rows,
+    [5000, 4999, 4998].map(id => [bulkExpected[id][1], id]));
   // Large/deep pages exercise adaptive generic and unboxed float ordering.
   const byActivity = bulkExpected.slice().sort((a, b) => Number(b[2]) - Number(a[2]) || b[0] - a[0]);
   for (const [limit, offset] of [[4900, 0], [5, 4998]]) {

@@ -22,9 +22,8 @@ jobs:
       TINYSQL_CLUSTER_GRPC_ADDR: 127.0.0.1:9090
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: ./.github/actions/setup-go
         with:
-          go-version-file: cmd/server/go.mod
           cache-dependency-path: |
             go.sum
             cmd/server/go.sum

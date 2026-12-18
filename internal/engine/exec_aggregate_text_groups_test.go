@@ -1,3 +1,5 @@
+//go:build !tinygo && !tinygo.wasm && !baremetal
+
 package engine
 
 import (
