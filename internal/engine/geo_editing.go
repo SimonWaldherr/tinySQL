@@ -253,6 +253,9 @@ func geoCentroidFromValue(name string, value any) (any, error) {
 	if value == nil {
 		return nil, nil
 	}
+	if _, point, ok := geoPolygonSummary(value); ok {
+		return geoPointJSON(point.Lon, point.Lat, nil)
+	}
 	object, err := geoSimplifyObject(value)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
@@ -381,43 +384,48 @@ func addGeoCentroidPolygon(value any, acc *geoCentroidAccumulator) error {
 	if err != nil {
 		return err
 	}
-	if len(rings) == 0 {
-		return nil
-	}
-	outer, err := geoEditPositions(rings[0])
-	if err != nil {
-		return err
-	}
-	outerArea, outerCentroid := geoEditRingCentroid(outer)
-	for _, position := range outer {
-		acc.FallbackSumX += position[0]
-		acc.FallbackSumY += position[1]
-		acc.FallbackCount++
-	}
-	netArea := outerArea
-	weightedX := outerCentroid.X * outerArea
-	weightedY := outerCentroid.Y * outerArea
-	for _, rawHole := range rings[1:] {
-		hole, err := geoEditPositions(rawHole)
+	var poly geoPolygonMoments
+	for i, raw := range rings {
+		ring, err := geoEditPositions(raw)
 		if err != nil {
 			return err
 		}
-		area, centroid := geoEditRingCentroid(hole)
-		netArea -= area
-		weightedX -= centroid.X * area
-		weightedY -= centroid.Y * area
-		for _, position := range hole {
+		area, centroid := geoEditRingCentroid(ring)
+		poly.addRing(i, area, centroid)
+		for _, position := range ring {
 			acc.FallbackSumX += position[0]
 			acc.FallbackSumY += position[1]
 			acc.FallbackCount++
 		}
 	}
-	if netArea > 1e-15 {
-		acc.X += weightedX
-		acc.Y += weightedY
-		acc.Weight += netArea
-	}
+	poly.addTo(acc)
 	return nil
+}
+
+// Both the text scanner and the decoded geometry path add the exterior
+// first, then subtract holes in input order regardless of ring winding.
+type geoPolygonMoments struct {
+	netArea, weightedX, weightedY float64
+}
+
+func (p *geoPolygonMoments) addRing(i int, area float64, centroid geoEditPoint) {
+	if i == 0 {
+		p.netArea = area
+		p.weightedX = centroid.X * area
+		p.weightedY = centroid.Y * area
+		return
+	}
+	p.netArea -= area
+	p.weightedX -= centroid.X * area
+	p.weightedY -= centroid.Y * area
+}
+
+func (p *geoPolygonMoments) addTo(acc *geoCentroidAccumulator) {
+	if p.netArea > 1e-15 {
+		acc.X += p.weightedX
+		acc.Y += p.weightedY
+		acc.Weight += p.netArea
+	}
 }
 
 func geoEditPositions(value any) ([]simplifyCoordinate, error) {
@@ -440,20 +448,31 @@ func geoEditRingCentroid(ring []simplifyCoordinate) (float64, geoEditPoint) {
 	if len(ring) < 3 {
 		return 0, geoEditPoint{}
 	}
-	areaTwice := 0.0
-	cx, cy := 0.0, 0.0
+	var m geoRingMoments
 	for i := 0; i < len(ring); i++ {
 		a, b := ring[i], ring[(i+1)%len(ring)]
-		cross := a[0]*b[1] - b[0]*a[1]
-		areaTwice += cross
-		cx += (a[0] + b[0]) * cross
-		cy += (a[1] + b[1]) * cross
+		m.addEdge(geoEditPoint{a[0], a[1]}, geoEditPoint{b[0], b[1]})
 	}
-	if math.Abs(areaTwice) < 1e-15 {
+	return m.centroid()
+}
+
+type geoRingMoments struct {
+	areaTwice, cx, cy float64
+}
+
+func (m *geoRingMoments) addEdge(a, b geoEditPoint) {
+	cross := a.X*b.Y - b.X*a.Y
+	m.areaTwice += cross
+	m.cx += (a.X + b.X) * cross
+	m.cy += (a.Y + b.Y) * cross
+}
+
+func (m *geoRingMoments) centroid() (float64, geoEditPoint) {
+	if math.Abs(m.areaTwice) < 1e-15 {
 		return 0, geoEditPoint{}
 	}
-	area := math.Abs(areaTwice / 2)
-	return area, geoEditPoint{X: cx / (3 * areaTwice), Y: cy / (3 * areaTwice)}
+	area := math.Abs(m.areaTwice / 2)
+	return area, geoEditPoint{X: m.cx / (3 * m.areaTwice), Y: m.cy / (3 * m.areaTwice)}
 }
 
 type geoAffineTransform func(x, y float64) (float64, float64)

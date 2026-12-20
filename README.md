@@ -85,7 +85,7 @@ and the [language bindings guide](docs/language-bindings.md).
 | Persist and serve a database | [Storage modes and backups](docs/storage-guide.md), [HTTP/gRPC server](cmd/server/README.md) |
 | Validate scripts and operate a daemon | [SQL checks in CI](docs/cli-guide.md#run-a-script), [Admin flush and Prometheus metrics](cmd/tinysqld/README.md#http-api) |
 | Schedule work or deliver events | [Jobs and transactional event log](docs/async-runtime.md), [delayed inserts](docs/delayed-inserts.md) |
-| Work with maps and routing | [Geospatial formats](docs/geospatial-standards.md), [tile serving](docs/tiles-routing-serving.md), [OSM routing](docs/osm-routing.md) |
+| Work with maps and routing | [Geospatial formats](docs/geospatial-standards.md), [geometry and route queries](docs/geospatial-standards.md#inspecting-features-and-measuring-routes), [tile serving](docs/tiles-routing-serving.md), [OSM routing](docs/osm-routing.md) |
 
 Find more runnable examples in the [demo index](demos/README.md) and more
 tools in the [command index](cmd/README.md).

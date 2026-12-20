@@ -46,6 +46,50 @@ reprojection remains deliberately limited to EPSG:4326 and EPSG:3857; other
 coordinate operations should use an explicit PROJ/GDAL step so datum grids and
 accuracy metadata are not approximated invisibly.
 
+## Inspecting features and measuring routes
+
+`ST_GeometryType`, `ST_NPoints`, `ST_NumGeometries` and `ST_GeometryN` accept
+a geometry or a GeoJSON Feature. A Feature with null geometry gives SQL
+`NULL`. Point counts include all stored positions in nested collections,
+holes and ring closures. Member counts and one-based indices refer to the
+immediate children. A nonempty simple geometry has one member. Use
+`GEO_GEOMETRY_TYPE` for names such as `LineString` and `ST_GeometryType` for
+names such as `ST_LineString`.
+
+The following query extracts the middle half of the second track, with the
+bend and interpolated heights preserved. It returns
+`LINESTRING Z(1 0 15,2 0 20,2 1 25)`.
+
+```sql
+SELECT ST_AsText(ST_LineSubstring(
+    ST_GeometryN(ST_GeomFromText(
+        'MULTILINESTRING Z((0 0 5,0 1 10),(0 0 10,2 0 20,2 2 30))'
+    ), 2), 0.25, 0.75
+)) AS middle;
+```
+
+- `ST_Length` adds great-circle segment lengths in metres, skipping gaps
+  between parts of a MultiLineString. The other route functions operate on a
+  single LineString. Use longitude and latitude in degrees for length fractions.
+- `ST_ClosestPoint(line, point)` projects onto straight XY segments in the
+  input coordinate plane. `ST_LineLocatePoint(line, point)` returns the
+  corresponding fraction of the total length. Ties use the first occurrence.
+  Split tracks at the antimeridian before projection.
+- `ST_LineSubstring(line, start, end)` requires `0 <= start <= end <= 1`.
+  Equal fractions produce a Point. At a repeated interior vertex the first
+  matching height wins. A zero-length track returns its first Point and has
+  location fraction zero.
+- `ST_StartPoint`, `ST_EndPoint` and `ST_PointN` preserve Z. A negative point
+  index counts from the end, so `-1` selects the last vertex. Both
+  `ST_PointN` and `ST_GeometryN` return `NULL` for zero or an out-of-range
+  index. `ST_IsClosed` compares XY only. New positions
+  from projection and slicing interpolate Z when both endpoints have it.
+  `ST_Z` returns SQL `NULL` for a 2D point. The existing
+  `GEO_LINE_INTERPOLATE` and its aliases return 2D points.
+
+See the [SQL examples](reference/functions.sql) for the corresponding
+`GEO_*` names.
+
 ## GeoPackage geometry modes
 
 `ImportOptions.GeoPackageGeometryMode` controls only the geometry column:

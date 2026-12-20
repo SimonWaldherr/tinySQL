@@ -286,7 +286,7 @@ func TestGeoObjectCacheIsNeverMutated(t *testing.T) {
 
 	names := map[string]bool{}
 	for _, reg := range []map[string]funcHandler{
-		getGeoFunctions(), getGeoClipFunctions(), getGeoPackageFunctions(), getGeoEditingFunctions(),
+		getGeoFunctions(), getGeoInspectFunctions(), getGeoClipFunctions(), getGeoPackageFunctions(), getGeoEditingFunctions(),
 		getGeoHashFunctions(), getGeoRelateFunctions(), getGeoExtraRelateFunctions(), getGeoSimplifyFunctions(),
 		getGeoTransformFunctions(), getGeoWKTFunctions(), getGeoWKBFunctions(), getCRSFunctions(),
 	} {

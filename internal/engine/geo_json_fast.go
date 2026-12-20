@@ -474,6 +474,11 @@ func geoEqualFold(a, lower string) bool {
 
 // position parses one "[lon, lat]" or "[lon, lat, z, ...]" at s.i.
 func (s *fastJSON) position() (geoPoint, bool) {
+	return s.readPosition(true)
+}
+
+// XY-only consumers still validate all ordinates but can avoid allocating Z.
+func (s *fastJSON) readPosition(keepZ bool) (geoPoint, bool) {
 	if s.i >= len(s.b) || s.b[s.i] != '[' {
 		return geoPoint{}, false
 	}
@@ -510,7 +515,7 @@ func (s *fastJSON) position() (geoPoint, bool) {
 			if !ok {
 				return geoPoint{}, false
 			}
-			if n == 2 {
+			if keepZ && n == 2 {
 				z := v
 				p.Z = &z
 			}
@@ -522,12 +527,14 @@ func (s *fastJSON) position() (geoPoint, bool) {
 
 // positions parses "[pos, pos, ...]" and requires at least min entries.
 func (s *fastJSON) positions(min int) ([]geoPoint, bool) {
+	return s.positionsInto(make([]geoPoint, 0, 8), min)
+}
+
+func (s *fastJSON) positionsInto(out []geoPoint, min int) ([]geoPoint, bool) {
 	if s.i >= len(s.b) || s.b[s.i] != '[' {
 		return nil, false
 	}
 	s.i++
-	s.skipSpace()
-	out := make([]geoPoint, 0, 8)
 	for {
 		s.skipSpace()
 		p, ok := s.position()
@@ -601,12 +608,36 @@ func decodeGeoPointFast(body string) (geoPoint, bool) {
 
 // decodeGeoLineStringFast is geoLineStringFromValue for a textual LineString.
 func decodeGeoLineStringFast(body string) (geoLineString, bool) {
-	typ, coords, ok := geoFastHeader(body)
-	if !ok || !geoEqualFold(typ, "linestring") {
-		return nil, false
+	return decodeGeoLineInto(body, nil)
+}
+
+func decodeGeoLineInto(body string, dst geoLineString) (geoLineString, bool) {
+	// Both common key orders delimit the coordinates exactly. positionsInto
+	// still validates every number, bracket and separator in the slice.
+	const prefix, suffix = `{"coordinates":`, `,"type":"LineString"}`
+	const typeFirst = `{"type":"LineString","coordinates":`
+	var coords string
+	switch {
+	case strings.HasPrefix(body, prefix) && strings.HasSuffix(body, suffix):
+		coords = body[len(prefix) : len(body)-len(suffix)]
+	case strings.HasPrefix(body, typeFirst) && strings.HasSuffix(body, "}"):
+		coords = body[len(typeFirst) : len(body)-1]
+	default:
+		typ, c, ok := geoFastHeader(body)
+		if !ok || !geoEqualFold(typ, "linestring") {
+			return nil, false
+		}
+		coords = c
+	}
+	// Count positions only if the shortest possible line could exceed
+	// scratch capacity. Bound speculative allocation for malformed input.
+	if len(coords) > 6*cap(dst)+1 {
+		if n := min(strings.Count(coords, "[")-1, 16384); n > cap(dst) {
+			dst = make(geoLineString, 0, n)
+		}
 	}
 	s := fastJSON{b: coords}
-	pts, ok := s.positions(2)
+	pts, ok := s.positionsInto(dst[:0], 2)
 	if !ok || s.i != len(s.b) {
 		return nil, false
 	}

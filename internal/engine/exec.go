@@ -61,6 +61,9 @@ func getAllFunctions() map[string]funcHandler {
 		for k, v := range getGeoFunctions() {
 			m[k] = v
 		}
+		for k, v := range getGeoInspectFunctions() {
+			m[k] = v
+		}
 		for k, v := range getGeoSimplifyFunctions() {
 			m[k] = v
 		}

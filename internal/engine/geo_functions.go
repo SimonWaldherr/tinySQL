@@ -77,6 +77,23 @@ func getGeoFunctions() map[string]funcHandler {
 		"ST_ENVELOPE":               evalGeoEnvelope,
 		"GEO_LINE_INTERPOLATE":      evalGeoLineInterpolate,
 		"ST_LINE_INTERPOLATE_POINT": evalGeoLineInterpolate,
+		"ST_LINEINTERPOLATEPOINT":   evalGeoLineInterpolate,
+		"GEO_Z":                     evalGeoZ,
+		"ST_Z":                      evalGeoZ,
+		"GEO_START_POINT":           evalGeoLineVertex,
+		"ST_STARTPOINT":             evalGeoLineVertex,
+		"GEO_END_POINT":             evalGeoLineVertex,
+		"ST_ENDPOINT":               evalGeoLineVertex,
+		"GEO_POINT_N":               evalGeoLineVertex,
+		"ST_POINTN":                 evalGeoLineVertex,
+		"GEO_IS_CLOSED":             evalGeoLineVertex,
+		"ST_ISCLOSED":               evalGeoLineVertex,
+		"GEO_LINE_SUBSTRING":        evalGeoLineSubstring,
+		"ST_LINESUBSTRING":          evalGeoLineSubstring,
+		"GEO_LINE_LOCATE_POINT":     evalGeoLineProject,
+		"ST_LINELOCATEPOINT":        evalGeoLineProject,
+		"GEO_CLOSEST_POINT":         evalGeoLineProject,
+		"ST_CLOSESTPOINT":           evalGeoLineProject,
 	}
 }
 
@@ -123,15 +140,8 @@ func geoPointJSON(lon, lat float64, z *float64) (any, error) {
 	// produced, without the reflection. NaN and infinities still fail, through
 	// json.Marshal, with its usual error.
 	buf := make([]byte, 0, 64)
-	buf = append(buf, `{"coordinates":[`...)
-	var ok bool
-	if buf, ok = appendGeoJSONFloat(buf, lon); ok {
-		buf = append(buf, ',')
-		if buf, ok = appendGeoJSONFloat(buf, lat); ok && z != nil {
-			buf = append(buf, ',')
-			buf, ok = appendGeoJSONFloat(buf, *z)
-		}
-	}
+	buf = append(buf, `{"coordinates":`...)
+	buf, ok := appendGeoPosition(buf, geoPoint{Lon: lon, Lat: lat, Z: z})
 	if !ok {
 		coords := []float64{lon, lat}
 		if z != nil {
@@ -143,8 +153,23 @@ func geoPointJSON(lon, lat float64, z *float64) (any, error) {
 		}
 		return string(body), nil
 	}
-	buf = append(buf, `],"type":"Point"}`...)
+	buf = append(buf, `,"type":"Point"}`...)
 	return string(buf), nil
+}
+
+func appendGeoPosition(dst []byte, p geoPoint) ([]byte, bool) {
+	dst, ok := appendGeoJSONFloat(append(dst, '['), p.Lon)
+	if !ok {
+		return nil, false
+	}
+	dst, ok = appendGeoJSONFloat(append(dst, ','), p.Lat)
+	if ok && p.Z != nil {
+		dst, ok = appendGeoJSONFloat(append(dst, ','), *p.Z)
+	}
+	if !ok {
+		return nil, false
+	}
+	return append(dst, ']'), true
 }
 
 func evalGeoLon(env ExecEnv, ex *FuncCall, row Row) (any, error) {
@@ -548,63 +573,6 @@ func geoEnvelopeJSONSlow(minLon, minLat, maxLon, maxLat float64) (any, error) {
 	return string(body), nil
 }
 
-// evalGeoLineInterpolate returns the point a given fraction (0 to 1) of the
-// way along a LineString's total great-circle length -- fraction 0 is the
-// first vertex, 1 the last, 0.5 the midpoint by distance (not by vertex
-// count). Useful for placing a marker partway along a route, or sampling a
-// track at regular intervals. Between the two vertices bracketing the
-// target distance, the point is linearly interpolated in lon/lat space
-// (the vertices themselves are already straight-line segments in the
-// stored data, not great-circle arcs, so this matches how the line is
-// actually drawn rather than introducing spherical curvature it doesn't have).
-func evalGeoLineInterpolate(env ExecEnv, ex *FuncCall, row Row) (any, error) {
-	if err := requireArgs(ex.Name, ex, 2, 2); err != nil {
-		return nil, err
-	}
-	ls, err := evalGeoLineStringArg(env, ex, row, 0)
-	if err != nil {
-		return nil, err
-	}
-	fraction, err := evalGeoFloatArg(env, ex, row, 1)
-	if err != nil {
-		return nil, err
-	}
-	if math.IsNaN(fraction) || fraction < 0 || fraction > 1 {
-		return nil, fmt.Errorf("%s fraction must be between 0 and 1", ex.Name)
-	}
-	if len(ls) == 1 {
-		return geoPointJSON(ls[0].Lon, ls[0].Lat, nil)
-	}
-
-	segLengths := make([]float64, len(ls)-1)
-	total := 0.0
-	for i := 1; i < len(ls); i++ {
-		d := haversineMeters(ls[i-1].Lat, ls[i-1].Lon, ls[i].Lat, ls[i].Lon)
-		segLengths[i-1] = d
-		total += d
-	}
-	if total == 0 {
-		return geoPointJSON(ls[0].Lon, ls[0].Lat, nil)
-	}
-
-	target := fraction * total
-	covered := 0.0
-	for i, segLen := range segLengths {
-		if covered+segLen >= target || i == len(segLengths)-1 {
-			t := 0.0
-			if segLen > 0 {
-				t = clampUnitInterval((target - covered) / segLen)
-			}
-			lon := ls[i].Lon + (ls[i+1].Lon-ls[i].Lon)*t
-			lat := ls[i].Lat + (ls[i+1].Lat-ls[i].Lat)*t
-			return geoPointJSON(lon, lat, nil)
-		}
-		covered += segLen
-	}
-	last := ls[len(ls)-1] // unreachable: the loop always returns on its final segment
-	return geoPointJSON(last.Lon, last.Lat, nil)
-}
-
 func clampUnitInterval(t float64) float64 {
 	if t < 0 {
 		return 0
@@ -615,21 +583,21 @@ func clampUnitInterval(t float64) float64 {
 	return t
 }
 
-// evalGeoLength returns a GeoJSON LineString's length in meters: the sum of
-// the great-circle distance between each consecutive pair of vertices.
-func evalGeoLength(env ExecEnv, ex *FuncCall, row Row) (any, error) {
-	if err := requireArgs(ex.Name, ex, 1, 1); err != nil {
-		return nil, err
+// evalGeoArgs evaluates all arguments before propagating SQL NULL, matching
+// the raw-row executor. The geometry accessors take at most three arguments.
+func evalGeoArgs(env ExecEnv, ex *FuncCall, row Row, argc int) (args [3]any, ok bool, err error) {
+	if err := requireArgs(ex.Name, ex, argc, argc); err != nil {
+		return args, false, err
 	}
-	ls, err := evalGeoLineStringArg(env, ex, row, 0)
-	if err != nil {
-		return nil, err
+	ok = true
+	for i, arg := range ex.Args {
+		args[i], err = evalExpr(env, arg, row)
+		if err != nil {
+			return args, false, err
+		}
+		ok = ok && args[i] != nil
 	}
-	total := 0.0
-	for i := 1; i < len(ls); i++ {
-		total += haversineMeters(ls[i-1].Lat, ls[i-1].Lon, ls[i].Lat, ls[i].Lon)
-	}
-	return total, nil
+	return args, ok, nil
 }
 
 func evalGeoFloatArg(env ExecEnv, ex *FuncCall, row Row, idx int) (float64, error) {
@@ -778,18 +746,6 @@ func evalGeoPolygonArg(env ExecEnv, ex *FuncCall, row Row, idx int) (geoMultiPol
 	return mp, nil
 }
 
-func evalGeoLineStringArg(env ExecEnv, ex *FuncCall, row Row, idx int) (geoLineString, error) {
-	v, err := evalExpr(env, ex.Args[idx], row)
-	if err != nil {
-		return nil, err
-	}
-	ls, err := geoLineStringFromValue(v)
-	if err != nil {
-		return nil, fmt.Errorf("%s arg%d: %w", ex.Name, idx+1, err)
-	}
-	return ls, nil
-}
-
 // geoMultiPolygonFromValue accepts either a GeoJSON Polygon (returned as a
 // single-element geoMultiPolygon) or a MultiPolygon (every part parsed the
 // same way polygonFromRingsValue parses a Polygon's own coordinates).
@@ -866,8 +822,12 @@ func polygonFromRingsValue(v any) (geoPolygon, error) {
 }
 
 func geoLineStringFromValue(v any) (geoLineString, error) {
+	return geoLineInto(v, nil)
+}
+
+func geoLineInto(v any, dst geoLineString) (geoLineString, error) {
 	if text, ok := geoTextValue(v); ok {
-		if ls, ok := decodeGeoLineStringFast(text); ok {
+		if ls, ok := decodeGeoLineInto(text, dst); ok {
 			return ls, nil
 		}
 	}
@@ -875,18 +835,33 @@ func geoLineStringFromValue(v any) (geoLineString, error) {
 	if err != nil {
 		return nil, err
 	}
+	return geoLineFromObject(obj, dst)
+}
+
+func geoLineFromObject(obj map[string]any, dst geoLineString) (geoLineString, error) {
 	if typ, _ := obj["type"].(string); !strings.EqualFold(typ, "LineString") {
 		return nil, fmt.Errorf("expected GeoJSON LineString")
 	}
-	positions, ok := obj["coordinates"].([]any)
+	return geoLineFromPositions(obj["coordinates"], dst)
+}
+
+func geoLineFromPositions(raw any, dst geoLineString) (geoLineString, error) {
+	positions, ok := raw.([]any)
 	if !ok || len(positions) < 2 {
 		return nil, fmt.Errorf("linestring coordinates must have at least 2 positions")
 	}
-	ls := make(geoLineString, 0, len(positions))
+	ls := dst[:0]
+	if cap(ls) < len(positions) {
+		ls = make(geoLineString, 0, len(positions))
+	}
 	for i, rawPos := range positions {
 		p, err := geoPositionFromValue(rawPos)
 		if err != nil {
 			return nil, fmt.Errorf("linestring position %d: %w", i, err)
+		}
+		// The fallback decoder also accepts numeric strings, including "NaN".
+		if !geoSearchFinite(p.Lon, p.Lat) || (p.Z != nil && !geoSearchFinite(*p.Z)) {
+			return nil, fmt.Errorf("linestring position %d: non-finite coordinate", i)
 		}
 		ls = append(ls, p)
 	}

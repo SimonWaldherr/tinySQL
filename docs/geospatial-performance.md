@@ -4,6 +4,37 @@ This page records import and query optimizations for GIS operations. The
 [geospatial standards guide](geospatial-standards.md) describes the supported
 formats and coordinate systems.
 
+## Route measurements and polygon indexing
+
+The line decoder reads compact GeoJSON in either key order into a caller-owned
+buffer. Tracks of up to 32 two-dimensional positions fit in that buffer.
+Length, perimeter and interpolation reuse each interior vertex's latitude
+cosine. The summation order stays the same. Longer tracks allocate storage
+for their vertices and, when needed, segment lengths.
+
+For plain Polygon and MultiPolygon text, `GEO_SEARCH` and `GEO_CENTROID`
+accumulate bounding boxes and planar area moments while reading the
+coordinates. The outer ring contributes positive area and holes subtract
+area regardless of winding. Degenerate polygons retain the existing fallback
+to the mean of stored positions. Unsupported layouts use the general decoder.
+
+Median Go heap allocations over five alternating runs against `898b7f6`
+on an Apple M2 Max with Go 1.27.5. The SQL scans cover 2,000 rows of
+32-position lines or 16-edge polygons. Each cold index build covers 20,000
+eight-edge polygons. Elapsed times varied with host load.
+
+| Workload | Bytes/op before → after | Allocations/op before → after |
+| --- | ---: | ---: |
+| `GEO_LENGTH` | 3,649,289 → 704,980 | 12,006 → 6,003 |
+| `GEO_LINE_INTERPOLATE` | 4,593,374 → 1,137,011 | 18,006 → 10,003 |
+| `GEO_CENTROID` | 7,825,431 → 1,136,878 | 206,007 → 10,003 |
+| Cold `GEO_SEARCH` build | 44,126,290 → 2,044,694 | 1,249,513 → 9,499 |
+
+```sh
+GOMAXPROCS=2 go test ./internal/engine -run '^$' -benchmem -count=5 -benchtime=250ms \
+  -bench '^(BenchmarkGeoSQL|BenchmarkGeoSearch)$/(GEO_LENGTH|GEO_LINE_INTERPOLATE|GEO_PERIMETER|GEO_CENTROID|cold-build)$'
+```
+
 ## Feature imports and result projection
 
 KML and Shapefile feed their parsed features to the common GeoJSON table

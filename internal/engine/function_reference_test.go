@@ -65,6 +65,40 @@ func TestFunctionReferenceStatementsParse(t *testing.T) {
 	}
 }
 
+func TestFunctionReferenceGeospatialExamples(t *testing.T) {
+	source, err := os.ReadFile("../../docs/reference/functions.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, ok := strings.Cut(string(source), "-- GEOSPATIAL FUNCTIONS\n")
+	if !ok {
+		t.Fatal("geospatial reference section missing")
+	}
+	section, _, ok = strings.Cut(section, "-- GEOSPATIAL: EDITING AND QUALITY")
+	if !ok {
+		t.Fatal("geospatial reference section is unterminated")
+	}
+	db := storage.NewDB()
+	defer db.Close()
+	var checkedRoute bool
+	for _, query := range SplitStatements(section) {
+		rs := execSQL(t, db, query)
+		if strings.Contains(query, "GEO_LINE_LOCATE_POINT(") {
+			checkedRoute = true
+			if len(rs.Rows) != 1 {
+				t.Fatalf("line projection returned %d rows, want 1", len(rs.Rows))
+			}
+			row := rs.Rows[0]
+			if row["snapped"] != `{"coordinates":[2,1],"type":"Point"}` || row["fraction"] != 0.75 || row["height"] != 15.0 || row["halfway"] != 0.5 {
+				t.Errorf("unexpected line projection: %v", row)
+			}
+		}
+	}
+	if !checkedRoute {
+		t.Fatal("missing line projection example")
+	}
+}
+
 func TestFunctionReferenceJSONColumnExamples(t *testing.T) {
 	source, err := os.ReadFile("../../docs/reference/functions.sql")
 	if err != nil {

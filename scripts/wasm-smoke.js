@@ -238,6 +238,10 @@ async function main() {
   // Exercise the optimized numeric geometry decode and its escaped-key fallback.
   assert.deepEqual(success(db.query(`SELECT GEO_LON('{"type":"Point","coordinates":[13.405,52.52]}')`)).rows, [[13.405]]);
   assert.deepEqual(success(db.query(`SELECT GEO_LAT('{"ty\\u0070e":"Point","coordinates":[13.405,52.52]}')`)).rows, [[52.52]]);
+  const track = "ST_GeomFromText('LINESTRING Z(0 0 10,2 0 20,2 2 30)')";
+  assert.deepEqual(success(db.query(`SELECT ST_NPoints(ST_LineSubstring(${track},0.25,0.75)),
+    ST_Z(ST_PointN(${track},-1)), GEO_LINE_LOCATE_POINT(${track},GEO_POINT(1,1)),
+    ST_Z(ST_ClosestPoint(${track},GEO_POINT(4,1)))`)).rows, [[3, 30, 0.25, 25]]);
   if (db.exportDB) {
     const snapshot = success(db.exportDB());
     success(db.close());

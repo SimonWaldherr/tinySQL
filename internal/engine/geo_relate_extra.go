@@ -563,9 +563,7 @@ func evalGeoPerimeter(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 	total := 0.0
 	for _, poly := range region.mp.Polygons {
 		for _, ring := range poly.Rings {
-			for i := 1; i < len(ring); i++ {
-				total += haversineMeters(ring[i-1].Lat, ring[i-1].Lon, ring[i].Lat, ring[i].Lon)
-			}
+			total = geoPathMeters(total, ring, nil)
 		}
 	}
 	return total, nil

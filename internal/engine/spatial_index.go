@@ -301,6 +301,9 @@ func geoGridGeometry(value any) (geoEditBBox, geoPoint, bool) {
 			return box, geoPoint{Lon: p.Lon + 0, Lat: p.Lat + 0}, true
 		}
 	}
+	if box, point, ok := geoPolygonSummary(value); ok {
+		return box, point, true
+	}
 	object, err := geoSimplifyObject(value)
 	if err != nil {
 		return geoEditBBox{}, geoPoint{}, false
@@ -320,11 +323,9 @@ func geoGridGeometry(value any) (geoEditBBox, geoPoint, bool) {
 	return geoEditBBox{}, geoPoint{}, false
 }
 
-// buildGeoGridIndex makes one pass to find every row's bbox/centroid (via
-// the existing collectGeoBBox/collectGeoCentroid accumulators -- the same
-// ones GEO_BBOX/GEO_CENTROID already use per-row), picks a cell size from
-// the resulting row count and union bbox, then a second pass buckets each
-// row into every cell its own bbox touches.
+// buildGeoGridIndex computes each row's bounds and centroid in one pass,
+// then picks a cell size from the row count and union bbox. A second pass
+// buckets each row into every cell its own bbox touches.
 func buildGeoGridIndex(ctx context.Context, table *storage.Table, colIdx int) (*geoGridIndex, error) {
 	idx := &geoGridIndex{table: table, version: table.Version, uniqueCells: true}
 	n := len(table.Rows)

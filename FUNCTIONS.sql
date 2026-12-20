@@ -1310,6 +1310,26 @@ FROM geo_demo WHERE name = 'Berlin';
 SELECT GEO_LAT(geometry) AS lat, ST_Y(geometry) AS lat_alias
 FROM geo_demo WHERE name = 'Berlin';
 
+-- GEO_Z and ST_Z return the third ordinate of a Point or NULL for a 2D Point.
+SELECT GEO_Z(GEO_POINT(13.405,52.52,34)) AS elevation,
+       ST_Z(GEO_POINT(13.405,52.52)) AS missing_elevation;
+
+-- GEO_GEOMETRY_TYPE uses GeoJSON names. ST_GeometryType adds the ST_ prefix.
+SELECT GEO_GEOMETRY_TYPE(geometry) AS kind, ST_GeometryType(geometry) AS st_kind
+FROM geo_demo WHERE name = 'Berlin';
+
+-- GEO_NPOINTS and ST_NPoints count stored positions, including ring closures
+-- and holes. GEO_NUM_GEOMETRIES and ST_NumGeometries count direct members.
+SELECT GEO_NPOINTS(ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0))')) AS vertices,
+       ST_NPoints(ST_GeomFromText('MULTILINESTRING((0 0,1 0),(2 0,3 0))')) AS positions,
+       GEO_NUM_GEOMETRIES(ST_GeomFromText('MULTIPOINT(1 2,3 4)')) AS parts,
+       ST_NumGeometries(ST_GeomFromText('POINT EMPTY')) AS empty_parts;
+
+-- GEO_GEOMETRY_N and ST_GeometryN select a direct member starting at 1.
+-- A nonempty simple geometry has one member. Missing members give NULL.
+SELECT ST_AsText(GEO_GEOMETRY_N(ST_GeomFromText('MULTIPOINT(1 2,3 4)'), 2)) AS second_point,
+       ST_GeometryN(ST_GeomFromText('POINT(1 2)'), 2) AS missing_part;
+
 -- GEO_DISTANCE: great-circle distance in meters between two points.
 -- HAVERSINE and ST_DISTANCE are aliases.
 SELECT a.name, b.name, GEO_DISTANCE(a.geometry, b.geometry) AS meters
@@ -1363,11 +1383,11 @@ SELECT GEO_POLYGON_AREA(
     '{"type":"Polygon","coordinates":[[[13.0,52.0],[13.1,52.0],[13.1,52.1],[13.0,52.1],[13.0,52.0]]]}'
 ) AS square_meters;
 
--- GEO_LENGTH: sum of great-circle segment lengths of a LineString, in meters.
--- ST_LENGTH is the alias.
+-- GEO_LENGTH and ST_Length sum great-circle segment lengths in meters.
+-- Separate parts of a MultiLineString contribute no connecting distance.
 SELECT GEO_LENGTH(
     '{"type":"LineString","coordinates":[[13.40,52.52],[13.41,52.52],[13.41,52.53]]}'
-) AS meters;
+) AS meters, ST_Length(ST_GeomFromText('MULTILINESTRING((0 0,1 0),(90 0,92 0))')) AS parts_meters;
 
 -- GEO_INTERSECTS: true if two geometries (point/line/polygon, any combination)
 -- share at least one point. ST_INTERSECTS is the alias. Respects polygon
@@ -1411,12 +1431,37 @@ SELECT GEO_ENVELOPE(
     '{"type":"LineString","coordinates":[[0,0],[3,1],[1,4]]}'
 ) AS bbox_polygon;
 
--- GEO_LINE_INTERPOLATE: the point a fraction (0-1) of the way along a
--- LineString, by actual distance, not vertex count. ST_LINE_INTERPOLATE_POINT
--- is the alias.
+-- GEO_START_POINT, GEO_END_POINT and GEO_POINT_N preserve Z on a LineString.
+-- ST_PointN counts from 1 or backwards from -1. Zero and missing positions give NULL.
+SELECT GEO_START_POINT(ST_GeomFromText('LINESTRING(0 0,2 0,2 2)')) AS first_point,
+       GEO_END_POINT(ST_GeomFromText('LINESTRING(0 0,2 0,2 2)')) AS last_point,
+       GEO_POINT_N(ST_GeomFromText('LINESTRING(0 0,2 0,2 2)'), 2) AS bend,
+       ST_Z(ST_PointN(ST_GeomFromText('LINESTRING Z(0 0 10,2 0 20,2 2 30)'), -2)) AS bend_z;
+
+-- GEO_IS_CLOSED and ST_IsClosed compare the start and end in XY.
+SELECT GEO_IS_CLOSED(ST_GeomFromText('LINESTRING(0 0,1 0,0 0)')) AS closed_track,
+       ST_IsClosed(ST_GeomFromText('LINESTRING(0 0,1 0)')) AS open_track,
+       ST_StartPoint(ST_GeomFromText('LINESTRING(0 0,1 0)')) AS origin,
+       ST_EndPoint(ST_GeomFromText('LINESTRING(0 0,1 0)')) AS destination;
+
+-- GEO_LINE_INTERPOLATE, ST_LineInterpolatePoint and ST_LINE_INTERPOLATE_POINT
+-- return the 2D point at a fraction of the LineString's length.
 SELECT GEO_LINE_INTERPOLATE(
     '{"type":"LineString","coordinates":[[13.40,52.52],[13.50,52.60]]}', 0.5
-) AS midway;
+) AS midway, ST_LineInterpolatePoint(ST_GeomFromText('LINESTRING(0 0,2 0,2 2)'), 0.5) AS bend;
+
+-- GEO_LINE_SUBSTRING and ST_LineSubstring keep the bends between two length
+-- fractions (0 <= start <= end <= 1). Equal fractions return a Point.
+SELECT ST_AsText(GEO_LINE_SUBSTRING(ST_GeomFromText('LINESTRING(0 0,2 0,2 2)'), 0.25, 0.75)) AS middle,
+       ST_LineSubstring(ST_GeomFromText('LINESTRING(0 0,2 0,2 2)'), 0.5, 0.5) AS midpoint;
+
+-- GEO_CLOSEST_POINT and ST_ClosestPoint project a Point onto a LineString in XY.
+-- GEO_LINE_LOCATE_POINT and ST_LineLocatePoint give its fraction of total
+-- great-circle segment length. Ties use the first occurrence along the line.
+SELECT GEO_CLOSEST_POINT(ST_GeomFromText('LINESTRING(0 0,2 0,2 2)'), GEO_POINT(4,1)) AS snapped,
+       GEO_LINE_LOCATE_POINT(ST_GeomFromText('LINESTRING(0 0,2 0,2 2)'), GEO_POINT(4,1)) AS fraction,
+       ST_Z(ST_ClosestPoint(ST_GeomFromText('LINESTRING Z(0 0 10,2 0 20)'), GEO_POINT(1,1))) AS height,
+       ST_LineLocatePoint(ST_GeomFromText('LINESTRING(0 0,2 0)'), GEO_POINT(1,1)) AS halfway;
 
 -- GEO_CLIP: Sutherland-Hodgman clip of a geometry to a convex boundary
 -- polygon. ST_CLIP is the alias. Rejects a non-convex boundary unless the
