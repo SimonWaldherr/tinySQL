@@ -538,18 +538,33 @@ func resolveSysVirtualTable(env ExecEnv, s *Select) ([]Row, error) {
 	if err != nil {
 		return nil, err
 	}
-	leftRows := sysRows
-	// Apply alias if present.
-	if s.From.Alias != "" {
-		for _, r := range leftRows {
-			for k, v := range r {
-				if !strings.Contains(k, ".") {
-					r[s.From.Alias+"."+k] = v
-				}
+	qualifyVirtualRows(sysRows, s.From.Alias)
+	return sysRows, nil
+}
+
+// qualifyVirtualRows adds an alias.column entry beside every unqualified column
+// of a virtual table's rows. Each qualified name is built once and shared by all
+// rows: concatenating it per cell dominated the allocations of sys.* queries,
+// which always have an alias because the parser defaults it to the table name.
+func qualifyVirtualRows(rows []Row, alias string) {
+	if alias == "" || len(rows) == 0 {
+		return
+	}
+	qualified := make(map[string]string, len(rows[0]))
+	for _, r := range rows {
+		// Entries added while ranging contain a dot, so visiting them is a no-op.
+		for k, v := range r {
+			if strings.Contains(k, ".") {
+				continue
 			}
+			name, ok := qualified[k]
+			if !ok {
+				name = alias + "." + k
+				qualified[k] = name
+			}
+			r[name] = v
 		}
 	}
-	return leftRows, nil
 }
 
 // resolveRegularTable handles regular table lookup

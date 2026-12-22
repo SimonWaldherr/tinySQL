@@ -380,15 +380,7 @@ func resolveSQLiteSchemaTable(env ExecEnv, s *Select) []Row {
 			rows[i] = projectSQLiteMasterRow(r)
 		}
 	}
-	if s.From.Alias != "" {
-		for _, r := range rows {
-			for k, v := range r {
-				if !strings.Contains(k, ".") {
-					r[s.From.Alias+"."+k] = v
-				}
-			}
-		}
-	}
+	qualifyVirtualRows(rows, s.From.Alias)
 	return rows
 }
 
