@@ -159,6 +159,8 @@ boundaries, parser and formatter measurements, and regression commands.
 MAKE_DATE/DATEFROMPARTS, LAST_DAY, DAYNAME, MONTHNAME and DATEPART provide
 calendar construction and component helpers. CONVERT/TRY_CONVERT support
 type-first conversion and a documented subset of explicit date styles.
+`TRY_CAST(value AS type)` follows the same conversion rules as
+`TRY_CONVERT(type, value)` and returns NULL for invalid input values.
 Ordinary dates remain proleptic Gregorian. TO_CALENDAR, FROM_CALENDAR and
 CALENDAR_CONVERT provide explicit Julian, Discordian and Islamic civil
 conversion, plus ISO week and ordinal date formats. See

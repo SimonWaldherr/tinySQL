@@ -419,10 +419,7 @@ func Count(expr ExprBuilder) ExprBuilder {
 
 // CountStar creates a COUNT(*) aggregate.
 func CountStar() ExprBuilder {
-	return exprWrapper{&engine.FuncCall{
-		Name: "COUNT",
-		Args: []engine.Expr{&engine.Literal{Val: "*"}},
-	}}
+	return exprWrapper{&engine.FuncCall{Name: "COUNT", Star: true}}
 }
 
 // Sum creates a SUM aggregate function.
@@ -899,6 +896,9 @@ func estimateExprSQLSize(e engine.Expr) int {
 		return estimateExprSQLSize(ex.Expr) + len("( IS NULL)")
 	case *engine.FuncCall:
 		n := len(ex.Name) + 2
+		if ex.Star {
+			return n + 1
+		}
 		for _, arg := range ex.Args {
 			n += estimateExprSQLSize(arg) + len(", ")
 		}
@@ -1090,6 +1090,24 @@ func insertToSQL(i *engine.Insert) string {
 		writeProjectionList(&sb, i.Returning)
 	}
 	return sb.String()
+}
+
+// Emit ordinary cast declarations verbatim. Keep unusual quoted identifiers
+// inside a single token even when they contain parentheses or SQL punctuation.
+func castTypeSQL(name string, allowLength bool) string {
+	base, size, sized := strings.Cut(name, "(")
+	if sized {
+		// Only TRY_CAST accepts a separate length in the SQL grammar.
+		digits, ok := strings.CutSuffix(size, ")")
+		if !allowLength || !ok || digits == "" || strings.Trim(digits, "0123456789") != "" {
+			return quoteSQLIdentifier(name)
+		}
+	}
+	if base == "" || (base[0] >= '0' && base[0] <= '9') ||
+		strings.Trim(base, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != "" {
+		return quoteSQLIdentifier(name)
+	}
+	return name
 }
 
 func quoteSQLIdentifier(name string) string {
@@ -1302,15 +1320,20 @@ func writeExprSQL(sb *strings.Builder, e engine.Expr) {
 	case *engine.FuncCall:
 		sb.WriteString(ex.Name)
 		sb.WriteByte('(')
+		if ex.Star {
+			sb.WriteByte('*')
+		}
 		for i, arg := range ex.Args {
-			if i > 0 {
+			if i == 1 && (ex.Name == "CAST" || ex.Name == "TRY_CAST") {
+				sb.WriteString(" AS ")
+				if target, ok := arg.(*engine.Literal); ok {
+					if name, ok := target.Val.(string); ok {
+						sb.WriteString(castTypeSQL(name, ex.Name == "TRY_CAST"))
+						continue
+					}
+				}
+			} else if i > 0 {
 				sb.WriteString(", ")
-			}
-			// The star in COUNT(*) is carried as a "*" string literal; render it
-			// bare rather than quoting it as a string value.
-			if lit, ok := arg.(*engine.Literal); ok && lit.Val == "*" {
-				sb.WriteByte('*')
-				continue
 			}
 			writeExprSQL(sb, arg)
 		}

@@ -5,29 +5,30 @@ import (
 	"unicode/utf8"
 )
 
-// Match a converted text value against a string literal without building an
-// intermediate string for every ASCII row. Keep this in the expression tier
-// so AND/OR retain their existing evaluation order.
-func buildRawCaseComparisonFilter(columns map[string]int, expr Expr) func([]any) (bool, error) {
+// Compare text directly with a literal before boxing or copying a result
+// for projection. Stay in the expression tier to preserve AND/OR error order.
+func buildRawTextLiteralFilter(columns map[string]int, expr Expr) func([]any) (bool, error) {
 	binary, ok := expr.(*Binary)
 	if !ok || (binary.Op != "=" && binary.Op != "!=" && binary.Op != "<>") {
 		return nil
 	}
-	call, callOK := binary.Left.(*FuncCall)
-	literal, literalOK := binary.Right.(*Literal)
-	if !callOK || !literalOK {
-		call, callOK = binary.Right.(*FuncCall)
-		literal, literalOK = binary.Left.(*Literal)
+	call, ok := binary.Left.(*FuncCall)
+	other := binary.Right
+	if !ok {
+		call, ok = binary.Right.(*FuncCall)
+		other = binary.Left
 	}
-	if !callOK || !literalOK || literal.Parameter || len(call.Args) != 1 ||
-		call.Over != nil || call.Filter != nil || (call.Name != "LOWER" && call.Name != "UPPER") {
+	if !ok || call.Over != nil || call.Filter != nil {
 		return nil
 	}
-	want, ok := literal.Val.(string)
+	want, ok := rawStringLiteral(other)
 	if !ok {
 		return nil
 	}
-	upper := call.Name == "UPPER"
+	match := bindTextMatch(call, want)
+	if match == nil {
+		return nil
+	}
 	negate := binary.Op != "="
 	if trim := bindRawTrim(columns, call.Args[0]); trim != nil {
 		return func(raw []any) (bool, error) {
@@ -35,7 +36,7 @@ func buildRawCaseComparisonFilter(columns map[string]int, expr Expr) func([]any)
 			if err != nil || original == nil {
 				return false, err
 			}
-			return equalConvertedCase(text, want, upper) != negate, nil
+			return match(text) != negate, nil
 		}
 	}
 	value := compileRawValue(columns, call.Args[0])
@@ -47,8 +48,37 @@ func buildRawCaseComparisonFilter(columns map[string]int, expr Expr) func([]any)
 		if err != nil || v == nil {
 			return false, err
 		}
-		return equalConvertedCase(valueText(v), want, upper) != negate, nil
+		return match(valueText(v)) != negate, nil
 	}
+}
+
+func bindTextMatch(call *FuncCall, want string) func(string) bool {
+	switch call.Name {
+	case "LOWER", "UPPER":
+		if len(call.Args) == 1 {
+			upper := call.Name == "UPPER"
+			return func(s string) bool { return equalConvertedCase(s, want, upper) }
+		}
+	case "SUBSTR", "SUBSTRING":
+		start, length, ok := rawSliceBounds(call)
+		if ok {
+			limited := len(call.Args) == 3
+			return func(s string) bool { return substringView(s, start, length, limited) == want }
+		}
+	case "SPLIT_PART":
+		if len(call.Args) != 3 {
+			return nil
+		}
+		delim, ok := rawStringLiteral(call.Args[1])
+		part, fixed := call.Args[2].(*Literal)
+		if !ok || !fixed || part.Parameter {
+			return nil
+		}
+		if n, ok := part.Val.(int); ok {
+			return func(s string) bool { return splitPartAt(s, delim, n-1) == want }
+		}
+	}
+	return nil
 }
 
 func equalConvertedCase(text, want string, upper bool) bool {

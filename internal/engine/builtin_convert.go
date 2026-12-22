@@ -53,17 +53,30 @@ func evalConvertFunc(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 	return evalConvertCall(ex, func(arg Expr) (any, error) { return evalExpr(env, arg, row) })
 }
 
+// TRY_CAST(value AS type) shares TRY_CONVERT's conversion rules. Keep the
+// original operand order in the AST for parameter binding and diagnostics.
+func conversionOperands(ex *FuncCall) (target, value Expr) {
+	if strings.EqualFold(ex.Name, "TRY_CAST") {
+		return ex.Args[1], ex.Args[0]
+	}
+	return ex.Args[0], ex.Args[1]
+}
+
 func evalConvertCall(ex *FuncCall, eval func(Expr) (any, error)) (any, error) {
+	if strings.EqualFold(ex.Name, "TRY_CAST") && len(ex.Args) != 2 {
+		return nil, fmt.Errorf("TRY_CAST expects (value AS type)")
+	}
 	if len(ex.Args) != 2 && len(ex.Args) != 3 {
 		return nil, fmt.Errorf("%s expects (type, value [, style])", ex.Name)
 	}
-	target, err := parseConversionTarget(ex.Args[0])
+	typeExpr, valueExpr := conversionOperands(ex)
+	target, err := parseConversionTarget(typeExpr)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", ex.Name, err)
 	}
-	value, err := eval(ex.Args[1])
+	value, err := eval(valueExpr)
 	if err != nil {
-		return nil, err // TRY_CONVERT must not hide errors in its expression.
+		return nil, err // Only conversion errors can become NULL.
 	}
 	style := -1
 	if len(ex.Args) == 3 {
@@ -95,7 +108,8 @@ func convertCallValue(name string, value any, target conversionTarget, style int
 	if value == nil {
 		return nil, nil
 	}
-	if style < 0 && strings.EqualFold(name, "TRY_CONVERT") {
+	try := strings.EqualFold(name, "TRY_CONVERT") || strings.EqualFold(name, "TRY_CAST")
+	if style < 0 && try {
 		switch target.name {
 		case "INT", "INTEGER", "BIGINT":
 			result, _ := conversionIntegerValue(value)
@@ -112,7 +126,7 @@ func convertCallValue(name string, value any, target conversionTarget, style int
 	}
 	result, err := convertValue(value, target, style)
 	if err != nil {
-		if strings.EqualFold(name, "TRY_CONVERT") {
+		if try {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("%s: %w", name, err)

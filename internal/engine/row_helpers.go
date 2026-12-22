@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -232,13 +233,24 @@ func writeFmtKeyPart(buf []byte, v any) []byte {
 		buf = strconv.AppendInt(buf, int64(len(x)), 10)
 		buf = append(buf, ':')
 		return append(buf, x...)
-	default:
-		byt, _ := storage.JSONMarshal(x)
-		buf = append(buf, 'J')
-		buf = strconv.AppendInt(buf, int64(len(byt)), 10)
-		buf = append(buf, ':')
-		return append(buf, byt...)
+	case time.Time:
+		// Match Time.MarshalJSON's quoted RFC3339 text, including offsets.
+		// Keep the generic error behavior for unrepresentable timestamps.
+		var scratch [len(time.RFC3339Nano) + 2]byte
+		scratch[0] = '"'
+		if text, err := x.AppendText(scratch[:1]); err == nil {
+			return appendJSONKeyPart(buf, append(text, '"'))
+		}
 	}
+	byt, _ := storage.JSONMarshal(v)
+	return appendJSONKeyPart(buf, byt)
+}
+
+func appendJSONKeyPart(buf, data []byte) []byte {
+	buf = append(buf, 'J')
+	buf = strconv.AppendInt(buf, int64(len(data)), 10)
+	buf = append(buf, ':')
+	return append(buf, data...)
 }
 
 // writeSingleGroupKey returns a stable, typed key for the one-column GROUP BY

@@ -44,6 +44,53 @@ type groupsStateArgs struct {
 	cache       []map[string]any
 }
 
+// Calendar functions take the date as their last (usually only) argument.
+func aggregateDateGroupKey(expr Expr, columns map[string]int, raw []any) (string, bool) {
+	call, ok := expr.(*FuncCall)
+	if !ok || len(call.Args) == 0 {
+		return "", false
+	}
+	ref, ok := call.Args[len(call.Args)-1].(*VarRef)
+	if !ok {
+		return "", false
+	}
+	key := ref.Lower
+	if key == "" {
+		key = strings.ToLower(ref.Name)
+	}
+	col, ok := columns[key]
+	if !ok || col < 0 || col >= len(raw) {
+		return "", false
+	}
+	text, ok := raw[col].(string)
+	if !ok || call.Name != "DATE_TRUNC" {
+		return text, ok && len(call.Args) == 1
+	}
+
+	// Only reuse a prefix for fixed-unit calls on validated UTC timestamps.
+	// An unchecked prefix would hide errors in the discarded date or clock
+	// fields and conflate local dates with different offsets.
+	name, ok := rawStringLiteral(call.Args[0])
+	if len(call.Args) != 2 || !ok {
+		return "", false
+	}
+	var width int
+	switch {
+	case strings.EqualFold(name, "YEAR"):
+		width = 4
+	case strings.EqualFold(name, "MONTH"), strings.EqualFold(name, "QUARTER"):
+		width = 7
+	case strings.EqualFold(name, "DAY"), strings.EqualFold(name, "WEEK"):
+		width = 10
+	default:
+		return "", false
+	}
+	if _, valid := parseFixedDateTime(text); !valid {
+		return "", false
+	}
+	return text[:width], true
+}
+
 func simpleAggregateGroupState(a groupsStateArgs) (*simpleAggregateState, error) {
 	if len(a.plan.groupExprs) == 0 {
 		return a.groups.state(a.raw, a.plan.groupCols), nil
@@ -54,15 +101,7 @@ func simpleAggregateGroupState(a groupsStateArgs) (*simpleAggregateState, error)
 		} else {
 			// Cache repeated textual timestamps for deterministic date parts.
 			// Keep the cache query-local and bounded for high-cardinality data.
-			var key string
-			cacheable := false
-			if call, ok := expr.(*FuncCall); ok && call.Name != "DATE_TRUNC" && len(call.Args) == 1 {
-				if ref, ok := call.Args[0].(*VarRef); ok {
-					if col, found := a.plan.colIndex[strings.ToLower(ref.Name)]; found && col >= 0 && col < len(a.raw) {
-						key, cacheable = a.raw[col].(string)
-					}
-				}
-			}
+			key, cacheable := aggregateDateGroupKey(expr, a.plan.colIndex, a.raw)
 			if cacheable {
 				if value, found := a.cache[i][key]; found {
 					a.values[i] = value

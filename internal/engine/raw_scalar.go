@@ -16,11 +16,7 @@ func compileRawScalar(columns map[string]int, call *FuncCall) rawValueEvaluator 
 		if len(call.Args) != 2 {
 			return nil
 		}
-		literal, ok := call.Args[0].(*Literal)
-		if !ok || literal.Parameter {
-			return nil
-		}
-		text, ok := literal.Val.(string)
+		text, ok := rawStringLiteral(call.Args[0])
 		if !ok {
 			return nil
 		}
@@ -43,6 +39,8 @@ func compileRawScalar(columns map[string]int, call *FuncCall) rawValueEvaluator 
 		return compileRawCaseConversion(columns, call)
 	case "LEFT", "RIGHT", "SUBSTR", "SUBSTRING":
 		return compileRawStringSlice(columns, call)
+	case "LPAD", "RPAD":
+		return compileRawPad(columns, call)
 	case "REGEXP_MATCH", "REGEXP_EXTRACT", "REGEXP_REPLACE":
 		return compileRawRegexp(columns, call)
 	case "LENGTH", "LEN", "CHAR_LENGTH":
@@ -50,7 +48,7 @@ func compileRawScalar(columns map[string]int, call *FuncCall) rawValueEvaluator 
 			return nil
 		}
 		return compileRawLength(columns, call.Args[0])
-	case "ISNULL":
+	case "ISNULL", "OCTET_LENGTH":
 		if len(call.Args) != 1 {
 			return nil
 		}
@@ -58,33 +56,49 @@ func compileRawScalar(columns map[string]int, call *FuncCall) rawValueEvaluator 
 		if value == nil {
 			return nil
 		}
+		bytes := call.Name == "OCTET_LENGTH"
 		return func(raw []any) (any, error) {
 			v, err := value(raw)
 			if err != nil {
 				return nil, err
 			}
+			if bytes {
+				return octetLength(v), nil
+			}
 			return isNull(v), nil
 		}
-	case "INSTR":
+	case "INSTR", "POSITION", "LOCATE", "CONTAINS", "STARTS_WITH", "ENDS_WITH":
 		if len(call.Args) != 2 {
 			return nil
 		}
-		text, search := compileRawValue(columns, call.Args[0]), compileRawValue(columns, call.Args[1])
-		if text == nil || search == nil {
+		left, right := compileRawValue(columns, call.Args[0]), compileRawValue(columns, call.Args[1])
+		if left == nil || right == nil {
 			return nil
 		}
+		name := call.Name
 		return func(raw []any) (any, error) {
-			v, err := text(raw)
+			a, err := left(raw)
 			if err != nil {
 				return nil, err
 			}
-			// Raw calls evaluate both arguments before applying NULL semantics.
-			needle, err := search(raw)
-			if err != nil || v == nil || needle == nil {
+			// Keep argument evaluation in SQL order, even for LOCATE.
+			b, err := right(raw)
+			if err != nil {
 				return nil, err
 			}
-			return instrPosition(valueText(v), valueText(needle)), nil
+			switch name {
+			case "CONTAINS", "STARTS_WITH", "ENDS_WITH":
+				return textPredicate(name, a, b), nil
+			case "LOCATE", "POSITION":
+				a, b = b, a
+			}
+			if a == nil || b == nil {
+				return nil, nil
+			}
+			return instrPosition(valueText(a), valueText(b)), nil
 		}
+	case "SPLIT_PART", "REPLACE":
+		return compileRawTextTransform(columns, call)
 	case "NULLIF":
 		if len(call.Args) != 2 {
 			return nil
@@ -134,11 +148,7 @@ func compileRawScalar(columns map[string]int, call *FuncCall) rawValueEvaluator 
 		if len(call.Args) != 3 {
 			return nil
 		}
-		literal, ok := call.Args[1].(*Literal)
-		if !ok || literal.Parameter {
-			return nil
-		}
-		path, ok := literal.Val.(string)
+		path, ok := rawStringLiteral(call.Args[1])
 		if !ok {
 			return nil
 		}
@@ -212,6 +222,68 @@ func compileRawScalar(columns map[string]int, call *FuncCall) rawValueEvaluator 
 	return nil
 }
 
+// Fixed widths and fill strings are common in formatted IDs and reports.
+// Leave dynamic arguments to the evaluator so parameters stay live.
+func compileRawPad(columns map[string]int, call *FuncCall) rawValueEvaluator {
+	if len(call.Args) != 2 && len(call.Args) != 3 {
+		return nil
+	}
+	width, ok := rawStringPosition(call.Args[1])
+	if !ok || width < 0 {
+		return nil
+	}
+	fill := " "
+	if len(call.Args) == 3 {
+		fill, ok = rawStringLiteral(call.Args[2])
+		if !ok {
+			return nil
+		}
+	}
+	value := compileRawValue(columns, call.Args[0])
+	if value == nil {
+		return nil
+	}
+	name := call.Name
+	return func(raw []any) (any, error) {
+		v, err := value(raw)
+		if err != nil || v == nil {
+			return nil, err
+		}
+		return padValue(name, v, valueText(v), fill, width)
+	}
+}
+
+func compileRawTextTransform(columns map[string]int, call *FuncCall) rawValueEvaluator {
+	if len(call.Args) != 3 {
+		return nil
+	}
+	text := compileRawValue(columns, call.Args[0])
+	pattern := compileRawValue(columns, call.Args[1])
+	arg := compileRawValue(columns, call.Args[2])
+	if text == nil || pattern == nil || arg == nil {
+		return nil
+	}
+	split := call.Name == "SPLIT_PART"
+	return func(raw []any) (any, error) {
+		v, err := text(raw)
+		if err != nil {
+			return nil, err
+		}
+		p, err := pattern(raw)
+		if err != nil {
+			return nil, err
+		}
+		a, err := arg(raw)
+		if err != nil || v == nil || p == nil || a == nil {
+			return nil, err
+		}
+		if split {
+			return splitPartValue(v, p, a)
+		}
+		return replaceText(v, valueText(v), valueText(p), valueText(a)), nil
+	}
+}
+
 func compileRawCaseConversion(columns map[string]int, call *FuncCall) rawValueEvaluator {
 	if len(call.Args) != 1 {
 		return nil
@@ -260,22 +332,12 @@ func compileRawCaseConversion(columns map[string]int, call *FuncCall) rawValueEv
 // Literal positions cannot fail during evaluation. Bound parameters and
 // dynamic positions keep the existing evaluator and argument ordering.
 func compileRawStringSlice(columns map[string]int, call *FuncCall) rawValueEvaluator {
-	substring := call.Name == "SUBSTR" || call.Name == "SUBSTRING"
-	if len(call.Args) != 2 && !(substring && len(call.Args) == 3) {
-		return nil
-	}
-	position, ok := rawStringPosition(call.Args[1])
+	position, length, ok := rawSliceBounds(call)
 	if !ok {
 		return nil
 	}
+	substring := call.Name == "SUBSTR" || call.Name == "SUBSTRING"
 	limited := len(call.Args) == 3
-	var length int
-	if limited {
-		length, ok = rawStringPosition(call.Args[2])
-		if !ok {
-			return nil
-		}
-	}
 	value := compileRawValue(columns, call.Args[0])
 	if value == nil {
 		return nil
@@ -294,14 +356,39 @@ func compileRawStringSlice(columns map[string]int, call *FuncCall) rawValueEvalu
 	}
 }
 
-func rawStringPosition(expr Expr) (int, bool) {
+func rawSliceBounds(call *FuncCall) (start, length int, ok bool) {
+	substring := call.Name == "SUBSTR" || call.Name == "SUBSTRING"
+	if len(call.Args) != 2 && !(substring && len(call.Args) == 3) {
+		return 0, 0, false
+	}
+	start, ok = rawStringPosition(call.Args[1])
+	if ok && len(call.Args) == 3 {
+		length, ok = rawStringPosition(call.Args[2])
+	}
+	return start, length, ok
+}
+
+func rawStringLiteral(expr Expr) (string, bool) {
 	literal, ok := expr.(*Literal)
 	if !ok || literal.Parameter {
+		return "", false
+	}
+	text, ok := literal.Val.(string)
+	return text, ok
+}
+
+func rawStringPosition(expr Expr) (int, bool) {
+	var value any
+	if literal, ok := expr.(*Literal); ok && !literal.Parameter {
+		value = literal.Val
+	} else if signed, ok := signedNumericLiteral(expr); ok && !exprContainsBoundParameter(expr) {
+		value = signed
+	} else {
 		return 0, false
 	}
 	// Do not read mutable decimal values at plan time. Numeric literals
 	// parsed from SQL use int, int64 or float64.
-	switch val := literal.Val.(type) {
+	switch val := value.(type) {
 	case int:
 		return val, true
 	case int64:

@@ -353,7 +353,7 @@ func evalRawFuncCall(plan *simpleSelectPlan, raw []any, ex *FuncCall) (any, erro
 		return evalCalendarConversionCall(ex, func(arg Expr) (any, error) {
 			return evalRawExpr(plan, raw, arg)
 		})
-	case "CONVERT", "TRY_CONVERT":
+	case "CONVERT", "TRY_CONVERT", "TRY_CAST":
 		return evalConvertCall(ex, func(arg Expr) (any, error) {
 			return evalRawExpr(plan, raw, arg)
 		})
@@ -363,6 +363,10 @@ func evalRawFuncCall(plan *simpleSelectPlan, raw []any, ex *FuncCall) (any, erro
 		})
 	case "DATEPART":
 		return evalDatePartCall(ex, func(arg Expr) (any, error) {
+			return evalRawExpr(plan, raw, arg)
+		})
+	case "DATE_TRUNC":
+		return evalDateTruncCall(ex.Args, func(arg Expr) (any, error) {
 			return evalRawExpr(plan, raw, arg)
 		})
 	case "MAKE_DATE", "DATEFROMPARTS", "LAST_DAY", "DAYNAME", "MONTHNAME":
@@ -391,7 +395,7 @@ func evalRawFuncCall(plan *simpleSelectPlan, raw []any, ex *FuncCall) (any, erro
 			return nil, rejectDateModifiers("DATE", ex.Args, 1)
 		}
 	case "TIME", "DATETIME", "JULIANDAY", "UNIXEPOCH", "STRFTIME",
-		"DATE_ADD", "DATE_SUB", "DATEADD", "DATESUB", "OVERLAPS", "EXTRACT", "DATE_TRUNC", "EOMONTH", "ADD_MONTHS":
+		"DATE_ADD", "DATE_SUB", "DATEADD", "DATESUB", "OVERLAPS", "EXTRACT", "EOMONTH", "ADD_MONTHS":
 		if rawDateCallNeedsOrder(ex) {
 			return evalRawDateFuncCall(plan, raw, ex)
 		}

@@ -38,6 +38,12 @@ exists. WEEK begins on Monday. This follows the calendar interpretation of
 [date_trunc](https://www.postgresql.org/docs/17/functions-datetime.html#FUNCTIONS-DATETIME-TRUNC)
 while retaining tinySQL's input location rather than a session timezone setting.
 
+For `GROUP BY DATE_TRUNC('MONTH', ts)`, the engine validates the entire ISO
+timestamp before reusing a result for the same year and month. Each grouping
+expression keeps at most 1,024 entries for the duration of a query. This also
+works for fixed YEAR, QUARTER, WEEK and DAY units. Timestamps with numeric
+offsets and units taken from a column use the full calendar calculation.
+
 EOMONTH applies its offset to the calendar month, so
 `EOMONTH('2024-01-31', 1)` returns February 29. Component extractors, the
 SQLite-named date/time family, DATEDIFF, DATE_ADD/SUB, EXTRACT, DATE_TRUNC,
@@ -123,11 +129,12 @@ ordinary evaluation, including argument evaluation order.
 
 ## CONVERT and TRY_CONVERT
 
-`CONVERT(type, value [, style])` and `TRY_CONVERT(type, value [, style])` use
-type-first syntax. TRY_CONVERT returns NULL for an invalid value; expression
-errors, invalid target declarations and unsupported styles still raise errors.
-Neither function suppresses a division-by-zero error in its value expression.
-A NULL input or explicitly NULL style returns NULL.
+`TRY_CAST(value AS type)` and `TRY_CONVERT(type, value)` return NULL for
+an invalid value. Both propagate errors in the expression, such as division
+by zero, and reject invalid type declarations. Use `TRY_CONVERT(type, value, style)`
+to specify a date format. `CONVERT(type, value [, style])` raises an error
+when conversion fails. Unsupported styles raise errors. A NULL input or
+explicitly NULL style returns NULL.
 
 Supported targets are INT/INTEGER/BIGINT, FLOAT/REAL/DOUBLE/NUMERIC,
 BOOL/BOOLEAN, TEXT/STRING/CHAR/VARCHAR/NCHAR/NVARCHAR, GEOMETRY/GEOM,
@@ -143,7 +150,9 @@ time.Time with its clock fields; TIME returns `HH:mm:ss` with any fractional
 seconds. Text input without a style uses the existing date parser. Character
 targets may specify a length of 1–8000 Unicode characters; excess characters
 are truncated without splitting UTF-8, and CHAR/NCHAR pad shorter values.
-Without a length, text is returned without truncation or padding.
+For example, `TRY_CAST('café' AS VARCHAR(3))` returns `'caf'`. Plain
+`CAST` accepts a type name without a length. Without a length, text is
+returned without truncation or padding.
 
 These [CONVERT date style numbers](https://learn.microsoft.com/en-us/sql/t-sql/functions/cast-and-convert-transact-sql)
 select a single parser for text-to-date conversion, or a formatter for native

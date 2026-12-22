@@ -391,7 +391,12 @@ func stringEdge(val any, str string, n int, right bool) any {
 	if invalid {
 		return string([]rune(part))
 	}
-	// A tiny projected value should not retain a large source string.
+	return projectedText(str, part)
+}
+
+// A tiny projected value should not retain a large source string.
+// Filters that consume the view immediately can skip this copy.
+func projectedText(str, part string) string {
 	if len(str) > 4096 && len(part) < len(str)/4 {
 		return strings.Clone(part)
 	}
@@ -414,11 +419,6 @@ func evalLength(env ExecEnv, args []Expr, row Row) (any, error) {
 
 	return stringLengthValue(val), nil
 }
-
-// stringRunes returns str as characters rather than UTF-8 bytes. SQL string
-// positions and lengths are character-based, and byte indexing can otherwise
-// split a multi-byte character into invalid UTF-8.
-func stringRunes(str string) []rune { return []rune(str) }
 
 func stringIsASCII(str string) bool {
 	return stringASCIIPrefixLen(str) == len(str)
@@ -452,23 +452,6 @@ func stringCharCount(str string) int {
 		return prefix
 	}
 	return prefix + utf8.RuneCountInString(str[prefix:])
-}
-
-func stringPrefix(str string, length int) string {
-	if length <= 0 {
-		return ""
-	}
-	if stringIsASCII(str) {
-		if length >= len(str) {
-			return str
-		}
-		return str[:length]
-	}
-	runes := stringRunes(str)
-	if length >= len(runes) {
-		return str
-	}
-	return string(runes[:length])
 }
 
 //nolint:gocyclo // SUBSTRING handling covers varying arity, coercion, and bounds checks.
@@ -526,18 +509,28 @@ func evalSubstring(env ExecEnv, args []Expr, row Row) (any, error) {
 }
 
 func substringText(str string, start, length int, limited bool) string {
+	return projectedText(str, substringView(str, start, length, limited))
+}
+
+func substringView(str string, start, length int, limited bool) string {
 	if limited && length <= 0 {
 		return ""
 	}
-	// Positive positions only need the prefix leading up to the window.
-	// Negative positions additionally need the total character count.
-	switch {
-	case start > 0:
-		start--
-	case start < 0:
-		start += stringCharCount(str)
+	startByte := 0
+	if start > 0 {
+		startByte = substringByteOffset(str, start-1)
+	} else if start < 0 && start > -len(str) {
+		// Count back from the end. Any position beyond the byte length
+		// is also beyond the character length, including MinInt.
+		startByte = len(str)
+		for ; start < 0 && startByte > 0; start++ {
+			width := 1
+			if str[startByte-1] >= utf8.RuneSelf {
+				_, width = utf8.DecodeLastRuneInString(str[:startByte])
+			}
+			startByte -= width
+		}
 	}
-	startByte := substringByteOffset(str, max(0, start))
 	endByte := len(str)
 	if limited {
 		endByte = startByte + substringByteOffset(str[startByte:], length)
@@ -546,9 +539,6 @@ func substringText(str string, start, length int, limited bool) string {
 	if !utf8.ValidString(part) {
 		// Preserve the original []rune conversion's handling of malformed UTF-8.
 		return string([]rune(part))
-	}
-	if len(str) > 4096 && len(part) < len(str)/4 {
-		part = strings.Clone(part)
 	}
 	return part
 }
@@ -665,10 +655,17 @@ func evalReplace(env ExecEnv, args []Expr, row Row) (any, error) {
 	}
 	to := valueText(toVal)
 
-	if from == "" {
-		return str, nil
+	return replaceText(val, str, from, to), nil
+}
+
+func replaceText(original any, str, from, to string) any {
+	if from == "" || from == to || !strings.Contains(str, from) {
+		if _, ok := original.(string); ok {
+			return original
+		}
+		return str
 	}
-	return strings.ReplaceAll(str, from, to), nil
+	return strings.ReplaceAll(str, from, to)
 }
 
 func evalInstr(env ExecEnv, args []Expr, row Row) (any, error) {
@@ -699,7 +696,7 @@ func instrPosition(str, search string) int {
 	if idx == -1 {
 		return 0
 	}
-	return utf8.RuneCountInString(str[:idx]) + 1 // 1-based character index
+	return stringCharCount(str[:idx]) + 1 // 1-based character index
 }
 
 func evalReverse(env ExecEnv, args []Expr, row Row) (any, error) {
@@ -795,81 +792,30 @@ func evalPrintf(env ExecEnv, args []Expr, row Row) (any, error) {
 }
 
 func evalLpad(env ExecEnv, args []Expr, row Row) (any, error) {
-	if len(args) < 2 || len(args) > 3 {
-		return nil, fmt.Errorf("LPAD expects 2-3 arguments: (string, length[, pad])")
-	}
-	val, err := evalExpr(env, args[0], row)
-	if err != nil {
-		return nil, err
-	}
-	if val == nil {
-		return nil, nil
-	}
-	str := valueText(val)
-
-	lenVal, err := evalExpr(env, args[1], row)
-	if err != nil {
-		return nil, err
-	}
-	if lenVal == nil {
-		return nil, nil
-	}
-	lenAny, err := coerceToInt(lenVal)
-	if err != nil {
-		return nil, fmt.Errorf("LPAD length must be numeric")
-	}
-	length, ok := lenAny.(int)
-	if !ok || length < 0 {
-		return "", nil
-	}
-
-	pad := " "
-	if len(args) == 3 {
-		padVal, err := evalExpr(env, args[2], row)
-		if err != nil {
-			return nil, err
-		}
-		if padVal == nil {
-			return nil, nil
-		}
-		pad = valueText(padVal)
-	}
-
-	count := stringCharCount(str)
-	if count >= length {
-		return stringPrefix(str, length), nil
-	}
-	if pad == "" {
-		return str, nil
-	}
-	needed := length - count
-	padding := stringPrefix(strings.Repeat(pad, (needed/utf8.RuneCountInString(pad))+1), needed)
-	return padding + str, nil
+	return evalPad(env, args, row, "LPAD")
 }
 
 func evalRpad(env ExecEnv, args []Expr, row Row) (any, error) {
+	return evalPad(env, args, row, "RPAD")
+}
+
+func evalPad(env ExecEnv, args []Expr, row Row, name string) (any, error) {
 	if len(args) < 2 || len(args) > 3 {
-		return nil, fmt.Errorf("RPAD expects 2-3 arguments: (string, length[, pad])")
+		return nil, fmt.Errorf("%s expects 2-3 arguments: (string, length[, pad])", name)
 	}
 	val, err := evalExpr(env, args[0], row)
-	if err != nil {
+	if err != nil || val == nil {
 		return nil, err
-	}
-	if val == nil {
-		return nil, nil
 	}
 	str := valueText(val)
 
 	lenVal, err := evalExpr(env, args[1], row)
-	if err != nil {
+	if err != nil || lenVal == nil {
 		return nil, err
-	}
-	if lenVal == nil {
-		return nil, nil
 	}
 	lenAny, err := coerceToInt(lenVal)
 	if err != nil {
-		return nil, fmt.Errorf("RPAD length must be numeric")
+		return nil, fmt.Errorf("%s length must be numeric", name)
 	}
 	length, ok := lenAny.(int)
 	if !ok || length < 0 {
@@ -879,25 +825,75 @@ func evalRpad(env ExecEnv, args []Expr, row Row) (any, error) {
 	pad := " "
 	if len(args) == 3 {
 		padVal, err := evalExpr(env, args[2], row)
-		if err != nil {
+		if err != nil || padVal == nil {
 			return nil, err
-		}
-		if padVal == nil {
-			return nil, nil
 		}
 		pad = valueText(padVal)
 	}
+	return padValue(name, val, str, pad, length)
+}
 
-	count := stringCharCount(str)
-	if count >= length {
-		return stringPrefix(str, length), nil
+func padValue(name string, val any, str, pad string, length int) (any, error) {
+	// Even four-byte code points fill this width. Avoid counting a long
+	// input to return only a short prefix.
+	if length <= len(str)/utf8.UTFMax {
+		return stringEdge(val, str, length, false), nil
 	}
-	if pad == "" {
+	count := stringCharCount(str)
+	if count > length {
+		return stringEdge(val, str, length, false), nil
+	}
+	if count == length || pad == "" {
+		if _, ok := val.(string); ok {
+			return val, nil
+		}
 		return str, nil
 	}
-	needed := length - count
-	padding := stringPrefix(strings.Repeat(pad, (needed/utf8.RuneCountInString(pad))+1), needed)
-	return str + padding, nil
+	return padText(name, str, pad, length-count)
+}
+
+// Grow the output once, including the character-aligned tail of the last
+// repeat. Check sizes before multiplication, including the original text.
+func padText(name, str, pad string, needed int) (any, error) {
+	const maxInt = int(^uint(0) >> 1)
+	width := stringCharCount(pad)
+	copies := needed / width
+	tail := substringByteOffset(pad, needed%width)
+	limit := maxInt - len(str)
+	if tail >= limit || copies > (limit-1-tail)/len(pad) {
+		return nil, fmt.Errorf("%s result is too large", name)
+	}
+	size := copies*len(pad) + tail
+	if !utf8.ValidString(pad) {
+		// Malformed bytes may form a valid rune across a boundary.
+		// Preserve the original repeat-then-truncate order in that case.
+		if copies >= maxInt/len(pad) {
+			return nil, fmt.Errorf("%s result is too large", name)
+		}
+		repeated := strings.Repeat(pad, copies+1)
+		pad = stringEdge(nil, repeated, needed, false).(string)
+		size = len(pad)
+		if size >= limit {
+			return nil, fmt.Errorf("%s result is too large", name)
+		}
+	}
+
+	var out strings.Builder
+	out.Grow(len(str) + size)
+	if name == "RPAD" {
+		out.WriteString(str)
+	}
+	// Reuse the written prefix to double the fill on each iteration.
+	start := out.Len()
+	out.WriteString(pad[:min(size, len(pad))])
+	for out.Len()-start < size {
+		n := out.Len() - start
+		out.WriteString(out.String()[start : start+min(n, size-n)])
+	}
+	if name == "LPAD" {
+		out.WriteString(str)
+	}
+	return out.String(), nil
 }
 
 func evalIf(env ExecEnv, args []Expr, row Row) (any, error) {
@@ -1002,37 +998,31 @@ func evalInitcap(env ExecEnv, args []Expr, row Row) (any, error) {
 	return strings.Join(words, " "), nil
 }
 
-// splitPartAt returns the 0-indexed idx-th field of s split on delim,
-// without materializing every field the way strings.Split(s, delim) would --
-// SPLIT_PART only ever needs the one field at idx, and a long delimited
-// string (e.g. many CSV-style fields) otherwise pays for a []string entry
-// per field just to throw away all but one. ok is false when idx is
-// negative or past the last field, matching strings.Split's out-of-range
-// behavior. The empty-delimiter case is rare enough here to just defer to
-// strings.Split's own per-rune splitting semantics.
-func splitPartAt(s, delim string, idx int) (string, bool) {
+// splitPartAt selects a zero-based field without materializing all fields.
+func splitPartAt(s, delim string, idx int) string {
 	if idx < 0 {
-		return "", false
+		return ""
 	}
 	if delim == "" {
-		parts := strings.Split(s, delim)
-		if idx >= len(parts) {
-			return "", false
+		start := substringByteOffset(s, idx)
+		if start == len(s) {
+			return ""
 		}
-		return parts[idx], true
+		_, width := utf8.DecodeRuneInString(s[start:])
+		return s[start : start+width]
 	}
 	start := 0
 	for i := 0; i < idx; i++ {
 		pos := strings.Index(s[start:], delim)
 		if pos < 0 {
-			return "", false
+			return ""
 		}
 		start += pos + len(delim)
 	}
 	if end := strings.Index(s[start:], delim); end >= 0 {
-		return s[start : start+end], true
+		return s[start : start+end]
 	}
-	return s[start:], true
+	return s[start:]
 }
 
 func evalSplitPart(env ExecEnv, args []Expr, row Row) (any, error) {
@@ -1051,6 +1041,10 @@ func evalSplitPart(env ExecEnv, args []Expr, row Row) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	return splitPartValue(strVal, delimVal, partVal)
+}
+
+func splitPartValue(strVal, delimVal, partVal any) (any, error) {
 	if strVal == nil || delimVal == nil || partVal == nil {
 		return nil, nil
 	}
@@ -1061,11 +1055,7 @@ func evalSplitPart(env ExecEnv, args []Expr, row Row) (any, error) {
 		return nil, fmt.Errorf("SPLIT_PART: part must be numeric")
 	}
 	idx := int(part) - 1 // 1-indexed
-	result, ok := splitPartAt(s, delim, idx)
-	if !ok {
-		return "", nil
-	}
-	return result, nil
+	return projectedText(s, splitPartAt(s, delim, idx)), nil
 }
 
 func evalQuote(env ExecEnv, args []Expr, row Row) (any, error) {
@@ -1134,13 +1124,7 @@ func evalPosition(env ExecEnv, args []Expr, row Row) (any, error) {
 	if subVal == nil || strVal == nil {
 		return nil, nil
 	}
-	sub := valueText(subVal)
-	str := valueText(strVal)
-	idx := strings.Index(str, sub)
-	if idx < 0 {
-		return 0, nil
-	}
-	return utf8.RuneCountInString(str[:idx]) + 1, nil
+	return instrPosition(valueText(strVal), valueText(subVal)), nil
 }
 
 func evalLocate(env ExecEnv, args []Expr, row Row) (any, error) {

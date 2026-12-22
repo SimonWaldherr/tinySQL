@@ -188,11 +188,17 @@ func evalDateTruncFunc(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 }
 
 func evalDateTrunc(env ExecEnv, args []Expr, row Row) (any, error) {
+	return evalDateTruncCall(args, func(arg Expr) (any, error) {
+		return evalExpr(env, arg, row)
+	})
+}
+
+func evalDateTruncCall(args []Expr, eval func(Expr) (any, error)) (any, error) {
 	if len(args) != 2 {
 		return nil, fmt.Errorf("DATE_TRUNC expects 2 arguments: (unit, date)")
 	}
 
-	unitVal, err := evalExpr(env, args[0], row)
+	unitVal, err := eval(args[0])
 	if err != nil || unitVal == nil {
 		return nil, err
 	}
@@ -201,13 +207,9 @@ func evalDateTrunc(env ExecEnv, args []Expr, row Row) (any, error) {
 		return nil, fmt.Errorf("DATE_TRUNC: unit must be a string")
 	}
 
-	dateVal, err := evalExpr(env, args[1], row)
-	if err != nil {
+	dateVal, err := eval(args[1])
+	if err != nil || dateVal == nil {
 		return nil, err
-	}
-
-	if dateVal == nil {
-		return nil, nil
 	}
 
 	dateTime, err := parseTimeValue(dateVal)
@@ -850,9 +852,9 @@ func getExtendedFunctions() map[string]funcHandler {
 		"REGEXP_EXTRACT": evalRegexpExtractFunc,
 		"REGEXP_REPLACE": evalRegexpReplaceFunc,
 		// String predicate functions
-		"CONTAINS":    evalContainsFunc,
-		"STARTS_WITH": evalStartsWithFunc,
-		"ENDS_WITH":   evalEndsWithFunc,
+		"CONTAINS":    evalTextPredicate,
+		"STARTS_WITH": evalTextPredicate,
+		"ENDS_WITH":   evalTextPredicate,
 		// String distance functions
 		"LEVENSHTEIN":   evalLevenshteinFunc,
 		"EDIT_DISTANCE": evalLevenshteinFunc,
@@ -896,63 +898,36 @@ func getExtendedFunctions() map[string]funcHandler {
 
 // ==================== String Predicate Functions ====================
 
-// evalContainsFunc returns true when the first string contains the second string.
-func evalContainsFunc(env ExecEnv, ex *FuncCall, row Row) (any, error) {
+func evalTextPredicate(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 	if len(ex.Args) != 2 {
-		return nil, fmt.Errorf("CONTAINS expects 2 arguments: (string, substring)")
+		return nil, fmt.Errorf("%s expects 2 arguments: (string, substring)", ex.Name)
 	}
-	strVal, err := evalExpr(env, ex.Args[0], row)
+	text, err := evalExpr(env, ex.Args[0], row)
 	if err != nil {
 		return nil, err
 	}
-	subVal, err := evalExpr(env, ex.Args[1], row)
+	needle, err := evalExpr(env, ex.Args[1], row)
 	if err != nil {
 		return nil, err
 	}
-	if strVal == nil || subVal == nil {
-		return false, nil
-	}
-	// stringifySQLValue avoids the reflection + allocation of fmt.Sprintf on
-	// this per-row predicate; strings pass through untouched (the common case).
-	return strings.Contains(stringifySQLValue(strVal), stringifySQLValue(subVal)), nil
+	return textPredicate(strings.ToUpper(ex.Name), text, needle), nil
 }
 
-// evalStartsWithFunc returns true when the string starts with the given prefix.
-func evalStartsWithFunc(env ExecEnv, ex *FuncCall, row Row) (any, error) {
-	if len(ex.Args) != 2 {
-		return nil, fmt.Errorf("STARTS_WITH expects 2 arguments: (string, prefix)")
+// These literal predicates return false for NULL operands. Position
+// functions use different coercion rules and propagate NULL.
+func textPredicate(name string, text, needle any) bool {
+	if text == nil || needle == nil {
+		return false
 	}
-	strVal, err := evalExpr(env, ex.Args[0], row)
-	if err != nil {
-		return nil, err
+	s, sub := stringifySQLValue(text), stringifySQLValue(needle)
+	switch name {
+	case "STARTS_WITH":
+		return strings.HasPrefix(s, sub)
+	case "ENDS_WITH":
+		return strings.HasSuffix(s, sub)
+	default:
+		return strings.Contains(s, sub)
 	}
-	prefixVal, err := evalExpr(env, ex.Args[1], row)
-	if err != nil {
-		return nil, err
-	}
-	if strVal == nil || prefixVal == nil {
-		return false, nil
-	}
-	return strings.HasPrefix(stringifySQLValue(strVal), stringifySQLValue(prefixVal)), nil
-}
-
-// evalEndsWithFunc returns true when the string ends with the given suffix.
-func evalEndsWithFunc(env ExecEnv, ex *FuncCall, row Row) (any, error) {
-	if len(ex.Args) != 2 {
-		return nil, fmt.Errorf("ENDS_WITH expects 2 arguments: (string, suffix)")
-	}
-	strVal, err := evalExpr(env, ex.Args[0], row)
-	if err != nil {
-		return nil, err
-	}
-	suffixVal, err := evalExpr(env, ex.Args[1], row)
-	if err != nil {
-		return nil, err
-	}
-	if strVal == nil || suffixVal == nil {
-		return false, nil
-	}
-	return strings.HasSuffix(stringifySQLValue(strVal), stringifySQLValue(suffixVal)), nil
 }
 
 // ==================== String Distance Functions ====================

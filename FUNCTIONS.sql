@@ -29,6 +29,14 @@ SELECT ISNULL(NULL) AS missing, ISNULL('') AS empty_text,
 -- Replacement functions evaluate only the arguments they need.
 SELECT COALESCE('ok',1/0) AS lazy_value, IFNULL(NULL,FALSE) AS replacement;
 
+-- Normalize a decimal comma during import. Bad values remain distinguishable from zero.
+SELECT TRY_CAST(REPLACE(TRIM(' 12,50 '), ',', '.') AS FLOAT) AS amount,
+       TRY_CAST('n/a' AS INT) AS missing_amount;
+
+-- Count Unicode code points and bytes separately. A BLOB already contains bytes.
+SELECT LENGTH('café') AS characters, OCTET_LENGTH('café') AS utf8_bytes,
+       OCTET_LENGTH('00ff') AS text_bytes, OCTET_LENGTH(X'00ff') AS blob_bytes;
+
 -- Trimming accepts a set of Unicode characters. An empty set removes nothing.
 SELECT LTRIM('🙂xxtext','🙂x') AS characters,
        TRIM(' text ','') AS empty_set, TRIM(NULL,1/0) AS lazy_null;
@@ -144,6 +152,8 @@ SELECT LENGTH('Hello World') as string_length;
 SELECT CHAR_LENGTH('Hello') as char_length;
 SELECT SUBSTRING('Hello World', 7, 5) as substring_result;
 SELECT SUBSTR('Hello World', 1, 5) as substr_result;
+-- Negative positions count from the end in Unicode code points.
+SELECT SUBSTR('orders-2024.csv', -4) AS file_extension;
 SELECT LEFT('Hello World', 5) as left_chars;
 SELECT RIGHT('Hello World', 5) as right_chars;
 SELECT REVERSE('Hello') as reversed;
@@ -154,7 +164,7 @@ SELECT TRIM('  Hello  ') as trimmed;
 SELECT LTRIM('  Hello') as left_trimmed;
 SELECT RTRIM('Hello  ') as right_trimmed;
 
--- String padding
+-- Padding and truncation use Unicode code points.
 SELECT LPAD('42', 5, '0') as left_padded;
 SELECT RPAD('42', 5, '0') as right_padded;
 
@@ -164,6 +174,9 @@ SELECT REPLACE('Hello World', 'World', 'Universe') as replaced;
 -- String search
 SELECT INSTR('Hello World', 'World') as position;
 SELECT LOCATE('World', 'Hello World') as locate_position;
+SELECT STARTS_WITH('ERROR_timeout', 'ERROR_') AS is_error,
+       ENDS_WITH('orders.csv', '.csv') AS is_csv,
+       CONTAINS('order pending', 'pending') AS is_pending;
 
 -- String formatting
 SELECT PRINTF('Value: %d, Name: %s', 42, 'Test') as formatted;
@@ -172,8 +185,10 @@ SELECT FORMAT('Pi is approximately %.2f', 3.14159) as formatted_number;
 -- SPLIT function (returns array)
 SELECT SPLIT('apple,banana,cherry', ',') as fruit_array;
 
--- Split and extract part (existing function)
+-- Fields start at 1. An out-of-range index yields empty text.
 SELECT SPLIT_PART('apple,banana,cherry', ',', 2) as second_fruit;
+-- An empty delimiter selects a single Unicode code point.
+SELECT SPLIT_PART('café', '', 4) AS last_character;
 
 -- Special string functions
 SELECT SPACE(10) as ten_spaces;
@@ -504,6 +519,10 @@ DROP TABLE json_reference;
 SELECT CAST('123' AS INTEGER) as string_to_int;
 SELECT CAST(3.14 AS INTEGER) as float_to_int;
 SELECT CAST(42 AS TEXT) as int_to_string;
+-- TRY_CAST returns NULL on conversion failure. Invalid types and expression errors still fail.
+SELECT TRY_CAST('2024-02-29' AS DATE) AS order_date, TRY_CAST('N/A' AS INT) AS quantity;
+-- Use TRY_CONVERT for a specific date format. Style 104 reads DD.MM.YYYY.
+SELECT TRY_CONVERT(DATE, '29.02.2024', 104) AS order_date;
 
 -- Type checking
 SELECT TYPEOF(42) as integer_type;

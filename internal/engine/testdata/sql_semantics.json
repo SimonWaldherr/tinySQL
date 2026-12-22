@@ -74,6 +74,18 @@
       "rows": [[true,false,false,"ok"]]
     },
     {
+      "name": "invalid_imports_are_distinct_from_zero",
+      "sql": "SELECT TRY_CAST(REPLACE(TRIM(' 12,50 '), ',', '.') AS FLOAT) AS amount, TRY_CAST('0' AS INT) AS zero_value, TRY_CAST('n/a' AS INT) AS missing",
+      "columns": ["amount", "zero_value", "missing"],
+      "rows": [[12.5,0,null]]
+    },
+    {
+      "name": "text_windows_use_characters_and_octet_length_counts_bytes",
+      "sql": "SELECT LPAD(SUBSTR('café',-1),3,'0') AS suffix, SPLIT_PART('é🙂','',2) AS part, OCTET_LENGTH('café') AS utf8_size, OCTET_LENGTH(X'00ff') AS blob_size",
+      "columns": ["suffix", "part", "utf8_size", "blob_size"],
+      "rows": [["00é","🙂",5,2]]
+    },
+    {
       "name": "unicode_and_explicit_trim_sets",
       "sql": "SELECT TRIM(' text ') AS whitespace, LTRIM('🙂xxtext','🙂x') AS characters, TRIM(' text ','') AS empty_set, TRIM(NULL,1/0) AS lazy_null",
       "columns": ["whitespace", "characters", "empty_set", "lazy_null"],

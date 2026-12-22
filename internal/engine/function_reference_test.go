@@ -26,6 +26,7 @@ func TestFunctionReferenceSemanticsExamples(t *testing.T) {
 	}
 	want := [][][]any{
 		{{5, 7}}, {{1, 0}}, {{0, 23}}, {{true, false, true, true}}, {{"ok", false}},
+		{{12.5, nil}}, {{4, 5, 4, 2}},
 		{{"text", " text ", nil}}, {{"alpha", 1}, {"beta", 2}, {"", 3}, {"", 4}},
 		{{2, 2}}, {{"A", nil}}, {{"9007199254740993"}}, {{float64(1), "Ada"}, {float64(2), "Lin"}},
 	}

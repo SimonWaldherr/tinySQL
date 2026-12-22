@@ -17,10 +17,16 @@ func rawDateCallNeedsOrder(ex *FuncCall) bool {
 		}
 		literal, ok := ex.Args[0].(*Literal)
 		return !ok || literal.Val == nil
-	case "EXTRACT", "DATE_TRUNC":
+	case "EXTRACT":
 		if len(ex.Args) != 2 {
 			return true
 		}
+		literal, ok := ex.Args[0].(*Literal)
+		if !ok {
+			return true
+		}
+		_, text := literal.Val.(string)
+		return !text
 	case "DATE_ADD", "DATE_SUB", "DATEADD", "DATESUB":
 		if len(ex.Args) != 2 && len(ex.Args) != 3 {
 			return true
@@ -37,15 +43,6 @@ func rawDateCallNeedsOrder(ex *FuncCall) bool {
 		if len(ex.Args) != 2 {
 			return true
 		}
-	}
-	switch ex.Name {
-	case "EXTRACT", "DATE_TRUNC":
-		literal, ok := ex.Args[0].(*Literal)
-		if !ok {
-			return true
-		}
-		_, text := literal.Val.(string)
-		return !text
 	}
 	for _, arg := range ex.Args[1:] {
 		if _, literal := arg.(*Literal); !literal {
@@ -85,7 +82,7 @@ func evalRawDateFuncCall(plan *simpleSelectPlan, raw []any, ex *FuncCall) (any, 
 		if len(ex.Args) != 4 {
 			return evalFuncCall(env, ex, rawEmptyRow)
 		}
-	case "EXTRACT", "DATE_TRUNC", "ADD_MONTHS":
+	case "EXTRACT", "ADD_MONTHS":
 		if len(ex.Args) != 2 {
 			return evalFuncCall(env, ex, rawEmptyRow)
 		}
@@ -126,17 +123,13 @@ func evalRawDateFuncCall(plan *simpleSelectPlan, raw []any, ex *FuncCall) (any, 
 			if i == 0 && value == nil {
 				return nil, nil
 			}
-		case "EXTRACT", "DATE_TRUNC":
+		case "EXTRACT":
 			if i == 0 {
 				if value == nil {
 					return nil, nil
 				}
 				if _, ok := value.(string); !ok {
-					field := "unit"
-					if name == "EXTRACT" {
-						field = "part"
-					}
-					return nil, fmt.Errorf("%s: %s must be a string", name, field)
+					return nil, fmt.Errorf("EXTRACT: part must be a string")
 				}
 			}
 		case "EOMONTH", "ADD_MONTHS":

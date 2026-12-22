@@ -66,9 +66,9 @@ prefix/suffix filters on the same 50,000-row log fixture. It includes NULLs,
 matching and nonmatching inputs, reuses parsed statements and compiled patterns,
 and executes `COUNT(*)` to limit result-materialization overhead. Separate tests
 check that the predicates select the same rows, including Unicode and newline
-cases. SUBSTR is an extraction function: these comparisons include its argument
-evaluation, substring construction and comparison, rather than measuring only
-the byte comparison. Negative positions currently count source characters too.
+cases. Negative SUBSTR positions scan backward from the end. When the bounds
+and comparison text are literals, the filter compares the slice directly.
+See the [text filter benchmarks](predicate-string-performance.md#text-filters).
 
 Additional comparisons cover `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `INSTR`,
 `POSITION`, `LOCATE`, `LEFT`, `RIGHT` and `GLOB`. Each group uses equivalent

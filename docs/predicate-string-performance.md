@@ -23,6 +23,41 @@ cache:
 - `UPPER` and `LOWER`: raw evaluation avoids the function-call scratch pool and
   argument wrappers. Unicode conversion still uses the standard library.
 
+## Text filters
+
+For `SUBSTR(body, -7) = 'timeout'`, the engine walks back seven code points
+and compares the suffix directly. A literal `SPLIT_PART` comparison stops
+at the requested field. Neither filter needs to store a separate text value
+for each row. Prepared statements still read bound arguments on each use.
+
+The table gives median times per query from five alternating runs against
+`a9287a6` on an Apple M2 Max, Go 1.27.5, darwin/arm64, with `GOMAXPROCS=2`.
+The filters count matches in 50,000 log rows, including NULLs. The padding
+queries return 20,000 rows. The last query groups 10,000 ISO timestamps.
+
+| Expression | Before | After | Allocations per query, before → after |
+|---|---:|---:|---:|
+| `SUBSTR(body, -7) = 'timeout'` | 18.15 ms | 1.51 ms | 49,523 → 19 |
+| `SPLIT_PART(body, '_', 1) = 'ERROR'` | 6.31 ms | 0.80 ms | 49,523 → 18 |
+| `STARTS_WITH(body, 'ERROR_')` | 4.02 ms | 1.02 ms | 21 → 18 |
+| `ENDS_WITH(body, 'timeout')` | 4.09 ms | 1.08 ms | 21 → 18 |
+| `CONTAINS(body, 'timeout')` | 11.71 ms | 8.50 ms | 21 → 18 |
+| `STARTS_WITH(REPLACE(body, 'ERROR_', 'WARN_'), 'WARN_')` | 8.79 ms | 1.66 ms | 51,023 → 3,022 |
+| `LPAD(id, 12, '0')` | 6.47 ms | 4.89 ms | 99,997 → 99,994 |
+| `RPAD(grp, 32, '· ')` | 10.06 ms | 4.19 ms | 120,008 → 80,004 |
+| `GROUP BY DATE_TRUNC('MONTH', iso)` | 3.50 ms | 0.96 ms | 30,101 → 115 |
+
+Run the relevant benchmarks with the same fixtures and timing windows.
+To run the same workloads on `a9287a6`, copy `BenchmarkTextCleanup` and
+`BenchmarkPadProjection` into that checkout's engine benchmarks.
+
+```sh
+GOMAXPROCS=2 go test ./internal/engine -run '^$' -benchmem -count=5 -benchtime=180ms \
+  -bench '^(BenchmarkRegexpLikeSubstr|BenchmarkTextSearchAlternatives)$/(prefix|suffix|contains)$/^(substr|starts_with|ends_with|contains)$'
+GOMAXPROCS=2 go test ./internal/engine -run '^$' -benchmem -count=5 -benchtime=200ms \
+  -bench '^(BenchmarkPadProjection|BenchmarkTextCleanup|BenchmarkDateTimeQueries)$/^(ID|Unicode|Replace|SplitPart|DateTruncGroups)$'
+```
+
 ## URL lookup, string operations and conversions
 
 `URL_QUERY_GET(url, key)` returns the first valid decoded value. A missing

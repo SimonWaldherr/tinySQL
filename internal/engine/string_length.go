@@ -11,3 +11,27 @@ func stringLengthValue(value any) any {
 	}
 	return stringCharCount(valueText(value))
 }
+
+func evalOctetLength(env ExecEnv, ex *FuncCall, row Row) (any, error) {
+	if err := requireArgs(ex.Name, ex, 1, 1); err != nil {
+		return nil, err
+	}
+	v, err := evalExpr(env, ex.Args[0], row)
+	if err != nil {
+		return nil, err
+	}
+	return octetLength(v), nil
+}
+
+// Text that happens to look like hex is still text. BLOB_LENGTH accepts
+// hex strings and therefore has different semantics.
+func octetLength(v any) any {
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case []byte:
+		return len(x)
+	default:
+		return len(valueText(v))
+	}
+}

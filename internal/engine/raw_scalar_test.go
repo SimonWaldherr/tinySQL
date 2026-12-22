@@ -25,6 +25,10 @@ func TestCompiledRawScalarMatchesEvaluator(t *testing.T) {
 		"LENGTH(TRIM(a,b))", "LENGTH(a)", "LEN(a)", "CHAR_LENGTH(a)", "LOWER(a)", "UPPER(a)",
 		"LOWER(UPPER(a))", "UPPER(LOWER(a))", "UPPER(UPPER(a))",
 		"INSTR(a,b)", "INSTR(LOWER(a),'🙂')", "INSTR('α🙂 x',b)",
+		"POSITION(b IN a)", "LOCATE(a,b)", "CONTAINS(a,b)", "STARTS_WITH(a,b)", "ENDS_WITH(a,b)",
+		"OCTET_LENGTH(a)", "OCTET_LENGTH(LOWER(a))", "SUBSTRING(a,-2,1)",
+		"LPAD(a,12,'0')", "RPAD(a,4,'é🙂')", "LPAD(a,3)", "RPAD(a,2,'')",
+		"REPLACE(a,b,c)", "SPLIT_PART(a,b,c)", "LOWER(SPLIT_PART(TRIM(a),'@',2))",
 		"LEFT(a,2)", "RIGHT(a,2)", "SUBSTR(a,2)", "SUBSTRING(a,0,2)", "SUBSTR(a,99,0)",
 		"COALESCE(a,LENGTH(LOWER(b)),0)", "COALESCE(TRIM(a),b)",
 		"(a+1) BETWEEN b AND c", "COALESCE(a,b) BETWEEN b AND c",
@@ -65,6 +69,8 @@ func TestCompiledRawScalarLazinessAndFallback(t *testing.T) {
 		"NULLIF(a,NOW())", "LENGTH(unknown_function(a))", "(a+1) BETWEEN 0 AND missing",
 		"ISNULL(CONVERT(DATE,a,a))",
 		"INSTR(a)", "INSTR(a,a,a)", "INSTR(a,missing)",
+		"CONTAINS(a)", "ENDS_WITH(a,missing)", "SPLIT_PART(a,b)", "REPLACE(a,'x',missing)", "OCTET_LENGTH()",
+		"LPAD(a,b,'0')", "RPAD(a,3,b)", "LPAD(a,3,NULL)", "RPAD(a,1,1/0)",
 		"LEFT(a,a)", "SUBSTR(a,1,1/0)",
 	} {
 		expr := mustParse("SELECT " + sql).(*Select).Projs[0].Expr
@@ -87,7 +93,10 @@ func TestCompiledRawScalarLazinessAndFallback(t *testing.T) {
 			t.Fatalf("%s: %v / %v, want %v", tc.sql, got, err, tc.want)
 		}
 	}
-	for _, sql := range []string{"INSTR(NULL,1/0)", "NULLIF(NULL,1/0)", "COALESCE(NULL,1) BETWEEN NULL AND 1/0", "TRY_CONVERT(INT,1/0)"} {
+	for _, sql := range []string{
+		"INSTR(NULL,1/0)", "NULLIF(NULL,1/0)", "COALESCE(NULL,1) BETWEEN NULL AND 1/0", "TRY_CONVERT(INT,1/0)",
+		"CONTAINS(NULL,1/0)", "SPLIT_PART(NULL,',',1/0)", "REPLACE(NULL,1/0,'')", "LOCATE(NULL,1/0)",
+	} {
 		expr := mustParse("SELECT " + sql).(*Select).Projs[0].Expr
 		if _, err := compileRawValue(columns, expr)(nil); err == nil {
 			t.Fatal("operand error was hidden", sql)
@@ -120,7 +129,11 @@ func TestNullifRejectsInvalidDecimalComparisons(t *testing.T) {
 func TestCompiledRawScalarParameters(t *testing.T) {
 	columns := map[string]int{"a": 0}
 	plan := &simpleSelectPlan{colIndex: columns}
-	for _, sql := range []string{"INSTR(a,'x')", "TRIM(a,'x')", "NULLIF(a,'x')", "IF(a,'x',7)", "COALESCE(a,'x') BETWEEN 0 AND 10"} {
+	for _, sql := range []string{
+		"INSTR(a,'x')", "TRIM(a,'x')", "NULLIF(a,'x')", "IF(a,'x',7)", "COALESCE(a,'x') BETWEEN 0 AND 10",
+		"LOCATE(a,'x')", "POSITION(a IN 'x')", "STARTS_WITH(a,'x')", "ENDS_WITH(a,'x')", "CONTAINS(a,'x')",
+		"REPLACE(a,'x','.')", "SPLIT_PART(a,'x',2)",
+	} {
 		expr := mustParse("SELECT " + sql).(*Select).Projs[0].Expr
 		var parameter *Literal
 		switch ex := expr.(type) {

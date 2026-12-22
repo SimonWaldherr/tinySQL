@@ -58,6 +58,18 @@ func BenchmarkScalarNestedUpperLower(b *testing.B) {
 	runBench(b, db, `SELECT LOWER(UPPER(note)) FROM t`)
 }
 
+func BenchmarkTextCleanup(b *testing.B) {
+	db := regexpComparisonDB(b, 50000)
+	for _, tc := range []struct{ name, filter string }{
+		{"SplitPart", "SPLIT_PART(body, '_', 1) = 'ERROR'"},
+		{"Replace", "STARTS_WITH(REPLACE(body, 'ERROR_', 'WARN_'), 'WARN_')"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			runBench(b, db, "SELECT COUNT(*) FROM events WHERE "+tc.filter)
+		})
+	}
+}
+
 func BenchmarkFunctionScan(b *testing.B) {
 	db := columnarFixture(b, 32768, 5)
 	table, err := db.Get("default", "batch_facts")

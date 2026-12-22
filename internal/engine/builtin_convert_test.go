@@ -40,6 +40,16 @@ func TestConvertSQL(t *testing.T) {
 		{`TRY_CONVERT(FLOAT, 'NaN')`, nil},
 		{`TRY_CONVERT(DATE, '29.02.2023', 104)`, nil},
 		{`TRY_CONVERT(INT, NULL)`, nil},
+		{`try_cast(' 42 ' AS int)`, 42},
+		{`TRY_CAST('bad' AS INT)`, nil},
+		{`TRY_CAST('9223372036854775808' AS BIGINT)`, nil},
+		{`TRY_CAST('NaN' AS FLOAT)`, nil},
+		{`TRY_CAST('no' AS BOOL)`, false},
+		{`TRY_CAST('unknown' AS BOOL)`, nil},
+		{`TRY_CAST(NULL AS TEXT)`, nil},
+		{`TRY_CAST('é🙂z' AS VARCHAR(2))`, "é🙂"},
+		{`DATE(TRY_CAST('2024-02-29' AS DATE))`, "2024-02-29"},
+		{`TRY_CAST('2023-02-29' AS DATE)`, nil},
 		{`CONVERT(DATE, 'invalid', NULL)`, nil},
 	} {
 		t.Run(tc.expression, func(t *testing.T) {
@@ -66,6 +76,8 @@ func TestConvertErrorsAndRawParity(t *testing.T) {
 		`CONVERT(INT, POWER(10,400))`, `CONVERT(FLOAT, 'Inf')`,
 		`TRY_CONVERT(DATE, d, 130)`, `CONVERT(DATE, d, -1)`, `CONVERT(DATE, d, 104.5)`,
 		`CONVERT(VARCHAR(8001), v)`, `TRY_CONVERT(INT(10), v)`,
+		`TRY_CAST(NULL AS unknown)`, `TRY_CAST(v AS INT(10))`,
+		`TRY_CAST(1/0 AS INT)`, `TRY_CAST(CAST(v AS INT) AS FLOAT)`,
 	} {
 		t.Run(expression, func(t *testing.T) {
 			expr := mustParse("SELECT " + expression).(*Select).Projs[0].Expr
@@ -79,7 +91,10 @@ func TestConvertErrorsAndRawParity(t *testing.T) {
 			}
 		})
 	}
-	for _, query := range []string{`SELECT CONVERT()`, `SELECT CONVERT(INT)`, `SELECT CONVERT(INT, 1, 2, 3)`, `SELECT CONVERT(VARCHAR(-1), 'a')`} {
+	for _, query := range []string{
+		`SELECT CONVERT()`, `SELECT CONVERT(INT)`, `SELECT CONVERT(INT, 1, 2, 3)`, `SELECT CONVERT(VARCHAR(-1), 'a')`,
+		`SELECT TRY_CAST('1', INT)`, `SELECT TRY_CAST(1 AS)`, `SELECT TRY_CAST(v AS VARCHAR(-2))`,
+	} {
 		if _, err := NewParser(query).ParseStatement(); err == nil {
 			t.Errorf("%s: expected syntax error", query)
 		}

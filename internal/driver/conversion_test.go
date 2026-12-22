@@ -6,6 +6,36 @@ import (
 	"testing"
 )
 
+func TestPreparedTextCleanup(t *testing.T) {
+	db := orderByFixture(t)
+	stmt, err := db.Prepare(`SELECT TRY_CAST(REPLACE(TRIM(?), ',', '.') AS FLOAT),
+		SUBSTR(?, -?), OCTET_LENGTH(?) FROM t WHERE id = 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	for _, tc := range []struct {
+		input, text string
+		n           int
+		amount      sql.NullFloat64
+		suffix      string
+	}{
+		{" 12,50 ", "Köln", 3, sql.NullFloat64{Float64: 12.5, Valid: true}, "öln"},
+		{"n/a", "a🙂", 1, sql.NullFloat64{}, "🙂"},
+		{"0", "é", 5, sql.NullFloat64{Valid: true}, "é"},
+	} {
+		var amount sql.NullFloat64
+		var suffix string
+		var size int
+		if err := stmt.QueryRow(tc.input, tc.text, tc.n, tc.text).Scan(&amount, &suffix, &size); err != nil {
+			t.Fatal(err)
+		}
+		if amount != tc.amount || suffix != tc.suffix || size != len(tc.text) {
+			t.Errorf("%+v: got %v, %q, %d", tc, amount, suffix, size)
+		}
+	}
+}
+
 func TestSQLPreparedConversions(t *testing.T) {
 	db := orderByFixture(t)
 	stmt, err := db.Prepare(`SELECT CONVERT(TEXT, TRY_CONVERT(DATE, ?, ?), 23), TRY_CONVERT(BIGINT, ?), DATEPART(iso_year, CONVERT(DATE, ?, 23)) FROM t WHERE id = 1`)

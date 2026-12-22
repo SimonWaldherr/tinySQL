@@ -137,8 +137,12 @@ async function main() {
     [999, 998, 997].map(id => [bulkExpected[id][1]]));
   success(db.exec('CREATE TABLE converted_values (id INT,input TEXT)'));
   success(db.exec("INSERT INTO converted_values VALUES (1,'12'),(2,'bad'),(3,NULL),(4,'7')"));
-  assert.deepEqual(success(db.query('SELECT id,TRY_CONVERT(INT,input) AS amount FROM converted_values')).rows,
-    [[1, 12], [2, null], [3, null], [4, 7]]);
+  for (const conversion of ['TRY_CONVERT(INT,input)', 'TRY_CAST(input AS INT)']) {
+    assert.deepEqual(success(db.query(`SELECT id,${conversion} AS amount FROM converted_values`)).rows,
+      [[1, 12], [2, null], [3, null], [4, 7]]);
+    assert.deepEqual(success(db.query(`SELECT id FROM converted_values WHERE input IS NOT NULL AND ${conversion} IS NULL`)).rows,
+      [[2]]);
+  }
   assert.deepEqual(success(db.query('SELECT id FROM converted_values WHERE TRY_CONVERT(INT,input) BETWEEN 7 AND 12')).rows, [[1], [4]]);
   assert.deepEqual(success(db.query('SELECT id FROM converted_values WHERE CAST(input AS INT) NOT BETWEEN 8 AND 11 AND id=1')).rows, [[1]]);
   success(db.exec('CREATE TABLE ranked_vectors (id INT,embedding VECTOR)'));

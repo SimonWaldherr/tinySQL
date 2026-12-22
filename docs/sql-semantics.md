@@ -85,6 +85,10 @@ for examples, supported units, error behavior and the DATEDIFF migration note.
 | `x IS NULL`, `x IS NOT NULL` | Boolean predicates; empty strings, zero and FALSE are non-NULL. |
 | `ISNULL(x)` | One-argument Boolean NULL test. It does not implement T-SQL's two-argument replacement function. |
 | `COALESCE(x, ...)`, `IFNULL(x, y)`, `NVL(x, y)` | First non-NULL value; discarded expressions are not evaluated. Prefer COALESCE for portable SQL. |
+| `TRY_CAST(x AS type)` | Equivalent to `TRY_CONVERT(type, x)`. Invalid values become NULL. Invalid declarations and errors evaluating x still raise errors. |
+| `OCTET_LENGTH(x)` | Counts UTF-8 bytes for text and raw bytes for BLOBs. Text that looks like hexadecimal remains text. NULL yields NULL. |
+| `SUBSTR`, `SUBSTRING` | Positions count Unicode code points. Positions 0 and 1 start at the beginning, and -1 starts at the last character. |
+| `SPLIT_PART(text, delimiter, n)` | The first field is 1. Empty fields are preserved. Missing fields return empty text. An empty delimiter splits by Unicode code point. |
 | `TRIM`, `LTRIM`, `RTRIM` | One argument removes Unicode whitespace; an optional second argument specifies a set of Unicode characters, not a substring. |
 | Explicit empty trim set | Removes nothing. It differs from omitting the argument. |
 | NULL trim input or trim set | Returns NULL. Non-NULL input values are converted to text; a non-NULL trim set must be text. |
@@ -94,6 +98,15 @@ for examples, supported units, error behavior and the DATEDIFF migration note.
 Empty strings and NULL remain distinct. SQL predicates retain three-valued
 logic: only TRUE passes WHERE, HAVING or an aggregate FILTER. In particular,
 NULL inside a NOT IN list can make its result unknown.
+
+To find malformed quantities in an import, exclude missing values before
+testing the conversion. This keeps a valid zero distinct from a failed parse.
+
+```sql
+SELECT id, quantity
+FROM imported_orders
+WHERE quantity IS NOT NULL AND TRY_CAST(quantity AS INT) IS NULL;
+```
 
 Explicit NULL placement applies to every sort key separately, including
 DISTINCT, grouped results, compound queries and LIMIT/OFFSET. Equal complete

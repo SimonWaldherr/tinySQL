@@ -85,6 +85,12 @@ SELECT ISNULL(NULL) AS missing, ISNULL(&#39;&#39;) AS empty_text,
        0 IS NOT NULL AS zero_present, FALSE IS NOT NULL AS false_present;</code></pre>
 <pre><code>-- Replacement functions evaluate only the arguments they need.
 SELECT COALESCE(&#39;ok&#39;,1/0) AS lazy_value, IFNULL(NULL,FALSE) AS replacement;</code></pre>
+<pre><code>-- Normalize a decimal comma during import. Bad values remain distinguishable from zero.
+SELECT TRY_CAST(REPLACE(TRIM(&#39; 12,50 &#39;), &#39;,&#39;, &#39;.&#39;) AS FLOAT) AS amount,
+       TRY_CAST(&#39;n/a&#39; AS INT) AS missing_amount;</code></pre>
+<pre><code>-- Count Unicode code points and bytes separately. A BLOB already contains bytes.
+SELECT LENGTH(&#39;café&#39;) AS characters, OCTET_LENGTH(&#39;café&#39;) AS utf8_bytes,
+       OCTET_LENGTH(&#39;00ff&#39;) AS text_bytes, OCTET_LENGTH(X&#39;00ff&#39;) AS blob_bytes;</code></pre>
 <pre><code>-- Trimming accepts a set of Unicode characters. An empty set removes nothing.
 SELECT LTRIM(&#39;🙂xxtext&#39;,&#39;🙂x&#39;) AS characters,
        TRIM(&#39; text &#39;,&#39;&#39;) AS empty_set, TRIM(NULL,1/0) AS lazy_null;</code></pre>
@@ -179,6 +185,8 @@ SELECT LENGTH(&#39;Hello World&#39;) as string_length;
 SELECT CHAR_LENGTH(&#39;Hello&#39;) as char_length;
 SELECT SUBSTRING(&#39;Hello World&#39;, 7, 5) as substring_result;
 SELECT SUBSTR(&#39;Hello World&#39;, 1, 5) as substr_result;
+-- Negative positions count from the end in Unicode code points.
+SELECT SUBSTR(&#39;orders-2024.csv&#39;, -4) AS file_extension;
 SELECT LEFT(&#39;Hello World&#39;, 5) as left_chars;
 SELECT RIGHT(&#39;Hello World&#39;, 5) as right_chars;
 SELECT REVERSE(&#39;Hello&#39;) as reversed;
@@ -187,21 +195,26 @@ SELECT REPEAT(&#39;Ha&#39;, 3) as repeated;</code></pre>
 SELECT TRIM(&#39;  Hello  &#39;) as trimmed;
 SELECT LTRIM(&#39;  Hello&#39;) as left_trimmed;
 SELECT RTRIM(&#39;Hello  &#39;) as right_trimmed;</code></pre>
-<pre><code>-- String padding
+<pre><code>-- Padding and truncation use Unicode code points.
 SELECT LPAD(&#39;42&#39;, 5, &#39;0&#39;) as left_padded;
 SELECT RPAD(&#39;42&#39;, 5, &#39;0&#39;) as right_padded;</code></pre>
 <pre><code>-- String replacement
 SELECT REPLACE(&#39;Hello World&#39;, &#39;World&#39;, &#39;Universe&#39;) as replaced;</code></pre>
 <pre><code>-- String search
 SELECT INSTR(&#39;Hello World&#39;, &#39;World&#39;) as position;
-SELECT LOCATE(&#39;World&#39;, &#39;Hello World&#39;) as locate_position;</code></pre>
+SELECT LOCATE(&#39;World&#39;, &#39;Hello World&#39;) as locate_position;
+SELECT STARTS_WITH(&#39;ERROR_timeout&#39;, &#39;ERROR_&#39;) AS is_error,
+       ENDS_WITH(&#39;orders.csv&#39;, &#39;.csv&#39;) AS is_csv,
+       CONTAINS(&#39;order pending&#39;, &#39;pending&#39;) AS is_pending;</code></pre>
 <pre><code>-- String formatting
 SELECT PRINTF(&#39;Value: %d, Name: %s&#39;, 42, &#39;Test&#39;) as formatted;
 SELECT FORMAT(&#39;Pi is approximately %.2f&#39;, 3.14159) as formatted_number;</code></pre>
 <pre><code>-- SPLIT function (returns array)
 SELECT SPLIT(&#39;apple,banana,cherry&#39;, &#39;,&#39;) as fruit_array;</code></pre>
-<pre><code>-- Split and extract part (existing function)
-SELECT SPLIT_PART(&#39;apple,banana,cherry&#39;, &#39;,&#39;, 2) as second_fruit;</code></pre>
+<pre><code>-- Fields start at 1. An out-of-range index yields empty text.
+SELECT SPLIT_PART(&#39;apple,banana,cherry&#39;, &#39;,&#39;, 2) as second_fruit;
+-- An empty delimiter selects a single Unicode code point.
+SELECT SPLIT_PART(&#39;café&#39;, &#39;&#39;, 4) AS last_character;</code></pre>
 <pre><code>-- Special string functions
 SELECT SPACE(10) as ten_spaces;
 SELECT ASCII(&#39;A&#39;) as ascii_value;
@@ -453,7 +466,11 @@ DROP TABLE json_reference;</code></pre>
 <pre><code>-- Type casting
 SELECT CAST(&#39;123&#39; AS INTEGER) as string_to_int;
 SELECT CAST(3.14 AS INTEGER) as float_to_int;
-SELECT CAST(42 AS TEXT) as int_to_string;</code></pre>
+SELECT CAST(42 AS TEXT) as int_to_string;
+-- TRY_CAST returns NULL on conversion failure. Invalid types and expression errors still fail.
+SELECT TRY_CAST(&#39;2024-02-29&#39; AS DATE) AS order_date, TRY_CAST(&#39;N/A&#39; AS INT) AS quantity;
+-- Use TRY_CONVERT for a specific date format. Style 104 reads DD.MM.YYYY.
+SELECT TRY_CONVERT(DATE, &#39;29.02.2024&#39;, 104) AS order_date;</code></pre>
 <pre><code>-- Type checking
 SELECT TYPEOF(42) as integer_type;
 SELECT TYPEOF(&#39;text&#39;) as string_type;

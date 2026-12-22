@@ -89,11 +89,11 @@ func TestBoundTrimLengthAvoidsIntermediateStringBox(t *testing.T) {
 	}
 }
 
-func TestBoundCaseAndTrimMatchInterpreter(t *testing.T) {
+func TestBoundTextAndTrimMatchInterpreter(t *testing.T) {
 	columns := map[string]int{"v": 0, "cut": 1}
 	plan := &simpleSelectPlan{colIndex: columns}
 	rows := [][]any{
-		nil, {nil}, {" _- "}, {"-aBc_ ", " -_"}, {" \tKıßİ🙂\u2003", "K🙂"},
+		nil, {nil}, {" _- "}, {"-aBc_ ", " -_"}, {" \tKıßİ🙂\u2003", "K🙂"}, {"abc🙂"},
 		{"\xffé\x80", ""}, {"\x00\x7f", 0}, {[]byte("é"), nil}, {123, "13"}, {false, "e"},
 	}
 	for _, sql := range []string{
@@ -114,9 +114,14 @@ func TestBoundCaseAndTrimMatchInterpreter(t *testing.T) {
 			}
 		}
 	}
-	for _, sql := range []string{"UPPER(TRIM(v,' -_')) = 'ABC'", "'abc' <> LOWER(RTRIM(v,cut))"} {
+	for _, sql := range []string{
+		"UPPER(TRIM(v,' -_')) = 'ABC'", "'abc' <> LOWER(RTRIM(v,cut))",
+		"SUBSTR(v,-1) = '🙂'", "'�' != SUBSTRING(v,1,1)", "SUBSTR(TRIM(v),-2,1) = 'İ'",
+		"SPLIT_PART(v,'_',2) = ' '", "'🙂' <> SPLIT_PART(v,'',7)", "SPLIT_PART(v,':',0) = ''",
+		"SUBSTR(CAST(v AS INT),-2) = '23'",
+	} {
 		expr := mustParse("SELECT 1 WHERE " + sql).(*Select).Where
-		filter := buildRawCaseComparisonFilter(columns, expr)
+		filter := buildRawTextLiteralFilter(columns, expr)
 		if filter == nil {
 			t.Fatal("filter did not bind", sql)
 		}
@@ -126,6 +131,37 @@ func TestBoundCaseAndTrimMatchInterpreter(t *testing.T) {
 			if got != (toTri(want) == tvTrue) || fmt.Sprint(err) != fmt.Sprint(wantErr) {
 				t.Fatalf("%s (%#v): %v/%v, want %v/%v", sql, raw, got, err, want, wantErr)
 			}
+		}
+	}
+}
+
+func TestTextFilterKeepsBoundArguments(t *testing.T) {
+	columns := map[string]int{"v": 0}
+	for _, tc := range []struct {
+		sql  string
+		arg  int
+		next any
+	}{
+		{"SUBSTR(v,-1) = 'b'", 1, 2},
+		{"SUBSTRING(v,1,1) = 'a'", 2, 2},
+		{"SPLIT_PART(v,':',1) = 'a'", 1, ","},
+		{"SPLIT_PART(v,':',1) = 'a'", 2, 2},
+	} {
+		expr := mustParse("SELECT 1 WHERE " + tc.sql).(*Select).Where.(*Binary)
+		arg := expr.Left.(*FuncCall).Args[tc.arg]
+		if signed, ok := arg.(*Unary); ok {
+			arg = signed.Expr
+		}
+		param := arg.(*Literal)
+		param.Parameter = true
+		filter := buildRawExprFilter(columns, expr)
+		raw := []any{"a:b"}
+		if got, err := filter(raw); !got || err != nil {
+			t.Fatalf("%s: expected match, got %v, %v", tc.sql, got, err)
+		}
+		param.Val = tc.next
+		if got, err := filter(raw); got || err != nil {
+			t.Fatalf("%s: unexpected match after rebinding: %v, %v", tc.sql, got, err)
 		}
 	}
 }

@@ -346,3 +346,26 @@ func TestCachedInsertToSQLRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestCastToSQLRoundTrip(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT TRY_CAST(input AS INT) FROM items AS i",
+		"SELECT TRY_CAST('é🙂z' AS VARCHAR(2))",
+		"SELECT CAST('*' AS TEXT)",
+		`SELECT CAST(input AS "VARCHAR(2)") FROM items AS i`,
+		"SELECT COUNT(*), COUNT('*'), OCTET_LENGTH(REPLACE(input, '*', '')) FROM items AS i",
+		`SELECT TRY_CAST(input AS "TYPE) FROM OTHER") FROM items AS i`,
+	} {
+		stmt, err := ParseSQL(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := ToSQL(stmt)
+		if got != sql {
+			t.Errorf("rendered %q, want %q", got, sql)
+		}
+		if _, err := ParseSQL(got); err != nil {
+			t.Errorf("reparse %q: %v", got, err)
+		}
+	}
+}

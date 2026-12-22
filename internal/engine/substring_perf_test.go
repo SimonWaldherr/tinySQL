@@ -63,3 +63,20 @@ func TestSubstringWindowMatchesRuneReference(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitPartMatchesSplit(t *testing.T) {
+	for _, s := range []string{"", "a::b::::", "日🙂é", "\xffa\xc0\xaf漢\xfe"} {
+		for _, delim := range []string{"", "a", "::", "🙂"} {
+			fields := strings.Split(s, delim)
+			for i := -1; i <= len(fields); i++ {
+				want := ""
+				if i >= 0 && i < len(fields) {
+					want = fields[i]
+				}
+				if got := splitPartAt(s, delim, i); got != want {
+					t.Fatalf("splitPartAt(%q, %q, %d) = %q, want %q", s, delim, i, got, want)
+				}
+			}
+		}
+	}
+}

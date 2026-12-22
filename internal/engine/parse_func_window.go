@@ -32,8 +32,7 @@ func (p *Parser) parseFuncCallWithName(name string) (Expr, error) {
 		return p.parseDatePartCall(name)
 	}
 
-	// Handle CAST(expr AS type) specially
-	if name == "CAST" {
+	if name == "CAST" || name == "TRY_CAST" {
 		expr, err := p.parseExpr()
 		if err != nil {
 			return nil, err
@@ -41,16 +40,13 @@ func (p *Parser) parseFuncCallWithName(name string) (Expr, error) {
 		if err := p.expectKeyword("AS"); err != nil {
 			return nil, err
 		}
-		// Parse the type as an identifier/keyword
-		if p.cur.Typ != tKeyword && p.cur.Typ != tIdent {
-			return nil, p.errf("expected type name after AS")
+		typeName, err := p.parseConversionType(name)
+		if err != nil {
+			return nil, err
 		}
-		typeName := p.cur.Val
-		p.next()
 		if err := p.expectSymbol(")"); err != nil {
 			return nil, err
 		}
-		// Return CAST as a function with the type as a literal string
 		return bindFuncHandler(&FuncCall{Name: name, Args: []Expr{expr, &Literal{Val: typeName}}}), nil
 	}
 

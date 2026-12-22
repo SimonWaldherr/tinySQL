@@ -174,6 +174,12 @@ func TestStringColumnFunctionsUnicodeAndNullSemantics(t *testing.T) {
 	}{
 		{`LENGTH('hé日本')`, 4},
 		{`CHAR_LENGTH('hé日本')`, 4},
+		{`OCTET_LENGTH('hé日本')`, 9},
+		{`OCTET_LENGTH('00ff')`, 4},
+		{`OCTET_LENGTH(X'00ff')`, 2},
+		{`OCTET_LENGTH('')`, 0},
+		{`OCTET_LENGTH(123)`, 3},
+		{`OCTET_LENGTH(LOWER('İ'))`, 1},
 		{`LEFT('hé日本', 3)`, "hé日"},
 		{`RIGHT('hé日本', 2)`, "日本"},
 		{`SUBSTRING('hé日本', 2, 2)`, "é日"},
@@ -185,6 +191,8 @@ func TestStringColumnFunctionsUnicodeAndNullSemantics(t *testing.T) {
 		{`POSITION('日本' IN 'hé日本')`, 3},
 		{`LOCATE('日本', 'hé日本')`, 3},
 		{`REPLACE('abc', '', 'x')`, "abc"},
+		{`SPLIT_PART('é🙂a','',2)`, "🙂"},
+		{`SPLIT_PART('é🙂a','',4)`, ""},
 		{`INITCAP('éCOLE 日本語')`, "École 日本語"},
 	} {
 		if got := queryScalar(t, db, tc.expr); got != tc.want {
@@ -206,6 +214,7 @@ func TestStringColumnFunctionsUnicodeAndNullSemantics(t *testing.T) {
 		`INITCAP(NULL)`,
 		`CONCAT_WS(NULL, 'a', 'b')`,
 		`SPLIT_PART('a,b', NULL, 1)`,
+		`OCTET_LENGTH(NULL)`,
 	} {
 		if got := queryScalar(t, db, expr); got != nil {
 			t.Errorf("%s = %#v, want NULL", expr, got)

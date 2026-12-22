@@ -45,13 +45,23 @@ func compileRawConversion(columns map[string]int, expr Expr) rawValueEvaluator {
 			return castValue(input, target)
 		}
 	}
-	if call.Name != "CONVERT" && call.Name != "TRY_CONVERT" || len(call.Args) < 2 || len(call.Args) > 3 {
+	switch call.Name {
+	case "TRY_CAST":
+		if len(call.Args) != 2 {
+			return nil
+		}
+	case "CONVERT", "TRY_CONVERT":
+		if len(call.Args) < 2 || len(call.Args) > 3 {
+			return nil
+		}
+	default:
 		return nil
 	}
-	if exprContainsBoundParameter(call.Args[0]) {
+	typeExpr, valueExpr := conversionOperands(call)
+	if exprContainsBoundParameter(typeExpr) {
 		return nil
 	}
-	target, err := parseConversionTarget(call.Args[0])
+	target, err := parseConversionTarget(typeExpr)
 	if err != nil {
 		return nil
 	}
@@ -66,7 +76,7 @@ func compileRawConversion(columns map[string]int, expr Expr) rawValueEvaluator {
 			return nil
 		}
 	}
-	value := compileRawValue(columns, call.Args[1])
+	value := compileRawValue(columns, valueExpr)
 	if value == nil {
 		return nil
 	}

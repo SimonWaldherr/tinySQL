@@ -18,13 +18,15 @@ or changing the public API.
 ## Compatibility boundaries
 
 Conversions compile when their input is a column, literal, signed numeric
-constant or another supported conversion. Targets and optional date styles must
-be static; invalid styles retain runtime validation. Value/bound parameters are
-read afresh, never frozen into a cached filter. Cached evaluators perform no
-lazy writes. CAST and CONVERT continue to differ where they previously did;
-for example, their accepted boolean strings and integer conversions are not
-merged into one policy. TRY_CONVERT suppresses value-conversion failures while
-retaining declaration and input-expression errors.
+constant or another supported expression. Targets and optional date styles
+must be static. Invalid styles retain runtime validation. Cached filters read
+bound parameters on every execution.
+
+`TRY_CAST(value AS type)` uses the conversion rules of `TRY_CONVERT(type, value)`,
+including its accepted Boolean strings and integer range checks. Both return
+NULL for invalid values and propagate declaration and expression errors.
+Use [TRY_CONVERT with a style](datetime-performance.md#convert-and-try_convert)
+for dates in a specific format. Plain CAST retains its own coercion rules.
 
 Compiled conversion predicates remain in the expression tier of WHERE. The
 existing cheap-conjunct-first rule must still discard excluded invalid input

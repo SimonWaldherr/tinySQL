@@ -29,6 +29,8 @@ func TestCompiledRawConversionsMatchEvaluator(t *testing.T) {
 		"CAST(CONVERT(FLOAT,v) AS TEXT)", "CONVERT(TEXT,CAST(v AS INT))",
 		"TRY_CONVERT(INT,1/0)", "CAST(COALESCE(v,'7') AS TEXT)",
 		"TRY_CONVERT(INT,NULLIF(TRIM(v),'bad'))",
+		"TRY_CAST(v AS DATE)", "TRY_CAST(v AS VARCHAR(2))", "TRY_CAST(1/0 AS INT)",
+		"TRY_CAST(REPLACE(TRIM(v), ',', '.') AS FLOAT)",
 	} {
 		expr := mustParse("SELECT " + expression).(*Select).Projs[0].Expr
 		compiled := compileRawConversion(columns, expr)
@@ -53,6 +55,7 @@ func TestCompiledRawConversionsMatchEvaluator(t *testing.T) {
 	// particular, TRY_CONVERT must not hide declaration or expression errors.
 	for _, expression := range []string{
 		"CONVERT(unknown,v)", "CONVERT(VARCHAR(8001),v)", "CONVERT(INT,v,130)",
+		"TRY_CAST(v AS unknown)", "TRY_CAST(v AS CHAR(0))",
 		"CONVERT(INT,v,NULL)", "CONVERT(DATE,v,v)",
 		"CAST(NOW() AS TEXT)",
 	} {
@@ -69,6 +72,7 @@ func TestCompiledConversionFiltersKeepBetweenAndParameters(t *testing.T) {
 	for _, expression := range []string{
 		"CAST(v AS FLOAT) BETWEEN lo AND hi", "CAST(v AS FLOAT) NOT BETWEEN lo AND hi",
 		"TRY_CONVERT(INT,v) BETWEEN lo AND hi", "TRY_CONVERT(INT,v) NOT BETWEEN lo AND hi",
+		"TRY_CAST(v AS INT) BETWEEN lo AND hi", "lo < TRY_CAST(v AS INT)",
 		"CONVERT(FLOAT,v)>=lo", "lo<CONVERT(FLOAT,v)", "CAST(v AS FLOAT)=lo",
 	} {
 		expr := mustParse("SELECT v FROM t WHERE " + expression).(*Select).Where
