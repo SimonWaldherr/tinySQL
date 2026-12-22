@@ -30,8 +30,15 @@ and compares the suffix directly. A literal `SPLIT_PART` comparison stops
 at the requested field. Neither filter needs to store a separate text value
 for each row. Prepared statements still read bound arguments on each use.
 
-The table gives median times per query from five alternating runs against
-`a9287a6` on an Apple M2 Max, Go 1.27.5, darwin/arm64, with `GOMAXPROCS=2`.
+`LEFT(body, 6) = 'ERROR_'` and `RIGHT(body, 7) = 'timeout'` also compare
+the requested slice directly. This applies to equality and inequality with
+a fixed width and a text literal on either side. Widths count Unicode code
+points. Projecting a short slice from a large string still copies it so the
+result can outlive the source row without retaining its entire buffer.
+
+The table gives median times per query from five alternating runs on an
+Apple M2 Max, Go 1.27.5, darwin/arm64, with `GOMAXPROCS=2`. The baseline
+engine matches `1e6bdcd` (measured before the CI timeout fix was rebased in).
 The filters count matches in 50,000 log rows, including NULLs. The padding
 queries return 20,000 rows. The last query groups 10,000 ISO timestamps.
 
@@ -47,11 +54,18 @@ queries return 20,000 rows. The last query groups 10,000 ISO timestamps.
 | `RPAD(grp, 32, '· ')` | 10.06 ms | 4.19 ms | 120,008 → 80,004 |
 | `GROUP BY DATE_TRUNC('MONTH', iso)` | 3.50 ms | 0.96 ms | 30,101 → 115 |
 
+In a separate comparison against `63471d7` on the same log fixture, the
+median over five 250 ms runs fell from 3.28 to 1.01 ms for LEFT and from
+3.07 to 1.18 ms for RIGHT. Both filters went from 49,520 allocations per
+query to 18.
+
 Run the relevant benchmarks with the same fixtures and timing windows.
-To run the same workloads on `a9287a6`, copy `BenchmarkTextCleanup` and
+To run the same workloads on `1e6bdcd`, copy `BenchmarkTextCleanup` and
 `BenchmarkPadProjection` into that checkout's engine benchmarks.
 
 ```sh
+GOMAXPROCS=2 go test ./internal/engine -run '^$' -benchmem -count=5 -benchtime=250ms \
+  -bench '^BenchmarkTextSearchAlternatives$/(prefix|suffix)$/^(left|right)$'
 GOMAXPROCS=2 go test ./internal/engine -run '^$' -benchmem -count=5 -benchtime=180ms \
   -bench '^(BenchmarkRegexpLikeSubstr|BenchmarkTextSearchAlternatives)$/(prefix|suffix|contains)$/^(substr|starts_with|ends_with|contains)$'
 GOMAXPROCS=2 go test ./internal/engine -run '^$' -benchmem -count=5 -benchtime=200ms \

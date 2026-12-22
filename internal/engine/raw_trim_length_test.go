@@ -117,6 +117,7 @@ func TestBoundTextAndTrimMatchInterpreter(t *testing.T) {
 	for _, sql := range []string{
 		"UPPER(TRIM(v,' -_')) = 'ABC'", "'abc' <> LOWER(RTRIM(v,cut))",
 		"SUBSTR(v,-1) = '🙂'", "'�' != SUBSTRING(v,1,1)", "SUBSTR(TRIM(v),-2,1) = 'İ'",
+		"LEFT(v,1) = '�'", "'🙂' <> RIGHT(v,1)", "LEFT(v,0) = ''", "RIGHT(TRIM(v),2) = 'İ🙂'",
 		"SPLIT_PART(v,'_',2) = ' '", "'🙂' <> SPLIT_PART(v,'',7)", "SPLIT_PART(v,':',0) = ''",
 		"SUBSTR(CAST(v AS INT),-2) = '23'",
 	} {
@@ -143,6 +144,8 @@ func TestTextFilterKeepsBoundArguments(t *testing.T) {
 		next any
 	}{
 		{"SUBSTR(v,-1) = 'b'", 1, 2},
+		{"LEFT(v,1) = 'a'", 1, 2},
+		{"RIGHT(v,1) = 'b'", 1, 2},
 		{"SUBSTRING(v,1,1) = 'a'", 2, 2},
 		{"SPLIT_PART(v,':',1) = 'a'", 1, ","},
 		{"SPLIT_PART(v,':',1) = 'a'", 2, 2},

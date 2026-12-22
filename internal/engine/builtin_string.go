@@ -345,9 +345,17 @@ func mapStringCase(str string, upper bool) string {
 	return strings.ToLower(str)
 }
 
-// stringEdge only decodes the requested edge, rather than allocating every rune.
-// Partial invalid UTF-8 retains the normalization of the former []rune path.
 func stringEdge(val any, str string, n int, right bool) any {
+	part := stringEdgeView(str, n, right)
+	if _, ok := val.(string); ok && part == str {
+		return val
+	}
+	return projectedText(str, part)
+}
+
+// Filters consume the view immediately. Only truncated edges normalize
+// malformed UTF-8, matching the original rune-slice semantics.
+func stringEdgeView(str string, n int, right bool) string {
 	if n <= 0 {
 		return ""
 	}
@@ -379,9 +387,6 @@ func stringEdge(val any, str string, n int, right bool) any {
 		}
 	}
 	if (!right && boundary == len(str)) || (right && boundary == 0) {
-		if _, ok := val.(string); ok {
-			return val
-		}
 		return str
 	}
 	part := str[:boundary]
@@ -391,7 +396,7 @@ func stringEdge(val any, str string, n int, right bool) any {
 	if invalid {
 		return string([]rune(part))
 	}
-	return projectedText(str, part)
+	return part
 }
 
 // A tiny projected value should not retain a large source string.
@@ -871,7 +876,7 @@ func padText(name, str, pad string, needed int) (any, error) {
 			return nil, fmt.Errorf("%s result is too large", name)
 		}
 		repeated := strings.Repeat(pad, copies+1)
-		pad = stringEdge(nil, repeated, needed, false).(string)
+		pad = stringEdgeView(repeated, needed, false)
 		size = len(pad)
 		if size >= limit {
 			return nil, fmt.Errorf("%s result is too large", name)

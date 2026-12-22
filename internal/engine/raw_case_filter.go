@@ -59,6 +59,12 @@ func bindTextMatch(call *FuncCall, want string) func(string) bool {
 			upper := call.Name == "UPPER"
 			return func(s string) bool { return equalConvertedCase(s, want, upper) }
 		}
+	case "LEFT", "RIGHT":
+		width, _, ok := rawSliceBounds(call)
+		if ok {
+			right := call.Name == "RIGHT"
+			return func(s string) bool { return stringEdgeView(s, width, right) == want }
+		}
 	case "SUBSTR", "SUBSTRING":
 		start, length, ok := rawSliceBounds(call)
 		if ok {
