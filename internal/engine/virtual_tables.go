@@ -526,7 +526,8 @@ func sysFunctionsRows() []Row {
 	for _, name := range names {
 		r := make(Row)
 		putVal(r, "name", name)
-		fnType := "SCALAR"
+		// Typed any so the constant strings are not boxed again for every row.
+		var fnType any = "SCALAR"
 		upper := strings.ToUpper(name)
 		switch {
 		case isAggregateName(upper):
