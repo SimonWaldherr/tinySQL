@@ -116,6 +116,33 @@ both versions. The unchanged literal-bound COUNT control also varied from
 0.794 to 0.652 ms, reinforcing the timing limitation above. NULL bounds retain
 the old errors and required column access even for malformed short rows.
 
+## Length filters
+
+When a WHERE clause compares `LENGTH`, `LEN` or `CHAR_LENGTH` with a fixed
+integer, the byte count can settle the comparison. For example, a UTF-8
+string longer than 400 bytes must have more than 100 code points. A string
+shorter than 100 bytes must have fewer than 100. In the remaining range
+tinySQL counts characters, so 100 four-byte emoji still compare equal to
+100. NULL stays unknown. BLOBs and `OCTET_LENGTH` use the byte count directly.
+Prepared statements with a parameter for the bound keep the general evaluator.
+
+The following medians compare five alternating runs against `983f87d` on
+an Apple M2 Max, Go 1.27.5, darwin/arm64. The first two queries count
+matches in 10,000 rows sharing the same 16 KiB ASCII string, with two extra
+characters in the second case. The short-text query returns matching IDs
+from 20,000 distinct notes and includes result construction.
+
+| Predicate and input | Before | After | Allocations per query |
+|---|---:|---:|---:|
+| `LENGTH(note) > 100`, ASCII | 9.595 ms | 0.086 ms | 10,023 → 19 |
+| `LENGTH(note) > 100`, Unicode suffix | 9.640 ms | 0.085 ms | 10,023 → 19 |
+| `LENGTH(note) > 28`, short notes | 1.612 ms | 1.585 ms | 20,015 → 20,014 |
+
+```sh
+GOMAXPROCS=2 go test ./internal/engine -run '^$' -benchmem -count=5 -benchtime=200ms \
+  -bench '^Benchmark(LengthScan|ScalarLengthWhere|ScalarLengthProjection)$'
+```
+
 ## Reproduction and validation
 
 Full standard and minimal test suites, focused race tests, GORM/sqlx/Squirrel

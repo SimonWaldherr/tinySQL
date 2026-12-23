@@ -9,16 +9,25 @@ import (
 // for projection. Stay in the expression tier to preserve AND/OR error order.
 func buildRawTextLiteralFilter(columns map[string]int, expr Expr) func([]any) (bool, error) {
 	binary, ok := expr.(*Binary)
-	if !ok || (binary.Op != "=" && binary.Op != "!=" && binary.Op != "<>") {
+	if !ok || !isComparisonOp(binary.Op) {
 		return nil
 	}
+	op := binary.Op
 	call, ok := binary.Left.(*FuncCall)
 	other := binary.Right
 	if !ok {
 		call, ok = binary.Right.(*FuncCall)
 		other = binary.Left
+		op = reverseComparisonOp(op)
 	}
 	if !ok || call.Over != nil || call.Filter != nil {
+		return nil
+	}
+	switch call.Name {
+	case "LENGTH", "LEN", "CHAR_LENGTH", "OCTET_LENGTH":
+		return buildRawLengthFilter(columns, call, other, op)
+	}
+	if op != "=" && op != "!=" && op != "<>" {
 		return nil
 	}
 	want, ok := rawStringLiteral(other)
@@ -29,7 +38,7 @@ func buildRawTextLiteralFilter(columns map[string]int, expr Expr) func([]any) (b
 	if match == nil {
 		return nil
 	}
-	negate := binary.Op != "="
+	negate := op != "="
 	if trim := bindRawTrim(columns, call.Args[0]); trim != nil {
 		return func(raw []any) (bool, error) {
 			original, text, err := trim.evaluate(raw)

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"strings"
 	"testing"
 )
 
@@ -165,6 +166,66 @@ func TestTextFilterKeepsBoundArguments(t *testing.T) {
 		param.Val = tc.next
 		if got, err := filter(raw); got || err != nil {
 			t.Fatalf("%s: unexpected match after rebinding: %v, %v", tc.sql, got, err)
+		}
+	}
+}
+
+func TestRawLengthFilterMatchesInterpreter(t *testing.T) {
+	columns := map[string]int{"v": 0, "cut": 1}
+	plan := &simpleSelectPlan{colIndex: columns}
+	rows := [][]any{
+		nil, {nil, "x"}, {"", ""}, {"xxabxx", "x"}, {"🙂🙂", "x"}, {"🙂🙂z", "z"},
+		{"İı", nil}, {"\xff\x80", 42}, {[]byte{0, 255}, ""}, {[]byte(nil), ""},
+		{json.RawMessage(`"é"`), ""}, {123, "3"}, {true, "e"},
+	}
+	for _, fn := range []string{"LENGTH(v)", "LEN(v)", "CHAR_LENGTH(UPPER(v))", "LENGTH(TRIM(v,cut))",
+		"OCTET_LENGTH(v)", "OCTET_LENGTH(LOWER(v))", "OCTET_LENGTH(TRIM(v,cut))"} {
+		for _, predicate := range []string{"%s = 0", "%s != 2", "2 <> %s", "%s > 2", "2 >= %s", "%s >= 3", "3 < %s", "%s < 1", "%s <= 2"} {
+			sql := fmt.Sprintf(predicate, fn)
+			expr := mustParse("SELECT 1 WHERE " + sql).(*Select).Where
+			filter := buildRawTextLiteralFilter(columns, expr)
+			if filter == nil {
+				t.Fatal("filter did not bind", sql)
+			}
+			for _, row := range rows {
+				want, wantErr := evalRawExpr(plan, row, expr)
+				got, err := filter(row)
+				if got != (toTri(want) == tvTrue) || fmt.Sprint(err) != fmt.Sprint(wantErr) {
+					t.Fatalf("%s (%#v): %v/%v, want %v/%v", sql, row, got, err, want, wantErr)
+				}
+			}
+		}
+	}
+}
+
+func TestRawLengthFilterKeepsBoundLimit(t *testing.T) {
+	expr := mustParse("SELECT 1 WHERE LENGTH(v) > 1").(*Select).Where.(*Binary)
+	limit := expr.Right.(*Literal)
+	limit.Parameter = true
+	filter := buildRawExprFilter(map[string]int{"v": 0}, expr)
+	for _, tc := range []struct {
+		limit any
+		want  bool
+	}{{1, true}, {2, false}, {nil, false}, {1.5, true}} {
+		limit.Val = tc.limit
+		if got, err := filter([]any{"é🙂"}); got != tc.want || err != nil {
+			t.Fatalf("limit %v: got %v, %v", tc.limit, got, err)
+		}
+	}
+}
+
+func TestRawLengthFilterAvoidsBoxingLargeCounts(t *testing.T) {
+	columns := map[string]int{"v": 0}
+	row := []any{strings.Repeat("🙂", 1024)}
+	for _, sql := range []string{"LENGTH(v) > 100", "LENGTH(v) = 1024", "4096 = OCTET_LENGTH(v)"} {
+		expr := mustParse("SELECT 1 WHERE " + sql).(*Select).Where
+		filter := buildRawExprFilter(columns, expr)
+		if allocs := testing.AllocsPerRun(100, func() {
+			if ok, err := filter(row); err != nil || !ok {
+				t.Fatalf("%s: got %v, %v", sql, ok, err)
+			}
+		}); allocs != 0 {
+			t.Errorf("%s: %v allocations per row", sql, allocs)
 		}
 	}
 }

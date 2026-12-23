@@ -416,11 +416,10 @@ func compileRawTrim(columns map[string]int, call *FuncCall) rawValueEvaluator {
 	}
 }
 
-func compileRawLength(columns map[string]int, expr Expr) rawValueEvaluator {
+func lengthOperand(expr Expr) (input Expr, asText bool) {
 	// Go's simple case mappings emit one rune per decoded rune, even for
 	// malformed UTF-8. LENGTH can skip them, but must still coerce BLOBs
 	// to text when a case function was present.
-	asText := false
 	for {
 		fn, ok := expr.(*FuncCall)
 		if !ok || (fn.Name != "UPPER" && fn.Name != "LOWER") || fn.Over != nil || fn.Filter != nil || len(fn.Args) != 1 {
@@ -429,6 +428,11 @@ func compileRawLength(columns map[string]int, expr Expr) rawValueEvaluator {
 		asText = true
 		expr = fn.Args[0]
 	}
+	return expr, asText
+}
+
+func compileRawLength(columns map[string]int, expr Expr) rawValueEvaluator {
+	expr, asText := lengthOperand(expr)
 	if trim := bindRawTrim(columns, expr); trim != nil {
 		return func(raw []any) (any, error) {
 			original, text, err := trim.evaluate(raw)
