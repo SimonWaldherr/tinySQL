@@ -18,33 +18,48 @@ func TestGeoRouteVertices(t *testing.T) {
 		ST_AsText(ST_EndPoint(path)) AS b, GEO_Z(ST_PointN(path, idx)) AS z,
 		ST_Z(GEO_POINT_N(path, -1)) AS last_z, ST_Z(ST_StartPoint(path)) AS first_z,
 		ST_AsText(GEO_END_POINT(path)) AS c, GEO_IS_CLOSED(path) AS closed,
-		ST_AsText(ST_LineSubstring(path, 0.25, 0.75)) AS middle,
+		ST_LineSubstring(path, 0.25, 0.75) AS middle,
 		ST_AsText(GEO_CLOSEST_POINT(path, GEO_POINT(4,1))) AS closest,
 		GEO_LINE_LOCATE_POINT(path, GEO_POINT(4,1)) AS fraction
 		FROM tracks`).Rows[0]
 	for k, want := range map[string]any{
 		"a": "POINT Z(0 0 10)", "b": "POINT Z(2 2 30)", "c": "POINT Z(2 2 30)",
 		"z": 20.0, "last_z": 30.0, "first_z": 10.0, "closed": false,
-		"middle": "LINESTRING Z(1 0 15,2 0 20,2 1 25)", "closest": "POINT Z(2 1 25)",
+		"closest": "POINT Z(2 1 25)",
 	} {
 		if got := row[k]; got != want {
 			t.Errorf("%s: got %#v, want %#v", k, got, want)
 		}
 	}
+	expectRouteMiddle(t, row["middle"])
 	expectFloat(t, row["fraction"], 0.75, 1e-14, "locate on second segment")
+}
+
+func expectRouteMiddle(t *testing.T, value any) {
+	t.Helper()
+	line, err := geoLineStringFromValue(value)
+	if err != nil || len(line) != 3 {
+		t.Fatalf("middle line: %v, %v", value, err)
+	}
+	for i, want := range [][3]float64{{1, 0, 15}, {2, 0, 20}, {2, 1, 25}} {
+		expectFloat(t, line[i].Lon, want[0], 1e-14, "longitude")
+		expectFloat(t, line[i].Lat, want[1], 1e-14, "latitude")
+		if line[i].Z == nil {
+			t.Fatalf("vertex %d has no Z coordinate", i)
+		}
+		expectFloat(t, *line[i].Z, want[2], 1e-14, "elevation")
+	}
 }
 
 func TestGeoRouteCuts(t *testing.T) {
 	db := storage.NewDB()
 	defer db.Close()
-	got := execScalar(t, db, `SELECT ST_AsText(ST_LineSubstring(
+	got := execScalar(t, db, `SELECT ST_LineSubstring(
 		ST_GeometryN(ST_GeomFromText(
 			'MULTILINESTRING Z((0 0 5,0 1 10),(0 0 10,2 0 20,2 2 30))'
 		), 2), 0.25, 0.75
-	)) AS v`)
-	if got != "LINESTRING Z(1 0 15,2 0 20,2 1 25)" {
-		t.Errorf("slicing the second track: %v", got)
-	}
+	) AS v`)
+	expectRouteMiddle(t, got)
 	const path = "ST_GeomFromText('LINESTRING(0 0,1 0,4 0)')"
 	const repeat = "ST_GeomFromText('LINESTRING(0 0,0 0,1 0,1 0,2 0,2 0)')"
 	const zero = "ST_GeomFromText('LINESTRING(3 5,3 5,3 5)')"

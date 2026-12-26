@@ -32,7 +32,11 @@ async function importFiles(page, files) {
         name, mimeType: 'text/plain', buffer: Buffer.from(text),
     })));
     await expect(page.locator('#fileInput')).toHaveValue('');
-    await expect(page.locator('#statusText')).toContainText('Imported');
+    // The status bar is also updated by asynchronous table refreshes. The
+    // input is reset only after the import handler has finished.
+    for (const [name] of files) {
+        await expect(page.locator(`[data-table-name="${name.replace(/\.[^.]+$/, '')}"]`)).toBeVisible();
+    }
 }
 
 async function query(page, sql, expected) {
