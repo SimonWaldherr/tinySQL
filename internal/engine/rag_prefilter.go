@@ -1474,6 +1474,9 @@ func ragParallelVectorScan(count, k, workers int, scan func(int, int) (vecScored
 }
 
 func ragVecTopKAllowedRange(ctx context.Context, allowed []int, start, end, queryLen, k int, cache vecSearchColumnCacheEntry, distFn vecDistanceFunc, needNorm bool, rowCount int) (vecScoredHeap, error) {
+	if d := cache.direct; d != nil && d.ids == nil {
+		return ragVecTableRange(ctx, cache.table.Rows[:cache.rows], d.col, allowed, start, end, queryLen, k, distFn, ragVecTableScanOptions{needNorm: needNorm})
+	}
 	// Each allowed position contributes at most one candidate. A large k
 	// must not reserve more space than this worker can actually fill.
 	heapRows := *newScoredHeap(k, end-start)

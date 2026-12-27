@@ -77,7 +77,7 @@
 ## Design and performance notes
 
 - [Million-row comparison with SQLite](sqlite-retrieval.md#million-row-comparison)
-  — map viewports, spatial index construction and phrase retrieval.
+  — map viewports, spatial indexes, cosine search and phrase retrieval.
 - [Loading and replica lifecycle](loading-replication-performance.md) — restore
   ownership, streamed bootstrap, shutdown, allocation and process-memory measurements.
 - [SELECT, conversions, and vector ranking](select-conversion-vector-performance.md)

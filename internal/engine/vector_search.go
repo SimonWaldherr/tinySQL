@@ -1429,6 +1429,9 @@ func pushAscendingVecTopK(heapRows *vecScoredHeap, row int, distance float64, k 
 }
 
 func vecSearchTopKRange(ctx context.Context, _ [][]any, start, end, queryLen, k int, cache vecSearchColumnCacheEntry, distFn vecDistanceFunc, needNorm bool) (vecScoredHeap, error) {
+	if d := cache.direct; d != nil && d.ids == nil {
+		return ragVecTableRange(ctx, cache.table.Rows[:cache.rows], d.col, nil, start, end, queryLen, k, distFn, ragVecTableScanOptions{needNorm: needNorm})
+	}
 	scoredRows := newScoredHeap(k, end-start)
 	if k >= vecTopKBatchMin && end-start >= vecTopKBatchMin {
 		var err error

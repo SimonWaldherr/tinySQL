@@ -962,6 +962,7 @@ func (t *Table) buildSecondaryIndex(idx *SecondaryIndex) (*SkipList, error) {
 			return nil, fmt.Errorf("unique index %q: duplicate key", idx.Name)
 		}
 	}
+	fast.buildNumericBands()
 	return fast, nil
 }
 
@@ -1014,5 +1015,6 @@ func (t *Table) buildNumericPairs(idx *SecondaryIndex, positions []int) (*SkipLi
 		}
 		list.appendBuildNode(&last, newSinglePostingNode(key, pairs[i].row, randomSkipListLevel()), 1)
 	}
+	list.buildNumericBands()
 	return list, nil
 }

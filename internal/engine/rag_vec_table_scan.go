@@ -101,8 +101,8 @@ func ragVecTopKTableRows(ctx context.Context, table *storage.Table, col int, all
 	return hits, true, err
 }
 
-// The filter visits physical rows in ascending order, so an equal distance
-// cannot displace an earlier hit. Workers write disjoint ranges of newNorms.
+// An unfiltered worker visits physical rows directly. Otherwise start and
+// end are positions in the allowed list. Workers write disjoint norm ranges.
 func ragVecTableRange(ctx context.Context, rows [][]any, col int, allowed []int, start, end, dims, k int, distance vecDistanceFunc, opts ragVecTableScanOptions) (vecScoredHeap, error) {
 	if opts.cachedNorms != nil && len(opts.query) == dims && dims >= 64 && end-start >= 128 && k > 0 {
 		return ragScanCachedCosine(ctx, rows, col, allowed[start:end], opts.cachedNorms[start:end], opts.query, opts.queryNorm, k)
@@ -110,8 +110,11 @@ func ragVecTableRange(ctx context.Context, rows [][]any, col int, allowed []int,
 	h := newScoredHeap(k, end-start)
 	var scratch []float64
 	for i := start; i < end; i++ {
-		id := allowed[i]
-		if i&1023 == 0 || !opts.nativeOnly {
+		id := i
+		if allowed != nil {
+			id = allowed[i]
+		}
+		if i&1023 == 0 || (!opts.nativeOnly && allowed != nil) {
 			if err := checkCtx(ctx); err != nil {
 				return nil, err
 			}
@@ -124,18 +127,19 @@ func ragVecTableRange(ctx context.Context, rows [][]any, col int, allowed []int,
 		if !ok {
 			switch value := cell.(type) {
 			case []byte:
-				if len(value)/4 != dims || !validPackedVector(value) {
+				if len(value)/4 != dims || dims == 0 {
 					continue
 				}
 				if opts.nativeOnly {
+					if !validPackedVector(value) {
+						continue
+					}
 					return nil, errLegacyVectorCell
 				}
-				// Each worker only retains scores. Reuse its decode buffer.
 				if scratch == nil {
 					scratch = make([]float64, dims)
 				}
-				decodePackedVector(scratch, value)
-				v, ok = scratch, true
+				v, ok = scratch, decodeScanVector(scratch, value)
 			case string:
 				if opts.nativeOnly {
 					return nil, errLegacyVectorCell
@@ -160,7 +164,11 @@ func ragVecTableRange(ctx context.Context, rows [][]any, col int, allowed []int,
 			}
 		}
 		if d, ok := distance(v, norm); ok {
-			pushAscendingVecTopK(h, id, d, k)
+			if allowed == nil || opts.nativeOnly {
+				pushAscendingVecTopK(h, id, d, k)
+			} else {
+				pushTopK(h, id, d, k)
+			}
 		}
 	}
 	return *h, nil

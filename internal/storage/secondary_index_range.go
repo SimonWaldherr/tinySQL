@@ -162,6 +162,16 @@ func (t *Table) lookupSecondaryIndexRange(idx *SecondaryIndex, prefix []any, lo,
 	var seekScratch [128 + numericComponentLen]byte
 	seek := append(append(seekScratch[:0], prefixKey...), loEnc...)
 
+	if nextFilter != nil && len(prefix) == 0 && limit == 0 {
+		idx.mu.RLock()
+		list := idx.fast
+		idx.mu.RUnlock()
+		// The caller holds the content lock throughout the walk, as in visitRange.
+		if list != nil && list.pairTags == [2]byte{tag, nextFilter.tag} {
+			return list.lookupNumericBox(seek, lo, hi, upper, nextFilter), nil
+		}
+	}
+
 	// A small starting capacity cuts the append-driven reallocation chain
 	// (0->1->2->4->...) that would otherwise run on every range seek: most
 	// seeks match at least a handful of rows, and even a seek that matches

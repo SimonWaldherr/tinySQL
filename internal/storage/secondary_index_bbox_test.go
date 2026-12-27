@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"slices"
 	"testing"
 )
 
@@ -79,5 +80,119 @@ func TestViewportRetainsUnknownCoordinates(t *testing.T) {
 	}
 	if _, err := (&Table{}).LookupSecondaryIndexRange(idx, nil, IndexRangeBound{Absent: true}, hi); !errors.Is(err, ErrIndexRangeUnsupported) {
 		t.Fatalf("malformed leading coordinate: got %v", err)
+	}
+}
+
+func TestNumericBoxSkipsOnlyExcludedKeys(t *testing.T) {
+	table := &Table{}
+	list := NewSkipList()
+	add := func(x, y any, id int) {
+		list.Insert(CanonicalIndexKey([]any{x, y}), id)
+	}
+	for i := 4095; i >= 0; i-- {
+		add(i%4, int64(i/4-512), i)
+	}
+	add(1, int64(0), 4096)
+	add(1, int64(math.MinInt64), 4097)
+	add(2, int64(math.MaxInt64), 4098)
+	columns := []string{"x", "y"}
+	check := func(list *SkipList) {
+		t.Helper()
+		if list.pairTags != [2]byte{2, 2} {
+			t.Fatal("numeric pair walk disabled")
+		}
+		cold := &SecondaryIndex{Columns: columns, Entries: list.All()}
+		live := &SecondaryIndex{Columns: columns, fast: list}
+		first := []IndexRangeBound{{Absent: true}, {Value: 1}, {Value: 2, Inclusive: true}}
+		second := []IndexRangeBound{{Absent: true}, {Value: int64(math.MinInt64), Inclusive: true}, {Value: -5}, {Value: 2, Inclusive: true}, {Value: int64(math.MaxInt64)}}
+		for _, lo := range first {
+			for _, hi := range first {
+				if lo.Absent && hi.Absent {
+					continue
+				}
+				for _, low := range second {
+					for _, high := range second {
+						bounds := &IndexNextBounds{Lo: low, Hi: high}
+						want, err := table.LookupSecondaryIndexRangeNext(cold, nil, lo, hi, bounds)
+						if err != nil {
+							t.Fatal(err)
+						}
+						got, err := table.LookupSecondaryIndexRangeNext(live, nil, lo, hi, bounds)
+						if err != nil || !slices.Equal(got, want) {
+							t.Fatalf("bounds %v %v %v: got %d rows, want %d, err=%v", lo, hi, bounds, len(got), len(want), err)
+						}
+					}
+				}
+			}
+		}
+	}
+	check(list)
+	list.buildNumericBands()
+	if len(list.bands) == 0 {
+		t.Fatal("expected second-axis directory")
+	}
+	check(list)
+	check(list.Clone())
+	check(newSkipListFromEntries(list.All()))
+	list.Remove(CanonicalIndexKey([]any{1, 0}), 4096)
+	check(list)
+	add(2, 999, 4099)
+	if list.bands != nil {
+		t.Fatal("new key left stale bands")
+	}
+	check(list)
+	list.buildNumericBands()
+	list.Remove(CanonicalIndexKey([]any{2, 999}), 4099)
+	check(list)
+	list.buildNumericBands()
+	list.renumberAfterRemoval([]int{0, 3, 7})
+	if list.bands != nil {
+		t.Fatal("renumber left stale bands")
+	}
+	check(list)
+}
+
+func TestNumericBoxFallsBackAfterMixedInsert(t *testing.T) {
+	for _, value := range []any{nil, "outside", 42} {
+		list := NewSkipList()
+		for i := range 1000 {
+			list.Insert(CanonicalIndexKey([]any{1.0, float64(i)}), i)
+		}
+		list.Insert(CanonicalIndexKey([]any{1.0, value}), 1000)
+		if list.pairTags != [2]byte{} {
+			t.Fatalf("retained numeric tags after inserting %T", value)
+		}
+		idx := &SecondaryIndex{Columns: []string{"x", "y"}, fast: list}
+		x := IndexRangeBound{Value: 1.0, Inclusive: true}
+		y := IndexRangeBound{Value: 90.0, Inclusive: true}
+		got, err := (&Table{}).LookupSecondaryIndexRangeNext(idx, nil, x, x, &IndexNextBounds{Lo: y, Hi: y})
+		if err != nil || !slices.Equal(got, []int{90, 1000}) {
+			t.Fatalf("lost residual candidate for %T: %v, %v", value, got, err)
+		}
+	}
+}
+
+func TestNumericBandsBulkBuild(t *testing.T) {
+	table := NewTable("locations", []Column{{Name: "lat", Type: FloatType}, {Name: "lon", Type: FloatType}}, false)
+	var want []int
+	for i := range 8192 {
+		x, y := float64((i*853)%8192), float64((i*7)%41)
+		table.Rows = append(table.Rows, []any{x, y})
+		if x > 1000 && x <= 7000 && y >= 2 && y < 5 {
+			want = append(want, i)
+		}
+	}
+	if err := table.CreateSecondaryIndex("coords", []string{"lat", "lon"}, false); err != nil {
+		t.Fatal(err)
+	}
+	idx := table.Indexes["coords"]
+	if len(idx.fast.bands) == 0 {
+		t.Fatal("missing bands on a bulk-built coordinate index")
+	}
+	lo, hi := IndexRangeBound{Value: 1000.0}, IndexRangeBound{Value: 7000.0, Inclusive: true}
+	second := &IndexNextBounds{Lo: IndexRangeBound{Value: 2.0, Inclusive: true}, Hi: IndexRangeBound{Value: 5.0}}
+	got, err := table.LookupSecondaryIndexRangeNext(idx, nil, lo, hi, second)
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("got %d rows, want %d, err=%v", len(got), len(want), err)
 	}
 }

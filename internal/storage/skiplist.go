@@ -75,6 +75,11 @@ type SkipList struct {
 	head   *skipListNode
 	level  int // number of levels currently in use, always >= 1
 	length int // number of distinct keys
+	// Nonzero only when every key is a pair of the same numeric types.
+	pairTags [2]byte
+	// Bulk-built bands reference nodes. Posting edits remain visible, but
+	// adding or unlinking a node drops the directory. Clones own new nodes.
+	bands []numericBand
 	// journal lists the mutations applied since startJournal, so that a second
 	// list that was equal at that point can be brought up to date instead of
 	// being rebuilt (see index_twin.go). journaling is false when no journal
@@ -195,6 +200,7 @@ func (s *SkipList) appendBuildNode(last *[skipListMaxLevel]*skipListNode, node *
 		last[level] = node
 	}
 	s.level = max(s.level, len(node.forward))
+	s.observePairKey(node.key)
 	s.length++
 	s.mutations += uint64(postings)
 }
@@ -292,6 +298,8 @@ func (s *SkipList) insert(key []byte, rowID int, unique bool) bool {
 		node.forward[i] = update[i].forward[i]
 		update[i].forward[i] = node
 	}
+	s.bands = nil
+	s.observePairKey(node.key)
 	s.length++
 	s.mutations++
 	if s.journaling {
@@ -342,6 +350,7 @@ func (s *SkipList) Remove(key []byte, rowID int) (removed bool) {
 	for s.level > 1 && s.head.forward[s.level-1] == nil {
 		s.level--
 	}
+	s.bands = nil
 	s.length--
 	return true
 }
@@ -412,9 +421,10 @@ func (s *SkipList) All() []IndexEntry {
 // last occupied level i.
 func (s *SkipList) Clone() *SkipList {
 	out := &SkipList{
-		head:   &skipListNode{forward: make([]*skipListNode, skipListMaxLevel)},
-		level:  s.level,
-		length: s.length,
+		head:     &skipListNode{forward: make([]*skipListNode, skipListMaxLevel)},
+		level:    s.level,
+		length:   s.length,
+		pairTags: s.pairTags,
 	}
 	last := make([]*skipListNode, skipListMaxLevel)
 	for i := range last {
@@ -492,6 +502,7 @@ func (s *SkipList) renumberAfterRemoval(removed []int) {
 	for s.level > 1 && s.head.forward[s.level-1] == nil {
 		s.level--
 	}
+	s.bands = nil
 	s.length = length
 	s.mutations++
 	s.stopJournal()

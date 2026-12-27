@@ -278,6 +278,22 @@ func decodePackedVector(dst []float64, data []byte) {
 	}
 }
 
+// A flat search retains only distances and row IDs. Validate and widen each
+// packed cell in one pass into a worker-owned buffer, never a shared column.
+func decodeScanVector(dst []float64, data []byte) bool {
+	if len(dst) == 0 || len(data)%4 != 0 || len(data)/4 != len(dst) {
+		return false
+	}
+	for i := range dst {
+		bits := binary.LittleEndian.Uint32(data[4*i:])
+		if bits&0x7f800000 == 0x7f800000 {
+			return false
+		}
+		dst[i] = float64(math.Float32frombits(bits))
+	}
+	return true
+}
+
 func packedSearchVector(data []byte) ([]float64, bool) {
 	if !validPackedVector(data) {
 		return nil, false

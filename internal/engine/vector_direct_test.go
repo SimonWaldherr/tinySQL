@@ -2,9 +2,13 @@ package engine
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"math"
 	"testing"
 	"unsafe"
+
+	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
 func TestVecDirectSearchMatchesPacked(t *testing.T) {
@@ -137,5 +141,94 @@ func TestVecDirectFilteredANNMixedDimensions(t *testing.T) {
 		if err != nil || len(hits) != 1 || hits[0].rowIdx != row {
 			t.Fatalf("query for row %d returned %v, err = %v", row, hits, err)
 		}
+	}
+}
+
+func TestDirectPackedScan(t *testing.T) {
+	table := storage.NewTable("chunks", []storage.Column{{Name: "embedding", Type: storage.BlobType}}, false)
+	packed := func(a, b, c float32) []byte {
+		buf := make([]byte, 12)
+		for i, x := range []float32{a, b, c} {
+			binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(x))
+		}
+		return buf
+	}
+	var allowed []int
+	for i := range 10001 {
+		var cell any = packed(1, float32(i%13)-6, 0.5)
+		switch i % 37 {
+		case 0:
+			cell = nil
+		case 1:
+			cell = packed(1, float32(math.NaN()), 0)
+		case 2:
+			cell = packed(1, 2, float32(math.Inf(-1)))
+		case 3:
+			cell = append(packed(1, 0, 0), 0)
+		case 4:
+			cell = []byte{1, 2, 3, 4}
+		case 5:
+			cell = packed(0, 0, 0)
+		case 6:
+			cell = []float64{1, 1, 1}
+		case 7:
+			cell = "[1,0,1]"
+		}
+		table.Rows = append(table.Rows, []any{cell})
+		if i%2 != 0 {
+			allowed = append(allowed, i)
+		}
+	}
+	query := []float64{1, 0, 0.5}
+	direct := directVecColumn(table, 0, len(table.Rows))
+	for _, metric := range []string{"cosine", "dot", "l2", "manhattan"} {
+		t.Run(metric, func(t *testing.T) {
+			norm := vectorL2Norm(query)
+			needNorm := metricNeedsNorms(metric)
+			cached := buildVecColumnCache(table, 0, needNorm)
+			for _, k := range []int{1, 10, 128} {
+				run := func(column vecSearchColumnCacheEntry, filtered bool) []vecScoredRow {
+					t.Helper()
+					var hits []vecScoredRow
+					var err error
+					if filtered {
+						hits, err = ragVecTopKAllowed(t.Context(), allowed, len(query), k, column, buildVecDistanceFunc(metric, query, norm), needNorm)
+					} else {
+						hits, err = vecSearchFlat(t.Context(), table.Rows, metric, query, norm, k, column)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					return hits
+				}
+				for _, filtered := range []bool{false, true} {
+					assertVecResultBits(t, run(direct, filtered), run(cached, filtered))
+				}
+			}
+		})
+	}
+}
+
+func TestDirectPackedScanBufferReuse(t *testing.T) {
+	// A single worker should only need its heap and one buffer even when
+	// the column is too large to keep decoded between searches.
+	table := storage.NewTable("packed", []storage.Column{{Name: "v", Type: storage.BlobType}}, false)
+	data := make([]byte, 4*64)
+	binary.LittleEndian.PutUint32(data, math.Float32bits(1))
+	for range 4096 {
+		table.Rows = append(table.Rows, []any{data})
+	}
+	query := make([]float64, 64)
+	query[0] = 1
+	dist := buildVecDistanceFunc("cosine", query, 1)
+	cache := directVecColumn(table, 0, len(table.Rows))
+	allocs := testing.AllocsPerRun(3, func() {
+		h, err := vecSearchTopKRange(t.Context(), nil, 0, len(table.Rows), len(query), 10, cache, dist, true)
+		if err != nil || len(h) != 10 || h[0].distance != 0 {
+			t.Fatalf("hits %v, error %v", h, err)
+		}
+	})
+	if allocs > 32 {
+		t.Errorf("got %.0f allocations for one worker, expected bounded scratch space", allocs)
 	}
 }

@@ -114,40 +114,100 @@ format marker.
 
 ## Million-row comparison
 
-The [benchmarks](../benchmarks/large_retrieval_benchmark_test.go) use
-one in-memory `database/sql` connection per engine, prepared statements
-and a deterministic sequence of 64 different queries. They check every
-returned ID in order against the fixture. The timed loop includes binding
-and scanning. It starts after loading, indexing and one warm-up query.
+One million rows in memory, one `database/sql` connection, prepared
+statements and one untimed warm-up per case. The timed loop includes
+parameter binding, scanning and checking the ordered results. Each table
+reports the median of three run averages and their range. Go B/query
+measures allocation volume during the query, excluding retained indexes.
+It does not measure total process memory.
 
-Median time per query over three runs, with the range of run averages in
-parentheses. Apple M2 Max, Go 1.27.5, `GOMAXPROCS=4`, SQLite 3.54.1 via
-`modernc.org/sqlite` v1.64.0. The baseline uses the same queries and
-fixtures with tinySQL at `8a981f4`. Runs were sequential and host load
-varied, so use the ranges when comparing close results.
+Apple M2 Max, Go 1.27.5, `GOMAXPROCS=4`, SQLite 3.54.1 via
+`modernc.org/sqlite` v1.64.0. Each round ran the same fixtures on the
+tinySQL baseline (`0e943ad`), the updated engine and SQLite in sequence.
+Host load varied considerably. These numbers apply to the given data
+distribution, index state and drivers.
 
-| One million rows | Median ms/query (range) | Go B/query | Median spatial index build |
+### Viewports
+
+The [viewport benchmarks](../benchmarks/large_retrieval_benchmark_test.go)
+load a shuffled 1,000 × 1,000 grid. The scattered variant moves each point
+independently within its cell so few points share a latitude. Each run
+visits 64 boxes eight times and checks all 64 IDs per box in ascending
+order. tinySQL uses an index on `(lat, lon)`. SQLite R*Tree joins back by
+rowid to check original coordinates after outward rounding. Build time
+includes populating each spatial index from the loaded table.
+
+| Layout and engine | µs/query (range) | Go B/query | Index build |
 | --- | ---: | ---: | ---: |
-| Viewport, tinySQL baseline | 1.162 (1.144–1.168) | 26,976 | 1.66 s |
-| Viewport, tinySQL | 0.208 (0.107–0.244) | 26,976 | 0.41 s |
-| Viewport, SQLite B-tree | 1.595 (1.067–2.233) | 616 | 2.24 s |
-| Viewport, SQLite R*Tree | 0.156 (0.156–0.315) | 624 | 14.06 s |
-| Phrase, tinySQL baseline | 349.006 (333.519–424.337) | 496,028,381 | — |
-| Phrase, tinySQL | 0.341 (0.301–0.501) | 27,772 | — |
-| Phrase, SQLite FTS5 | 13.980 (12.223–15.600) | 520 | — |
+| Grid, tinySQL baseline | 93.8 (93.2–105.5) | 26,976 | 0.294 s |
+| Grid, tinySQL | 27.0 (26.0–46.2) | 26,976 | 0.400 s |
+| Grid, SQLite R*Tree | 168.3 (95.7–235.5) | 624 | 10.19 s |
+| Scattered, tinySQL baseline | 127.8 (114.2–157.3) | 26,975 | 0.315 s |
+| Scattered, tinySQL | 32.4 (30.6–37.0) | 26,975 | 0.460 s |
+| Scattered, SQLite R*Tree | 122.1 (91.3–157.2) | 624 | 12.03 s |
 
-**Viewport.** A shuffled 1,000 × 1,000 grid has 64 points per box.
-Both ordinary indexes use `(lat, lon)`. The R*Tree variant joins back by
-rowid to check original coordinates after outward rounding. Its median
-query time was lowest, with overlapping ranges for R*Tree and tinySQL.
-All queries return IDs in ascending order.
+For read-heavy maps, **load the rows before creating the index**.
+Bulk builds with at least 4,096 distinct pairs of consistent numeric
+types group up to 1,024 adjacent keys per band. Within a band, references
+to the keys are sorted by the second coordinate. A query seeks the
+overlapping bands, then searches the second coordinate within each one.
+The extra work at build time buys faster reads. On a 64-bit host the
+directory uses one pointer per distinct key and about 40 bytes per band,
+roughly 8.04 MB for one million keys. Sorting disordered pairs can also
+require 40 temporary bytes per row.
 
-For large disordered numeric pairs, creating the index **after** loading
-lets tinySQL sort encoded keys and link the skip list in order. Neighboring
-keys are then allocated together. Sorting needs about 40 temporary bytes
-per row on this host. Incremental inserts use the usual mutable index.
-Index build times exclude loading the source table and include populating
-the R*Tree from it.
+The directory is local to the live skip list. Adding or removing a
+distinct key or renumbering rows drops it. The mutable index can still
+skip runs of excluded longitudes at a fixed latitude. Mixed encodings
+use the general range walk. Reopened persisted entries keep their
+existing read path. Measure those cases separately for frequently
+updated or disk-backed maps.
+
+### Exact cosine search
+
+The [vector benchmark](../benchmarks/packed_vector_benchmark_test.go)
+uses 64-dimensional little-endian float32 BLOBs, four queries and eight
+searches per run. It checks all ten IDs and distances against scores
+calculated from the original vectors at load time. Integer-valued
+components make dot products and squared norms exact in float64.
+
+| Engine and scoring | ms/query (range) | Go B/query |
+| --- | ---: | ---: |
+| tinySQL baseline, flat | 133.0 (125.2–174.2) | 512,008,162 |
+| tinySQL, flat | 40.0 (37.6–40.4) | 8,994 |
+| SQLite plus Go scan | 450.2 (354.8–821.0) | 280,001,388 |
+
+The decoded column exceeds tinySQL's default 256 MiB cache budget.
+Each flat-scan worker validates and widens [packed embeddings](blob-vector-performance.md#packed-embeddings)
+into one reusable buffer. The SQLite configuration has no vector extension.
+It streams every BLOB to a single Go scorer that keeps a bounded top ten.
+This comparison includes that transfer and the difference in parallelism.
+It makes no claim about ANN indexes, SQLite vector extensions or model inference.
+
+```sh
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillion(Scattered)?Viewport$/(tinySQL|SQLite-RTree)$' \
+  -benchtime=512x -benchmem -count=3 -cpu=4 -timeout=15m
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillionCosine$' \
+  -benchtime=8x -benchmem -count=3 -cpu=4 -timeout=15m
+```
+
+### Earlier grid and phrase measurements
+
+An earlier grid run with 64 queries per sample also measured an ordinary
+SQLite B-tree on `(lat, lon)`. Its median was 1.595 ms/query with a
+2.24 s build. The corresponding medians were 1.162 ms and 1.66 s for
+tinySQL at `8a981f4`, 0.208 ms and 0.41 s at `0e943ad`, and 0.156 ms
+and 14.06 s for SQLite R*Tree. Omit the sub-benchmark filter from the
+viewport command to include SQLite B-tree in a new run.
+
+The [phrase benchmark](../benchmarks/large_retrieval_benchmark_test.go)
+used 64 different queries per run on the same host.
+
+| Engine | ms/query (range) | Go B/query |
+| --- | ---: | ---: |
+| tinySQL at `8a981f4` | 349.006 (333.519–424.337) | 496,028,381 |
+| tinySQL at `0e943ad` | 0.341 (0.301–0.501) | 27,772 |
+| SQLite FTS5 | 13.980 (12.223–15.600) | 520 |
 
 **Lexical retrieval.** Every chunk contains `trail`. Only one in 1,000
 contains a given second word in a phrase such as `"trail marker7"`.
@@ -158,12 +218,8 @@ each field to prevent phrases crossing boundaries. Expect a smaller gain
 when every word is common. This measures `FTS5_SEARCH` only. Vector search,
 hybrid fusion and model inference are outside the comparison.
 
-Go B/query measures heap allocations during a query. It excludes retained
-indexes and does not measure total process memory. SQLite allocated fewer
-Go bytes per query in both workloads.
-
 ```sh
-go test ./benchmarks -run '^$' -bench '^BenchmarkMillion(Viewport|Phrase)$' \
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillionPhrase$' \
   -benchtime=64x -benchmem -count=3 -cpu=4 -timeout=15m
 ```
 
@@ -171,6 +227,7 @@ go test ./benchmarks -run '^$' -bench '^BenchmarkMillion(Viewport|Phrase)$' \
 
 ```sh
 go test ./internal/driver -run 'Test(SQLiteRetrievalMigration|FTS5Search|SearchPackedVectorBlob|SQLPreparedUpsertChain)'
-go test ./internal/engine -run 'Test(CompositePrimaryKey|FTS5|ViewportPrefersCompositeIndex|RetrievalViewportMetadata)'
+go test ./internal/storage -run 'Test(NumericBox|NumericBands|BulkNumericPairs)'
+go test ./internal/engine -run 'Test(DirectPackedScan|CompositePrimaryKey|FTS5|ViewportPrefersCompositeIndex|RetrievalViewportMetadata)'
 go test ./internal/engine -run '^$' -bench 'Benchmark(FTS5Prefix|ViewportRangePlan|RetrievalViewportMetadata)$' -benchmem -count=3 -cpu=1
 ```

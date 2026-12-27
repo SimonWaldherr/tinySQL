@@ -130,6 +130,13 @@ its float64 segments. The stored bytes and projected BLOBs remain unchanged.
 For scalar operations use an explicit conversion such as
 `VEC_DIM(VEC_FROM_BYTES(embedding))`.
 
+A decoded column can exceed the default 256 MiB vector column cache.
+For an exact flat scan over those BLOBs, each worker checks and widens
+one row at a time into a reusable float64 buffer. Only the winning row
+IDs and distances need to survive the scan. Metadata filters restrict
+the rows read by the workers. See the [million-row comparison](sqlite-retrieval.md#million-row-comparison)
+for query costs and memory use with 64-dimensional embeddings.
+
 ### Conversion and scoring
 
 Flat numeric JSON arrays are parsed into one sized float64 slice without a

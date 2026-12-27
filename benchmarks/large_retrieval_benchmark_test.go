@@ -83,6 +83,16 @@ func measureRetrieval(b *testing.B, db *sql.DB, query string, probes []retrieval
 }
 
 func BenchmarkMillionViewport(b *testing.B) {
+	benchmarkMillionViewport(b, false)
+}
+
+// Keep the same number of hits but move each point independently within
+// its cell. Both axes now have high cardinality, as in raw GPS observations.
+func BenchmarkMillionScatteredViewport(b *testing.B) {
+	benchmarkMillionViewport(b, true)
+}
+
+func benchmarkMillionViewport(b *testing.B, scatter bool) {
 	// Random insertion order, 1000 x 1000 points, 64 matches per box.
 	ids := rand.New(rand.NewSource(42)).Perm(1_000_000)
 	cells := make([]int, len(ids))
@@ -96,6 +106,9 @@ func BenchmarkMillionViewport(b *testing.B) {
 		x, y := i*151%990, i*73%990
 		p := &probes[i]
 		p.args = []any{lat(y), lat(y + 7), lon(x), lon(x + 7)}
+		if scatter {
+			p.args = []any{lat(y), lat(y + 8), lon(x), lon(x + 8)}
+		}
 		for j := y; j < y+8; j++ {
 			p.want = append(p.want, ids[j*1000+x:j*1000+x+8]...)
 		}
@@ -109,9 +122,15 @@ func BenchmarkMillionViewport(b *testing.B) {
 		b.Run(eng.name, func(b *testing.B) {
 			db := openParity(b, eng.driver, eng.dsn)
 			mustExec(b, db, "CREATE TABLE items (id INT, lat REAL, lon REAL)")
+			rng := rand.New(rand.NewSource(97))
 			loadRetrievalRows(b, db, "(?,?,?)", func(args []any, id int) []any {
 				cell := cells[id]
-				return append(args, id, lat(cell/1000), lon(cell%1000))
+				y, x := lat(cell/1000), lon(cell%1000)
+				if scatter {
+					y += rng.Float64() / 1000
+					x += rng.Float64() / 1000
+				}
+				return append(args, id, y, x)
 			})
 			query := "SELECT id FROM items WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ? ORDER BY id"
 			start := time.Now()
