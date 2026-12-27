@@ -47,7 +47,11 @@ func buildStreamingSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *
 		return true, err
 	}
 	if !paged {
-		return buildLoadedSimpleSelectPlanInto(plan, env, s)
+		handled, err := buildLoadedSimpleSelectPlanInto(plan, env, s)
+		if handled && err == nil {
+			_, err = narrowIntegerRange(env, plan, false)
+		}
+		return handled, err
 	}
 	if !env.db.IsReadOnly() {
 		return buildSimpleSelectPlanInto(plan, env, s)

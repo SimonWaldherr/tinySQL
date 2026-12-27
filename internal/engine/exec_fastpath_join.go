@@ -33,10 +33,10 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 		return nil, true, err
 	}
 	leftFilter := plan.leftFilter
-	var bounds joinIntegerBounds
+	var bounds integerBounds
 	var useIntBounds bool
 	if leftFilter != nil {
-		bounds, useIntBounds = bindJoinIntegerBounds(s.Where, plan.leftIndex)
+		bounds, useIntBounds = bindIntegerBounds(s.Where, plan.leftIndex)
 		if useIntBounds {
 			rows, ordered, err := bounds.orderedPrimaryKeyRows(env.ctx, plan.left)
 			if err != nil {
@@ -464,7 +464,7 @@ func buildSimpleJoinPlan(env ExecEnv, s *Select) (*simpleJoinPlan, bool, error) 
 	}
 	plan.leftFilter, plan.rightFilter, plan.where = buildSimpleJoinFilters(s.Where, leftIndex, rightIndex)
 	if ranked && s.Limit == nil {
-		bounds, ok := bindJoinIntegerBounds(s.Where, leftIndex)
+		bounds, ok := bindIntegerBounds(s.Where, leftIndex)
 		if !ok || plan.leftFilter == nil || plan.rightFilter != nil || plan.where != nil ||
 			rankedOrder[0].side != 0 || rankedOrder[0].column != bounds.column {
 			return nil, false, nil

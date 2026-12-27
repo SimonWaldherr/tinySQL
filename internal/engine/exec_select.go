@@ -748,7 +748,7 @@ type simpleSelectPlan struct {
 	// rowIDBuf is a stack/inline buffer for small point-lookup results so
 	// single-row PK/UNIQUE seeks do not allocate a slice on the heap.
 	rowIDBuf [8]int
-	// rows is a query-private source supplied by page-oriented index seeks.
+	// rows holds a query-private page seek or a slice of a verified range.
 	// It is never retained in a cached plan, so decoded BLOBs remain bounded
 	// to the request that loaded them.
 	rows        [][]any

@@ -573,10 +573,7 @@ func newDMLPlan(out *dmlPlan, db *storage.DB, tenant string, stmt Statement) *dm
 		}
 		plan.colIndex = simpleColumnIndex(table, s.Table)
 		if s.Where != nil {
-			plan.rowIDs, _, _, plan.rowIDsFound = selectConstraintIndex(table, plan.colIndex, s.Where)
-			if !plan.rowIDsFound {
-				plan.rowIDs, plan.rowIDsFound = selectUpdateSecondaryRows(table, plan.colIndex, s.Where)
-			}
+			plan.rowIDs, plan.rowIDsFound = selectUpdateRows(table, plan.colIndex, s.Where)
 		}
 	case *Delete:
 		// Both consumers (rowDeleteSnapshotTarget and executeDelete's point

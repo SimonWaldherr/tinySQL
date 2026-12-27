@@ -42,6 +42,9 @@ func executeSimpleSelectFastPath(env ExecEnv, s *Select, columns *ColumnarResult
 		return executeSimpleSelectUnfilteredFastPath(env, plan)
 	}
 
+	if _, err := narrowIntegerRange(env, plan, true); err != nil {
+		return nil, true, err
+	}
 	var scanPhase *queryPhase
 	if env.profile != nil {
 		_, scanPhase = startQueryPhase(env, "SCAN/FILTER/PROJECT", "raw filtered scan")

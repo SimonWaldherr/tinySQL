@@ -141,7 +141,7 @@ func compactSortedInts(in []int) []int {
 }
 
 // deleteColumn resolves a column reference of a DELETE predicate.
-func deleteColumn(t *storage.Table, colIndex map[string]int, e Expr) (int, bool) {
+func dmlColumn(t *storage.Table, colIndex map[string]int, e Expr) (int, bool) {
 	ref, ok := e.(*VarRef)
 	if !ok {
 		return 0, false
@@ -195,9 +195,9 @@ func deleteComparisonCannotFail(col storage.Column, op string, v any) bool {
 	return false
 }
 
-// deleteTextColumn reports whether equality with a string literal can be answered
+// dmlTextColumn reports whether equality with a string literal can be answered
 // from an index key: the cells are strings or NULL, and a string's key is its bytes.
-func deleteTextColumn(col storage.Column) bool {
+func dmlTextColumn(col storage.Column) bool {
 	return !col.StrictJSON && (col.Type == storage.StringType || col.Type == storage.TextType) &&
 		(col.Affinity == storage.AffinityDefault || col.Affinity == storage.AffinityText)
 }
@@ -210,10 +210,10 @@ func deletePredicateCannotFail(t *storage.Table, colIndex map[string]int, e Expr
 		case ex.Op == "AND" || ex.Op == "OR":
 			return deletePredicateCannotFail(t, colIndex, ex.Left) && deletePredicateCannotFail(t, colIndex, ex.Right)
 		case isComparisonOp(ex.Op):
-			pos, ok := deleteColumn(t, colIndex, ex.Left)
+			pos, ok := dmlColumn(t, colIndex, ex.Left)
 			lit, isLit := ex.Right.(*Literal)
 			if !ok || !isLit {
-				pos, ok = deleteColumn(t, colIndex, ex.Right)
+				pos, ok = dmlColumn(t, colIndex, ex.Right)
 				lit, isLit = ex.Left.(*Literal)
 			}
 			return ok && isLit && deleteComparisonCannotFail(t.Cols[pos], ex.Op, lit.Val)
@@ -222,10 +222,10 @@ func deletePredicateCannotFail(t *storage.Table, colIndex map[string]int, e Expr
 	case *Unary:
 		return ex.Op == "NOT" && deletePredicateCannotFail(t, colIndex, ex.Expr)
 	case *IsNull:
-		_, ok := deleteColumn(t, colIndex, ex.Expr)
+		_, ok := dmlColumn(t, colIndex, ex.Expr)
 		return ok
 	case *InExpr:
-		pos, ok := deleteColumn(t, colIndex, ex.Expr)
+		pos, ok := dmlColumn(t, colIndex, ex.Expr)
 		if !ok || ex.Subquery || len(ex.Values) == 0 {
 			return false
 		}
@@ -254,13 +254,13 @@ func collectDeleteSeekTerms(t *storage.Table, colIndex map[string]int, e Expr, o
 		if ex.Op != "=" {
 			return
 		}
-		pos, ok := deleteColumn(t, colIndex, ex.Left)
+		pos, ok := dmlColumn(t, colIndex, ex.Left)
 		lit, isLit := ex.Right.(*Literal)
 		if !ok || !isLit {
-			pos, ok = deleteColumn(t, colIndex, ex.Right)
+			pos, ok = dmlColumn(t, colIndex, ex.Right)
 			lit, isLit = ex.Left.(*Literal)
 		}
-		if !ok || !isLit || !deleteTextColumn(t.Cols[pos]) {
+		if !ok || !isLit || !dmlTextColumn(t.Cols[pos]) {
 			return
 		}
 		if s, isString := lit.Val.(string); isString {
@@ -269,8 +269,8 @@ func collectDeleteSeekTerms(t *storage.Table, colIndex map[string]int, e Expr, o
 			}
 		}
 	case *InExpr:
-		pos, ok := deleteColumn(t, colIndex, ex.Expr)
-		if !ok || ex.Negate || ex.Subquery || len(ex.Values) > deleteIndexMaxValues || !deleteTextColumn(t.Cols[pos]) {
+		pos, ok := dmlColumn(t, colIndex, ex.Expr)
+		if !ok || ex.Negate || ex.Subquery || len(ex.Values) > deleteIndexMaxValues || !dmlTextColumn(t.Cols[pos]) {
 			return
 		}
 		if _, taken := out[pos]; taken {

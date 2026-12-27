@@ -54,7 +54,7 @@ func TestJoinIntegerBoundsMatchCompiledFilter(t *testing.T) {
 			index := simpleColumnIndex(left, "l")
 			for _, bound := range []any{int64(math.MinInt64), 0, int64(1<<53) + 1, int64(math.MaxInt64), 1.25, nil} {
 				literal.Val = bound
-				_, usingBounds := bindJoinIntegerBounds(stmt.Where, index)
+				_, usingBounds := bindIntegerBounds(stmt.Where, index)
 				if usingBounds != isIntegerSQLValue(bound) {
 					t.Fatalf("direct bounds for %v (%T) = %t", bound, bound, usingBounds)
 				}
@@ -99,7 +99,7 @@ func TestJoinOrderedPrimaryKeyRangeFollowsMutations(t *testing.T) {
 		}
 		return stmt
 	}
-	check := func(predicate string, bound joinIntegerBounds, wantOrdered bool, wantCandidates int) {
+	check := func(predicate string, bound integerBounds, wantOrdered bool, wantCandidates int) {
 		t.Helper()
 		db.LockContentForRead()
 		candidates, ordered, err := bound.orderedPrimaryKeyRows(t.Context(), left)
@@ -126,7 +126,7 @@ func TestJoinOrderedPrimaryKeyRangeFollowsMutations(t *testing.T) {
 	if !reflect.DeepEqual(fast, want) || len(fast.Rows) != 4 {
 		t.Fatalf("ordered join range = %v, want %v", fast, want)
 	}
-	upper := joinIntegerBounds{minimum: math.MinInt64, maximum: 4}
+	upper := integerBounds{minimum: math.MinInt64, maximum: 4}
 	check("l.id < 5", upper, true, 3)
 
 	func() {
@@ -149,7 +149,7 @@ func TestJoinOrderedPrimaryKeyRangeFollowsMutations(t *testing.T) {
 	if _, err := Execute(t.Context(), db, "default", parse(`UPDATE ordered_facts SET id=2200 WHERE id=-3`)); err != nil {
 		t.Fatal(err)
 	}
-	check("l.id >= 2194", joinIntegerBounds{minimum: 2194, maximum: math.MaxInt64}, true, 4)
+	check("l.id >= 2194", integerBounds{minimum: 2194, maximum: math.MaxInt64}, true, 4)
 	check("l.id < 5", upper, true, 3)
 
 	db.LockContentForWrite()

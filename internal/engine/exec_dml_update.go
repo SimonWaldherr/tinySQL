@@ -607,10 +607,7 @@ func buildSimpleUpdatePlan(env ExecEnv, s *Update) (*simpleUpdatePlan, bool, err
 	}
 	var rowIDs []int
 	if candidates, found := planConstraintRows(stmtPlan, func() ([]int, bool) {
-		if rows, _, _, ok := selectConstraintIndex(table, colIndex, s.Where); ok {
-			return rows, true
-		}
-		return selectUpdateSecondaryRows(table, colIndex, s.Where)
+		return selectUpdateRows(table, colIndex, s.Where)
 	}); found {
 		rowIDs = candidates
 	}
@@ -624,9 +621,15 @@ func buildSimpleUpdatePlan(env ExecEnv, s *Update) (*simpleUpdatePlan, bool, err
 }
 
 // UPDATE must own its candidate list: changing an indexed column can remove
-// row IDs from the very index run being traversed. Both point and prefix seeks
-// retain table order, including for RETURNING and constraint-error precedence.
-func selectUpdateSecondaryRows(table *storage.Table, columns map[string]int, where Expr) ([]int, bool) {
+// row IDs from the very index run being traversed. Preserve table order
+// for RETURNING and constraint-error precedence.
+func selectUpdateRows(table *storage.Table, columns map[string]int, where Expr) ([]int, bool) {
+	if in, ok := where.(*InExpr); ok {
+		return selectUpdateInRows(table, columns, in)
+	}
+	if rows, _, _, ok := selectConstraintIndex(table, columns, where); ok {
+		return rows, true
+	}
 	index, values, _ := selectSecondaryIndex(table, columns, where)
 	if index == nil {
 		return nil, false
@@ -645,6 +648,50 @@ func selectUpdateSecondaryRows(table *storage.Table, columns map[string]int, whe
 	if err != nil {
 		// A failed optional seek must retain the scan path's behavior.
 		return nil, false
+	}
+	return rows, true
+}
+
+// The general UPDATE executor compares more value types than the index
+// encodes. Restrict its candidate set to homogeneous integer or text keys.
+func selectUpdateInRows(table *storage.Table, columns map[string]int, in *InExpr) ([]int, bool) {
+	pos, found := dmlColumn(table, columns, in.Expr)
+	if !found || in.Negate || in.Subquery {
+		return nil, false
+	}
+	col := table.Cols[pos]
+	text := dmlTextColumn(col)
+	integer := col.Type == storage.IntType || col.Type == storage.Int64Type
+	if col.StrictJSON || (!text && !integer) {
+		return nil, false
+	}
+	for _, item := range in.Values {
+		lit, ok := item.(*Literal)
+		if !ok {
+			return nil, false
+		}
+		if lit.Val == nil {
+			continue
+		}
+		_, str := lit.Val.(string)
+		if (text && !str) || (!text && !isIntegerSQLValue(lit.Val)) {
+			return nil, false
+		}
+	}
+	rows, used, err := selectLiteralIndexRows(table, pos, in.Values)
+	if !used || err != nil {
+		return nil, false
+	}
+	if !text {
+		// SQLite affinity allows a mixture of storage classes. Reuse the
+		// constraint index's incremental count when it supplied the keys.
+		if index := currentConstraintIndex(table, pos); index != nil {
+			if index.nonIntegerRows != 0 {
+				return nil, false
+			}
+		} else if !numericColumnIsIntegerOrNull(table, pos) {
+			return nil, false
+		}
 	}
 	return rows, true
 }

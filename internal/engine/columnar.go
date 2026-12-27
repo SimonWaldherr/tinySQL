@@ -194,6 +194,9 @@ func executeSimpleColumnarSelect(env ExecEnv, s *Select, out *ColumnarResultSet)
 		*out = newColumnarResult(plan.outputCols, 0)
 		return true, nil
 	}
+	if _, err := narrowIntegerRange(env, plan, true); err != nil {
+		return true, err
+	}
 	rows := simplePlanRows(plan)
 	n := len(rows)
 	if plan.where == nil && plan.rowIDs == nil && (plan.limit == nil || *plan.limit >= 0) &&

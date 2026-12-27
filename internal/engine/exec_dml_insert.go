@@ -122,32 +122,34 @@ func evalInsertValue(env *ExecEnv, expr Expr) (any, error) {
 	return evalExpr(*env, expr, nil)
 }
 
+// storedScalarLiteral recognizes immutable values whose type and affinity
+// already match the stored representation.
+func storedScalarLiteral(column *storage.Column, value any) bool {
+	if column.StrictJSON || column.AutoIncrement {
+		return false
+	}
+	native := column.Affinity == storage.AffinityDefault
+	switch value.(type) {
+	case int:
+		return column.Type == storage.IntType && (native || column.Affinity == storage.AffinityInteger)
+	case string:
+		return column.Type == storage.TextType && (native || column.Affinity == storage.AffinityText)
+	case float64:
+		return (column.Type == storage.FloatType || column.Type == storage.Float64Type) && (native || column.Affinity == storage.AffinityReal)
+	case bool:
+		return column.Type == storage.BoolType && native
+	}
+	return false
+}
+
 func evalInsertColumnValue(env *ExecEnv, expr Expr, column *storage.Column, adoptBlob bool) (any, error) {
 	var value any
 	var err error
 	ownsBlob := false
 	if literal, ok := expr.(*Literal); ok {
 		value = literal.Val
-		// Native scalar literals already have their stored representation.
-		if column.Affinity == storage.AffinityDefault && !column.StrictJSON {
-			switch value.(type) {
-			case int:
-				if column.Type == storage.IntType {
-					return value, nil
-				}
-			case string:
-				if column.Type == storage.TextType {
-					return value, nil
-				}
-			case float64:
-				if column.Type == storage.FloatType {
-					return value, nil
-				}
-			case bool:
-				if column.Type == storage.BoolType {
-					return value, nil
-				}
-			}
+		if storedScalarLiteral(column, value) {
+			return value, nil
 		}
 		if literal.ownsBlob && adoptBlob && isNativeBlobColumn(*column) {
 			// Each bound value may be transferred to only one stored cell.
@@ -243,7 +245,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 	copyStaged := needsInsertRow || len(t.CheckConstraints) != 0 || t.AutoIncrementIndex() >= 0
 	if !hasBefore && !hasAfter && !s.OnConflictDoNothing && onConflictPrep == nil {
 		if !needsInsertRow && !wal.active() && rows.staged == nil && t.AutoIncrementIndex() < 0 {
-			if used, err := insertEmptyIntegerBatch(env, t, rows.values); used || err != nil {
+			if used, err := insertEmptyKeyedBatch(env, t, rows.values); used || err != nil {
 				if err != nil {
 					return nil, err
 				}
@@ -1029,7 +1031,7 @@ func validateOneRowConstraint(env ExecEnv, t *storage.Table, row []any, excludeR
 type constraintIndexSet struct {
 	checks       *tableCheckPlan
 	cols         map[int]*constraintIndexEntry
-	integerOrder *integerOrderProof
+	integerOrder map[int]integerOrderProof
 }
 
 type constraintIndexEntry struct {

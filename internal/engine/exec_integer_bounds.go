@@ -9,27 +9,38 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-type joinIntegerBounds struct {
+type integerBounds struct {
 	column           int
 	minimum, maximum int64
 }
 
-// For pushed range predicates on one column, native integers can be
-// compared directly in the probe. Other cell types retain the compiled filter.
-// Read the bound at execution time so a prepared query can rebind it.
-func bindJoinIntegerBounds(where Expr, leftIndex map[string]int) (joinIntegerBounds, bool) {
+// Bind the entire predicate, including both ends of a range, on each
+// execution. Only native integer cells can bypass the original filter.
+func bindIntegerBounds(where Expr, columns map[string]int) (integerBounds, bool) {
+	if between, ok := where.(*BetweenExpr); ok {
+		ref, isColumn := between.Expr.(*VarRef)
+		lo, hasLo := between.Lo.(*Literal)
+		hi, hasHi := between.Hi.(*Literal)
+		if between.Negate || !isColumn || !hasLo || !hasHi {
+			return integerBounds{}, false
+		}
+		column, found := columns[strings.ToLower(ref.Name)]
+		minimum, loInt := integerOperand(lo.Val)
+		maximum, hiInt := integerOperand(hi.Val)
+		return integerBounds{column, minimum, maximum}, found && loInt && hiInt
+	}
 	predicate, ok := where.(*Binary)
 	if !ok {
-		return joinIntegerBounds{}, false
+		return integerBounds{}, false
 	}
 	if predicate.Op == "AND" {
-		left, ok := bindJoinIntegerBounds(predicate.Left, leftIndex)
+		left, ok := bindIntegerBounds(predicate.Left, columns)
 		if !ok {
-			return joinIntegerBounds{}, false
+			return integerBounds{}, false
 		}
-		right, ok := bindJoinIntegerBounds(predicate.Right, leftIndex)
+		right, ok := bindIntegerBounds(predicate.Right, columns)
 		if !ok || left.column != right.column {
-			return joinIntegerBounds{}, false
+			return integerBounds{}, false
 		}
 		left.minimum = max(left.minimum, right.minimum)
 		left.maximum = min(left.maximum, right.maximum)
@@ -42,16 +53,16 @@ func bindJoinIntegerBounds(where Expr, leftIndex map[string]int) (joinIntegerBou
 		ref, refOK = predicate.Right.(*VarRef)
 		literal, litOK = predicate.Left.(*Literal)
 		if !refOK || !litOK {
-			return joinIntegerBounds{}, false
+			return integerBounds{}, false
 		}
 		op = reverseComparisonOp(op)
 	}
-	column, found := leftIndex[strings.ToLower(ref.Name)]
+	column, found := columns[strings.ToLower(ref.Name)]
 	value, isInteger := integerOperand(literal.Val)
 	if !found || !isInteger {
-		return joinIntegerBounds{}, false
+		return integerBounds{}, false
 	}
-	bounds := joinIntegerBounds{column: column, minimum: math.MinInt64, maximum: math.MaxInt64}
+	bounds := integerBounds{column: column, minimum: math.MinInt64, maximum: math.MaxInt64}
 	switch op {
 	case "<":
 		if value == math.MinInt64 {
@@ -72,14 +83,14 @@ func bindJoinIntegerBounds(where Expr, leftIndex map[string]int) (joinIntegerBou
 	case ">=":
 		bounds.minimum = value
 	default:
-		return joinIntegerBounds{}, false
+		return integerBounds{}, false
 	}
 	return bounds, true
 }
 
-func (bounds joinIntegerBounds) orderedPrimaryKeyRows(ctx context.Context, table *storage.Table) ([][]any, bool, error) {
+func (bounds integerBounds) orderedPrimaryKeyRows(ctx context.Context, table *storage.Table) ([][]any, bool, error) {
 	rows := table.Rows
-	if len(rows) < 1024 || bounds.column >= len(table.Cols) {
+	if len(rows) < minPhysicalOrderRows || bounds.column >= len(table.Cols) {
 		return nil, false, nil
 	}
 	column := table.Cols[bounds.column]
@@ -101,12 +112,21 @@ func (bounds joinIntegerBounds) orderedPrimaryKeyRows(ctx context.Context, table
 	if err != nil || order == integerOrderUnsorted {
 		return nil, false, err
 	}
+	return bounds.slice(rows), true, nil
+}
+
+func firstIntegerAtLeast(rows [][]any, column int, minimum int64) int {
+	return sort.Search(len(rows), func(i int) bool {
+		value, _ := integerOperand(rows[i][column])
+		return value >= minimum
+	})
+}
+
+// slice requires a successful physicalIntegerOrder check on this column.
+func (bounds integerBounds) slice(rows [][]any) [][]any {
 	start, end := 0, len(rows)
 	if bounds.minimum != math.MinInt64 {
-		start = sort.Search(end, func(i int) bool {
-			value, _ := integerOperand(rows[i][bounds.column])
-			return value >= bounds.minimum
-		})
+		start = firstIntegerAtLeast(rows, bounds.column, bounds.minimum)
 	}
 	if bounds.maximum != math.MaxInt64 {
 		end = start + sort.Search(end-start, func(i int) bool {
@@ -114,5 +134,5 @@ func (bounds joinIntegerBounds) orderedPrimaryKeyRows(ctx context.Context, table
 			return value > bounds.maximum
 		})
 	}
-	return rows[start:end], true, nil
+	return rows[start:end]
 }

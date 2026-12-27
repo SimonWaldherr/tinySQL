@@ -305,6 +305,16 @@ func rawRowTextColumns(colIndex map[string]int) []int {
 
 func simpleSelectInitialCap(plan *simpleSelectPlan) int {
 	rowCount := len(simplePlanRows(plan))
+	if plan.rows != nil && plan.rowIDs == nil && plan.filterFullyCovered {
+		// A verified range gives us the exact page size.
+		if plan.offset != nil {
+			rowCount -= min(max(*plan.offset, 0), rowCount)
+		}
+		if plan.limit != nil && *plan.limit >= 0 {
+			rowCount = min(rowCount, *plan.limit)
+		}
+		return rowCount
+	}
 	// Index candidates bound the result size even when LIMIT is much larger.
 	if plan.rowIDs != nil {
 		rowCount = len(plan.rowIDs)

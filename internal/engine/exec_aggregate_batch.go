@@ -56,7 +56,7 @@ func aggregateBatchEligible(plan *simpleAggregatePlan, source *simpleSelectPlan)
 	if len(plan.groupExprs) != 0 {
 		return false
 	}
-	n := len(plan.table.Rows)
+	n := len(simplePlanRows(source))
 	if source.rowIDs != nil {
 		n = len(source.rowIDs)
 	}
@@ -252,7 +252,7 @@ func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *sim
 		_, scanPhase = startQueryPhase(env, "SCAN/FILTER/AGGREGATE", "batched accumulation; scalar fallback for nonnumeric values")
 		defer scanPhase.finish(-1)
 	}
-	rows := plan.table.Rows
+	rows := simplePlanRows(source)
 	n := len(rows)
 	if source.rowIDs != nil {
 		n = len(source.rowIDs)

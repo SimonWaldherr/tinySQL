@@ -124,6 +124,13 @@ func executeSimpleAggregatePlan(env ExecEnv, plan *simpleAggregatePlan) (*Result
 	if err != nil {
 		return nil, true, err
 	}
+	column, err := narrowIntegerRange(env, rawPlan, true)
+	if err != nil {
+		return nil, true, err
+	}
+	if rs, used, err := executeOrderedIntegerAggregate(env, plan, rawPlan, column); used || err != nil {
+		return rs, used, err
+	}
 	bindSimplePlanClock(rawPlan, env)
 	for i := range plan.projs {
 		if plan.projs[i].filter != nil {
@@ -142,6 +149,71 @@ func executeSimpleAggregatePlan(env ExecEnv, plan *simpleAggregatePlan) (*Result
 		return executeSimpleSingleGroupAggregate(env, plan, rawPlan)
 	}
 	return executeSimpleMultiGroupAggregate(env, plan, rawPlan)
+}
+
+// On a verified integer run every key is non-NULL. Its length and endpoints
+// suffice for scalar counts and extrema, even when the range is empty.
+func executeOrderedIntegerAggregate(env ExecEnv, plan *simpleAggregatePlan, source *simpleSelectPlan, column int) (*ResultSet, bool, error) {
+	if len(plan.table.Rows) < minPhysicalOrderRows || len(plan.groupCols) != 0 || (plan.where != nil && column < 0) {
+		return nil, false, nil
+	}
+	for _, proj := range plan.projs {
+		if proj.filter != nil {
+			return nil, false, nil
+		}
+		switch proj.kind {
+		case aggCount:
+			if _, literal := proj.arg.(*Literal); proj.arg == nil || literal {
+				continue
+			}
+		case aggMin, aggMax:
+		default:
+			return nil, false, nil
+		}
+		if proj.argColumn == 0 || (column >= 0 && proj.argColumn-1 != column) {
+			return nil, false, nil
+		}
+		column = proj.argColumn - 1
+	}
+	if plan.where == nil {
+		order, err := physicalIntegerOrder(env, plan.table, column)
+		if err != nil || order == integerOrderUnsorted {
+			return nil, err != nil, err
+		}
+	}
+	var phase *queryPhase
+	if env.profile != nil {
+		_, phase = startQueryPhase(env, "AGGREGATE", "ordered integer range endpoints")
+	}
+	rows := simplePlanRows(source)
+	state := newSimpleAggregateState(nil, plan.projs)
+	for i, proj := range plan.projs {
+		if len(rows) == 0 {
+			break
+		}
+		switch proj.kind {
+		case aggCount:
+			if arg, ok := proj.arg.(*Literal); !ok || !isNull(arg.Val) {
+				*state.countAt(i) = len(rows)
+			}
+		case aggMin:
+			*state.minMaxAt(i) = rows[0][column]
+		case aggMax:
+			last := len(rows) - 1
+			// Like updateMinMax, retain the first equal value's Go type.
+			if last > 0 {
+				maximum, _ := integerOperand(rows[last][column])
+				previous, _ := integerOperand(rows[last-1][column])
+				if previous == maximum {
+					last = firstIntegerAtLeast(rows, column, maximum)
+				}
+			}
+			*state.minMaxAt(i) = rows[last][column]
+		}
+	}
+	phase.finish(1)
+	rs, err := finalizeSimpleAggregateResultSet(env, plan, []*simpleAggregateState{state})
+	return rs, true, err
 }
 
 // A physical table's rows already contain exactly the visible records. COUNT(*)
@@ -278,7 +350,8 @@ func executeSimpleSingleGroupAggregate(env ExecEnv, plan *simpleAggregatePlan, r
 	groups := newAggregateGroups(plan.projs, len(plan.groupCols))
 	groupValues := make([]any, len(plan.groupExprs))
 	groupCache := make([]map[string]any, len(plan.groupExprs))
-	rowCount := len(plan.table.Rows)
+	rows := simplePlanRows(rawPlan)
+	rowCount := len(rows)
 	if rawPlan.rowIDs != nil {
 		rowCount = len(rawPlan.rowIDs)
 	}
@@ -292,10 +365,10 @@ func executeSimpleSingleGroupAggregate(env ExecEnv, plan *simpleAggregatePlan, r
 		if rawPlan.rowIDs != nil {
 			rowID = rawPlan.rowIDs[i]
 		}
-		if rowID < 0 || rowID >= len(plan.table.Rows) {
+		if rowID < 0 || rowID >= len(rows) {
 			return nil, true, fmt.Errorf("index %q returned invalid row id %d", rawPlan.indexName, rowID)
 		}
-		raw := plan.table.Rows[rowID]
+		raw := rows[rowID]
 		// Check context cancellation every 64 rows to reduce channel-select overhead.
 		if i&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
@@ -348,7 +421,8 @@ func executeSimpleMultiGroupAggregate(env ExecEnv, plan *simpleAggregatePlan, ra
 	groups := newAggregateGroups(plan.projs, len(plan.groupCols))
 	groupValues := make([]any, len(plan.groupExprs))
 	groupCache := make([]map[string]any, len(plan.groupExprs))
-	rowCount := len(plan.table.Rows)
+	rows := simplePlanRows(rawPlan)
+	rowCount := len(rows)
 	if rawPlan.rowIDs != nil {
 		rowCount = len(rawPlan.rowIDs)
 	}
@@ -358,10 +432,10 @@ func executeSimpleMultiGroupAggregate(env ExecEnv, plan *simpleAggregatePlan, ra
 		if rawPlan.rowIDs != nil {
 			rowID = rawPlan.rowIDs[rowIdx]
 		}
-		if rowID < 0 || rowID >= len(plan.table.Rows) {
+		if rowID < 0 || rowID >= len(rows) {
 			return nil, true, fmt.Errorf("index %q returned invalid row id %d", rawPlan.indexName, rowID)
 		}
-		raw := plan.table.Rows[rowID]
+		raw := rows[rowID]
 		if rowIdx&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
 				return nil, true, err

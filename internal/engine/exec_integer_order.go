@@ -13,37 +13,53 @@ const (
 )
 
 type integerOrderProof struct {
-	column, version, structVersion, rows int
-	last                                 int64
-	kind                                 integerOrderKind
+	version, structVersion, rows int
+	last                         int64
+	kind                         integerOrderKind
+}
+
+// A range on a second column must not evict an expensive proof for the
+// first. Store one fixed-size entry per integer column used for ordering.
+func cachedIntegerOrder(table *storage.Table, column int) integerOrderProof {
+	table.DerivedLock()
+	defer table.DerivedUnlock()
+	if set := constraintIndexSetOf(table, false); set != nil {
+		return set.integerOrder[column]
+	}
+	return integerOrderProof{}
+}
+
+func (proof integerOrderProof) current(table *storage.Table) bool {
+	return proof.rows == len(table.Rows) && proof.version == table.Version && proof.structVersion == table.StructVersion()
 }
 
 // The statement's content lock protects the rows. The derived-state lock
 // protects the proof, and statement rollback drops it with other derived
 // state. If only rows were appended, validate the suffix against the last key.
 func physicalIntegerOrder(env ExecEnv, table *storage.Table, column int) (integerOrderKind, error) {
+	if column < 0 || column >= len(table.Cols) {
+		return integerOrderUnsorted, nil
+	}
+	switch table.Cols[column].Type {
+	case storage.IntType, storage.Int64Type:
+	default:
+		return integerOrderUnsorted, nil
+	}
 	if err := checkCtx(env.ctx); err != nil {
 		return integerOrderUnsorted, err
 	}
-	var previous integerOrderProof
-	table.DerivedLock()
-	if set := constraintIndexSetOf(table, false); set != nil && set.integerOrder != nil {
-		previous = *set.integerOrder
+	previous := cachedIntegerOrder(table, column)
+	if previous.current(table) {
+		return previous.kind, nil
 	}
-	table.DerivedUnlock()
 	rows := table.Rows
-	proof := integerOrderProof{column: column, version: table.Version, structVersion: table.StructVersion(), rows: len(rows), kind: integerOrderStrict}
+	proof := integerOrderProof{version: table.Version, structVersion: table.StructVersion(), rows: len(rows), kind: integerOrderStrict}
 	start := 0
-	if previous.rows > 0 && previous.column == column && previous.structVersion == proof.structVersion {
-		if previous.rows == len(rows) && previous.version == proof.version {
-			return previous.kind, nil
+	if previous.rows > 0 && previous.rows < len(rows) && previous.structVersion == proof.structVersion {
+		if previous.kind == integerOrderUnsorted {
+			return integerOrderUnsorted, nil
 		}
-		if previous.rows < len(rows) {
-			if previous.kind == integerOrderUnsorted {
-				return integerOrderUnsorted, nil
-			}
-			start, proof.last, proof.kind = previous.rows, previous.last, previous.kind
-		}
+		start, proof.last, proof.kind = previous.rows, previous.last, previous.kind
 	}
 	var phase *queryPhase
 	if env.profile != nil {
@@ -78,28 +94,61 @@ func physicalIntegerOrder(env ExecEnv, table *storage.Table, column int) (intege
 	table.DerivedLock()
 	set := constraintIndexSetOf(table, true)
 	if set.integerOrder == nil {
-		set.integerOrder = new(integerOrderProof)
+		set.integerOrder = make(map[int]integerOrderProof)
 	}
-	*set.integerOrder = proof
+	set.integerOrder[column] = proof
 	table.DerivedUnlock()
 	return proof.kind, nil
+}
+
+// A full scan can be restricted to a contiguous slice when the entire
+// predicate is an integer range. Keep existing index choices and avoid
+// validating a whole table for a scan that can stop at an early LIMIT.
+// The returned column is -1 unless the range covers the complete filter.
+func narrowIntegerRange(env ExecEnv, plan *simpleSelectPlan, verify bool) (int, error) {
+	if plan.where == nil || plan.rowIDs != nil || plan.rows != nil ||
+		len(plan.table.Rows) < minPhysicalOrderRows {
+		return -1, nil
+	}
+	bounds, ok := bindIntegerBounds(plan.where, plan.colIndex)
+	if !ok {
+		return -1, nil
+	}
+	if verify && plan.limit == nil {
+		order, err := physicalIntegerOrder(env, plan.table, bounds.column)
+		if err != nil || order == integerOrderUnsorted {
+			return -1, err
+		}
+	} else {
+		// Streams and limited scans should be able to yield the first
+		// result before the entire column has been inspected.
+		proof := cachedIntegerOrder(plan.table, bounds.column)
+		if !proof.current(plan.table) || proof.kind == integerOrderUnsorted {
+			return -1, nil
+		}
+	}
+	plan.rows = bounds.slice(plan.table.Rows)
+	plan.filterFullyCovered = true
+	return bounds.column, nil
 }
 
 // A verified order makes a deep OFFSET a slice boundary. Reverse traversal
 // requires strict order so equal keys keep their original encounter order.
 func executePhysicalIntegerPage(env ExecEnv, plan *simpleSelectPlan, rows [][]any, out *ColumnarResultSet) (*ResultSet, bool, error) {
-	if len(rows) < minPhysicalOrderRows || plan.rows != nil || plan.rowIDs != nil || plan.where != nil ||
+	if len(rows) < minPhysicalOrderRows || plan.rows != nil || plan.rowIDs != nil ||
 		(plan.limit != nil && *plan.limit < 0) {
 		return nil, false, nil
 	}
 	column, ok := simpleTypedOrderColumn(plan)
-	if !ok || column < 0 || column >= len(plan.table.Cols) {
+	if !ok {
 		return nil, false, nil
 	}
-	switch plan.table.Cols[column].Type {
-	case storage.IntType, storage.Int64Type:
-	default:
-		return nil, false, nil
+	var bounds integerBounds
+	if plan.where != nil {
+		bounds, ok = bindIntegerBounds(plan.where, plan.colIndex)
+		if !ok || bounds.column != column {
+			return nil, false, nil
+		}
 	}
 	order, err := physicalIntegerOrder(env, plan.table, column)
 	if err != nil {
@@ -108,6 +157,9 @@ func executePhysicalIntegerPage(env ExecEnv, plan *simpleSelectPlan, rows [][]an
 	desc := plan.orderBy[0].Desc
 	if order == integerOrderUnsorted || (desc && order != integerOrderStrict) {
 		return nil, false, nil
+	}
+	if plan.where != nil {
+		rows = bounds.slice(rows)
 	}
 	start := 0
 	if plan.offset != nil {
