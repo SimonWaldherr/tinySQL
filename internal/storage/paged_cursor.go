@@ -13,9 +13,10 @@ type PagedRowCursor struct {
 	tenant  string
 	table   string
 
-	indexName string
-	startKey  []byte
-	endKey    []byte
+	indexName  string
+	startKey   []byte
+	endKey     []byte
+	includeKey func([]byte) bool
 
 	resumeKey  []byte
 	resumeSkip int
@@ -56,8 +57,24 @@ func (db *DB) OpenPagedIndexRangeCursor(tenant, table, indexName string, startKe
 	}, true, nil
 }
 
-// NextBatch returns up to limit decoded rows and advances the cursor. A nil
-// error with an empty result means EOF. limit must be positive.
+// FilterNextComponent checks the numeric component after the range column
+// before fetching table rows. prefixBytes is the encoded equality prefix.
+// Leave ambiguous keys to the query's residual predicate.
+func (c *PagedRowCursor) FilterNextComponent(prefixBytes int, bounds IndexNextBounds) {
+	filter := newNextComponentFilter(bounds)
+	if filter == nil {
+		return
+	}
+	c.includeKey = func(key []byte) bool {
+		if len(key) < prefixBytes || !validNumericKey(key[prefixBytes:]) {
+			return true
+		}
+		return !filter.excludes(key[prefixBytes+numericComponentLen:])
+	}
+}
+
+// NextBatch returns up to limit decoded rows and advances the cursor. A
+// filtered batch can be empty before EOF. Use Done to detect completion.
 func (c *PagedRowCursor) NextBatch(limit int) ([][]any, error) {
 	if c == nil || c.done {
 		return nil, nil
@@ -72,8 +89,8 @@ func (c *PagedRowCursor) NextBatch(limit int) ([][]any, error) {
 		return rows, nil
 	}
 
-	rows, nextKey, nextSkip, done, err := c.backend.page.ScanIndexRowsRangeBatch(
-		c.tenant, c.table, c.indexName, c.startKey, c.endKey, c.resumeKey, c.resumeSkip, limit)
+	rows, nextKey, nextSkip, done, err := c.backend.page.ScanFilteredIndexRowsRangeBatch(
+		c.tenant, c.table, c.indexName, c.startKey, c.endKey, c.resumeKey, c.resumeSkip, limit, c.includeKey)
 	if err != nil {
 		return nil, err
 	}

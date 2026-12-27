@@ -22,9 +22,10 @@ comparisons so NaN and reversed bounds behave as before. Two parameter bounds
 can also share a filter, reading their current values on every call. Mixed
 numeric parameter bounds widen only the comparison that uses a REAL bound,
 preserving integer precision on the other side. NULL and uncommon types retain
-the original short-circuit and error behavior. One parameter mixed with a fixed
-bound, mixed fixed integer/float bounds and expression bounds keep the existing
-filters. No mutable execution state is added to the cached plans.
+the original short-circuit and error behavior. A parameter paired with a fixed
+bound now uses the same combined filter. Mixed fixed integer/float bounds and
+expression bounds keep the existing filters. No mutable execution state is
+added to the cached plans.
 
 LENGTH and CHAR_LENGTH check ASCII prefixes eight bytes at a time and decode
 only the remaining suffix. This avoids a second pass over an ASCII prefix when
@@ -115,6 +116,87 @@ The SQL COUNT plan adds 40 bytes (2,640 → 2,680 B/op), with 35 allocations in
 both versions. The unchanged literal-bound COUNT control also varied from
 0.794 to 0.652 ms, reinforcing the timing limitation above. NULL bounds retain
 the old errors and required column access even for malformed short rows.
+
+## Parameterized searches
+
+For simple scans, `LIKE ?` and `ILIKE ?` look up the pattern matcher once
+per execution. Explicit `ESCAPE` and `GLOB` keep their existing evaluators.
+For `column IN (?, …)`, the scan builds a membership test from the current
+arguments. Integer lists with more than four entries can use a 64-bit mask
+when the largest and smallest values differ by at most 63 and all values
+are strictly between −2⁵³ and 2⁵³. Lists containing NULL use the existing
+membership logic to preserve `NOT IN` behavior.
+
+The following benchmark counts matching rows in a 100,000-row table. It
+measures a prefix pattern, eight text values and a numeric range with a
+fixed lower bound and a parameterized upper bound. Parsing and setup are
+outside the timed loop.
+
+```sh
+go test ./internal/engine -run '^$' -bench '^BenchmarkBoundPredicateScan$' -cpu=1 -count=3 -benchtime=200ms -benchmem
+```
+
+## Place names and category search
+
+For `name ILIKE '%cafe%' OR name ILIKE '%café%'`, a Shift-And matcher
+checks both spellings in one pass over the name. The same optimization
+applies to longer OR chains of positive substring tests on one column
+when the terms fit in 64 Unicode code points in total. Other patterns
+retain the individual matchers. Unicode comparisons use the existing
+lowercase rules, including mappings that change the UTF-8 byte length.
+
+A single short substring search can use `strings.Contains` directly on
+lowercase ASCII fields. For mixed case or Unicode, the matcher lowercases
+each character as it reads it. A raw filter such as
+`LOWER(category) LIKE '%parking%'` can use the same path when the pattern
+is already lowercase.
+
+`BenchmarkPlaceSearch` measures four rows per iteration with compilation
+outside the timed loop. It covers normalized text, mixed-case addresses,
+four alternative names and a category filter.
+
+```sh
+go test ./internal/engine -run '^$' -bench '^BenchmarkPlaceSearch$' -benchmem -cpu=1 -count=3
+```
+
+## Indexed batches and joins
+
+A positive `IN` list on a single indexed column can use one index selection
+for all its keys. The planner considers up to `max(64, row_count / 16)`
+literal or bound keys. It abandons the lookup if the candidate list grows
+beyond `max(64, row_count / 4)` before deduplication. Candidates return in
+table order and the full filter still runs. This also preserves the order
+of a page selected with `LIMIT` and `OFFSET`.
+
+Simple two-table inner joins can use these candidates on either input.
+When the left input is small enough, the join probes a warm primary or
+unique key index on the right and keeps only matching keys. The reduced
+lookup belongs to the current execution. A new parameter set or a change
+to either table can select a different set of rows.
+
+For read-only paged streams, an index on `(kind, x, y)` can check the
+second coordinate before loading a row from the table.
+
+```sql
+SELECT id FROM points
+WHERE kind = ? AND x BETWEEN ? AND ? AND y BETWEEN ? AND ?;
+```
+
+The cursor walks the selected x interval. Keys with an unambiguous numeric
+y value outside the window need no table lookup. Other keys still go
+through the row filter. A sparse window yields after 1,024 index keys so
+the stream can check for cancellation even when no rows match.
+
+The ID benchmark queries one million rows. The join selects 128 keys
+from two tables of 250,000 rows each. Both start with populated primary
+key indexes. The streaming benchmark reopens a 100,000-point database
+read-only and reports how many rows reach the filter for a window with
+150 matches in a band of 50,000 points.
+
+```sh
+go test ./internal/engine -run '^$' -benchmem -cpu=1 -count=3 -benchtime=300ms \
+  -bench '^Benchmark(IndexedPlaceIDs|JoinPlaceIDs|PagedViewport)$'
+```
 
 ## Length filters
 

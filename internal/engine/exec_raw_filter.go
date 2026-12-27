@@ -13,6 +13,8 @@ import (
 	"math/bits"
 	"strconv"
 	"strings"
+
+	"github.com/SimonWaldherr/tinySQL/internal/bson"
 )
 
 // bindSimplePlanClock runs only on an execution-private plan. Cached filters
@@ -258,6 +260,11 @@ func buildRawExprFilter(colIndex map[string]int, e Expr) func([]any) (bool, erro
 	if !isSimpleRawExpr(e) || exprHasRowAwareFuncCall(e) {
 		return nil
 	}
+	// simplePlanCacheSafe excludes parameterized LIKE and IN. Bind them
+	// once per scan here, preserving the original AND/OR evaluation order.
+	if filter := bindScanPredicate(colIndex, e); filter != nil {
+		return filter
+	}
 	if filter := buildRawConversionFilter(colIndex, e); filter != nil {
 		return filter
 	}
@@ -460,6 +467,9 @@ func buildRawOrFilter(colIndex map[string]int, leftExpr, rightExpr Expr) func([]
 		return filter
 	}
 	if filter := buildRawEqualityOrFilter(colIndex, leftExpr, rightExpr); filter != nil {
+		return filter
+	}
+	if filter := bindSubstringAlternatives(colIndex, leftExpr, rightExpr); filter != nil {
 		return filter
 	}
 	left := buildRawFilterSpecialized(colIndex, leftExpr)
@@ -738,6 +748,47 @@ func buildBoundLiteralFilter(colIdx int, op string, literal *Literal) func([]any
 	}
 }
 
+// Only use these matchers when the plan will not outlive the bindings.
+func bindScanPredicate(columns map[string]int, expr Expr) func([]any) (bool, error) {
+	switch ex := expr.(type) {
+	case *LikeExpr:
+		return bindScanLike(columns, ex)
+	case *InExpr:
+		return bindColumnIn(columns, ex, true)
+	}
+	return nil
+}
+
+func bindScanLike(columns map[string]int, ex *LikeExpr) func([]any) (bool, error) {
+	pat, ok := ex.Pattern.(*Literal)
+	if !ok || ex.GlobStyle || ex.Escape != nil {
+		return nil
+	}
+	input, insensitive := ex.Expr, ex.CaseInsensitive
+	// LOWER(x) LIKE a lowercase pattern has the same semantics as ILIKE.
+	// Keep uppercase case-sensitive patterns unchanged.
+	if call, ok := input.(*FuncCall); ok && call.Name == "LOWER" && len(call.Args) == 1 && call.Over == nil && call.Filter == nil {
+		if pattern, ok := pat.Val.(string); ok && pattern == strings.ToLower(pattern) {
+			input, insensitive = call.Args[0], true
+		}
+	}
+	value := compileRawValue(columns, input)
+	if value == nil {
+		return nil
+	}
+	var match func(string) bool
+	if pat.Val != nil {
+		match = compileCachedLikeMatcher(valueText(pat.Val), insensitive)
+	}
+	return func(raw []any) (bool, error) {
+		v, err := value(raw)
+		if err != nil || v == nil || match == nil {
+			return false, err
+		}
+		return match(valueText(v)) != ex.Negate, nil
+	}
+}
+
 func buildRawFilterLike(colIndex map[string]int, ex *LikeExpr) func([]any) (bool, error) {
 	ref, isRef := ex.Expr.(*VarRef)
 	if !isRef {
@@ -1011,23 +1062,46 @@ func buildRawFilterContains(colIndex map[string]int, ex *FuncCall) func([]any) (
 }
 
 func buildRawFilterIn(colIndex map[string]int, ex *InExpr) func([]any) (bool, error) {
-	ref, isRef := ex.Expr.(*VarRef)
-	if !isRef {
+	return bindColumnIn(colIndex, ex, false)
+}
+
+func bindColumnIn(columns map[string]int, ex *InExpr, scanLocal bool) func([]any) (bool, error) {
+	ref, ok := ex.Expr.(*VarRef)
+	if !ok || ex.Subquery {
 		return nil
 	}
-	colIdx, ok := colIndex[strings.ToLower(ref.Name)]
+	column, ok := columns[strings.ToLower(ref.Name)]
 	if !ok {
 		return nil
 	}
-	litVals := make([]any, 0, len(ex.Values))
-	for _, v := range ex.Values {
-		lit, ok := v.(*Literal)
-		if !ok || lit.Parameter {
+	for _, item := range ex.Values {
+		lit, ok := item.(*Literal)
+		if !ok || (lit.Parameter && !scanLocal) {
 			return nil
 		}
-		litVals = append(litVals, lit.Val)
 	}
-	return buildInFilter(colIdx, litVals, ex.Negate)
+	var small [8]any
+	values := small[:]
+	if len(ex.Values) > len(values) {
+		values = make([]any, len(ex.Values))
+	}
+	for i, item := range ex.Values {
+		values[i] = comparisonValue(item.(*Literal).Val)
+	}
+	test := buildInFilter(column, values[:len(ex.Values)], ex.Negate)
+	if !scanLocal {
+		return test
+	}
+	return func(raw []any) (bool, error) {
+		if column < 0 || column >= len(raw) {
+			return false, fmt.Errorf("column %q is out of range", ref.Name)
+		}
+		if _, wrapped := raw[column].(bson.Value); wrapped {
+			result, err := evalRawIn(&simpleSelectPlan{colIndex: columns}, raw, ex)
+			return toTri(result) == tvTrue, err
+		}
+		return test(raw)
+	}
 }
 
 // reverseComparisonOp reverses the direction of a comparison operator,
@@ -1417,7 +1491,7 @@ func buildCompiledGlobFilter(colIdx int, pattern string, caseInsensitive, negate
 }
 
 // buildInFilter builds a fast set-membership closure for col IN (litVals).
-// Small lists use direct comparisons; larger lists use typed maps.
+// Small lists use direct comparisons. Dense integer IDs fit in a bit mask.
 func buildInFilter(colIdx int, litVals []any, negate bool) func([]any) (bool, error) {
 	if len(litVals) == 1 {
 		op := "="
@@ -1430,6 +1504,8 @@ func buildInFilter(colIdx int, litVals []any, negate bool) func([]any) (bool, er
 		if filter := buildSmallInFilter(colIdx, litVals, negate); filter != nil {
 			return filter
 		}
+	} else if filter := buildIntegerMaskFilter(colIdx, litVals, negate); filter != nil {
+		return filter
 	}
 	hasNull := false
 	// Absent domains need no set; their nil-map lookups simply do not match.
@@ -1440,6 +1516,19 @@ func buildInFilter(colIdx int, litVals []any, negate bool) func([]any) (bool, er
 	var numeric map[float64]struct{}
 	var texts map[string]struct{}
 	var other []any
+	// Bound text IDs commonly arrive in large batches. Size the set
+	// once, without reserving a full set for each possible value type.
+	if len(litVals) > 8 {
+		n := 0
+		for _, v := range litVals {
+			if _, ok := v.(string); ok {
+				n++
+			}
+		}
+		if n > 0 {
+			texts = make(map[string]struct{}, n)
+		}
+	}
 	for _, v := range litVals {
 		switch x := v.(type) {
 		case nil:

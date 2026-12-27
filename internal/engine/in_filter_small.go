@@ -112,3 +112,47 @@ func buildSmallInFilter(col int, values []any, negate bool) func([]any) (bool, e
 		}
 	}
 }
+
+// An integer list spanning at most 64 consecutive values fits in one word.
+// Stay inside the exactly representable interval so that a float probe has
+// the same membership as the ordinary rounded-integer lookup.
+func buildIntegerMaskFilter(col int, values []any, negate bool) func([]any) (bool, error) {
+	var low, high int64
+	for i, v := range values {
+		n, ok := rangeIntegerBound(v)
+		if !ok || n <= -1<<53 || n >= 1<<53 {
+			return nil
+		}
+		if i == 0 {
+			low, high = n, n
+		}
+		low, high = min(low, n), max(high, n)
+		if high-low >= 64 {
+			return nil
+		}
+	}
+	var mask uint64
+	for _, v := range values {
+		n, _ := rangeIntegerBound(v)
+		mask |= uint64(1) << (n - low)
+	}
+	return func(raw []any) (bool, error) {
+		var n int64
+		switch v := raw[col].(type) {
+		case nil:
+			return false, nil
+		case int:
+			n = int64(v)
+		case int64:
+			n = v
+		case float64:
+			if !(v >= float64(low) && v <= float64(high)) || float64(int64(v)) != v {
+				return negate, nil
+			}
+			n = int64(v)
+		default:
+			return negate, nil
+		}
+		return (mask&(uint64(1)<<uint64(n-low)) != 0) != negate, nil
+	}
+}

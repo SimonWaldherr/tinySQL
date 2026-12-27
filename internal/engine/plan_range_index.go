@@ -201,6 +201,14 @@ func integerRangePagePredicatesCovered(plan *simpleSelectPlan, seek *rangeIndexP
 // whose next column carries a usable range, preferring the longest equality
 // prefix and then the most constrained range.
 func selectRangeIndex(table *storage.Table, colIndex map[string]int, where Expr) (*rangeIndexPlan, bool) {
+	return selectRangeIndexWithBounds(table, colIndex, where, rangeBoundsForColumn)
+}
+
+// A loaded table can inspect the stored numeric types. A paged stream has
+// only the schema. Both use the same index ranking and second-axis checks.
+type rangeBoundResolver func(*storage.Table, int, rangeTerm) (storage.IndexRangeBound, storage.IndexRangeBound, bool)
+
+func selectRangeIndexWithBounds(table *storage.Table, colIndex map[string]int, where Expr, bounds rangeBoundResolver) (*rangeIndexPlan, bool) {
 	if where == nil || table == nil || len(table.Indexes) == 0 {
 		return nil, false
 	}
@@ -245,7 +253,7 @@ func selectRangeIndex(table *storage.Table, colIndex map[string]int, where Expr)
 			if !ok || !term.bounded() {
 				break
 			}
-			lo, hi, ok := rangeBoundsForColumn(table, pos, *term)
+			lo, hi, ok := bounds(table, pos, *term)
 			if !ok {
 				break
 			}
@@ -257,7 +265,7 @@ func selectRangeIndex(table *storage.Table, colIndex map[string]int, where Expr)
 				predicates: append(append([]string(nil), predicates...), rangePredicateText(column, lo, hi)),
 				rangeCol:   column,
 			}
-			plan.next = nextColumnBounds(table, idx, colPos+1, equalities, ranges)
+			plan.next = nextColumnBounds(table, idx, colPos+1, equalities, ranges, bounds)
 			usable = true
 			break
 		}
@@ -287,7 +295,7 @@ func selectRangeIndex(table *storage.Table, colIndex map[string]int, where Expr)
 // index -- or nil. Only a column with its own safe numeric bounds qualifies, by
 // the same rule as the range column itself; equality on it is left to the
 // residual filter.
-func nextColumnBounds(table *storage.Table, idx *storage.SecondaryIndex, colPos int, equalities map[int]any, ranges map[int]*rangeTerm) *storage.IndexNextBounds {
+func nextColumnBounds(table *storage.Table, idx *storage.SecondaryIndex, colPos int, equalities map[int]any, ranges map[int]*rangeTerm, bounds rangeBoundResolver) *storage.IndexNextBounds {
 	if colPos >= len(idx.Columns) {
 		return nil
 	}
@@ -302,7 +310,7 @@ func nextColumnBounds(table *storage.Table, idx *storage.SecondaryIndex, colPos 
 	if !ok || !term.bounded() {
 		return nil
 	}
-	lo, hi, ok := rangeBoundsForColumn(table, pos, *term)
+	lo, hi, ok := bounds(table, pos, *term)
 	if !ok {
 		return nil
 	}

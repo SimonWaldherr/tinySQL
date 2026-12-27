@@ -41,6 +41,18 @@ func compileLikeStringMatcher(pattern string, insensitive bool) func(string) boo
 			if insensitive && len(parts) == 2 && parts[0] == "" {
 				return func(s string) bool { return lowerSuffixStart(s, parts[1]) >= 0 }
 			}
+			if insensitive && len(parts) == 3 && parts[0] == "" && parts[2] == "" {
+				var search lowerSearch
+				if search.add(parts[1]) {
+					needle := parts[1]
+					return func(text string) bool {
+						if isLowerASCIIText(text) {
+							return strings.Contains(text, needle)
+						}
+						return search.contains(text)
+					}
+				}
+			}
 			match = compileLikeLiteralParts(parts)
 		} else {
 			if anchored := compileLikeAnchoredMatcher(pat, insensitive); anchored != nil {

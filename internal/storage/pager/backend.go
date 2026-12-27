@@ -1111,6 +1111,13 @@ func (pb *PageBackend) scanIndexEncodedRowsByRoot(tableRoot, indexRoot PageID, i
 // A full batch may conservatively leave done false even at EOF. Calling it
 // once more with the returned cursor establishes EOF without dropping rows.
 func (pb *PageBackend) ScanIndexRowsRangeBatch(tenant, table, indexName string, startKey, endKey, resumeKey []byte, skipAtResumeKey, limit int) (rows [][]any, nextKey []byte, nextSkip int, done bool, err error) {
+	return pb.ScanFilteredIndexRowsRangeBatch(tenant, table, indexName, startKey, endKey, resumeKey, skipAtResumeKey, limit, nil)
+}
+
+// ScanFilteredIndexRowsRangeBatch applies an internal key predicate before
+// following row locators. The predicate runs under the pager lock and must
+// neither retain the key nor call back into the pager.
+func (pb *PageBackend) ScanFilteredIndexRowsRangeBatch(tenant, table, indexName string, startKey, endKey, resumeKey []byte, skipAtResumeKey, limit int, include func([]byte) bool) (rows [][]any, nextKey []byte, nextSkip int, done bool, err error) {
 	if limit <= 0 {
 		return nil, nil, 0, false, fmt.Errorf("scan index batch limit must be positive")
 	}
@@ -1149,7 +1156,22 @@ func (pb *PageBackend) ScanIndexRowsRangeBatch(tenant, table, indexName string, 
 	defer lookup.close()
 	var scanErr error
 	full := false
+	visited := 0
 	err = indexTree.ScanRange(start, endKey, func(key, value []byte) bool {
+		if include != nil {
+			// A sparse window may reject millions of keys. Yield to the
+			// consumer for cancellation and release the lock between batches.
+			const maxBatchKeys = 1024
+			if visited == maxBatchKeys {
+				nextKey = bytes.Clone(key)
+				full = true
+				return false
+			}
+			visited++
+			if !include(key) {
+				return true
+			}
+		}
 		ids, decodeErr := rowLocatorPayload(value)
 		if decodeErr != nil {
 			scanErr = decodeErr

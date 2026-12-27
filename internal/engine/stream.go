@@ -969,6 +969,9 @@ func streamPagedSimpleSelectPlan(stream *ResultStream, plan *simpleSelectPlan, d
 	if !ok || cursor == nil {
 		return fmt.Errorf("paged stream source is unavailable")
 	}
+	if source.next != nil {
+		cursor.FilterNextComponent(source.prefixBytes, *source.next)
+	}
 
 	offset := 0
 	if plan.offset != nil && *plan.offset > 0 {

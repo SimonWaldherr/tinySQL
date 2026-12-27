@@ -95,3 +95,34 @@ func BenchmarkIndexRangeBatchLargePosting(b *testing.B) {
 		})
 	}
 }
+
+func TestFilteredIndexBatchResumesWithinPosting(t *testing.T) {
+	const count = 1100
+	reader := indexedPostingFixture(t, count, 1)
+	include := func(key []byte) bool { return string(key) == "a" }
+	var resume []byte
+	var skip, seen int
+	for {
+		rows, next, nextSkip, done, err := reader.ScanFilteredIndexRowsRangeBatch(
+			"default", "events", "by_group", nil, nil, resume, skip, 31, include)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			if row[0] != float64(seen) {
+				t.Fatalf("row %d: %v", seen, row)
+			}
+			seen++
+		}
+		if done {
+			break
+		}
+		if nextSkip <= skip {
+			t.Fatal("cursor did not advance")
+		}
+		resume, skip = next, nextSkip
+	}
+	if seen != count {
+		t.Fatalf("got %d rows, want %d", seen, count)
+	}
+}

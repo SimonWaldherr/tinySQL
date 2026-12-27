@@ -64,17 +64,6 @@ func TestRawRangeFilterDeclinesUnsafeShapes(t *testing.T) {
 			t.Fatalf("unsafe shape compiled: %s", predicate)
 		}
 	}
-	for _, lowerParameter := range []bool{false, true} {
-		expr := mustParse("SELECT v FROM t WHERE v BETWEEN 1 AND 3").(*Select).Where.(*Binary)
-		bound := expr.Right.(*Binary).Right.(*Literal)
-		if lowerParameter {
-			bound = expr.Left.(*Binary).Right.(*Literal)
-		}
-		bound.Parameter = true
-		if buildRawRangeFilter(columns, expr.Left, expr.Right, false) != nil {
-			t.Fatal("parameter value captured")
-		}
-	}
 }
 
 func TestRawRangeFilterCachedParameters(t *testing.T) {

@@ -28,7 +28,10 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 			return nil, ok, err
 		}
 	}
-	leftRows := plan.left.Rows
+	leftRows, err := plan.probeRows(env.ctx, s.Where)
+	if err != nil {
+		return nil, true, err
+	}
 	leftFilter := plan.leftFilter
 	var bounds joinIntegerBounds
 	var useIntBounds bool
@@ -64,7 +67,7 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 	if env.profile != nil {
 		_, lookupPhase = startQueryPhase(env, "JOIN LOOKUP", "build or reuse right index; distinct keys")
 	}
-	rightByKey, err := plan.rightRowsByKey(env.ctx)
+	rightByKey, err := plan.rightIndexForProbe(env.ctx, leftRows, s.Where)
 	if err != nil {
 		lookupPhase.finish(0)
 		return nil, true, err
@@ -80,7 +83,7 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 		defer probePhase.finish(-1)
 	}
 
-	capacity := min(len(leftRows), len(plan.right.Rows))
+	capacity := min(len(leftRows), len(rightByKey.rows))
 	var outRows []Row
 	if columns != nil && directJoinColumnarProjections(plan.projs) {
 		if leftFilter == nil && plan.where == nil && rightByKey.next == nil &&
@@ -244,7 +247,7 @@ func (p *simpleJoinPlan) rightRowsByKey(ctx context.Context) (*simpleJoinRightIn
 	if cache.table == p.right && cache.version == p.right.Version {
 		return cache.index, nil
 	}
-	index, err := p.buildRightIndex(ctx)
+	index, err := p.buildRightIndex(ctx, p.right.Rows)
 	if err != nil {
 		return nil, err
 	}
@@ -257,8 +260,7 @@ func (p *simpleJoinPlan) rightRowsByKey(ctx context.Context) (*simpleJoinRightIn
 	return index, nil
 }
 
-func (p *simpleJoinPlan) buildRightIndex(ctx context.Context) (*simpleJoinRightIndex, error) {
-	rows := p.right.Rows
+func (p *simpleJoinPlan) buildRightIndex(ctx context.Context, rows [][]any) (*simpleJoinRightIndex, error) {
 	index := &simpleJoinRightIndex{rows: rows}
 	// A selective filter can leave very few keys in a wide range. Keep
 	// its sampled hash build so the predicate still runs once per row.
@@ -574,6 +576,11 @@ func buildSimpleJoinSideFilter(colIndex map[string]int, terms []Expr) (func([]an
 			continue
 		}
 		filter := buildRawFilterSpecialized(colIndex, term)
+		// Parameterized join plans are execution-local. Bind list and
+		// pattern parameters before probing, as for a single-table scan.
+		if filter == nil {
+			filter = bindScanPredicate(colIndex, term)
+		}
 		if filter == nil {
 			residual = append(residual, term)
 			continue

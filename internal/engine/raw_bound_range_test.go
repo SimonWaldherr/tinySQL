@@ -34,27 +34,35 @@ func TestRawBoundRangeFilterRebinding(t *testing.T) {
 		}
 		// Compile before binding any values, then repeatedly change their
 		// values and types, as a cached prepared statement does.
-		lo, hi := &Literal{Parameter: true}, &Literal{Parameter: true}
-		left := &Binary{Op: lowerOp, Left: &VarRef{Name: "V"}, Right: lo}
-		right := &Binary{Op: upperOp, Left: &VarRef{Name: "t.v"}, Right: hi}
-		filter := buildRawRangeFilter(columns, left, right, outside)
-		if filter == nil {
-			t.Fatal("parameter range did not compile")
-		}
-		original := separateRangeComparisons(buildRawComparisonFilter(columns, left), buildRawComparisonFilter(columns, right), outside)
-		for _, pair := range bounds {
-			lo.Val, hi.Val = pair[0], pair[1]
-			for _, value := range values {
-				// The general decimal comparator cannot represent nonfinite
-				// floating-point bounds; those combinations are not supported.
-				if _, decimal := value.(*big.Rat); decimal && (nonfiniteRangeBound(pair[0]) || nonfiniteRangeBound(pair[1])) {
-					continue
+		for _, params := range [][2]bool{{true, true}, {true, false}, {false, true}} {
+			lo, hi := &Literal{Parameter: params[0]}, &Literal{Parameter: params[1]}
+			left := &Binary{Op: lowerOp, Left: &VarRef{Name: "V"}, Right: lo}
+			right := &Binary{Op: upperOp, Left: &VarRef{Name: "t.v"}, Right: hi}
+			filter := buildRawRangeFilter(columns, left, right, outside)
+			if filter == nil {
+				t.Fatal("parameter range did not compile")
+			}
+			for _, pair := range bounds {
+				lo.Val, hi.Val = pair[0], pair[1]
+				if !lo.Parameter || !hi.Parameter {
+					filter = buildRawRangeFilter(columns, left, right, outside)
+					if filter == nil {
+						t.Fatal("mixed range did not compile")
+					}
 				}
-				raw := []any{value}
-				want, wantErr := original(raw)
-				got, gotErr := filter(raw)
-				if got != want || fmt.Sprint(gotErr) != fmt.Sprint(wantErr) {
-					t.Fatalf("value=%v (%T), bounds=%v outside=%v: got %v/%v, want %v/%v", value, value, pair, outside, got, gotErr, want, wantErr)
+				original := separateRangeComparisons(buildRawComparisonFilter(columns, left), buildRawComparisonFilter(columns, right), outside)
+				for _, value := range values {
+					// The general decimal comparator cannot represent nonfinite
+					// floating-point bounds; those combinations are not supported.
+					if _, decimal := value.(*big.Rat); decimal && (nonfiniteRangeBound(pair[0]) || nonfiniteRangeBound(pair[1])) {
+						continue
+					}
+					raw := []any{value}
+					want, wantErr := original(raw)
+					got, gotErr := filter(raw)
+					if got != want || fmt.Sprint(gotErr) != fmt.Sprint(wantErr) {
+						t.Fatalf("value=%v (%T), bounds=%v outside=%v: got %v/%v, want %v/%v", value, value, pair, outside, got, gotErr, want, wantErr)
+					}
 				}
 			}
 		}

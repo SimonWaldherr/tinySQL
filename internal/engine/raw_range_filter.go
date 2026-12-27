@@ -34,10 +34,7 @@ func buildRawRangeFilter(colIndex map[string]int, leftExpr, rightExpr Expr, outs
 		return nil
 	}
 	if lo.Parameter || hi.Parameter {
-		if lo.Parameter && hi.Parameter {
-			return buildBoundRangeFilter(column, lo, hi, outside)
-		}
-		return nil
+		return buildBoundRangeFilter(column, lo, hi, outside)
 	}
 	if low, ok := rangeIntegerBound(lo.Val); ok {
 		if high, ok := rangeIntegerBound(hi.Val); ok {
@@ -78,8 +75,17 @@ func buildBoundRangeFilter(column int, lo, hi *Literal, outside bool) func([]any
 	if outside {
 		lowerOp, upperOp = "<", ">"
 	}
-	lower := buildBoundLiteralFilter(column, lowerOp, lo)
-	upper := buildBoundLiteralFilter(column, upperOp, hi)
+	// A fixed endpoint uses its original literal comparator on fallback.
+	// In particular, incomparable values can behave differently from a
+	// dynamically bound comparison.
+	comparison := func(op string, lit *Literal) func([]any) (bool, error) {
+		if lit.Parameter {
+			return buildBoundLiteralFilter(column, op, lit)
+		}
+		return buildColLiteralFilter(column, op, lit.Val)
+	}
+	lower := comparison(lowerOp, lo)
+	upper := comparison(upperOp, hi)
 	return func(raw []any) (bool, error) {
 		value := raw[column]
 		if lo.Val == nil {

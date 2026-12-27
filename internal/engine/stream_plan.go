@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"strings"
 	"sync"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -26,11 +25,13 @@ func releaseStreamPlan(plan *simpleSelectPlan) {
 // latter was the old PagedIndexRows path and forced all matching BLOBs into
 // memory before ResultStream could produce even one row.
 type pagedSimpleSelectSource struct {
-	tenant    string
-	table     string
-	indexName string
-	startKey  []byte
-	endKey    []byte
+	tenant      string
+	table       string
+	indexName   string
+	startKey    []byte
+	endKey      []byte
+	prefixBytes int
+	next        *storage.IndexNextBounds
 }
 
 // buildStreamingSimpleSelectPlanInto is the direct-stream counterpart of
@@ -79,7 +80,7 @@ func buildStreamingSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *
 		plan.indexPredicatesAreColumns = true
 		plan.residualFilter = residual
 		plan.coveringIndex = projectionsCoveredByIndex(plan.projs, idx, metadata)
-	} else if rangePlan, haveRange := selectPagedStreamRangeIndex(metadata, plan.colIndex, s.Where); haveRange {
+	} else if rangePlan, haveRange := selectRangeIndexWithBounds(metadata, plan.colIndex, s.Where, pagedStreamRangeBounds); haveRange {
 		prefix := append([]any(nil), rangePlan.prefix...)
 		prefixKey := storage.CanonicalIndexKey(prefix)
 		if rangePlan.lo.Absent {
@@ -94,6 +95,8 @@ func buildStreamingSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *
 			source.endKey = append(end, 0xff)
 		}
 		source.indexName = rangePlan.index.Name
+		source.prefixBytes = len(prefixKey)
+		source.next = rangePlan.next
 		plan.scanType = "PAGED INDEX RANGE SCAN"
 		plan.indexName = rangePlan.index.Name
 		plan.indexPredicates = rangePlan.predicates
@@ -109,76 +112,10 @@ func buildStreamingSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *
 	return true, nil
 }
 
-// selectPagedStreamRangeIndex is the metadata-only counterpart of
-// selectRangeIndex. A paged serving artifact intentionally has no table rows
-// resident, so it cannot build numericColumnProfile. Restrict it to declared
-// integer/real columns whose storage coercion fixes one canonical index tag;
-// ambiguous NUMERIC/FLOAT64 columns retain the safe paged table scan.
-func selectPagedStreamRangeIndex(table *storage.Table, colIndex map[string]int, where Expr) (*rangeIndexPlan, bool) {
-	if table == nil || where == nil || len(table.Indexes) == 0 {
-		return nil, false
-	}
-	ranges := make(map[int]*rangeTerm)
-	collectRangeTerms(where, colIndex, ranges)
-	if len(ranges) == 0 {
-		return nil, false
-	}
-	equalities := make(map[int]any)
-	collectEqualityTerms(where, colIndex, equalities)
-
-	var best *rangeIndexPlan
-	bestScore := -1
-	for _, name := range sortedIndexNames(table) {
-		index := table.Indexes[name]
-		if index == nil || len(index.Columns) == 0 {
-			continue
-		}
-		prefix := make([]any, 0, len(index.Columns))
-		predicates := make([]string, 0, len(index.Columns))
-		for _, column := range index.Columns {
-			pos, err := table.ColIndex(column)
-			if err != nil {
-				break
-			}
-			if value, ok := equalities[pos]; ok {
-				if isNumericSQLValue(value) && !numericPagedIndexSeekSafe(table.Cols[pos], value) {
-					break
-				}
-				prefix = append(prefix, value)
-				predicates = append(predicates, column+" = ?")
-				continue
-			}
-			term, ok := ranges[pos]
-			if !ok || !term.bounded() {
-				break
-			}
-			lo, hi, ok := pagedStreamRangeBounds(table.Cols[pos], *term)
-			if !ok {
-				break
-			}
-			candidate := &rangeIndexPlan{
-				index:      index,
-				prefix:     append([]any(nil), prefix...),
-				lo:         lo,
-				hi:         hi,
-				predicates: append(append([]string(nil), predicates...), rangePredicateText(column, lo, hi)),
-				rangeCol:   column,
-			}
-			score := len(prefix) * 2
-			if !lo.Absent && !hi.Absent {
-				score++
-			}
-			if score > bestScore || (score == bestScore && best != nil && strings.Compare(strings.ToLower(index.Name), strings.ToLower(best.index.Name)) < 0) {
-				best, bestScore = candidate, score
-			}
-			break // a range consumes the next index component
-		}
-	}
-	return best, best != nil
-}
-
-func pagedStreamRangeBounds(column storage.Column, term rangeTerm) (storage.IndexRangeBound, storage.IndexRangeBound, bool) {
-	wantFloat, ok := pagedStreamRangeKind(column)
+// Read-only paged tables expose no rows for profiling. Only use numeric
+// columns whose declared storage determines their index encoding.
+func pagedStreamRangeBounds(table *storage.Table, pos int, term rangeTerm) (storage.IndexRangeBound, storage.IndexRangeBound, bool) {
+	wantFloat, ok := pagedStreamRangeKind(table.Cols[pos])
 	if !ok {
 		return term.lo, term.hi, false
 	}
@@ -187,6 +124,11 @@ func pagedStreamRangeBounds(column storage.Column, term rangeTerm) (storage.Inde
 			return bound, true
 		}
 		if !isNumericSQLValue(bound.Value) {
+			return bound, false
+		}
+		// At and above 2^53 more than one integer can compare equal to
+		// the same float. Narrowing that bound can discard matching IDs.
+		if f, real := bound.Value.(float64); real && !wantFloat && (f <= -0x1p53 || f >= 0x1p53) {
 			return bound, false
 		}
 		value, ok := coerceRangeBound(bound.Value, wantFloat)

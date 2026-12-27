@@ -46,13 +46,17 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select, columns *Columna
 		_, lookupPhase = startQueryPhase(env, "JOIN LOOKUP", "build or reuse right index; distinct keys")
 		defer lookupPhase.finish(-1)
 	}
-	rightByKey, err := plan.join.rightRowsByKey(env.ctx)
+	leftRows, err := plan.join.probeRows(env.ctx, s.Where)
+	if err != nil {
+		return nil, true, err
+	}
+	rightByKey, err := plan.join.rightIndexForProbe(env.ctx, leftRows, s.Where)
 	if err != nil {
 		return nil, true, err
 	}
 	lookupPhase.finish(int64(rightByKey.distinct))
 	if plan.compactCount {
-		return executeSimpleJoinCountStarFastPath(env, plan, rightByKey)
+		return executeSimpleJoinCountStarFastPath(env, plan, leftRows, rightByKey)
 	}
 
 	var probePhase *queryPhase
@@ -76,7 +80,7 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select, columns *Columna
 	// Slots refer to one-based encounter positions in groups.order. A
 	// dimension group without a match keeps the zero value and needs no state.
 	var groupPositions [maxRightJoinTextRows]uint16
-	for i, left := range plan.join.left.Rows {
+	for i, left := range leftRows {
 		// Check context cancellation every 64 rows to reduce channel-select overhead.
 		if i&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
@@ -223,7 +227,7 @@ type simpleJoinCountState struct {
 	count      int
 }
 
-func executeSimpleJoinCountStarFastPath(env ExecEnv, plan *simpleJoinAggregatePlan, rightByKey *simpleJoinRightIndex) (*ResultSet, bool, error) {
+func executeSimpleJoinCountStarFastPath(env ExecEnv, plan *simpleJoinAggregatePlan, leftRows [][]any, rightByKey *simpleJoinRightIndex) (*ResultSet, bool, error) {
 	var probePhase *queryPhase
 	if env.profile != nil {
 		_, probePhase = startQueryPhase(env, "JOIN PROBE/FILTER/AGGREGATE", "raw equi-join compact COUNT(*)")
@@ -270,7 +274,7 @@ func executeSimpleJoinCountStarFastPath(env ExecEnv, plan *simpleJoinAggregatePl
 	// A left group is constant across the bucket. Side filters have already
 	// been applied, so a join with no residual needs only its match count.
 	group := plan.groupBy[0]
-	for i, left := range plan.join.left.Rows {
+	for i, left := range leftRows {
 		if i&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
 				return nil, true, err
