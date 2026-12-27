@@ -387,6 +387,7 @@ func sysColumnsRows(env ExecEnv) []Row {
 				continue
 			}
 			schema, tableName := splitObjectName(t.Name)
+			primary := compositePrimaryKey(t)
 			for i, c := range t.Cols {
 				r := make(Row)
 				putVal(r, "tenant", tn)
@@ -396,8 +397,12 @@ func sysColumnsRows(env ExecEnv) []Row {
 				putVal(r, "name", c.Name)
 				putVal(r, "position", i+1)
 				putVal(r, "data_type", c.Type.String())
-				putVal(r, "constraint", constraintStr(c.Constraint))
-				putVal(r, "is_nullable", c.Constraint != storage.PrimaryKey)
+				constraint := c.Constraint
+				if primaryKeyOrdinal(c, primary) != 0 {
+					constraint = storage.PrimaryKey
+				}
+				putVal(r, "constraint", constraintStr(constraint))
+				putVal(r, "is_nullable", constraint != storage.PrimaryKey && !c.NotNull)
 				if c.ForeignKey != nil {
 					putVal(r, "fk_table", c.ForeignKey.Table)
 					putVal(r, "fk_column", c.ForeignKey.Column)
@@ -422,25 +427,31 @@ func sysConstraintsRows(env ExecEnv) []Row {
 				continue
 			}
 			schema, tableName := splitObjectName(t.Name)
+			primary := compositePrimaryKey(t)
 			for _, c := range t.Cols {
-				if c.Constraint == storage.NoConstraint {
-					continue
+				add := func(kind storage.ConstraintType) {
+					r := make(Row)
+					putVal(r, "tenant", tn)
+					putVal(r, "schema", schema)
+					putVal(r, "table_name", tableName)
+					putVal(r, "full_table_name", catalogDisplayName(schema, tableName))
+					putVal(r, "column_name", c.Name)
+					putVal(r, "constraint_type", constraintStr(kind))
+					if kind == storage.ForeignKey && c.ForeignKey != nil {
+						putVal(r, "fk_table", c.ForeignKey.Table)
+						putVal(r, "fk_column", c.ForeignKey.Column)
+					} else {
+						putVal(r, "fk_table", nil)
+						putVal(r, "fk_column", nil)
+					}
+					rows = append(rows, r)
 				}
-				r := make(Row)
-				putVal(r, "tenant", tn)
-				putVal(r, "schema", schema)
-				putVal(r, "table_name", tableName)
-				putVal(r, "full_table_name", catalogDisplayName(schema, tableName))
-				putVal(r, "column_name", c.Name)
-				putVal(r, "constraint_type", constraintStr(c.Constraint))
-				if c.ForeignKey != nil {
-					putVal(r, "fk_table", c.ForeignKey.Table)
-					putVal(r, "fk_column", c.ForeignKey.Column)
-				} else {
-					putVal(r, "fk_table", nil)
-					putVal(r, "fk_column", nil)
+				if c.Constraint != storage.NoConstraint {
+					add(c.Constraint)
 				}
-				rows = append(rows, r)
+				if c.Constraint != storage.PrimaryKey && primaryKeyOrdinal(c, primary) != 0 {
+					add(storage.PrimaryKey)
+				}
 			}
 		}
 	}

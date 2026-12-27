@@ -8,7 +8,7 @@ import "strings"
 func aliasRetrievalRows(fn TableFunction, result *ResultSet, alias string) []Row {
 	switch fn.(type) {
 	case *VecSearchTableFunc, *VecSearchFilteredTableFunc,
-		*FTSSearchTableFunc, *FTSSearchFilteredTableFunc,
+		*FTSSearchTableFunc, *FTSSearchFilteredTableFunc, *fts5SearchFunc,
 		*RAGSearchTableFunc, *HybridSearchTableFunc,
 		*RAGContextTableFunc, *RAGContextFromTableFunc,
 		*GeoSearchTableFunc:

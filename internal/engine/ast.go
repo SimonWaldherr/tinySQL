@@ -162,15 +162,16 @@ type Pragma struct {
 
 // CreateTable represents a CREATE TABLE statement.
 type CreateTable struct {
-	Name             string
-	Cols             []storage.Column
-	CheckConstraints []storage.CheckConstraint
-	IsTemp           bool
-	AsSelect         *Select
-	IfNotExists      bool     // IF NOT EXISTS clause
-	VirtualTable     bool     // CREATE VIRTUAL TABLE
-	Using            string   // e.g. "fts"
-	FTSColumns       []string // columns passed to fts(...)
+	CompositePrimaryKey []string
+	Name                string
+	Cols                []storage.Column
+	CheckConstraints    []storage.CheckConstraint
+	IsTemp              bool
+	AsSelect            *Select
+	IfNotExists         bool     // IF NOT EXISTS clause
+	VirtualTable        bool     // CREATE VIRTUAL TABLE
+	Using               string   // e.g. "fts"
+	FTSColumns          []string // columns passed to fts(...)
 }
 
 // DropTable represents a DROP TABLE statement.
@@ -315,6 +316,17 @@ type OnConflictClause struct {
 	DoNothing  bool
 	DoUpdate   map[string]Expr
 	Where      Expr
+	Next       *OnConflictClause // tested only if this target did not conflict
+}
+
+// Permissions, triggers and rollback must account for every possible action.
+func (oc *OnConflictClause) canUpdate() bool {
+	for ; oc != nil; oc = oc.Next {
+		if !oc.DoNothing {
+			return true
+		}
+	}
+	return false
 }
 
 // Insert represents an INSERT statement.

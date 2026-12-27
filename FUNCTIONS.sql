@@ -255,6 +255,16 @@ ORDER BY _fts_rank;
 -- Restrict the search to a single column
 SELECT id, title FROM FTS_SEARCH('fts_demo_articles', 'relational', 5, 'body');
 
+-- Unicode search with FTS5-style quoted prefixes and explicit fields.
+SELECT id, title, _fts_score
+FROM FTS5_SEARCH('fts_demo_articles', '("progr"* OR "script"*) AND language', 5, 'title', 'body')
+ORDER BY _fts_rank;
+
+-- Limit both scoring statistics and eligible results before ranking.
+SELECT id, title
+FROM FTS5_SEARCH_FILTERED('fts_demo_articles', 'language', 5,
+    '{"pre_filter":{"allowed_row_ids":[1],"id_column":"id"}}', 'body');
+
 DROP TABLE fts_demo_articles;
 
 -- ROW_TO_TEXT: ad-hoc whole-row substring search inside an ordinary WHERE

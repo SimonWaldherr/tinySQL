@@ -107,7 +107,7 @@ func vecColumnOverBudget(table *storage.Table, col, dims int, needNorm bool, ids
 	if ids != nil {
 		n = len(ids)
 	}
-	if n == 0 || table.Cols[col].Type != storage.VectorType {
+	if n == 0 || (table.Cols[col].Type != storage.VectorType && table.Cols[col].Type != storage.BlobType) {
 		return false
 	}
 	perRow := vecSearchColumnCacheMaxBytes / uint64(n)
@@ -124,8 +124,14 @@ func vecColumnOverBudget(table *storage.Table, col, dims int, needNorm bool, ids
 			row = ids[i]
 		}
 		if cells := table.Rows[row]; col < len(cells) {
-			v, _ := cells[col].([]float64)
-			if uint64(len(v)) > (perRow-metadata)/8 {
+			var size int
+			switch v := cells[col].(type) {
+			case []float64:
+				size = len(v)
+			case []byte:
+				size = len(v) / 4
+			}
+			if uint64(size) > (perRow-metadata)/8 {
 				return true
 			}
 		}

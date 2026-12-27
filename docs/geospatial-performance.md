@@ -231,6 +231,22 @@ With 50,000 points and a 0.05° box (about 250 rows in the latitude band, 1.25
 hits) `ViewportIndexed` went from 87 µs to 15 µs per query; SQLite with the same
 two-column B-tree measured 46–48 µs in the same runs.
 
+When the same latitude range can use either `(lat)` or `(lat, lon)`, the
+planner prefers the composite index if it can check longitude. This also
+applies after an equality prefix such as `(category, lat, lon)`. The scan
+compares the sortable 64-bit payloads of numeric keys directly.
+
+`BenchmarkViewportRangePlan` uses 50,000 synthetic points, 2,001 latitude
+candidates and 12 matches. With both indexes present, query time fell from
+87.0 to 29.3 µs and allocations fell from 65,568 to 5,400 bytes per query.
+With only the composite index, time fell from 33.7 to 21.7 µs. These are
+medians of three local runs on an Apple M2 Max under varying load.
+
+```sh
+go test ./internal/engine -run '^$' -bench '^BenchmarkViewportRangePlan$' \
+  -benchtime=250ms -count=3 -benchmem -cpu=1
+```
+
 ## Constant regions
 
 `ST_WITHIN(pt, <region>)`, `ST_CONTAINS(<region>, pt)`, `ST_INTERSECTS`, `ST_AREA`

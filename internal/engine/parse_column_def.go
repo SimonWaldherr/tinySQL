@@ -8,12 +8,11 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-func (p *Parser) parseColumnDefs() ([]storage.Column, []storage.CheckConstraint, error) {
+func (p *Parser) parseColumnDefs(table *CreateTable) error {
 	if err := p.expectSymbol("("); err != nil {
-		return nil, nil, err
+		return err
 	}
-	cols := make([]storage.Column, 0, 8) // Pre-allocate for typical table
-	var checks []storage.CheckConstraint
+	table.Cols = make([]storage.Column, 0, 8) // Pre-allocate for typical table
 	for {
 		// A comma-separated item can be a table-level constraint rather than
 		// a column definition, in which case it is applied to the
@@ -23,15 +22,15 @@ func (p *Parser) parseColumnDefs() ([]storage.Column, []storage.CheckConstraint,
 		// column that reached storage and the stored schema text, and whose
 		// only symptom was a later "INSERT expects 3 values".
 		if p.startsTableLevelConstraint() {
-			if err := p.parseTableLevelConstraint(cols, &checks); err != nil {
-				return nil, nil, err
+			if err := p.parseTableLevelConstraint(table); err != nil {
+				return err
 			}
 		} else {
-			col, err := p.parseSingleColumnDef(&checks)
+			col, err := p.parseSingleColumnDef(&table.CheckConstraints)
 			if err != nil {
-				return nil, nil, err
+				return err
 			}
-			cols = append(cols, col)
+			table.Cols = append(table.Cols, col)
 		}
 
 		if p.cur.Typ == tSymbol && p.cur.Val == "," {
@@ -39,26 +38,29 @@ func (p *Parser) parseColumnDefs() ([]storage.Column, []storage.CheckConstraint,
 			continue
 		}
 		if err := p.expectSymbol(")"); err != nil {
-			return nil, nil, err
+			return err
 		}
 		break
 	}
 	primaryKeys, auto := 0, false
-	for _, col := range cols {
+	for _, col := range table.Cols {
 		if col.Constraint == storage.PrimaryKey {
 			primaryKeys++
 		}
 		if col.AutoIncrement {
 			if col.Constraint != storage.PrimaryKey || col.HasDefault {
-				return nil, nil, p.errf("AUTOINCREMENT requires an INTEGER PRIMARY KEY without a DEFAULT")
+				return p.errf("AUTOINCREMENT requires an INTEGER PRIMARY KEY without a DEFAULT")
 			}
 			auto = true
 		}
 	}
 	if auto && primaryKeys != 1 {
-		return nil, nil, p.errf("AUTOINCREMENT requires a single primary key")
+		return p.errf("AUTOINCREMENT requires a single primary key")
 	}
-	return cols, checks, nil
+	if len(table.CompositePrimaryKey) > 0 && primaryKeys != 0 {
+		return p.errf("multiple PRIMARY KEY declarations")
+	}
+	return nil
 }
 
 // startsTableLevelConstraint reports whether the item about to be parsed is a
@@ -121,13 +123,7 @@ func (p *Parser) tokenAfterPeek() token {
 	return tok
 }
 
-// parseTableLevelConstraint parses one table-level constraint item and applies
-// it to the column it names, mirroring parseTableLevelForeignKey: tinySQL
-// records constraints per column (storage.Column.Constraint), so a table-level
-// constraint over exactly one column is expressible and one over several is
-// not. The unsupported cases are reported by name rather than approximated,
-// because a dropped PRIMARY KEY or UNIQUE silently admits duplicate rows.
-func (p *Parser) parseTableLevelConstraint(cols []storage.Column, checks *[]storage.CheckConstraint) error {
+func (p *Parser) parseTableLevelConstraint(table *CreateTable) error {
 	var constraintName string
 	if p.constraintWord() == "CONSTRAINT" {
 		p.next()
@@ -138,43 +134,61 @@ func (p *Parser) parseTableLevelConstraint(cols []storage.Column, checks *[]stor
 	}
 	switch p.constraintWord() {
 	case "FOREIGN":
-		return p.parseTableLevelForeignKey(cols)
+		return p.parseTableLevelForeignKey(table.Cols)
 	case "PRIMARY":
 		p.next()
 		if err := p.expectKeyword("KEY"); err != nil {
 			return err
 		}
-		return p.applyTableLevelKeyConstraint("PRIMARY KEY", storage.PrimaryKey, cols)
+		return p.applyTableLevelKeyConstraint("PRIMARY KEY", storage.PrimaryKey, table)
 	case "UNIQUE":
 		p.next()
-		return p.applyTableLevelKeyConstraint("UNIQUE", storage.Unique, cols)
+		return p.applyTableLevelKeyConstraint("UNIQUE", storage.Unique, table)
 	case "CHECK":
 		ck, err := p.parseCheckConstraintClause(constraintName)
 		if err != nil {
 			return err
 		}
-		*checks = append(*checks, ck)
+		table.CheckConstraints = append(table.CheckConstraints, ck)
 		return nil
 	}
 	return p.errf("unsupported table-level constraint; expected PRIMARY KEY, UNIQUE, CHECK or FOREIGN KEY")
 }
 
 // applyTableLevelKeyConstraint parses the "(col, ...)" list of a table-level
-// PRIMARY KEY / UNIQUE constraint and records it on the named column.
-func (p *Parser) applyTableLevelKeyConstraint(kind string, constraint storage.ConstraintType, cols []storage.Column) error {
+// PRIMARY KEY / UNIQUE constraint. Keep a composite key in declaration order.
+func (p *Parser) applyTableLevelKeyConstraint(kind string, constraint storage.ConstraintType, table *CreateTable) error {
 	names, err := p.parseParenColumnList(kind)
 	if err != nil {
 		return err
 	}
-	if len(names) != 1 {
-		// Composite keys are ubiquitous in migrated schemas, so the message
-		// names the limitation outright instead of leaving the author to guess
-		// which part of the clause the parser objected to.
-		list := strings.Join(names, ", ")
-		if constraint == storage.PrimaryKey {
-			return p.errf("composite primary keys are not supported: PRIMARY KEY (%s); tinySQL records one constraint per column", list)
+	cols := table.Cols
+	if len(names) > 1 {
+		if constraint == storage.Unique {
+			return p.errf("composite UNIQUE constraints are not supported: UNIQUE (%s); use CREATE UNIQUE INDEX", strings.Join(names, ", "))
 		}
-		return p.errf("composite UNIQUE constraints are not supported: UNIQUE (%s); tinySQL records one constraint per column", list)
+		if len(table.CompositePrimaryKey) != 0 {
+			return p.errf("multiple PRIMARY KEY declarations")
+		}
+		positions := make(map[string]int, len(cols))
+		for i, col := range cols {
+			positions[strings.ToLower(col.Name)] = i
+		}
+		for i, name := range names {
+			key := strings.ToLower(name)
+			pos, ok := positions[key]
+			if !ok {
+				return p.errf("PRIMARY KEY (%s): no such column in this table", name)
+			}
+			if pos < 0 {
+				return p.errf("duplicate PRIMARY KEY column %q", name)
+			}
+			positions[key] = -1
+			cols[pos].NotNull = true
+			names[i] = cols[pos].Name
+		}
+		table.CompositePrimaryKey = names
+		return nil
 	}
 	for i := range cols {
 		if !strings.EqualFold(cols[i].Name, names[0]) {

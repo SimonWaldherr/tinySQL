@@ -98,6 +98,7 @@ func pragmaTableInfo(env ExecEnv, tableName string, includeHidden bool) *ResultS
 	if err != nil {
 		return &ResultSet{Cols: cols}
 	}
+	primary := compositePrimaryKey(t)
 	rows := make([]Row, 0, len(t.Cols))
 	for i, c := range t.Cols {
 		declaredType := c.DeclaredType
@@ -114,7 +115,7 @@ func pragmaTableInfo(env ExecEnv, tableName string, includeHidden bool) *ResultS
 			"type":       declaredType,
 			"notnull":    sqliteBoolInt(c.NotNull || c.Constraint == storage.PrimaryKey),
 			"dflt_value": defaultValue,
-			"pk":         sqliteBoolInt(c.Constraint == storage.PrimaryKey),
+			"pk":         primaryKeyOrdinal(c, primary),
 		}
 		if includeHidden {
 			row["hidden"] = 0
@@ -507,6 +508,16 @@ func sqliteCreateTableSQL(schema, name string, t *storage.Table) string {
 			b.WriteString(" DEFAULT ")
 			b.WriteString(sqliteDefaultSQL(c.DefaultValue))
 		}
+	}
+	if key := compositePrimaryKey(t); len(key) != 0 {
+		b.WriteString(", PRIMARY KEY (")
+		for i, name := range key {
+			if i != 0 {
+				b.WriteString(", ")
+			}
+			writeSQLiteIdent(&b, name)
+		}
+		b.WriteByte(')')
 	}
 	b.WriteByte(')')
 	return b.String()

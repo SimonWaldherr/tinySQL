@@ -107,6 +107,31 @@ GOMAXPROCS=1 go test ./internal/engine -run '^$' -bench '^BenchmarkHashEncoding$
 
 ## Vectors
 
+### Packed embeddings
+
+`VEC_SEARCH`, `VEC_SEARCH_FILTERED`, `RAG_SEARCH` and `HYBRID_SEARCH` accept
+a BLOB column and a binary query vector. Bind Go `[]byte` values containing
+headerless little-endian float32 coordinates. Existing SQLite embeddings in
+this format can be copied byte for byte.
+
+```sql
+CREATE TABLE chunks (id INTEGER PRIMARY KEY, body TEXT, embedding BLOB);
+INSERT INTO chunks VALUES (?, ?, ?);
+SELECT id, _vec_distance
+FROM VEC_SEARCH('chunks', 'embedding', ?, 10, 'cosine')
+ORDER BY _vec_rank;
+```
+
+Binary queries must contain at least one complete coordinate, have a byte
+length divisible by four and contain only finite numbers. Vector ranking
+skips malformed or dimension-mismatched embeddings. Lexical retrieval can
+still match their text. The search cache widens coordinates directly into
+its float64 segments. The stored bytes and projected BLOBs remain unchanged.
+For scalar operations use an explicit conversion such as
+`VEC_DIM(VEC_FROM_BYTES(embedding))`.
+
+### Conversion and scoring
+
 Flat numeric JSON arrays are parsed into one sized float64 slice without a
 temporary byte copy or repeated slice growth. Other shapes retain encoding/json
 validation and the former conversion diagnostics. JSON `null`, empty arrays and

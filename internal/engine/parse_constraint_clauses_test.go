@@ -173,16 +173,16 @@ func TestTableLevelSingleColumnKeyConstraints(t *testing.T) {
 }
 
 // TestUnsupportedTableLevelConstraintsAreRejected pins the errors for the
-// table-level constraints tinySQL cannot represent. Composite keys get their
-// own message because they are ubiquitous in migrated schemas and the reason
-// is structural (one constraint per column), not a parser gap.
+// table-level constraints tinySQL cannot represent or cannot resolve.
 func TestUnsupportedTableLevelConstraintsAreRejected(t *testing.T) {
 	cases := []struct {
 		sql  string
 		want string
 	}{
-		{`CREATE TABLE mc (a INT, b INT, PRIMARY KEY (a,b))`, "composite primary keys are not supported"},
-		{`CREATE TABLE mc (a INT, b INT, CONSTRAINT pk_mc PRIMARY KEY (a,b))`, "composite primary keys are not supported"},
+		{`CREATE TABLE mc (a INT, b INT, PRIMARY KEY (a,A))`, "duplicate PRIMARY KEY column"},
+		{`CREATE TABLE mc (a INT, b INT, PRIMARY KEY (a,c))`, "no such column"},
+		{`CREATE TABLE mc (a INT PRIMARY KEY, b INT, PRIMARY KEY (a,b))`, "multiple PRIMARY KEY"},
+		{`CREATE TABLE mc (a INT, b INT, PRIMARY KEY (b,a), PRIMARY KEY (a,b))`, "multiple PRIMARY KEY"},
 		{`CREATE TABLE mc (a INT, b INT, UNIQUE (a,b))`, "composite UNIQUE constraints are not supported"},
 		{`CREATE TABLE mc (a INT, PRIMARY KEY (zz))`, "no such column"},
 		// PRIMARY KEY and UNIQUE cannot both be recorded on one column, so

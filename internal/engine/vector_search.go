@@ -9,8 +9,8 @@
 // Parameters:
 //
 //	table_name     – name of the table containing vectors
-//	vector_column  – column storing VECTOR ([]float64) values
-//	query_vector   – the search vector ([]float64 or JSON string)
+//	vector_column  – column storing vectors or packed float32 BLOBs
+//	query_vector   – the search vector (VECTOR, JSON string or float32 BLOB)
 //	k              – number of nearest neighbors to return
 //	metric         – optional distance metric: 'cosine' (default), 'l2', 'manhattan', 'dot'
 //	index          – optional index mode: 'flat' (default exact), 'ivf', 'hnsw'
@@ -135,7 +135,11 @@ func vecParseArgs(env ExecEnv, args []Expr, row Row) (vecSearchArgs, error) {
 
 // HYBRID_SEARCH has already evaluated its table and column arguments.
 func (a *vecSearchArgs) parseQuery(env ExecEnv, query, limit Expr, row Row) error {
-	queryVec, err := toVec(env, query, row)
+	value, err := evalExpr(env, query, row)
+	if err != nil {
+		return fmt.Errorf("VEC_SEARCH query_vector: %w", err)
+	}
+	queryVec, err := searchQueryVector(value)
 	if err != nil {
 		return fmt.Errorf("VEC_SEARCH query_vector: %w", err)
 	}
@@ -867,6 +871,8 @@ func appendVecColumnSegments(dst []vecColumnSegment, rows [][]any, colIdx int, i
 			switch value := row[colIdx].(type) {
 			case []float64:
 				dims = len(value)
+			case []byte:
+				dims = len(value) / 4
 			case string:
 				dims = len(value) / 2 // a JSON coordinate needs at least a digit and a separator
 			}
@@ -904,6 +910,29 @@ func vecBuildWorkerCount(rows int) int {
 		return 1
 	}
 	return min(runtime.GOMAXPROCS(0), rows/vecBuildChunkRows)
+}
+
+// Size BLOBs during the first pass, then widen their coordinates directly
+// into the segment on the second pass. This avoids one temporary float64
+// slice per embedding and keeps the original BLOB available for projection.
+func vecPackSource(value any) ([]float64, int, bool) {
+	if data, ok := value.([]byte); ok {
+		return nil, len(data) / 4, validPackedVector(data)
+	}
+	vec, ok := vecRowValue(value)
+	return vec, len(vec), ok
+}
+
+func vecPackInto(dst, vector []float64, row []any, col int) []float64 {
+	if vector == nil {
+		if data, ok := row[col].([]byte); ok {
+			n := len(data) / 4
+			decodePackedVector(dst[:n], data)
+			return dst[:n:n]
+		}
+	}
+	n := copy(dst, vector)
+	return dst[:n:n]
 }
 
 // buildVecColumnSegmentParallel is the same two-pass build as the serial one with
@@ -945,13 +974,13 @@ func buildVecColumnSegmentParallel(rows [][]any, colIdx int, includeNorms bool, 
 			if colIdx >= len(r) || r[colIdx] == nil {
 				continue
 			}
-			vec, ok := vecRowValue(r[colIdx])
+			vec, dims, ok := vecPackSource(r[colIdx])
 			if !ok {
 				continue
 			}
 			valid[i] = true
 			vectors[i] = vec
-			total += len(vec)
+			total += dims
 		}
 		totals[c+1] = total
 	})
@@ -970,14 +999,12 @@ func buildVecColumnSegmentParallel(rows [][]any, colIdx int, includeNorms bool, 
 			if !valid[i] {
 				continue
 			}
-			vec := vectors[i]
-			dst := data[cursor : cursor+len(vec) : cursor+len(vec)]
-			copy(dst, vec)
+			dst := vecPackInto(data[cursor:], vectors[i], rows[i], colIdx)
 			vectors[i] = dst
 			if includeNorms {
 				norms[i] = vectorL2Norm(dst)
 			}
-			cursor += len(vec)
+			cursor += len(dst)
 		}
 	})
 	return vecColumnSegment{start: start, data: data, vectors: vectors, norms: norms, valid: valid}
@@ -997,13 +1024,13 @@ func buildVecColumnSegmentSerial(rows [][]any, colIdx int, includeNorms bool, st
 		if colIdx >= len(r) || r[colIdx] == nil {
 			continue
 		}
-		vec, ok := vecRowValue(r[colIdx])
+		vec, dims, ok := vecPackSource(r[colIdx])
 		if !ok {
 			continue
 		}
 		valid[i] = true
 		vectors[i] = vec
-		total += len(vec)
+		total += dims
 	}
 
 	data := make([]float64, total)
@@ -1016,14 +1043,12 @@ func buildVecColumnSegmentSerial(rows [][]any, colIdx int, includeNorms bool, st
 		if !valid[i] {
 			continue // vectors[i] stays nil (zero value) — identical to before
 		}
-		vec := vectors[i]
-		dst := data[cursor : cursor+len(vec) : cursor+len(vec)] // cap==len: append reallocates, never corrupts row i+1
-		copy(dst, vec)
+		dst := vecPackInto(data[cursor:], vectors[i], rows[i], colIdx)
 		vectors[i] = dst
 		if includeNorms {
 			norms[i] = vectorL2Norm(dst)
 		}
-		cursor += len(vec)
+		cursor += len(dst)
 	}
 	return vecColumnSegment{start: start, data: data, vectors: vectors, norms: norms, valid: valid}
 }
@@ -1712,6 +1737,8 @@ func vecRowValue(v any) ([]float64, bool) {
 	switch val := v.(type) {
 	case []float64:
 		return val, true
+	case []byte:
+		return packedSearchVector(val)
 	case string:
 		coerced, err := coerceToVector(val)
 		if err != nil {

@@ -134,6 +134,10 @@ func explainSelect(env ExecEnv, rows *[]Row, sel *Select, prefix string) {
 		if err == nil && ok {
 			detail := fmt.Sprintf("table=%s scan=%s estimated_rows=%d", sel.From.Table, plan.scanType, plan.estimatedRows)
 			if plan.indexName != "" {
+				indexName := plan.indexName
+				if indexName == compositePrimaryIndex {
+					indexName = "PRIMARY"
+				}
 				var preds string
 				if plan.indexPredicatesAreColumns {
 					preds = strings.Join(plan.indexPredicates, " = ?, ") + " = ?"
@@ -141,9 +145,9 @@ func explainSelect(env ExecEnv, rows *[]Row, sel *Select, prefix string) {
 					preds = strings.Join(plan.indexPredicates, ", ")
 				}
 				if preds == "" && plan.scanType == "CONSTRAINT INDEX POINT SEEK" {
-					preds = plan.indexName + " = ?"
+					preds = indexName + " = ?"
 				}
-				detail += fmt.Sprintf(" index=%s predicates=%s residual_filter=%t covering_index=%t", plan.indexName, preds, plan.residualFilter, plan.coveringIndex)
+				detail += fmt.Sprintf(" index=%s predicates=%s residual_filter=%t covering_index=%t", indexName, preds, plan.residualFilter, plan.coveringIndex)
 			}
 			addExplainStep(rows, plan.scanType, detail)
 			if batchAggregate {

@@ -9,6 +9,7 @@
 | Commit or roll back several commands together | [Transactions and savepoints](developer-integration.md#transactions-and-savepoints) |
 | Choose a backend, configure a DSN, or back up data | [Storage and persistence](storage-guide.md) |
 | Look up a SQL function or check dialect behavior | [Function reference](reference/functions.html), [SQL semantics](sql-semantics.md), [feature gaps](sql-feature-gaps.md) |
+| Migrate GIS or RAG content from SQLite | [SQLite retrieval migration](sqlite-retrieval.md) |
 | Diagnose a slow query | [Query analyzer](query-analyzer.md), [performance notes](#design-and-performance-notes) |
 
 ## Build and change tinySQL

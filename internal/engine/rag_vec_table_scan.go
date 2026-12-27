@@ -108,6 +108,7 @@ func ragVecTableRange(ctx context.Context, rows [][]any, col int, allowed []int,
 		return ragScanCachedCosine(ctx, rows, col, allowed[start:end], opts.cachedNorms[start:end], opts.query, opts.queryNorm, k)
 	}
 	h := newScoredHeap(k, end-start)
+	var scratch []float64
 	for i := start; i < end; i++ {
 		id := allowed[i]
 		if i&1023 == 0 || !opts.nativeOnly {
@@ -121,13 +122,28 @@ func ragVecTableRange(ctx context.Context, rows [][]any, col int, allowed []int,
 		cell := rows[id][col]
 		v, ok := cell.([]float64)
 		if !ok {
-			if _, legacy := cell.(string); !legacy {
+			switch value := cell.(type) {
+			case []byte:
+				if len(value)/4 != dims || !validPackedVector(value) {
+					continue
+				}
+				if opts.nativeOnly {
+					return nil, errLegacyVectorCell
+				}
+				// Each worker only retains scores. Reuse its decode buffer.
+				if scratch == nil {
+					scratch = make([]float64, dims)
+				}
+				decodePackedVector(scratch, value)
+				v, ok = scratch, true
+			case string:
+				if opts.nativeOnly {
+					return nil, errLegacyVectorCell
+				}
+				v, ok = vecRowValue(cell)
+			default:
 				continue
 			}
-			if opts.nativeOnly {
-				return nil, errLegacyVectorCell
-			}
-			v, ok = vecRowValue(cell)
 		}
 		if !ok || len(v) != dims {
 			continue

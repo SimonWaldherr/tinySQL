@@ -16,7 +16,32 @@ speedup claim:
 - [driver and engine performance](driver-engine-performance.md) covers shared
   pool, binding, and allocation work.
 
-The measurements below describe the earlier common search-path changes.
+## Moving viewports
+
+For GIS retrieval, combine `pre_filter.equals` and `pre_filter.spatial.bbox`
+in the same request. For example, a search can restrict chunks to one
+collection inside the visible map rectangle before ranking.
+
+```json
+{"pre_filter":{"equals":{"collection":"public"},"spatial":{"geometry_column":"geom","bbox":[4,4,4.9,4.9]}}}
+```
+
+Changing the rectangle can miss the cached row set. When a warm grid
+predicts a small candidate set, tinySQL checks the rectangle first and
+tests unindexed metadata only on the matching rows. Explicit ID lists,
+usable equality indexes, cold grids and dateline crossings keep their
+existing selection order. The same logic applies to vector, lexical and
+hybrid retrieval.
+
+The benchmark varies the rectangle on a grid of 20,000 points. It measures
+row selection alone, excluding grid construction and ranking. With an
+unindexed collection filter the median fell from 322.7 to 10.3 µs per
+selection and allocated bytes fell from 167,337 to 3,082. These local
+Apple M2 Max results cover three runs under varying load.
+
+```sh
+go test ./internal/engine -run '^$' -bench '^BenchmarkRetrievalViewportMetadata$' -benchmem -count=3 -benchtime=250ms -cpu=1
+```
 
 ## Search-path changes
 

@@ -1081,7 +1081,9 @@ func insertToSQL(i *engine.Insert) string {
 	}
 	switch {
 	case i.OnConflict != nil:
-		writeOnConflictSQL(&sb, i.OnConflict)
+		for clause := i.OnConflict; clause != nil; clause = clause.Next {
+			writeOnConflictSQL(&sb, clause)
+		}
 	case i.OnConflictDoNothing:
 		sb.WriteString(" ON CONFLICT DO NOTHING")
 	}

@@ -74,8 +74,8 @@ func (f *HybridSearchTableFunc) executeRAG(ctx context.Context, args []Expr, env
 	if err != nil {
 		return nil, fmt.Errorf("%s: vector column %q not found", f.Name(), vectorColumn)
 	}
-	if table.Cols[vectorIdx].Type != storage.VectorType {
-		return nil, fmt.Errorf("%s: column %q is not VECTOR", f.Name(), vectorColumn)
+	if typ := table.Cols[vectorIdx].Type; typ != storage.VectorType && typ != storage.BlobType {
+		return nil, fmt.Errorf("%s: column %q is not VECTOR or BLOB", f.Name(), vectorColumn)
 	}
 	if _, err := table.ColIndex(textColumn); err != nil {
 		return nil, fmt.Errorf("%s: text column %q not found", f.Name(), textColumn)

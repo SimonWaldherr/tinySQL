@@ -16,9 +16,11 @@ func TestRAGSparseVectorScores(t *testing.T) {
 	copy(table.Rows, [][]any{
 		{[]float64{1, 0}}, {"[1,0]"}, {nil}, {}, {[]float64{1}}, {"bad"},
 		{[]float64{0, 0}}, {[]float64{-1, 1}}, {[]float64{1e300, 1e300}},
-		{[]float64{math.NaN(), 1}}, {[]float64{1, 0}}, // equal but outside the filter
+		{[]float64{math.NaN(), 1}},
+		{[]byte{0, 0, 128, 63, 0, 0, 0, 192}}, {[]byte{0, 0, 128}},
+		{[]float64{1, 0}}, // equal but outside the filter
 	})
-	filter := &ragRowFilter{rows: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}
+	filter := &ragRowFilter{rows: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}}
 	env := ExecEnv{tenant: "default", ctx: t.Context()}
 	key := vecSearchColumnCacheKey{source: table, tenant: env.tenant, table: table.Name, colIdx: 0}
 	t.Cleanup(func() { purgeVectorCachesFor(env.tenant, table.Name) })

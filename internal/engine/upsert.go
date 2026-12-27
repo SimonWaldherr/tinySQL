@@ -16,6 +16,7 @@ type conflictTarget struct {
 }
 
 type preparedOnConflict struct {
+	next           *preparedOnConflict
 	clause         *OnConflictClause
 	target         conflictTarget
 	assignments    []upsertAssign
@@ -39,10 +40,19 @@ func prepareInsertOnConflict(env ExecEnv, s *Insert, t *storage.Table, prep *pre
 	if s.OnConflict == nil {
 		return nil, nil, nil, nil
 	}
-	if err := prep.prepare(t, s.OnConflict); err != nil {
-		return nil, nil, nil, err
+	// Resolve every target before the first write, even if an earlier clause
+	// will catch all conflicts for the current batch.
+	current := prep
+	for clause := s.OnConflict; clause != nil; clause = clause.Next {
+		if err := current.prepare(t, clause); err != nil {
+			return nil, nil, nil, err
+		}
+		if clause.Next != nil {
+			current.next = &preparedOnConflict{}
+			current = current.next
+		}
 	}
-	if s.OnConflict.DoNothing || compactUpsert {
+	if !s.OnConflict.canUpdate() || compactUpsert {
 		return prep, nil, nil, nil
 	}
 	var beforeUpdateRunner, afterUpdateRunner *triggerListRunner
@@ -163,6 +173,24 @@ func resolveConflictTarget(t *storage.Table, targetCols []string) (conflictTarge
 		}
 	}
 	return conflictTarget{}, fmt.Errorf("ON CONFLICT target (%s) does not match any PRIMARY KEY or UNIQUE constraint", strings.Join(targetCols, ", "))
+}
+
+// Choose one action per proposed row. A false UPDATE WHERE condition is
+// still a match, so later targets must never run for that row.
+func (p *preparedOnConflict) firstConflict(t *storage.Table, row []any, compactUpsert bool) (*preparedOnConflict, int, error) {
+	for ; p != nil; p = p.next {
+		if len(p.clause.TargetCols) == 0 && p.clause.DoNothing {
+			if insertConflictsUniqueConstraint(t, row) {
+				return p, -1, nil
+			}
+			break
+		}
+		id, found, err := p.findConflictRow(t, row, compactUpsert)
+		if err != nil || found {
+			return p, id, err
+		}
+	}
+	return nil, -1, nil
 }
 
 func (p *preparedOnConflict) findConflictRow(t *storage.Table, row []any, compactUpsert bool) (int, bool, error) {

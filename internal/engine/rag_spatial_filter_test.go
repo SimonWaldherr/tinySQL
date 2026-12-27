@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"slices"
 	"testing"
 
@@ -141,4 +142,97 @@ func TestRetrievalIndexedScopeMatchesGrid(t *testing.T) {
 	table.Rows[0][1] = `{"type":"Point","coordinates":[370,5]}`
 	table.Version++
 	check(ragSpatialFilterOptions{Center: []float64{10, 5}, RadiusMeters: 15000000})
+}
+
+func retrievalViewportTable(tb testing.TB) *storage.Table {
+	points := geoSpeedTable(tb, false)
+	table := storage.NewTable("retrieval_viewports", []storage.Column{
+		{Name: "collection", Type: storage.TextType},
+		{Name: "geom", Type: storage.GeometryType},
+	}, false)
+	table.Rows = points.Rows
+	for i, row := range table.Rows {
+		row[0] = "public"
+		if i%2 == 0 {
+			row[0] = "private"
+		}
+	}
+	tb.Cleanup(func() {
+		purgeRAGPreFilterCachesFor(table.Name)
+		purgeGeoGridCachesFor("default", table.Name)
+	})
+	if _, err := getGeoGridIndex(tb.Context(), "default", table, 1); err != nil {
+		tb.Fatal(err)
+	}
+	return table
+}
+
+// Vary the viewport to miss the result cache while reusing the spatial grid.
+func BenchmarkRetrievalViewportMetadata(b *testing.B) {
+	table := retrievalViewportTable(b)
+	box := []float64{4, 4, 4.9, 4.9}
+	opts := &ragPreFilterOptions{
+		Equals:  map[string]any{"collection": "public"},
+		Spatial: &ragSpatialFilterOptions{GeometryColumn: "geom", BBox: box},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		box[0] = math.Nextafter(box[0], 5)
+		result, err := ragBuildRowFilterContext(b.Context(), "default", table, opts)
+		if err != nil || len(result.rows) != 50 {
+			b.Fatalf("unexpected viewport selection: %v, %v", result, err)
+		}
+	}
+}
+
+func TestRetrievalViewportMetadata(t *testing.T) {
+	table := retrievalViewportTable(t)
+	opts := &ragPreFilterOptions{
+		Equals:  map[string]any{"collection": "public"},
+		Spatial: &ragSpatialFilterOptions{GeometryColumn: "geom", BBox: []float64{4, 4, 4.3, 4.1}},
+	}
+	predicates, err := ragNormalizeEqualityPredicates(table, opts.Equals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ragPreferViewport("default", table, opts.Spatial, predicates) {
+		t.Fatal("expected selective warm viewport")
+	}
+	check := func(want ...int) {
+		t.Helper()
+		got, err := ragBuildRowFilterContext(t.Context(), "default", table, opts)
+		if err != nil || !slices.Equal(got.rows, want) {
+			t.Fatalf("got %v, %v, want %v", got, err, want)
+		}
+	}
+	check(8041, 8043, 8241, 8243)
+	opts.IDColumn = "collection"
+	opts.AllowedRowIDs = []any{"private"}
+	check()
+	opts.AllowedRowIDs = []any{}
+	check()
+	opts.IDColumn, opts.AllowedRowIDs = "", nil
+	opts.Spatial.BBox = []float64{4.3, 4, 4.3, 4}
+	check(8043)
+	opts.Spatial.BBox = []float64{21, 1, 22, 2}
+	check()
+	opts.Spatial.BBox = []float64{21, 2, 22, 1}
+	if _, err := ragBuildRowFilter(table, opts); err == nil {
+		t.Fatal("accepted reversed latitudes outside grid")
+	}
+	opts.Spatial.BBox = []float64{-180, -90, 180, 90}
+	if ragPreferViewport("default", table, opts.Spatial, predicates) {
+		t.Fatal("expected metadata-first plan for global window")
+	}
+	opts.Spatial.BBox = []float64{4, 4, 4.3, 4.1}
+	if err := table.CreateSecondaryIndex("collection_idx", []string{"collection"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := getGeoGridIndex(t.Context(), "default", table, 1); err != nil {
+		t.Fatal(err)
+	}
+	if ragPreferViewport("default", table, opts.Spatial, predicates) {
+		t.Fatal("expected metadata index to keep precedence")
+	}
+	check(8041, 8043, 8241, 8243)
 }

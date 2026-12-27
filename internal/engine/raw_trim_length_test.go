@@ -199,17 +199,28 @@ func TestRawLengthFilterMatchesInterpreter(t *testing.T) {
 }
 
 func TestRawLengthFilterKeepsBoundLimit(t *testing.T) {
-	expr := mustParse("SELECT 1 WHERE LENGTH(v) > 1").(*Select).Where.(*Binary)
-	limit := expr.Right.(*Literal)
-	limit.Parameter = true
-	filter := buildRawExprFilter(map[string]int{"v": 0}, expr)
-	for _, tc := range []struct {
-		limit any
-		want  bool
-	}{{1, true}, {2, false}, {nil, false}, {1.5, true}} {
-		limit.Val = tc.limit
-		if got, err := filter([]any{"é🙂"}); got != tc.want || err != nil {
-			t.Fatalf("limit %v: got %v, %v", tc.limit, got, err)
+	columns := map[string]int{"v": 0}
+	plan := &simpleSelectPlan{colIndex: columns}
+	for _, sql := range []string{"LENGTH(v) > 1", "1 <= LEN(v)", "CHAR_LENGTH(UPPER(TRIM(v))) = 1", "1 <> OCTET_LENGTH(v)"} {
+		expr := mustParse("SELECT 1 WHERE " + sql).(*Select).Where.(*Binary)
+		limit, ok := expr.Right.(*Literal)
+		if !ok {
+			limit = expr.Left.(*Literal)
+		}
+		limit.Parameter, limit.Val = true, nil
+		filter := buildRawTextLiteralFilter(columns, expr)
+		if filter == nil {
+			t.Fatal("filter did not bind", sql)
+		}
+		for _, bound := range []any{1, int64(2), nil, 1.5, "2", int64(1<<63 - 1), int64(-1 << 63), 0} {
+			limit.Val = bound
+			for _, row := range [][]any{{"é🙂"}, {" x "}, {[]byte("é")}, {nil}, {""}} {
+				want, wantErr := evalRawExpr(plan, row, expr)
+				got, err := filter(row)
+				if got != (toTri(want) == tvTrue) || fmt.Sprint(err) != fmt.Sprint(wantErr) {
+					t.Fatalf("%s bound %v (%#v): %v/%v, want %v/%v", sql, bound, row, got, err, want, wantErr)
+				}
+			}
 		}
 	}
 }

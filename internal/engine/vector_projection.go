@@ -11,7 +11,7 @@ import (
 func canProjectRetrievalSearch(env ExecEnv, s *Select, fn TableFunction) bool {
 	switch fn.(type) {
 	case *VecSearchTableFunc, *VecTopKTableFunc, *VecSearchFilteredTableFunc,
-		*FTSSearchTableFunc, *FTSSearchFilteredTableFunc, *GeoSearchTableFunc,
+		*FTSSearchTableFunc, *FTSSearchFilteredTableFunc, *fts5SearchFunc, *GeoSearchTableFunc,
 		ragSearchFunction:
 	default:
 		return false
@@ -111,7 +111,7 @@ func rankedSearchFunction(s *Select) TableFunction {
 	fn, _ := GetTableFunc(s.From.TableFunc.Name)
 	switch fn.(type) {
 	case *VecSearchTableFunc, *VecTopKTableFunc, *VecSearchFilteredTableFunc,
-		*FTSSearchTableFunc, *FTSSearchFilteredTableFunc:
+		*FTSSearchTableFunc, *FTSSearchFilteredTableFunc, *fts5SearchFunc:
 		if canProjectRetrievalSearch(ExecEnv{}, s, fn) {
 			return fn
 		}
@@ -137,7 +137,7 @@ func executeRankedSearch(env ExecEnv, s *Select, columns *ColumnarResultSet) (*R
 	var hits rankedSearchRows
 	var err error
 	switch fn.(type) {
-	case *FTSSearchTableFunc, *FTSSearchFilteredTableFunc:
+	case *FTSSearchTableFunc, *FTSSearchFilteredTableFunc, *fts5SearchFunc:
 		hits.text = true
 		table, hits.fts, err = projectedFTSCandidates(env, s, fn)
 	default:

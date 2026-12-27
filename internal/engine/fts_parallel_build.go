@@ -42,7 +42,8 @@ func ftsBuildWorkerCount(rows int) int {
 // ftsBuildChunk is one worker's share of a parallel build: rows [lo, hi)
 // tokenized against a chunk-local dictionary.
 type ftsBuildChunk struct {
-	lo, hi int
+	tokenizer ftsTokenizer
+	lo, hi    int
 	// names orders chunk-local term IDs by first appearance. remap translates
 	// them to the index's global IDs.
 	names []string
@@ -68,7 +69,7 @@ func (c *ftsBuildChunk) tokenize(rows [][]any, cols []int) {
 	c.rowTokens = make([]int32, c.hi-c.lo)
 	for ri := c.lo; ri < c.hi; ri++ {
 		coveredRows := ri - c.lo + 1
-		ftsVisitRowTokens(rows[ri], cols, func(term string) {
+		c.tokenizer.visitRowTokens(rows[ri], cols, func(term string) {
 			id, ok := dict[term]
 			if !ok {
 				id = int32(len(c.names))
@@ -292,10 +293,15 @@ func ftsRunChunks(chunks []ftsBuildChunk, fn func(*ftsBuildChunk)) {
 // index must be empty, with TermIDs allocated and Docs sized to the table,
 // as ftsExtendPersistent arranges before choosing the packed path.
 func ftsBuildFreshParallel(table *storage.Table, cols []int, index *storage.FTSIndex, workers int) {
+	ftsDefault.buildFreshParallel(table, cols, index, workers)
+}
+
+func (tokenizer ftsTokenizer) buildFreshParallel(table *storage.Table, cols []int, index *storage.FTSIndex, workers int) {
 	rows := table.Rows
 	chunks := make([]ftsBuildChunk, workers)
 	per := (len(rows) + workers - 1) / workers
 	for w := range chunks {
+		chunks[w].tokenizer = tokenizer
 		lo := min(w*per, len(rows))
 		chunks[w].lo, chunks[w].hi = lo, min(lo+per, len(rows))
 	}

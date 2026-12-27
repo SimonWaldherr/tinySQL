@@ -192,7 +192,9 @@ fallbacks and remaining window limitations.
 | Feature | Behavior |
 | --- | --- |
 | `CHECK` constraints | Column-level or table-level, optionally named with `CONSTRAINT name`. Accepted by CREATE TABLE and by ALTER TABLE ... ADD COLUMN, which validates the existing rows first. Enforced on INSERT, UPDATE and upsert with SQL three-valued logic: FALSE fails, while TRUE and NULL pass. Subqueries, aggregates, window functions and parameters are rejected when the table is defined. |
-| `ON CONFLICT (target) DO UPDATE` | The target is a PRIMARY KEY or UNIQUE column, or a unique index whose columns match the target exactly. `excluded.column` is the proposed row. The existing row is read by column name or qualified by the table name. An optional `WHERE` gates the update. `DO NOTHING` also accepts a target. The conflict update fires AFTER UPDATE triggers, with the existing row as `OLD`. |
+| [Composite primary keys](sql-semantics.md#composite-primary-keys) | The tuple is unique and every component must be non-NULL. |
+| [Ordered UPSERT targets](sql-semantics.md#ordered-upsert-targets) | The first matching conflict clause runs for each proposed row. |
+| `ON CONFLICT (target) DO UPDATE` | The target is a primary key, a UNIQUE column, or a unique index whose columns match the target exactly. `excluded.column` is the proposed row. The existing row is read by column name or qualified by the table name. An optional `WHERE` gates the update. `DO NOTHING` also accepts a target. The conflict update fires AFTER UPDATE triggers, with the existing row as `OLD`. |
 | `SAVEPOINT`, `RELEASE`, `ROLLBACK TO` | Available inside an explicit [`database/sql` transaction](developer-integration.md#transactions-and-savepoints). `ROLLBACK TO` keeps the named savepoint and removes its descendants. |
 
 Run each command below as a separate call on the same `*sql.Conn` when using
@@ -241,7 +243,7 @@ COMMIT;
 
 | Missing operation | Current boundary | Main implementation work |
 | --- | --- | --- |
-| Composite PRIMARY/UNIQUE/FOREIGN KEY constraints | Constraint metadata is column-oriented | Composite metadata, conflict indexes, foreign-key matching and cascades. |
+| Composite UNIQUE and FOREIGN KEY constraints | Use a separate composite unique index. | Table-level UNIQUE syntax, foreign-key matching and cascades. |
 | Partial indexes and generated columns | Not supported by the schema/parser | Persist predicates/expressions and maintain them on every mutation path. |
 | WITH-prefixed UPDATE/DELETE and modifying CTE bodies | SELECT-based CTEs only | DML scope, execution order, RETURNING relations and atomic rollback. |
 

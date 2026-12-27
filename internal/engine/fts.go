@@ -523,10 +523,10 @@ func ftsLexQuery(query string) []string {
 			for j < len(runes) && runes[j] != '"' {
 				j++
 			}
-			tokens = append(tokens, string(runes[i:j+1]))
 			if j < len(runes) {
 				j++
 			}
+			tokens = append(tokens, string(runes[i:j]))
 			i = j
 			continue
 		}
@@ -1531,9 +1531,12 @@ type ftsDocCacheEntry struct {
 // Cache the headers for this index version without keeping a pointer to the
 // live index, which can publish new headers when a table changes.
 type ftsCachedPostingMetadata struct {
-	counts map[string][]int32
-	blocks map[string][]storage.FTSPostingBlock
-	dense  []storage.FTSPostingMetadata
+	lexiconOnce sync.Once
+	lexicon     []string
+	termNames   []string
+	counts      map[string][]int32
+	blocks      map[string][]storage.FTSPostingBlock
+	dense       []storage.FTSPostingMetadata
 }
 
 // docFreq returns the number of documents containing term.
@@ -1746,12 +1749,29 @@ func ftsValueToString(v any) string {
 	return valueText(v)
 }
 
+// Separate keys keep both in-memory and persisted indexes tied to their
+// tokenizer. Every build path (parallel, append and change log) uses it.
+type ftsTokenizer uint8
+
+const (
+	ftsDefault ftsTokenizer = iota
+	ftsUnicode
+)
+
 // ftsVisitRowTokens streams columns in their indexed order. Tokenizing each
 // separately is equivalent to joining them with a space, including phrase
 // positions, and avoids allocating a combined document string.
 func ftsVisitRowTokens(row []any, cols []int, visit func(string)) {
+	ftsDefault.visitRowTokens(row, cols, visit)
+}
+
+func (tokenizer ftsTokenizer) visitRowTokens(row []any, cols []int, visit func(string)) {
 	for _, ci := range cols {
 		if ci >= len(row) || row[ci] == nil {
+			continue
+		}
+		if tokenizer == ftsUnicode {
+			ftsUnicodeTokens(valueText(row[ci]), visit)
 			continue
 		}
 		ftsForEachToken(valueText(row[ci]), func(term string) bool {
@@ -1822,10 +1842,10 @@ func ftsValidateStructure(index *storage.FTSIndex) bool {
 	return true
 }
 
-// ftsRowTokensUnchanged reports whether tokenizing row over cols yields exactly
+// rowTokensUnchanged reports whether tokenizing row over cols yields exactly
 // the token sequence the index holds for it (old). A token whose term the index
 // does not know yet counts as a change.
-func ftsRowTokensUnchanged(index *storage.FTSIndex, row []any, cols []int, old storage.FTSDocument) bool {
+func (tokenizer ftsTokenizer) rowTokensUnchanged(index *storage.FTSIndex, row []any, cols []int, old storage.FTSDocument) bool {
 	oldCount := 0
 	var oldTokens []int32
 	if old.Valid {
@@ -1834,7 +1854,7 @@ func ftsRowTokensUnchanged(index *storage.FTSIndex, row []any, cols []int, old s
 	}
 	same := true
 	pos := 0
-	ftsVisitRowTokens(row, cols, func(term string) {
+	tokenizer.visitRowTokens(row, cols, func(term string) {
 		if !same {
 			return
 		}
@@ -1851,11 +1871,15 @@ func ftsRowTokensUnchanged(index *storage.FTSIndex, row []any, cols []int, old s
 // ftsRefreshUpdatedRows applies UPDATE-only changes directly to a persistent
 // index. Document arenas are append-only, but obsolete runs are unlinked from
 // postings and counted for later compaction. It works on row positions as they
-// are now. A DELETE shifts them, so ftsFollowChanges first renumbers the index
+// are now. A DELETE shifts them, so followChanges first renumbers the index
 // (ftsApplyRemovals) and hands this function the new positions of the rows that
 // were updated; schema changes and deletes that cannot name their rows still
 // rebuild.
 func ftsRefreshUpdatedRows(table *storage.Table, cols []int, index *storage.FTSIndex, rows []int) {
+	ftsDefault.refreshUpdatedRows(table, cols, index, rows)
+}
+
+func (tokenizer ftsTokenizer) refreshUpdatedRows(table *storage.Table, cols []int, index *storage.FTSIndex, rows []int) {
 	// The dense term-name table is kept with the index; rebuilding it from the
 	// TermIDs map on every call cost O(V) however few rows changed. Verified is
 	// dropped while the structure is being edited and restored once it is whole.
@@ -1875,7 +1899,7 @@ func ftsRefreshUpdatedRows(table *storage.Table, cols []int, index *storage.FTSI
 		// A row whose token sequence is unchanged (an UPDATE that rewrote the
 		// text with itself, or one reported without a column set) needs no
 		// posting edit and leaves no stale run behind.
-		if ftsRowTokensUnchanged(index, table.Rows[ri], cols, old) {
+		if tokenizer.rowTokensUnchanged(index, table.Rows[ri], cols, old) {
 			continue
 		}
 		if old.Valid {
@@ -1897,7 +1921,7 @@ func ftsRefreshUpdatedRows(table *storage.Table, cols []int, index *storage.FTSI
 
 		clear(counts)
 		tokenStart := int32(len(index.DocTokenIDs))
-		ftsVisitRowTokens(table.Rows[ri], cols, func(term string) {
+		tokenizer.visitRowTokens(table.Rows[ri], cols, func(term string) {
 			id, ok := index.TermIDs[term]
 			if !ok {
 				id = int32(len(index.TermIDs))
@@ -2043,6 +2067,10 @@ const ftsDensePostingMinRows = 64
 // use a fresh index after structural changes and reuse the existing one after
 // append-only INSERTs, turning an O(table) rebuild into O(new rows).
 func ftsExtendPersistent(table *storage.Table, cols []int, index *storage.FTSIndex) {
+	ftsDefault.extendPersistent(table, cols, index)
+}
+
+func (tokenizer ftsTokenizer) extendPersistent(table *storage.Table, cols []int, index *storage.FTSIndex) {
 	start := index.BuiltRows
 	if start == len(table.Rows) && (index.Format == ftsPersistentFormat || index.Format == ftsDensePostingMetadataFormat) {
 		index.Version = table.Version
@@ -2078,7 +2106,7 @@ func ftsExtendPersistent(table *storage.Table, cols []int, index *storage.FTSInd
 	}
 	if packed {
 		if workers := ftsBuildWorkerCount(len(table.Rows)); workers > 1 {
-			ftsBuildFreshParallel(table, cols, index, workers)
+			tokenizer.buildFreshParallel(table, cols, index, workers)
 			index.Format = ftsDensePostingMetadataFormat
 			index.Version = table.Version
 			index.StructVersion = table.StructVersion()
@@ -2108,7 +2136,7 @@ func ftsExtendPersistent(table *storage.Table, cols []int, index *storage.FTSInd
 		tokenStart := int32(len(index.DocTokenIDs))
 		touched = touched[:0]
 		tokenCount := 0
-		ftsVisitRowTokens(table.Rows[ri], cols, func(term string) {
+		tokenizer.visitRowTokens(table.Rows[ri], cols, func(term string) {
 			id, ok := index.TermIDs[term]
 			if !ok {
 				id = int32(len(index.TermIDs))
@@ -2276,6 +2304,13 @@ func currentFTSDocCache(key ftsDocCacheKey, table *storage.Table) (ftsDocCacheEn
 // computing ftsColsCacheKey once and threading it through avoids rebuilding
 // the identical key string two or three times per retrieval.
 func getFTSDocCacheKeyed(tenant string, table *storage.Table, colsKey string, cols []int) ftsDocCacheEntry {
+	return ftsDefault.docCache(tenant, table, colsKey, cols)
+}
+
+func (tokenizer ftsTokenizer) docCache(tenant string, table *storage.Table, colsKey string, cols []int) ftsDocCacheEntry {
+	if tokenizer == ftsUnicode {
+		colsKey = "unicode-v1:" + colsKey
+	}
 	key := ftsDocCacheKey{tenant: tenant, table: table.Name, cols: colsKey}
 
 	// Lock-free fast path for the warm, unchanged corpus — the common case on
@@ -2335,6 +2370,7 @@ func getFTSDocCacheKeyed(tenant string, table *storage.Table, colsKey string, co
 	// place and a panic in there (a damaged index, say) is recovered further up and
 	// must not leave the table's derived-data lock held. The half-edited index is
 	// stamped as not current, so the next search rebuilds it.
+	var names []string
 	index := func() *storage.FTSIndex {
 		table.DerivedLock()
 		defer table.DerivedUnlock()
@@ -2360,11 +2396,11 @@ func getFTSDocCacheKeyed(tenant string, table *storage.Table, colsKey string, co
 			// Persistence needs the change mark even when nothing indexed changed,
 			// because the stored index otherwise keeps an older stamp and a reopen
 			// could no longer prove it current.
-			index = ftsFollowChanges(table, cols, index, changes, ok)
+			index = tokenizer.followChanges(table, cols, index, changes, ok)
 			changed = true
 		}
 		if changed || index.Version != table.Version || index.BuiltRows != len(table.Rows) {
-			ftsExtendPersistent(table, cols, index)
+			tokenizer.extendPersistent(table, cols, index)
 			changed = true
 		}
 		if table.FTSIndexes == nil {
@@ -2374,9 +2410,13 @@ func getFTSDocCacheKeyed(tenant string, table *storage.Table, colsKey string, co
 		if changed {
 			table.MarkFTSIndexesChanged()
 		}
+		if tokenizer == ftsUnicode {
+			names = index.TermNames()
+		}
 		return index
 	}()
 	entry := ftsCacheFromPersistent(table, index)
+	entry.metadata.termNames = names
 	ftsDocCacheMu.Lock()
 	if _, exists := ftsDocCache[key]; !exists {
 		evictOverCap(ftsDocCache, ftsDocCacheMaxEntries)
@@ -2744,6 +2784,9 @@ func resolveProjectedFTSSearch(env ExecEnv, s *Select, fn TableFunction) ([]Row,
 }
 
 func projectedFTSCandidates(env ExecEnv, s *Select, fn TableFunction) (*storage.Table, []ftsScored, error) {
+	if f, ok := fn.(*fts5SearchFunc); ok {
+		return f.searchCandidates(env.ctx, s.From.TableFunc.Args, env, nil)
+	}
 	if filtered, ok := fn.(*FTSSearchFilteredTableFunc); ok {
 		return filtered.searchCandidates(env.ctx, s.From.TableFunc.Args, env, nil)
 	}

@@ -196,7 +196,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 	// nor RETURNING needs it.
 	needsInsertRow := hasBefore || hasAfter || len(s.Returning) > 0
 	adoptBlob := compactUpsert || (!needsInsertRow && onConflictPrep == nil && !s.OnConflictDoNothing && rowCount == 1)
-	canUpdate := onConflictPrep != nil && !onConflictPrep.clause.DoNothing
+	canUpdate := s.OnConflict.canUpdate()
 	var direct []returningColumn
 	var returningRows []Row
 	if len(s.Returning) > 0 {
@@ -206,7 +206,7 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 		returningRows = make([]Row, 0, rowCount)
 	}
 	var keys tableRowKeys
-	if (needsInsertRow && direct == nil) || beforeUpdateRunner != nil || afterUpdateRunner != nil || (canUpdate && !onConflictPrep.directExcluded) {
+	if (needsInsertRow && direct == nil) || beforeUpdateRunner != nil || afterUpdateRunner != nil || (canUpdate && (!onConflictPrep.directExcluded || onConflictPrep.next != nil)) {
 		keys = newTableRowKeys(t.Cols, strings.ToLower(s.Table)+".")
 	}
 	// Triggers and cascading conflict updates can change the FK target
@@ -319,15 +319,15 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 			if err := validateInsertNonUniqueConstraints(env, t, row, constrainedCols, fks); err != nil {
 				return nil, err
 			}
-			conflictRowID, hasConflict, err := onConflictPrep.findConflictRow(t, row, compactUpsert)
+			action, conflictRowID, err := onConflictPrep.firstConflict(t, row, compactUpsert)
 			if err != nil {
 				return nil, err
 			}
-			if hasConflict {
-				if onConflictPrep.clause.DoNothing {
+			if action != nil {
+				if action.clause.DoNothing {
 					continue
 				}
-				didUpdate, retRow, err := applyOnConflictUpdate(env, s, t, conflictRowID, row, onConflictPrep, keys, indexNames, &wal, fks, beforeUpdateRunner, afterUpdateRunner)
+				didUpdate, retRow, err := applyOnConflictUpdate(env, s, t, conflictRowID, row, action, keys, indexNames, &wal, fks, beforeUpdateRunner, afterUpdateRunner)
 				if err != nil {
 					return nil, err
 				}
@@ -410,7 +410,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 	}
 	needsInsertRow := hasBefore || hasAfter || len(s.Returning) > 0
 	adoptBlob := compactUpsert || (!needsInsertRow && onConflictPrep == nil && !s.OnConflictDoNothing && rowCount == 1)
-	canUpdate := onConflictPrep != nil && !onConflictPrep.clause.DoNothing
+	canUpdate := s.OnConflict.canUpdate()
 	var direct []returningColumn
 	var returningRows []Row
 	if len(s.Returning) > 0 {
@@ -420,7 +420,7 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 		returningRows = make([]Row, 0, rowCount)
 	}
 	var keys tableRowKeys
-	if (needsInsertRow && direct == nil) || beforeUpdateRunner != nil || afterUpdateRunner != nil || (canUpdate && !onConflictPrep.directExcluded) {
+	if (needsInsertRow && direct == nil) || beforeUpdateRunner != nil || afterUpdateRunner != nil || (canUpdate && (!onConflictPrep.directExcluded || onConflictPrep.next != nil)) {
 		keys = newTableRowKeys(t.Cols, strings.ToLower(s.Table)+".")
 	}
 	// Triggers and cascading conflict updates can change the FK target
@@ -498,15 +498,15 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 			if err := validateInsertNonUniqueConstraints(env, t, row, constrainedCols, fks); err != nil {
 				return nil, err
 			}
-			conflictRowID, hasConflict, err := onConflictPrep.findConflictRow(t, row, compactUpsert)
+			action, conflictRowID, err := onConflictPrep.firstConflict(t, row, compactUpsert)
 			if err != nil {
 				return nil, err
 			}
-			if hasConflict {
-				if onConflictPrep.clause.DoNothing {
+			if action != nil {
+				if action.clause.DoNothing {
 					continue
 				}
-				didUpdate, retRow, err := applyOnConflictUpdate(env, s, t, conflictRowID, row, onConflictPrep, keys, indexNames, &wal, fks, beforeUpdateRunner, afterUpdateRunner)
+				didUpdate, retRow, err := applyOnConflictUpdate(env, s, t, conflictRowID, row, action, keys, indexNames, &wal, fks, beforeUpdateRunner, afterUpdateRunner)
 				if err != nil {
 					return nil, err
 				}

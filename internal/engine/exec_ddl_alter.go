@@ -2,6 +2,7 @@
 package engine
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -14,6 +15,9 @@ func executeAlterTable(env ExecEnv, s *AlterTable) (*ResultSet, error) {
 	}
 
 	if s.AddColumn != nil {
+		if s.AddColumn.Constraint == storage.PrimaryKey && len(compositePrimaryKey(t)) != 0 {
+			return nil, fmt.Errorf("multiple PRIMARY KEY declarations")
+		}
 		if len(s.AddChecks) > 0 {
 			nextCols := append(append([]storage.Column(nil), t.Cols...), *s.AddColumn)
 			if err := validateCheckConstraintSchema(t.Name, nextCols, s.AddChecks); err != nil {

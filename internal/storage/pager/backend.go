@@ -197,6 +197,16 @@ func (pb *PageBackend) LoadTable(tenant, name string) (*TableData, error) {
 		return nil, nil // not found
 	}
 
+	// Reloading a table rebuilds its unique indexes from the decoded rows.
+	// Keep integer tags intact: a float64 would encode as a different key,
+	// allowing a duplicate after restart and rounding large identifiers.
+	exactIntegers := pb.config.CompactIntegerRows
+	for _, index := range entry.Indexes {
+		if index.Unique {
+			exactIntegers = true
+			break
+		}
+	}
 	// Read all rows from the table's B+Tree.
 	bt := NewBTree(pb.pager, entry.RootPageID)
 	rows := make([][]any, 0, entry.RowCount)
@@ -204,7 +214,7 @@ func (pb *PageBackend) LoadTable(tenant, name string) (*TableData, error) {
 	var decodeErr error
 	err = bt.scanRangeWithScratch(RowKey(0), nil, nil, &scratch, func(key, val []byte, owned bool) bool {
 		var row []any
-		row, decodeErr = pb.decodeRow(val, !owned)
+		row, decodeErr = unmarshalRowInto(val, !owned, nil, exactIntegers)
 		if decodeErr != nil {
 			return false
 		}

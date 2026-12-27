@@ -354,13 +354,27 @@ func ragBuildRowFilterContext(ctx context.Context, tenant string, table *storage
 	if err != nil {
 		return nil, err
 	}
-	if len(predicates) > 0 && hasSelection && len(selected) <= len(table.Rows)/16 {
-		// A selective ACL already owns a sorted, private row slice. Apply
+	// Each move of a viewport can miss the row-filter cache. With a warm
+	// grid, narrow the search before scanning unindexed metadata.
+	spatialFirst := !hasSelection && len(predicates) != 0 && ragPreferViewport(tenant, table, opts.Spatial, predicates)
+	if spatialFirst {
+		selected, err = ragRowsForSpatialFilter(ctx, tenant, table, opts.Spatial, nil, false)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if spatialFirst || (len(predicates) > 0 && hasSelection && len(selected) <= len(table.Rows)/16) {
+		// A selective ACL or viewport owns a sorted, private row slice. Apply
 		// metadata predicates directly to it, avoiding a corpus-wide scan or
 		// a second index result plus intersection. Validate predicates above
 		// even when the ACL is empty.
 		rows := selected[:0]
-		for _, rowID := range selected {
+		for i, rowID := range selected {
+			if i&1023 == 0 {
+				if err := checkCtx(ctx); err != nil {
+					return nil, err
+				}
+			}
 			if ragRowMatchesEqualities(table.Rows[rowID], predicates) {
 				rows = append(rows, rowID)
 			}
@@ -379,7 +393,7 @@ func ragBuildRowFilterContext(ctx context.Context, tenant string, table *storage
 		hasSelection = true
 	}
 
-	if opts.Spatial != nil {
+	if opts.Spatial != nil && !spatialFirst {
 		selected, err = ragRowsForSpatialFilter(ctx, tenant, table, opts.Spatial, selected, hasSelection)
 		if err != nil {
 			return nil, err
@@ -423,6 +437,35 @@ func ragBuildRowFilterContext(ctx context.Context, tenant string, table *storage
 	ragRowFilterCacheMu.Unlock()
 	detached.purge()
 	return filter, nil
+}
+
+// Estimate the work in grid cells. A cold grid, wrapped window or usable
+// equality index keeps the metadata-first plan. The spatial evaluator still
+// validates all bounds and checks the exact geometry of each candidate.
+func ragPreferViewport(tenant string, table *storage.Table, spatial *ragSpatialFilterOptions, predicates []ragEqualityPredicate) bool {
+	if spatial == nil || len(spatial.BBox) != 4 || spatial.BBox[0] > spatial.BBox[2] {
+		return false
+	}
+	pos, err := table.ColIndex(strings.TrimSpace(spatial.GeometryColumn))
+	if err != nil {
+		return false
+	}
+	if tenant == "" {
+		tenant = "default"
+	}
+	idx := cachedGeoGridIndex(geoIndexCacheKey{tenant: tenant, table: table.Name, colIdx: pos}, table)
+	if idx == nil || !idx.bounds.Set {
+		return false
+	}
+	box, bounds := spatial.BBox, idx.bounds
+	width := max(0, min(box[2], bounds.MaxX)-max(box[0], bounds.MinX))
+	height := max(0, min(box[3], bounds.MaxY)-max(box[1], bounds.MinY))
+	cells := (2 + width/idx.cellSizeLon) * (2 + height/idx.cellSizeLat)
+	if cells*geoGridTargetRowsPerCell+float64(len(idx.overflow)) > float64(len(table.Rows))/16 {
+		return false
+	}
+	index, _ := ragBestEqualityIndex(table, predicates)
+	return index == nil
 }
 
 func ragRowFilterBytes(key ragRowFilterCacheKey, rows []int) uint64 {
@@ -1324,9 +1367,10 @@ func ragVecSearchCandidatesFiltered(ctx context.Context, env ExecEnv, a vecSearc
 	needNorm := vecDistanceFuncNeedsNorm(a.metric)
 	index := "flat"
 	var rows []vecScoredRow
+	columnType := table.Cols[vecColIdx].Type
 	if a.indexMode == vecIndexHNSW && len(filter.rows) >= vecSearchParallelMinRows {
 		var cache vecSearchColumnCacheEntry
-		if table.Cols[vecColIdx].Type == storage.VectorType && len(filter.rows) <= len(table.Rows)/ragFilteredANNCompactDivisor {
+		if (columnType == storage.VectorType || columnType == storage.BlobType) && len(filter.rows) <= len(table.Rows)/ragFilteredANNCompactDivisor {
 			// A compact graph can borrow warm vectors or pack only the allowed
 			// rows on a cache miss. Its own compact cache also serves a warm hit.
 			key := vecSearchColumnCacheKey{source: table, tenant: tenant, table: table.Name, colIdx: vecColIdx}
@@ -1351,12 +1395,13 @@ func ragVecSearchCandidatesFiltered(ctx context.Context, env ExecEnv, a vecSearc
 		key := vecSearchColumnCacheKey{source: table, tenant: tenant, table: table.Name, colIdx: vecColIdx}
 		cache, warm := currentVecColumnCache(key, needNorm)
 		allowed := len(filter.rows)
-		direct := !warm && table.Cols[vecColIdx].Type == storage.VectorType
+		direct := !warm && (columnType == storage.VectorType || columnType == storage.BlobType)
+		sparse := ragDirectVectorScope(allowed, len(table.Rows))
 		handled := false
 		switch {
-		case direct && allowed <= min(64, len(table.Rows)/16):
+		case direct && (allowed <= min(64, len(table.Rows)/16) || (columnType == storage.BlobType && sparse)):
 			rows, handled, err = ragVecTopKTableRows(searchCtx, table, vecColIdx, filter.rows, len(a.queryVec), a.k, distFn, ragVecTableScanOptions{needNorm: needNorm})
-		case direct && ragDirectVectorScope(allowed, len(table.Rows)):
+		case direct && sparse:
 			// Keep only the selected norms across requests. A legacy JSON
 			// cell falls through to the shared cache to amortize parsing.
 			rows, handled, err = ragVecTopKWithAllowedNorms(searchCtx, table, vecColIdx, filter, a.queryVec, queryNorm, a.k, distFn, needNorm)

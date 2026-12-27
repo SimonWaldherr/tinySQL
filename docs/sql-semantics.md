@@ -15,6 +15,45 @@ representation can round integers above 2^53; use CAST(value AS TEXT) when an
 exact large integer must cross that boundary. The contracts include the signed
 nanosecond limits transported as text.
 
+## Composite primary keys
+
+Declare a key after its columns. Each component is required, and the full
+tuple must be unique. A table-local index supports lookups, prefix scans
+and conflict handling. Use the same column order in the conflict target.
+
+```sql
+CREATE TABLE tiles (
+    zoom INT, x INT, y INT, payload BLOB,
+    PRIMARY KEY (zoom, x, y)
+);
+INSERT INTO tiles VALUES (8, 120, 71, X'01')
+    ON CONFLICT (zoom, x, y) DO UPDATE SET payload = excluded.payload;
+```
+
+`PRAGMA table_info(tiles)` reports the one-based position of each key
+column in `pk`. Use `CREATE UNIQUE INDEX` for additional composite unique
+constraints. Generated IDs require a single integer key.
+
+## Ordered UPSERT targets
+
+When importing features with several unique identifiers, list the preferred
+target first. tinySQL checks the targets in order for each proposed row.
+
+```sql
+CREATE TABLE features (id INT PRIMARY KEY, source TEXT, code TEXT, label TEXT);
+CREATE UNIQUE INDEX feature_code ON features (source, code);
+INSERT INTO features VALUES (1, 'survey', 'a', 'Park')
+    ON CONFLICT (id) DO NOTHING
+    ON CONFLICT (source, code) DO UPDATE SET label = excluded.label
+    RETURNING id, label;
+```
+
+Only the first matching clause runs. A false `DO UPDATE ... WHERE` condition
+skips the row and its `RETURNING` result. A constraint failure during the
+update aborts the statement, including earlier changes in the same batch.
+Each `DO UPDATE` needs a target. A final `ON CONFLICT DO NOTHING` without a
+target can skip remaining unique-key conflicts.
+
 ## Generated integer keys
 
 Declare `AUTOINCREMENT` after the table's sole `INTEGER PRIMARY KEY` or

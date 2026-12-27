@@ -291,6 +291,10 @@ func TestRBACInsertConflictPermissions(t *testing.T) {
 	if err := checkPermission(ctx, db, update); err == nil {
 		t.Fatal("DO UPDATE requires an UPDATE grant")
 	}
+	chain := mustParse("INSERT INTO items VALUES (1) ON CONFLICT (id) DO NOTHING ON CONFLICT (sku) DO UPDATE SET id = excluded.id")
+	if err := checkPermission(ctx, db, chain); err == nil {
+		t.Fatal("a later DO UPDATE also requires an UPDATE grant")
+	}
 	if err := cat.GrantPermission("writer", storage.PermUpdate, "main", "items"); err != nil {
 		t.Fatal(err)
 	}

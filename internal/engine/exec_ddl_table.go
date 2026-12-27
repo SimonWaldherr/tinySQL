@@ -8,6 +8,30 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
+// A table-local index persists both the tuple and its declared order. The
+// NUL prefix separates it from ordinary SQL identifiers. Like other constraint
+// indexes it has no catalog entry, so DROP INDEX cannot remove it.
+const compositePrimaryIndex = "\x00primary_key"
+
+func compositePrimaryKey(t *storage.Table) []string {
+	if idx := t.Indexes[compositePrimaryIndex]; idx != nil {
+		return idx.Columns
+	}
+	return nil
+}
+
+func primaryKeyOrdinal(col storage.Column, composite []string) int {
+	if col.Constraint == storage.PrimaryKey {
+		return 1
+	}
+	for i, name := range composite {
+		if strings.EqualFold(name, col.Name) {
+			return i + 1
+		}
+	}
+	return 0
+}
+
 // executeCreateTable handles ordinary, virtual, and CREATE TABLE AS SELECT
 // tables. The SELECT is dispatched without reacquiring Execute's lock.
 func executeCreateTable(env ExecEnv, s *CreateTable) (*ResultSet, error) {
@@ -28,6 +52,11 @@ func executeCreateTable(env ExecEnv, s *CreateTable) (*ResultSet, error) {
 		}
 		t := storage.NewTable(s.Name, s.Cols, s.IsTemp)
 		t.CheckConstraints = storage.CloneCheckConstraints(s.CheckConstraints)
+		if len(s.CompositePrimaryKey) != 0 {
+			if err := t.CreateSecondaryIndex(compositePrimaryIndex, s.CompositePrimaryKey, true); err != nil {
+				return nil, err
+			}
+		}
 		return nil, env.db.Put(env.tenant, t)
 	}
 	source, err := materializeSelect(env, s.AsSelect)
@@ -106,6 +135,9 @@ func executeCreateIndex(env ExecEnv, s *CreateIndex) (*ResultSet, error) {
 		}
 	}
 	schema, name := splitObjectName(s.Name)
+	if strings.EqualFold(name, compositePrimaryIndex) {
+		return nil, fmt.Errorf("reserved index name %q", name)
+	}
 	if _, exists := env.db.Catalog().GetIndexForTenant(env.tenant, schema, name); exists {
 		if s.IfNotExists {
 			return nil, nil

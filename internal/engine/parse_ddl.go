@@ -107,11 +107,11 @@ func (p *Parser) parseCreateTable() (Statement, error) {
 		return nil, p.errf("expected table name")
 	}
 	if p.cur.Typ == tSymbol && p.cur.Val == "(" {
-		cols, checks, err := p.parseColumnDefs()
-		if err != nil {
+		table := &CreateTable{Name: name, IsTemp: isTemp, IfNotExists: ifNotExists}
+		if err := p.parseColumnDefs(table); err != nil {
 			return nil, err
 		}
-		return &CreateTable{Name: name, Cols: cols, CheckConstraints: checks, IsTemp: isTemp, IfNotExists: ifNotExists}, nil
+		return table, nil
 	}
 	if p.cur.Typ == tKeyword && p.cur.Val == "AS" {
 		p.next()

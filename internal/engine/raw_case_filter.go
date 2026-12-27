@@ -25,7 +25,7 @@ func buildRawTextLiteralFilter(columns map[string]int, expr Expr) func([]any) (b
 	}
 	switch call.Name {
 	case "LENGTH", "LEN", "CHAR_LENGTH", "OCTET_LENGTH":
-		return buildRawLengthFilter(columns, call, other, op)
+		return buildRawLengthFilter(columns, call, other, op, binary)
 	}
 	if op != "=" && op != "!=" && op != "<>" {
 		return nil

@@ -64,6 +64,8 @@
       "CREATE TABLE fts_demo_articles (id INT, title TEXT, body TEXT);\nINSERT INTO fts_demo_articles VALUES (1, 'Go Programming', 'Go is a fast compiled language for systems programming');\nINSERT INTO fts_demo_articles VALUES (2, 'Python Tutorial', 'Python is a dynamic scripting language popular for data science');\nINSERT INTO fts_demo_articles VALUES (3, 'Database Design', 'Relational databases store data in tables with relationships');",
       "SELECT id, title, _fts_score, _fts_rank\nFROM FTS_SEARCH('fts_demo_articles', 'programming language', 2)\nORDER BY _fts_rank;",
       "SELECT id, title FROM FTS_SEARCH('fts_demo_articles', 'relational', 5, 'body');",
+      "SELECT id, title, _fts_score\nFROM FTS5_SEARCH('fts_demo_articles', '(\"progr\"* OR \"script\"*) AND language', 5, 'title', 'body')\nORDER BY _fts_rank;",
+      "SELECT id, title\nFROM FTS5_SEARCH_FILTERED('fts_demo_articles', 'language', 5,\n    '{\"pre_filter\":{\"allowed_row_ids\":[1],\"id_column\":\"id\"}}', 'body');",
       "DROP TABLE fts_demo_articles;",
       "CREATE TABLE row_to_text_demo (id INT, customer TEXT, status TEXT);\nINSERT INTO row_to_text_demo VALUES (1, 'Acme Corp', 'open');\nINSERT INTO row_to_text_demo VALUES (2, 'Globex', 'closed');\nSELECT id FROM row_to_text_demo WHERE ROW_TO_TEXT() LIKE '%Acme%' AND status = 'open';\nDROP TABLE row_to_text_demo;",
       "CREATE TABLE contains_demo (id INT, description TEXT);\nINSERT INTO contains_demo VALUES (1, 'Widget A2000 - blue, waterproof');\nINSERT INTO contains_demo VALUES (2, 'Widget B300 - red');\nINSERT INTO contains_demo VALUES (3, 'Gadget C100 - blue, waterproof, wireless');",

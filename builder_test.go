@@ -309,6 +309,7 @@ func TestBuilderInsertToSQLKeepsOnConflictClause(t *testing.T) {
 		`INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET name = excluded.name, hits = users.hits + 1 WHERE users.hits < 10`,
 		`INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) DO NOTHING`,
 		`INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT DO NOTHING`,
+		`INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) DO NOTHING ON CONFLICT (name) DO UPDATE SET hits = users.hits + 1 ON CONFLICT DO NOTHING`,
 	} {
 		stmt, err := engine.NewParser(sql).ParseStatement()
 		if err != nil {

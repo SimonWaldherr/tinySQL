@@ -91,12 +91,31 @@ func (p *Parser) parseInsertBufferCommand(preposition string) (Statement, error)
 }
 
 func (p *Parser) parseInsertOnConflict() (bool, *OnConflictClause, error) {
-	if p.cur.Typ != tKeyword || p.cur.Val != "ON" {
-		return false, nil, nil
+	var head *OnConflictClause
+	tail := &head
+	for p.cur.Typ == tKeyword && p.cur.Val == "ON" {
+		clause, err := p.parseConflictClause()
+		if err != nil {
+			return false, nil, err
+		}
+		if len(clause.TargetCols) == 0 {
+			if p.cur.Typ == tKeyword && p.cur.Val == "ON" {
+				return false, nil, p.errf("untargeted ON CONFLICT must be last")
+			}
+			if head == nil {
+				return true, nil, nil // retain the standalone DO NOTHING path
+			}
+		}
+		*tail = clause
+		tail = &clause.Next
 	}
+	return false, head, nil
+}
+
+func (p *Parser) parseConflictClause() (*OnConflictClause, error) {
 	p.next()
 	if err := p.expectKeyword("CONFLICT"); err != nil {
-		return false, nil, err
+		return nil, err
 	}
 	var targetCols []string
 	if p.cur.Typ == tSymbol && p.cur.Val == "(" {
@@ -104,7 +123,7 @@ func (p *Parser) parseInsertOnConflict() (bool, *OnConflictClause, error) {
 		for {
 			id := p.parseIdentLike()
 			if id == "" {
-				return false, nil, p.errf("expected conflict target column name")
+				return nil, p.errf("expected conflict target column name")
 			}
 			targetCols = append(targetCols, id)
 			if p.cur.Typ == tSymbol && p.cur.Val == "," {
@@ -112,43 +131,40 @@ func (p *Parser) parseInsertOnConflict() (bool, *OnConflictClause, error) {
 				continue
 			}
 			if err := p.expectSymbol(")"); err != nil {
-				return false, nil, err
+				return nil, err
 			}
 			break
 		}
 	}
 	if err := p.expectKeyword("DO"); err != nil {
-		return false, nil, err
+		return nil, err
 	}
 	if p.cur.Typ == tKeyword && p.cur.Val == "NOTHING" {
 		p.next()
-		if len(targetCols) == 0 {
-			return true, nil, nil
-		}
-		return false, &OnConflictClause{TargetCols: targetCols, DoNothing: true}, nil
+		return &OnConflictClause{TargetCols: targetCols, DoNothing: true}, nil
 	}
 	if p.cur.Typ != tKeyword || p.cur.Val != "UPDATE" {
-		return false, nil, p.errf("expected NOTHING or UPDATE after ON CONFLICT DO")
+		return nil, p.errf("expected NOTHING or UPDATE after ON CONFLICT DO")
 	}
 	p.next()
 	if len(targetCols) == 0 {
-		return false, nil, p.errf("ON CONFLICT DO UPDATE requires a conflict target")
+		return nil, p.errf("ON CONFLICT DO UPDATE requires a conflict target")
 	}
 	if err := p.expectKeyword("SET"); err != nil {
-		return false, nil, err
+		return nil, err
 	}
 	sets := map[string]Expr{}
 	for {
 		col := p.parseIdentLike()
 		if col == "" {
-			return false, nil, p.errf("expected column name")
+			return nil, p.errf("expected column name")
 		}
 		if err := p.expectSymbol("="); err != nil {
-			return false, nil, err
+			return nil, err
 		}
 		e, err := p.parseExpr()
 		if err != nil {
-			return false, nil, err
+			return nil, err
 		}
 		sets[col] = e
 		if p.cur.Typ == tSymbol && p.cur.Val == "," {
@@ -162,11 +178,11 @@ func (p *Parser) parseInsertOnConflict() (bool, *OnConflictClause, error) {
 		p.next()
 		e, err := p.parseExpr()
 		if err != nil {
-			return false, nil, err
+			return nil, err
 		}
 		where = e
 	}
-	return false, &OnConflictClause{TargetCols: targetCols, DoUpdate: sets, Where: where}, nil
+	return &OnConflictClause{TargetCols: targetCols, DoUpdate: sets, Where: where}, nil
 }
 
 func (p *Parser) parseInsertValueRows() ([][]Expr, error) {

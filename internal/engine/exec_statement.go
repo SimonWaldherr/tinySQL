@@ -536,7 +536,7 @@ func newDMLPlan(out *dmlPlan, db *storage.DB, tenant string, stmt Statement) *dm
 	// can also cascade into child tables or fire UPDATE triggers, both of
 	// which need a rollback point covering more than the insert target.
 	insert, isInsert := stmt.(*Insert)
-	upsert := isInsert && insert.OnConflict != nil && !insert.OnConflict.DoNothing
+	upsert := isInsert && insert.OnConflict.canUpdate()
 	if upsert {
 		before, after := db.Catalog().GetTriggersForEvent(name, storage.TriggerUpdate)
 		plan.upsertUpdateTriggers = len(before) > 0 || len(after) > 0
@@ -614,7 +614,7 @@ func canSnapshotAppendOnly(plan *dmlPlan) bool {
 		return false
 	}
 	s, ok := plan.stmt.(*Insert)
-	return ok && (s.OnConflict == nil || s.OnConflict.DoNothing)
+	return ok && !s.OnConflict.canUpdate()
 }
 
 func canPoolSingleInsertShape(s *Insert) bool {
@@ -626,7 +626,7 @@ func canPoolSingleInsertShape(s *Insert) bool {
 	}
 	// RETURNING runs after the write. Expressions that may evaluate a
 	// subquery or rebuild a derived search index retain the general snapshot.
-	return !s.OnConflict.DoNothing && directInsertProjections(s.Returning)
+	return s.OnConflict.canUpdate() && directInsertProjections(s.Returning)
 }
 
 // rowUpdateSnapshotTarget identifies an UPDATE whose index candidate set

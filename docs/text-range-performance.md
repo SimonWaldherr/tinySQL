@@ -118,13 +118,15 @@ the old errors and required column access even for malformed short rows.
 
 ## Length filters
 
-When a WHERE clause compares `LENGTH`, `LEN` or `CHAR_LENGTH` with a fixed
+When a WHERE clause compares `LENGTH`, `LEN` or `CHAR_LENGTH` with an
 integer, the byte count can settle the comparison. For example, a UTF-8
 string longer than 400 bytes must have more than 100 code points. A string
 shorter than 100 bytes must have fewer than 100. In the remaining range
 tinySQL counts characters, so 100 four-byte emoji still compare equal to
 100. NULL stays unknown. BLOBs and `OCTET_LENGTH` use the byte count directly.
-Prepared statements with a parameter for the bound keep the general evaluator.
+Prepared statements read the current bound on each evaluation. Both `int` and
+`int64` parameters use the same shortcut. NULL and other parameter types use
+the general comparison in the original operand order.
 
 The following medians compare five alternating runs against `983f87d` on
 an Apple M2 Max, Go 1.27.5, darwin/arm64. The first two queries count
@@ -159,7 +161,7 @@ GOMAXPROCS=1 go test ./internal/engine -run '^$' \
   -bench '^BenchmarkRawBetweenFilter$' -benchmem -benchtime=200ms -count=3
 
 GOMAXPROCS=1 go test ./internal/engine -run '^$' \
-  -bench '^(BenchmarkAggregateBinary|BenchmarkStringCharCount|BenchmarkLengthScan|BenchmarkRawBoundRangeFilter|BenchmarkBetweenCountScan)$' \
+  -bench '^(BenchmarkAggregateBinary|BenchmarkStringCharCount|BenchmarkLengthScan|BenchmarkRawBoundLengthFilter|BenchmarkRawBoundRangeFilter|BenchmarkBetweenCountScan)$' \
   -benchmem -benchtime=200ms -count=3 -cpu=1
 
 go test ./...

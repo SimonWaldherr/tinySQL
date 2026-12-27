@@ -49,3 +49,18 @@ func BenchmarkLengthScan(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkRawBoundLengthFilter(b *testing.B) {
+	expr := mustParse("SELECT 1 WHERE LENGTH(note) > 100").(*Select).Where.(*Binary)
+	limit := expr.Right.(*Literal)
+	limit.Parameter = true
+	limit.Val = int64(100)
+	filter := buildRawExprFilter(map[string]int{"note": 0}, expr)
+	row := []any{strings.Repeat("a", 16384) + "漢🙂"}
+	b.ReportAllocs()
+	for b.Loop() {
+		if ok, err := filter(row); err != nil || !ok {
+			b.Fatalf("got %v, %v", ok, err)
+		}
+	}
+}

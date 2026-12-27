@@ -13,7 +13,7 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-// ftsFollowChanges brings index, which was current at changes' base version, up
+// followChanges brings index, which was current at changes' base version, up
 // to the table's current rows and returns the index to keep. ok is the second
 // result of Table.ChangesSince. It returns a fresh empty index (to be built by
 // ftsExtendPersistent) whenever following the log is not possible or not
@@ -23,7 +23,7 @@ import (
 // postings meanwhile. DML holds the database's exclusive content lock, so no
 // search runs during a write, and searches that follow it are serialised here
 // by that lock and by the build coalescing of getFTSDocCacheKeyed.
-func ftsFollowChanges(table *storage.Table, cols []int, index *storage.FTSIndex, changes storage.TableChanges, ok bool) *storage.FTSIndex {
+func (tokenizer ftsTokenizer) followChanges(table *storage.Table, cols []int, index *storage.FTSIndex, changes storage.TableChanges, ok bool) *storage.FTSIndex {
 	if !ok {
 		return &storage.FTSIndex{}
 	}
@@ -36,7 +36,7 @@ func ftsFollowChanges(table *storage.Table, cols []int, index *storage.FTSIndex,
 			// rows appended in between).
 			index.StructVersion = table.StructVersion()
 		case len(changes.Updated) <= limit:
-			ftsRefreshUpdatedRows(table, cols, index, changes.Updated)
+			tokenizer.refreshUpdatedRows(table, cols, index, changes.Updated)
 			if ftsPersistentNeedsCompaction(index) {
 				return &storage.FTSIndex{}
 			}
@@ -81,7 +81,7 @@ func ftsFollowChanges(table *storage.Table, cols []int, index *storage.FTSIndex,
 		for i, orig := range changes.Updated {
 			moved[i] = changes.NewPosition(orig)
 		}
-		ftsRefreshUpdatedRows(table, cols, index, moved)
+		tokenizer.refreshUpdatedRows(table, cols, index, moved)
 	}
 	index.Version = table.Version
 	index.StructVersion = table.StructVersion()

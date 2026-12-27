@@ -265,6 +265,14 @@ FROM FTS_SEARCH(&#39;fts_demo_articles&#39;, &#39;programming language&#39;, 2)
 ORDER BY _fts_rank;</code></pre>
 <pre><code>-- Restrict the search to a single column
 SELECT id, title FROM FTS_SEARCH(&#39;fts_demo_articles&#39;, &#39;relational&#39;, 5, &#39;body&#39;);</code></pre>
+<pre><code>-- Unicode search with FTS5-style quoted prefixes and explicit fields.
+SELECT id, title, _fts_score
+FROM FTS5_SEARCH(&#39;fts_demo_articles&#39;, &#39;(&#34;progr&#34;* OR &#34;script&#34;*) AND language&#39;, 5, &#39;title&#39;, &#39;body&#39;)
+ORDER BY _fts_rank;</code></pre>
+<pre><code>-- Limit both scoring statistics and eligible results before ranking.
+SELECT id, title
+FROM FTS5_SEARCH_FILTERED(&#39;fts_demo_articles&#39;, &#39;language&#39;, 5,
+    &#39;{&#34;pre_filter&#34;:{&#34;allowed_row_ids&#34;:[1],&#34;id_column&#34;:&#34;id&#34;}}&#39;, &#39;body&#39;);</code></pre>
 <pre><code>DROP TABLE fts_demo_articles;</code></pre>
 <pre><code>-- ROW_TO_TEXT: ad-hoc whole-row substring search inside an ordinary WHERE
 -- clause, combinable with other conditions. Cheaper to set up than

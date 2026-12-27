@@ -43,25 +43,49 @@ func octetLength(v any) any {
 
 // Each decoded character occupies one to four bytes, including malformed
 // bytes (one each). Divide the byte count to avoid overflowing a large bound.
-func compareCharLength(s string, bound int) int {
-	if len(s) < bound {
+func compareCharLength(s string, bound int64) int {
+	if int64(len(s)) < bound {
 		return -1
 	}
-	if len(s) > 0 && (len(s)-1)/utf8.UTFMax >= bound {
+	if len(s) > 0 && int64(len(s)-1)/utf8.UTFMax >= bound {
 		return 1
 	}
-	return cmp.Compare(stringCharCount(s), bound)
+	return cmp.Compare(int64(stringCharCount(s)), bound)
 }
 
-func buildRawLengthFilter(columns map[string]int, call *FuncCall, other Expr, op string) func([]any) (bool, error) {
+func buildRawLengthFilter(columns map[string]int, call *FuncCall, other Expr, op string, binary *Binary) func([]any) (bool, error) {
 	lit, ok := other.(*Literal)
-	if !ok || lit.Parameter || len(call.Args) != 1 {
+	if !ok || len(call.Args) != 1 {
 		return nil
 	}
-	bound, ok := lit.Val.(int)
-	if !ok {
+	bound, ok := rangeIntegerBound(lit.Val)
+	if !ok && !lit.Parameter {
 		return nil
 	}
+	match := compileLengthComparison(columns, call, op)
+	if match == nil {
+		return nil
+	}
+	if !lit.Parameter {
+		return func(raw []any) (bool, error) { return match(raw, bound) }
+	}
+
+	// Rebinding can change both type and value. Preserve operand order and
+	// evaluation errors for NULL and non-integer parameters.
+	fallback := compileRawValue(columns, binary)
+	if fallback == nil {
+		return nil
+	}
+	return func(raw []any) (bool, error) {
+		if current, ok := rangeIntegerBound(lit.Val); ok {
+			return match(raw, current)
+		}
+		v, err := fallback(raw)
+		return toTri(v) == tvTrue, err
+	}
+}
+
+func compileLengthComparison(columns map[string]int, call *FuncCall, op string) func([]any, int64) (bool, error) {
 	expr := call.Args[0]
 	octets := call.Name == "OCTET_LENGTH"
 	asText := false
@@ -69,30 +93,30 @@ func buildRawLengthFilter(columns map[string]int, call *FuncCall, other Expr, op
 		// Case conversion preserves character counts but can change byte counts.
 		expr, asText = lengthOperand(expr)
 	}
-	match := func(s string) bool {
+	match := func(s string, bound int64) bool {
 		if octets {
-			return evalCmpResult(op, cmp.Compare(len(s), bound))
+			return evalCmpResult(op, cmp.Compare(int64(len(s)), bound))
 		}
 		return evalCmpResult(op, compareCharLength(s, bound))
 	}
 	if trim := bindRawTrim(columns, expr); trim != nil {
-		return func(raw []any) (bool, error) {
+		return func(raw []any, bound int64) (bool, error) {
 			original, text, err := trim.evaluate(raw)
-			return err == nil && original != nil && match(text), err
+			return err == nil && original != nil && match(text, bound), err
 		}
 	}
 	value := compileRawValue(columns, expr)
 	if value == nil {
 		return nil
 	}
-	return func(raw []any) (bool, error) {
+	return func(raw []any, bound int64) (bool, error) {
 		v, err := value(raw)
 		if err != nil || v == nil {
 			return false, err
 		}
 		if blob, ok := v.([]byte); ok && !asText {
-			return evalCmpResult(op, cmp.Compare(len(blob), bound)), nil
+			return evalCmpResult(op, cmp.Compare(int64(len(blob)), bound)), nil
 		}
-		return match(valueText(v)), nil
+		return match(valueText(v), bound), nil
 	}
 }

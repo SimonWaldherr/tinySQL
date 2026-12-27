@@ -33,6 +33,12 @@ func vecBuildTestRows(rng *rand.Rand, n int) [][]any {
 			rows[i] = []any{i, 42}
 		case k == 7:
 			rows[i] = []any{i, []float32{1, 2, 3}}
+		case k == 8:
+			rows[i] = []any{i, []byte{0, 0, 128, 63, 0, 0, 0, 192}}
+		case k == 9:
+			rows[i] = []any{i, []byte{0, 0, 128, 127}} // +Inf
+		case k == 10:
+			rows[i] = []any{i, []byte{0, 0, 128}}
 		default:
 			v := make([]float64, dims[rng.Intn(len(dims))])
 			for j := range v {

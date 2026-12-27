@@ -19,11 +19,9 @@ package engine
 //     to that kind so a query written `lat BETWEEN 47 AND 48` still seeks a
 //     float column.
 //
-// A range is a *superset* filter: trailing index columns are not constrained, so
-// the residual WHERE still runs. That is what makes a two-dimensional predicate
-// work — an index on (lat, lon) narrows to the latitude band and `lon` is then
-// filtered per row, which is far less than the whole table without being an
-// R-tree.
+// An index on (lat, lon) seeks the latitude band and can prune longitude
+// directly from each key before fetching the row. The result remains a
+// superset, so the residual WHERE still runs.
 
 import (
 	"math"
@@ -272,7 +270,9 @@ func selectRangeIndex(table *storage.Table, colIndex map[string]int, where Expr)
 		if !plan.lo.Absent && !plan.hi.Absent {
 			score++
 		}
-		if score > bestScore {
+		// Break ties in favor of a usable second axis. Otherwise adding an
+		// alphabetically earlier (lat) index can disable (lat, lon) pruning.
+		if score > bestScore || (score == bestScore && plan.next != nil && best.next == nil) {
 			best, bestScore = plan, score
 		}
 	}

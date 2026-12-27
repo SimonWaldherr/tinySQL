@@ -247,15 +247,55 @@ func evalVecFromBytes(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 			return nil, fmt.Errorf("VEC_FROM_BYTES: vector too large")
 		}
 		vec := make([]float64, len(x)/4)
-		for i := range vec {
-			vec[i] = float64(math.Float32frombits(binary.LittleEndian.Uint32(x[i*4:])))
-		}
+		decodePackedVector(vec, x)
 		return vec, nil
 	case nil:
 		return nil, fmt.Errorf("VEC_FROM_BYTES: NULL input")
 	default:
 		return nil, fmt.Errorf("VEC_FROM_BYTES: expected string or bytes, got %T", val)
 	}
+}
+
+// Search accepts headerless little-endian float32 embeddings. Keep this
+// interpretation local to retrieval and the explicit VEC_FROM_BYTES codec.
+func validPackedVector(data []byte) bool {
+	if len(data) == 0 || len(data)%4 != 0 || len(data)/4 > int(^uint(0)>>1)/8 {
+		return false
+	}
+	for len(data) != 0 {
+		// An all-ones exponent denotes NaN or infinity.
+		if binary.LittleEndian.Uint32(data)&0x7f800000 == 0x7f800000 {
+			return false
+		}
+		data = data[4:]
+	}
+	return true
+}
+
+func decodePackedVector(dst []float64, data []byte) {
+	for i := range dst {
+		dst[i] = float64(math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:])))
+	}
+}
+
+func packedSearchVector(data []byte) ([]float64, bool) {
+	if !validPackedVector(data) {
+		return nil, false
+	}
+	vec := make([]float64, len(data)/4)
+	decodePackedVector(vec, data)
+	return vec, true
+}
+
+func searchQueryVector(value any) ([]float64, error) {
+	if data, ok := value.([]byte); ok {
+		vec, valid := packedSearchVector(data)
+		if !valid {
+			return nil, fmt.Errorf("expected a nonempty BLOB of finite little-endian float32 values")
+		}
+		return vec, nil
+	}
+	return vecFromValue(value)
 }
 
 func vectorFromHex(s string) ([]float64, error) {

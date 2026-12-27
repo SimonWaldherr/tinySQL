@@ -30,6 +30,7 @@ package storage
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -53,6 +54,18 @@ type IndexRangeBound struct {
 // one tag byte, a 4-byte length, and an 8-byte payload. Fixed width is what lets
 // a walk compare exactly the range component of a longer composite key.
 const numericComponentLen = 1 + 4 + 8
+
+// The sortable integer and float encodings have a common fixed-width
+// header per type. Compare their big-endian payloads as unsigned integers
+// without decoding the original SQL values.
+func numericKeyPayload(component []byte) uint64 {
+	return binary.BigEndian.Uint64(component[5:])
+}
+
+func validNumericKey(component []byte) bool {
+	return len(component) >= numericComponentLen && (component[0] == 0x02 || component[0] == 0x03) &&
+		binary.BigEndian.Uint32(component[1:5]) == 8
+}
 
 // LookupSecondaryIndexRange returns the row IDs whose index key matches every
 // value in prefix and whose next component falls within lo..hi.
@@ -115,15 +128,24 @@ func (t *Table) lookupSecondaryIndexRange(idx *SecondaryIndex, prefix []any, lo,
 	var loScratch, hiScratch [numericComponentLen]byte
 	if !lo.Absent {
 		loEnc = appendCanonicalIndexValue(loScratch[:0], lo.Value)
-		if len(loEnc) != numericComponentLen {
+		if !validNumericKey(loEnc) {
 			return nil, fmt.Errorf("%w: lower bound %T is not numeric", ErrIndexRangeUnsupported, lo.Value)
 		}
 	}
 	if !hi.Absent {
 		hiEnc = appendCanonicalIndexValue(hiScratch[:0], hi.Value)
-		if len(hiEnc) != numericComponentLen {
+		if !validNumericKey(hiEnc) {
 			return nil, fmt.Errorf("%w: upper bound %T is not numeric", ErrIndexRangeUnsupported, hi.Value)
 		}
+		if loEnc != nil && loEnc[0] != hiEnc[0] {
+			return nil, fmt.Errorf("%w: bounds use different numeric encodings", ErrIndexRangeUnsupported)
+		}
+	}
+
+	tag := loHiTag(loEnc, hiEnc)
+	var upper uint64
+	if !hi.Absent {
+		upper = numericKeyPayload(hiEnc)
 	}
 
 	// Bounds on the following column become a pre-filter only if they encode as
@@ -152,11 +174,11 @@ func (t *Table) lookupSecondaryIndexRange(idx *SecondaryIndex, prefix []any, lo,
 	var rangeErr error
 	i := 0
 	idx.visitRange(seek, func(key []byte, rowIDs []int, sorted bool) bool {
-		if !bytes.HasPrefix(key, prefixKey) {
+		if len(prefixKey) != 0 && !bytes.HasPrefix(key, prefixKey) {
 			return false // left the equality prefix; entries are sorted, so nothing follows
 		}
 		off := len(prefixKey)
-		if off+numericComponentLen > len(key) {
+		if !validNumericKey(key[off:]) {
 			// The component is not a fixed-width numeric one, so the column is
 			// not uniformly numeric after all and byte order does not track value
 			// order. Abandon the seek instead of returning rows chosen by the
@@ -165,7 +187,7 @@ func (t *Table) lookupSecondaryIndexRange(idx *SecondaryIndex, prefix []any, lo,
 			return false
 		}
 		component := key[off : off+numericComponentLen]
-		if component[0] != loHiTag(loEnc, hiEnc) {
+		if component[0] != tag {
 			// A differently tagged component (an integer where the bounds are
 			// floats, say) sorts as a block rather than by value.
 			rangeErr = fmt.Errorf("%w: entry %d component tag %#x does not match the bounds",
@@ -173,19 +195,14 @@ func (t *Table) lookupSecondaryIndexRange(idx *SecondaryIndex, prefix []any, lo,
 			return false
 		}
 
-		if !lo.Absent {
-			cmp := bytes.Compare(component, loEnc)
-			// Reachable only for an exclusive bound: the seek above already
-			// skipped everything strictly below loEnc.
-			if cmp < 0 || (cmp == 0 && !lo.Inclusive) {
-				i++
-				return true
-			}
+		// The initial seek already skipped every key below the lower bound.
+		if !lo.Absent && !lo.Inclusive && bytes.Equal(component, loEnc) {
+			i++
+			return true
 		}
 		if !hi.Absent {
-			cmp := bytes.Compare(component, hiEnc)
-			if cmp > 0 || (cmp == 0 && !hi.Inclusive) {
-				return false // past the bound, and the rest sorts higher still
+			if v := numericKeyPayload(component); v > upper || (v == upper && !hi.Inclusive) {
+				return false
 			}
 		}
 		if nextFilter != nil && nextFilter.excludes(key[off+numericComponentLen:]) {
@@ -258,59 +275,54 @@ func siftDownRowID(rowIDs []int, root int) {
 	}
 }
 
-// nextComponentFilter compares the component after the range column with its
-// bounds, byte for byte, which orders exactly as the numbers do (see the file
-// comment).
+// Keep a single closed interval for the second axis. Unbounded ends
+// extend to the extrema of the sortable unsigned payload.
 type nextComponentFilter struct {
-	loEnc, hiEnc       [numericComponentLen]byte
-	hasLo, hasHi       bool
-	loInclusive, hiInc bool
-	tag                byte
+	lo, hi uint64
+	tag    byte
 }
 
 func newNextComponentFilter(b IndexNextBounds) *nextComponentFilter {
-	f := &nextComponentFilter{loInclusive: b.Lo.Inclusive, hiInc: b.Hi.Inclusive}
+	f := &nextComponentFilter{hi: ^uint64(0)}
+	var scratch [numericComponentLen]byte
 	if !b.Lo.Absent {
-		enc := appendCanonicalIndexValue(f.loEnc[:0], b.Lo.Value)
-		if len(enc) != numericComponentLen {
+		enc := appendCanonicalIndexValue(scratch[:0], b.Lo.Value)
+		if !validNumericKey(enc) {
 			return nil
 		}
-		f.hasLo, f.tag = true, f.loEnc[0]
+		f.lo, f.tag = numericKeyPayload(enc), enc[0]
+		if !b.Lo.Inclusive {
+			if f.lo == ^uint64(0) {
+				return nil
+			}
+			f.lo++
+		}
 	}
 	if !b.Hi.Absent {
-		enc := appendCanonicalIndexValue(f.hiEnc[:0], b.Hi.Value)
-		if len(enc) != numericComponentLen {
+		enc := appendCanonicalIndexValue(scratch[:0], b.Hi.Value)
+		if !validNumericKey(enc) || (f.tag != 0 && enc[0] != f.tag) {
 			return nil
 		}
-		if f.hasLo && f.hiEnc[0] != f.tag {
-			return nil // bounds of different kinds: nothing exact to compare
+		f.hi, f.tag = numericKeyPayload(enc), enc[0]
+		if !b.Hi.Inclusive {
+			if f.hi == 0 {
+				return nil
+			}
+			f.hi--
 		}
-		f.hasHi, f.tag = true, f.hiEnc[0]
 	}
-	if !f.hasLo && !f.hasHi {
+	if f.tag == 0 {
 		return nil
 	}
 	return f
 }
 
-// excludes reports whether the entry whose remaining key starts with rest
-// provably lies outside the bounds.
 func (f *nextComponentFilter) excludes(rest []byte) bool {
-	if len(rest) < numericComponentLen || rest[0] != f.tag {
+	if !validNumericKey(rest) || rest[0] != f.tag {
 		return false
 	}
-	comp := rest[:numericComponentLen]
-	if f.hasLo {
-		if cmp := bytes.Compare(comp, f.loEnc[:]); cmp < 0 || (cmp == 0 && !f.loInclusive) {
-			return true
-		}
-	}
-	if f.hasHi {
-		if cmp := bytes.Compare(comp, f.hiEnc[:]); cmp > 0 || (cmp == 0 && !f.hiInc) {
-			return true
-		}
-	}
-	return false
+	value := numericKeyPayload(rest)
+	return value < f.lo || value > f.hi
 }
 
 // loHiTag returns the type tag the bounds encode with. Both bounds are checked
@@ -329,5 +341,5 @@ func loHiTag(loEnc, hiEnc []byte) byte {
 // is not value order.
 func IndexRangeComponentEncodable(v any) bool {
 	var scratch [numericComponentLen]byte
-	return len(appendCanonicalIndexValue(scratch[:0], v)) == numericComponentLen
+	return validNumericKey(appendCanonicalIndexValue(scratch[:0], v))
 }
