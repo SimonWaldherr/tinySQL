@@ -5,6 +5,10 @@ the SQLite source available for comparison and rollback. A SQLite database
 or an MBTiles file cannot be opened as a native tinySQL database. For
 interchange archives see [tile serving](tiles-routing-serving.md).
 
+Try the [viewport query](../demos/README.md#map-viewport) and
+[filtered vector search](../demos/README.md#filtered-vector-retrieval)
+on small in-memory tables before adapting them to your data.
+
 ## Copy content and establish keys
 
 1. Open a consistent read snapshot of the source. Create the target with

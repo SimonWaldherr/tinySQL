@@ -22,8 +22,11 @@ Building or embedding tinySQL requires Go **1.27.3 or newer**.
 go run ./cmd/tinysql -mode csv :memory: "SELECT 'hello' AS message;"
 ```
 
-See the [CLI guide](docs/cli-guide.md#run-a-script) for SQL files, output
-formats, and persistent databases.
+Try the [map viewport](demos/README.md#map-viewport) or
+[filtered vector retrieval](demos/README.md#filtered-vector-retrieval)
+examples in memory. Both include the expected rows. See the
+[CLI guide](docs/cli-guide.md#run-a-script) for script execution, output
+formats and persistent databases.
 
 ### Embed in a Go application
 

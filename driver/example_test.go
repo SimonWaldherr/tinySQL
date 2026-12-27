@@ -209,3 +209,53 @@ func Example_namedDriverAccess() {
 	// driver name: tinysql
 	// ping: ok
 }
+
+// ExampleOpenInMemory_pagination reuses a prepared query across pages.
+// The cursor is the last returned ID, even when there are gaps in the keys.
+func ExampleOpenInMemory_pagination() {
+	db, err := tsqldriver.OpenInMemory("demo")
+	if err != nil {
+		panic(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE places (id INT PRIMARY KEY, name TEXT)"); err != nil {
+		panic(err)
+	}
+	if _, err := db.Exec("INSERT INTO places VALUES (7, 'Pier'), (12, 'Park'), (42, 'Hill')"); err != nil {
+		panic(err)
+	}
+
+	page, err := db.Prepare("SELECT id, name FROM places WHERE id > ? ORDER BY id LIMIT 2")
+	if err != nil {
+		panic(err)
+	}
+	defer page.Close()
+
+	var after int64 // All IDs in this data set are positive.
+	for {
+		rows, err := page.Query(after)
+		if err != nil {
+			panic(err)
+		}
+		var names []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&after, &name); err != nil {
+				rows.Close()
+				panic(err)
+			}
+			names = append(names, name)
+		}
+		if err := rows.Err(); err != nil {
+			panic(err)
+		}
+		if len(names) == 0 {
+			break
+		}
+		fmt.Println(names, after)
+	}
+
+	// Output:
+	// [Pier Park] 12
+	// [Hill] 42
+}

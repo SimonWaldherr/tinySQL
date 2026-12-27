@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,9 @@ func TestBuildDemo(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	out := filepath.Join(t.TempDir(), "demo")
+	if runtime.GOOS == "windows" {
+		out += ".exe"
+	}
 	cmd := exec.CommandContext(ctx, "go", "build", "-o", out, ".")
 	cmd.Env = os.Environ()
 	if outp, err := cmd.CombinedOutput(); err != nil {
@@ -43,6 +47,27 @@ func TestBuildDemo(t *testing.T) {
 	if !strings.Contains(diagnostics.String(), "ms\n") {
 		t.Fatalf("missing timing on stderr: %s", &diagnostics)
 	}
+
+	cmd = exec.CommandContext(ctx, out, "-quiet", "-script", "-", "-output", "csv")
+	cmd.Stdin = strings.NewReader("SELECT order_id, event FROM order_audit ORDER BY order_id;")
+	diagnostics.Reset()
+	cmd.Stderr = &diagnostics
+	got, err = cmd.Output()
+	if err != nil || diagnostics.Len() != 0 {
+		t.Fatalf("quiet script: %v, stderr = %q", err, diagnostics.String())
+	}
+	if want := "order_id,event\n101,created\n102,created\n103,created\n104,created\n"; string(got) != want {
+		t.Fatalf("audit CSV = %q, want %q", got, want)
+	}
+
+	cmd = exec.CommandContext(ctx, out, "-quiet", "-seed=false", "-script", "-")
+	cmd.Stdin = strings.NewReader("CREATE TABLE t (x INT); SELECT * FROM missing; SELECT 42;")
+	diagnostics.Reset()
+	cmd.Stderr = &diagnostics
+	got, err = cmd.Output()
+	if err == nil || len(got) != 0 || !strings.Contains(diagnostics.String(), "stdin, statement 2") {
+		t.Fatalf("failed script: %v, stdout = %q, stderr = %q", err, got, diagnostics.String())
+	}
 }
 
 // openMemDB opens a fresh in-memory tinySQL database for testing.
@@ -59,30 +84,51 @@ func openMemDB(t *testing.T) *sql.DB {
 func TestSeedSampleData(t *testing.T) {
 	db := openMemDB(t)
 	exec := newExecutor(db, false, true, "table")
-	seedSampleData(exec)
+	if err := seedSampleData(exec); err != nil {
+		t.Fatal(err)
+	}
+	for table, want := range map[string]int{
+		"users": 3, "orders": 4, "order_audit": 4, "sales": 6, "articles": 3, "docs": 3,
+	} {
+		var got int
+		if err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&got); err != nil || got != want {
+			t.Errorf("%s count = %d, want %d, err = %v", table, got, want, err)
+		}
+	}
+}
 
-	rows, err := db.Query("SELECT COUNT(*) FROM users")
-	if err != nil {
-		t.Fatalf("count users: %v", err)
+func TestSeedSampleDataRollsBackOnConflict(t *testing.T) {
+	db := openMemDB(t)
+	if _, err := db.Exec("CREATE TABLE sales (original INT)"); err != nil {
+		t.Fatal(err)
 	}
-	defer rows.Close()
-	var cnt int
-	rows.Next()
-	if err := rows.Scan(&cnt); err != nil {
-		t.Fatalf("scan: %v", err)
+	if _, err := db.Exec("INSERT INTO sales VALUES (42)"); err != nil {
+		t.Fatal(err)
 	}
-	if cnt != 3 {
-		t.Fatalf("expected 3 users, got %d", cnt)
+	if err := seedSampleData(newExecutor(db, false, true, "table")); err == nil {
+		t.Fatal("expected a conflict with the existing sales table")
+	}
+	var value int
+	if err := db.QueryRow("SELECT original FROM sales").Scan(&value); err != nil || value != 42 {
+		t.Fatalf("existing row = %d, err = %v", value, err)
+	}
+	if _, err := db.Exec("CREATE TABLE users (original INT)"); err != nil {
+		t.Fatalf("sample schema survived rollback: %v", err)
 	}
 }
 
 func TestFeatureTour(t *testing.T) {
 	db := openMemDB(t)
 	exec := newExecutor(db, false, true, "table")
-	seedSampleData(exec)
-	// Running the tour must not panic or return errors.
+	if err := seedSampleData(exec); err != nil {
+		t.Fatal(err)
+	}
 	if err := runFeatureTour(exec); err != nil {
 		t.Fatal(err)
+	}
+	var event string
+	if err := db.QueryRow("SELECT event FROM order_audit WHERE order_id = 105").Scan(&event); err != nil || event != "created" {
+		t.Fatalf("tour order event = %q, err = %v", event, err)
 	}
 }
 

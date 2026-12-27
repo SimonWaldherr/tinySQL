@@ -4,6 +4,7 @@
 
 | What you want to do | Start with |
 | --- | --- |
+| Try GIS, vector retrieval or the SQL playground | [Runnable demos and expected results](../demos/README.md) |
 | Run SQL from a terminal or load a script | [CLI guide](cli-guide.md), [command reference](../cmd/tinysql/README.md) |
 | Embed tinySQL in an application | [Go and WASM integration](developer-integration.md), [C, Python, Rust, and Swift bindings](language-bindings.md) |
 | Commit or roll back several commands together | [Transactions and savepoints](developer-integration.md#transactions-and-savepoints) |
@@ -34,8 +35,8 @@
 - [Asynchronous runtime](async-runtime.md) — jobs and the transactional event log.
 - [Reactive SQL queries](subscribe-sql.md) — `SubscribeSQL`, limits, and delivery
   semantics.
-- [Cold point reads](cold-start-reactive.md) — persisted-index behavior after
-  reopening.
+- [Cold point reads](cold-start-reactive.md) — persisted indexes after reopening
+  and ordered integer keys in loaded tables.
 - [Columnar execution](columnar-execution.md) — aggregate batches and compact
   result sets.
 - [Analytical snapshots](analytical-snapshots.md) — column-oriented table exports

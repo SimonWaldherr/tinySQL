@@ -167,6 +167,27 @@ Keep extensions on public APIs: register custom table-valued functions with
 or `OpenFile` for file ingestion; the import examples in `example_test.go` show
 options for table creation, type inference, and headers.
 
+### Page through integer keys
+
+Use a unique, stable key for the cursor. Prepare the query once and bind the
+last ID returned by the preceding page. The strict comparison skips the
+previous row even if it is still present. Gaps in the sequence are harmless.
+
+```sql
+SELECT id, name FROM places WHERE id > ? ORDER BY id LIMIT 2;
+```
+
+The [runnable driver example](../driver/example_test.go) starts at zero
+because its sample IDs are positive. If zero or negative IDs are valid,
+fetch the first page without a lower bound. Separate reads can observe
+intervening writes. Use one transaction when all pages need a consistent
+snapshot. See [ordered integer keys](cold-start-reactive.md#ordered-integer-keys-in-memory)
+for first-query costs and benchmark commands.
+
+```sh
+go test ./driver -run '^ExampleOpenInMemory_pagination$' -v
+```
+
 ### Transactions and savepoints
 
 Call `BeginTx` and execute each command on the returned `*sql.Tx`. This

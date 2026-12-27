@@ -34,6 +34,36 @@ improvement. After index bytes are decoded, an isolated first lookup changed
 from 3.14–3.29 ms and 2.41 MB to 65–70 ns and 96 B. Neither result is an
 end-to-end request-latency claim.
 
+## Ordered integer keys in memory
+
+Once rows are loaded, the first lookup can still incur index construction.
+For tables with at least 1,024 rows, tinySQL can check whether an integer key
+is strictly increasing in physical row order. This initial check can read
+the whole column. With verified order, eligible equality and `IN` lookups
+and selective inner joins can use binary search without building a hash
+table for every key. An existing constraint hash takes precedence.
+
+Importing rows in key order can also help [cursor pagination](developer-integration.md#page-through-integer-keys).
+Keep `ORDER BY` in the query to specify result order. The executor can reuse
+the order check across queries and recheck changed keys and their neighbors
+when the change log covers the intervening writes. Missing history can
+require a full check. Unordered data still supports the same SQL.
+
+Compare these workloads on 100,000 loaded rows per table. None measures
+file reopening or disk I/O.
+
+| Benchmark | State at the start of a measurement |
+| --- | --- |
+| `BenchmarkColdIntegerKeys` | Derived indexes cleared for each point lookup, list or join |
+| `BenchmarkLargeTableAccess` | Query already executed once to warm table state |
+| `BenchmarkIntegerPageAfterUpdate` | Each iteration includes a non-key update followed by an eight-row page |
+
+```sh
+go test ./internal/engine -run '^$' \
+  -bench '^(BenchmarkColdIntegerKeys|BenchmarkLargeTableAccess|BenchmarkIntegerPageAfterUpdate)$' \
+  -benchmem -count=3
+```
+
 ## Reactive queries
 
 Use [reactive SQL queries](subscribe-sql.md) for `SubscribeSQL` examples,

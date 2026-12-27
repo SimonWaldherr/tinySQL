@@ -19,6 +19,12 @@ mkdir -p bin
 go test -coverprofile=bin/coverage.out ./...
 ```
 
+For changes to the [demos](../demos/README.md), run `make docs-check` and
+`go test ./cmd/demo -count=1`. The [SQL demo tests](../cmd/tinysql/demos_test.go)
+execute each script in a fresh database through the CLI batch executor.
+Keep expected CSV in the tests and demo index in sync. For time-dependent
+examples, assert stable results such as totals and catalog entries.
+
 Use `testing/synctest` for virtual time in concurrency tests; keep new
 timing-sensitive tests deterministic instead of adding real sleeps.
 
@@ -58,7 +64,7 @@ is dispatched manually; use focused local benchmarks when comparing a change.
 | Target | Purpose |
 |---|---|
 | `make reference` | Regenerate HTML and browser JSON from `docs/reference/functions.sql`; freshness tests enforce both outputs. |
-| `make docs-check` | Check local documentation links and generated function-reference freshness without rewriting files. |
+| `make docs-check` | Check local links and generated references, run the SQL demos and verify the prepared pagination example. |
 | `make test-pages-tooling` | Check incremental builds, staging, dataset preservation and Git worktree safeguards in temporary directories. |
 | `make clean` | Remove build output and legacy root artifacts; preserve databases, WALs and Git worktrees. |
 | `make build` | Build `cmd/tinysql` into `bin/tinysql`. |

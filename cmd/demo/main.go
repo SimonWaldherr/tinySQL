@@ -24,7 +24,7 @@
 //	  -script FILE       Execute SQL statements from FILE (or stdin with -)
 //	  -interactive       Start interactive SQL shell after setup
 //	  -timer             Print execution time for every statement
-//	  -quiet             Suppress DDL/DML output; show only query results
+//	  -quiet             Suppress SQL echoes, tour headings and confirmations
 //	  -output FORMAT     Output format: table, csv, json, ndjson (default: table)
 package main
 
@@ -47,11 +47,11 @@ import (
 
 var (
 	flagDSN         = flag.String("dsn", "mem://?tenant=default", "DSN (mem:// or file:/path.db?tenant=...&autosave=1)")
-	flagSeed        = flag.Bool("seed", true, "Populate sample tables (users, orders) before running")
+	flagSeed        = flag.Bool("seed", true, "Populate sample tables before running")
 	flagScript      = flag.String("script", "", "SQL script path, or - to read from stdin")
 	flagInteractive = flag.Bool("interactive", false, "Start an interactive SQL shell after setup")
 	flagTimer       = flag.Bool("timer", false, "Print execution time for every statement")
-	flagQuiet       = flag.Bool("quiet", false, "Suppress DDL/DML confirmation output; show only SELECT results")
+	flagQuiet       = flag.Bool("quiet", false, "Suppress SQL echoes, tour headings and confirmations")
 	flagOutput      = flag.String("output", "table", "Output format: table, csv, json, ndjson")
 )
 
@@ -75,6 +75,9 @@ Examples:
   # Execute a SQL script against sample data
   demo -script queries.sql
 
+  # Run a self-contained script on an empty database
+  demo -seed=false -script demos/sql/viewport.sql -quiet -output csv
+
   # Load sample data and start interactive shell
   demo -interactive
 
@@ -97,7 +100,10 @@ Examples:
 	exec := newExecutor(db, *flagTimer, *flagQuiet, *flagOutput)
 
 	if *flagSeed {
-		seedSampleData(exec)
+		if err := seedSampleData(exec); err != nil {
+			fmt.Fprintln(os.Stderr, "seed error:", err)
+			os.Exit(1)
+		}
 	}
 
 	if *flagScript != "" {
@@ -148,6 +154,13 @@ func (e *executor) messages() io.Writer {
 	}
 }
 
+func (e *executor) echo() io.Writer {
+	if e.quiet {
+		return io.Discard
+	}
+	return e.messages()
+}
+
 // run executes a single SQL statement and prints results.
 func (e *executor) run(q string) error {
 	q = strings.TrimSpace(q)
@@ -155,10 +168,18 @@ func (e *executor) run(q string) error {
 		return nil
 	}
 
+	return e.runOn(e.db, q)
+}
+
+// Both *sql.DB and the sample data transaction use the same output settings.
+func (e *executor) runOn(db interface {
+	Exec(string, ...any) (sql.Result, error)
+	Query(string, ...any) (*sql.Rows, error)
+}, q string) error {
 	start := time.Now()
 
 	if sqlutil.IsResultProducing(q) {
-		rows, err := e.db.Query(q)
+		rows, err := db.Query(q)
 		if err != nil {
 			return err
 		}
@@ -181,7 +202,7 @@ func (e *executor) run(q string) error {
 			return err
 		}
 	} else {
-		res, err := e.db.Exec(q)
+		res, err := db.Exec(q)
 		if err != nil {
 			return err
 		}
@@ -203,47 +224,58 @@ func (e *executor) run(q string) error {
 
 // ---- seed data --------------------------------------------------------------
 
-func seedSampleData(exec *executor) {
+func seedSampleData(exec *executor) error {
 	stmts := []string{
 		`CREATE TABLE users (id INT, name TEXT, email TEXT, active BOOL)`,
 		`CREATE TABLE orders (id INT, user_id INT, amount FLOAT, status TEXT, meta JSON)`,
 		`CREATE TABLE order_audit (order_id INT, event TEXT)`,
 		`CREATE TRIGGER orders_after_insert AFTER INSERT ON orders FOR EACH ROW BEGIN INSERT INTO order_audit VALUES (new.id, 'created'); END`,
-		`INSERT INTO users (id, name, email, active) VALUES (1, 'Alice', 'alice@example.com', TRUE)`,
-		`INSERT INTO users (id, name, email, active) VALUES (2, 'Bob', NULL, TRUE)`,
-		`INSERT INTO users (id, name, email, active) VALUES (3, 'Carol', 'carol@example.com', NULL)`,
-		`INSERT INTO orders VALUES (101, 1, 100.5, 'PAID', '{"device":"web","items":[{"sku":"A","qty":1}]}')`,
-		`INSERT INTO orders VALUES (102, 1, 75.0,  'PAID', '{"device":"app","items":[{"sku":"B","qty":2}]}')`,
-		`INSERT INTO orders VALUES (103, 2, 200.0, 'PAID', '{"device":"web"}')`,
-		`INSERT INTO orders VALUES (104, 2, 20.0,  'CANCELED', NULL)`,
+		`INSERT INTO users (id, name, email, active) VALUES
+			(1, 'Alice', 'alice@example.com', TRUE),
+			(2, 'Bob', NULL, TRUE),
+			(3, 'Carol', 'carol@example.com', NULL)`,
+		`INSERT INTO orders VALUES
+			(101, 1, 100.5, 'PAID', '{"device":"web","items":[{"sku":"A","qty":1}]}'),
+			(102, 1, 75.0,  'PAID', '{"device":"app","items":[{"sku":"B","qty":2}]}'),
+			(103, 2, 200.0, 'PAID', '{"device":"web"}'),
+			(104, 2, 20.0,  'CANCELED', NULL)`,
 
 		// sales: region/category/amount for PIVOT and window-function examples.
 		`CREATE TABLE sales (id INT, region TEXT, category TEXT, amount FLOAT)`,
-		`INSERT INTO sales VALUES (1, 'East', 'Electronics', 1200)`,
-		`INSERT INTO sales VALUES (2, 'East', 'Furniture', 350)`,
-		`INSERT INTO sales VALUES (3, 'East', 'Electronics', 800)`,
-		`INSERT INTO sales VALUES (4, 'West', 'Electronics', 950)`,
-		`INSERT INTO sales VALUES (5, 'West', 'Furniture', 500)`,
-		`INSERT INTO sales VALUES (6, 'West', 'Furniture', 275)`,
+		`INSERT INTO sales VALUES
+			(1, 'East', 'Electronics', 1200),
+			(2, 'East', 'Furniture', 350),
+			(3, 'East', 'Electronics', 800),
+			(4, 'West', 'Electronics', 950),
+			(5, 'West', 'Furniture', 500),
+			(6, 'West', 'Furniture', 275)`,
 
 		// articles: for FTS_SEARCH (whole-row search) and ROW_TO_TEXT examples.
 		`CREATE TABLE articles (id INT, title TEXT, body TEXT)`,
-		`INSERT INTO articles VALUES (1, 'Go Programming', 'Go is a fast compiled language for systems programming')`,
-		`INSERT INTO articles VALUES (2, 'Python Tutorial', 'Python is a dynamic scripting language popular for data science')`,
-		`INSERT INTO articles VALUES (3, 'Database Design', 'Relational databases store data in tables with relationships')`,
+		`INSERT INTO articles VALUES
+			(1, 'Go Programming', 'Go is a fast compiled language for systems programming'),
+			(2, 'Python Tutorial', 'Python is a dynamic scripting language popular for data science'),
+			(3, 'Database Design', 'Relational databases store data in tables with relationships')`,
 
 		// docs: for vector search (VEC_SEARCH / VEC_WARM). Tiny 3-dim toy
 		// embeddings so the example runs with no external embedding model.
 		`CREATE TABLE docs (id INT, title TEXT, embedding VECTOR)`,
-		`INSERT INTO docs VALUES (1, 'Cat facts', '[0.9, 0.1, 0.0]')`,
-		`INSERT INTO docs VALUES (2, 'Dog facts', '[0.8, 0.2, 0.0]')`,
-		`INSERT INTO docs VALUES (3, 'Rocket science', '[0.0, 0.1, 0.9]')`,
+		`INSERT INTO docs VALUES
+			(1, 'Cat facts', '[0.9, 0.1, 0.0]'),
+			(2, 'Dog facts', '[0.8, 0.2, 0.0]'),
+			(3, 'Rocket science', '[0.0, 0.1, 0.9]')`,
 	}
-	for _, s := range stmts {
-		if err := exec.run(s); err != nil {
-			fmt.Fprintln(os.Stderr, "seed error:", err)
+	tx, err := exec.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for i, stmt := range stmts {
+		if err := exec.runOn(tx, stmt); err != nil {
+			return fmt.Errorf("statement %d (use -seed=false for existing tables): %w", i+1, err)
 		}
 	}
+	return tx.Commit()
 }
 
 // ---- feature tour -----------------------------------------------------------
@@ -345,7 +377,7 @@ HAVING SUM(o.amount) >= 150`},
 		{"Final state", `SELECT * FROM users ORDER BY id`},
 	}
 
-	out := exec.messages()
+	out := exec.echo()
 	fmt.Fprintln(out, "=== tinySQL Feature Tour ===")
 	fmt.Fprintln(out)
 
@@ -382,7 +414,7 @@ func runScript(exec *executor, r io.Reader, name string) error {
 	if err != nil {
 		return fmt.Errorf("read %s: %w", name, err)
 	}
-	out := exec.messages()
+	out := exec.echo()
 	for i, stmt := range sqlutil.SplitStatements(string(script)) {
 		fmt.Fprintln(out, stmt+";")
 		if err := exec.run(stmt); err != nil {

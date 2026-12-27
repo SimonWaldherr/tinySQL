@@ -241,11 +241,12 @@ reference:
 	cp demos/sql/showcase.sql example_showcase.sql
 
 .PHONY: docs-check
-## docs-check: Check local documentation links and generated SQL references
+## docs-check: Check local links, generated references and runnable examples
 docs-check:
 	python3 scripts/test-doc-links.py
 	python3 scripts/check-doc-links.py
 	$(GO) test ./cmd/wasm_browser/internal/referencegen -count=1
+	$(GO) test ./cmd/tinysql ./driver -run '^(TestSQLDemos|ExampleOpenInMemory_pagination)$$' -count=1
 
 .PHONY: test-pages-tooling
 ## test-pages-tooling: Check Pages synchronization and incremental WASM builds
