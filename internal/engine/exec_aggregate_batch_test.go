@@ -73,7 +73,7 @@ func TestAggregateBatchesMatchScalar(t *testing.T) {
 				if err != nil || !ok {
 					t.Fatalf("plan %s: %v", sql, err)
 				}
-				source, err := buildSimpleAggregateSourcePlan(plan)
+				source, err := buildSimpleAggregateSourcePlan(env.ctx, plan)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -112,7 +112,7 @@ func TestAggregateBatchFloatOrder(t *testing.T) {
 		table.Rows[2048][2] = special
 		env := ExecEnv{ctx: t.Context(), db: db, tenant: "default"}
 		plan, _, _ := buildSimpleAggregatePlan(env, mustParse(`SELECT SUM(amount) AS s,AVG(amount) AS a FROM batch_facts`).(*Select))
-		source, _ := buildSimpleAggregateSourcePlan(plan)
+		source, _ := buildSimpleAggregateSourcePlan(env.ctx, plan)
 		cols, ops, _ := buildAggregateBatch(plan, source)
 		got, _, err := executeAggregateBatches(env, plan, source, cols, ops)
 		if err != nil {
@@ -135,7 +135,7 @@ func TestAggregateBatchCandidatesAndCancellation(t *testing.T) {
 	db := columnarFixture(t, 4099, 4)
 	env := ExecEnv{ctx: t.Context(), db: db, tenant: "default"}
 	plan, _, _ := buildSimpleAggregatePlan(env, mustParse(`SELECT SUM(amount),COUNT(*) FROM batch_facts`).(*Select))
-	source, _ := buildSimpleAggregateSourcePlan(plan)
+	source, _ := buildSimpleAggregateSourcePlan(env.ctx, plan)
 	source.rowIDs = make([]int, 2049)
 	for i := range source.rowIDs {
 		source.rowIDs[i] = 2 * i
@@ -190,7 +190,7 @@ func TestAggregateBatchFallbackShapes(t *testing.T) {
 		if !ok || err != nil {
 			t.Fatal(sql, ok, err)
 		}
-		source, _ := buildSimpleAggregateSourcePlan(plan)
+		source, _ := buildSimpleAggregateSourcePlan(env.ctx, plan)
 		if _, _, ok := buildAggregateBatch(plan, source); ok {
 			t.Fatal("unexpected batch", sql)
 		}
@@ -207,7 +207,7 @@ func TestAggregateBatchCoalesceRebind(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	source, err := buildSimpleAggregateSourcePlan(plan)
+	source, err := buildSimpleAggregateSourcePlan(env.ctx, plan)
 	if err != nil {
 		t.Fatal(err)
 	}

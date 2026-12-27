@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"context"
 	"sort"
 	"strings"
 
@@ -607,7 +608,7 @@ func buildSimpleUpdatePlan(env ExecEnv, s *Update) (*simpleUpdatePlan, bool, err
 	}
 	var rowIDs []int
 	if candidates, found := planConstraintRows(stmtPlan, func() ([]int, bool) {
-		return selectUpdateRows(table, colIndex, s.Where)
+		return selectUpdateRows(env.ctx, table, colIndex, s.Where)
 	}); found {
 		rowIDs = candidates
 	}
@@ -623,11 +624,11 @@ func buildSimpleUpdatePlan(env ExecEnv, s *Update) (*simpleUpdatePlan, bool, err
 // UPDATE must own its candidate list: changing an indexed column can remove
 // row IDs from the very index run being traversed. Preserve table order
 // for RETURNING and constraint-error precedence.
-func selectUpdateRows(table *storage.Table, columns map[string]int, where Expr) ([]int, bool) {
+func selectUpdateRows(ctx context.Context, table *storage.Table, columns map[string]int, where Expr) ([]int, bool) {
 	if in, ok := where.(*InExpr); ok {
-		return selectUpdateInRows(table, columns, in)
+		return selectUpdateInRows(ctx, table, columns, in)
 	}
-	if rows, _, _, ok := selectConstraintIndex(table, columns, where); ok {
+	if rows, _, _, err := selectConstraintIndex(ctx, table, columns, where, nil); err == nil && rows != nil {
 		return rows, true
 	}
 	index, values, _ := selectSecondaryIndex(table, columns, where)
@@ -654,7 +655,7 @@ func selectUpdateRows(table *storage.Table, columns map[string]int, where Expr) 
 
 // The general UPDATE executor compares more value types than the index
 // encodes. Restrict its candidate set to homogeneous integer or text keys.
-func selectUpdateInRows(table *storage.Table, columns map[string]int, in *InExpr) ([]int, bool) {
+func selectUpdateInRows(ctx context.Context, table *storage.Table, columns map[string]int, in *InExpr) ([]int, bool) {
 	pos, found := dmlColumn(table, columns, in.Expr)
 	if !found || in.Negate || in.Subquery {
 		return nil, false
@@ -678,7 +679,7 @@ func selectUpdateInRows(table *storage.Table, columns map[string]int, in *InExpr
 			return nil, false
 		}
 	}
-	rows, used, err := selectLiteralIndexRows(table, pos, in.Values)
+	rows, used, err := selectLiteralIndexRows(ctx, table, pos, in.Values)
 	if !used || err != nil {
 		return nil, false
 	}
@@ -689,8 +690,11 @@ func selectUpdateInRows(table *storage.Table, columns map[string]int, in *InExpr
 			if index.nonIntegerRows != 0 {
 				return nil, false
 			}
-		} else if !numericColumnIsIntegerOrNull(table, pos) {
-			return nil, false
+		} else {
+			order := cachedIntegerOrder(table, pos)
+			if (!order.current(table) || order.kind == integerOrderUnsorted) && !numericColumnIsIntegerOrNull(table, pos) {
+				return nil, false
+			}
 		}
 	}
 	return rows, true

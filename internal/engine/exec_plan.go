@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"math"
 	"sort"
@@ -125,7 +126,7 @@ func buildLoadedSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Sel
 	}
 	resetSimplePlanAccess(plan, len(table.Rows))
 	if s.Where != nil {
-		if err := selectSimplePlanIndexRows(plan, s.Where, !s.Distinct && len(s.DistinctOn) == 0); err != nil {
+		if err := selectSimplePlanIndexRows(env.ctx, plan, s.Where, !s.Distinct && len(s.DistinctOn) == 0); err != nil {
 			return true, err
 		}
 	}
@@ -135,7 +136,7 @@ func buildLoadedSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Sel
 // selectSimplePlanIndexRows shares candidate selection between projections
 // and aggregates. Residual predicates are still evaluated against every
 // candidate, and sorted row IDs preserve scan-order accumulation semantics.
-func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr, allowOrderedPage bool) error {
+func selectSimplePlanIndexRows(ctx context.Context, plan *simpleSelectPlan, where Expr, allowOrderedPage bool) error {
 	table := plan.table
 	if idx, pos, key := simpleTextPointIndex(table, plan.colIndex, where); idx != nil {
 		column := table.Cols[pos]
@@ -162,11 +163,12 @@ func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr, allowOrderedP
 		if col, value, found := literalEqualityTerm(predicate, plan.colIndex); found && isIntegerSQLValue(value) &&
 			table.Cols[col].Constraint == storage.PrimaryKey && table.Cols[col].Type == storage.IntType &&
 			!hasSecondaryIndexPrefix(table, table.Cols[col].Name) {
-			rows, name, residual, ok := selectConstraintIndexInto(table, plan.colIndex, where, plan.rowIDBuf[:0])
-			if ok {
-				setConstraintIndexAccess(plan, rows, name, residual)
-				return nil
+			rows, err := constraintPointRows(ctx, table, col, value, plan.rowIDBuf[:0])
+			if err != nil {
+				return err
 			}
+			setConstraintIndexAccess(plan, rows, table.Cols[col].Name, false)
+			return nil
 		}
 	}
 	idx, values, residual := selectSecondaryIndex(table, plan.colIndex, where)
@@ -227,14 +229,13 @@ func selectSimplePlanIndexRows(plan *simpleSelectPlan, where Expr, allowOrderedP
 			plan.coveringIndex = projectionsCoveredByIndex(plan.projs, rangePlan.index, table)
 			plan.estimatedRows = len(rowIDs)
 		}
-	} else if rowIDs, column, residual, ok := selectConstraintIndexInto(table, plan.colIndex, where, plan.rowIDBuf[:0]); ok {
-		// PRIMARY KEY and UNIQUE enforcement already maintains this hash index
-		// incrementally for DML. Reusing it here avoids a full table scan for
-		// the common key lookup shape without adding another persistent index.
+	} else if rowIDs, column, residual, err := selectConstraintIndex(ctx, table, plan.colIndex, where, plan.rowIDBuf[:0]); err != nil {
+		return err
+	} else if rowIDs != nil {
 		setConstraintIndexAccess(plan, rowIDs, column, residual)
 	}
 	if plan.scanType == "TABLE SCAN" {
-		rowIDs, used, err := selectIndexChoices(table, plan.colIndex, where)
+		rowIDs, used, err := selectIndexChoices(ctx, table, plan.colIndex, where)
 		if err != nil {
 			return err
 		}
@@ -578,58 +579,65 @@ func selectSecondaryIndex(table *storage.Table, colIndex map[string]int, where E
 	return chosen, values, totalTerms != len(values)
 }
 
-// selectConstraintIndex finds a single-column PRIMARY KEY or UNIQUE equality
-// predicate that can reuse the in-memory constraint index. Constraint indexes
-// are hash maps, so unlike materialized secondary indexes they only support
-// complete point lookups. The normal raw filter still runs over the located
-// rows, preserving residual predicates and SQL's three-valued logic.
-func selectConstraintIndex(table *storage.Table, colIndex map[string]int, where Expr) ([]int, string, bool, bool) {
-	return selectConstraintIndexInto(table, colIndex, where, nil)
-}
-
-func selectConstraintIndexInto(table *storage.Table, colIndex map[string]int, where Expr, dst []int) ([]int, string, bool, bool) {
+// A nil candidate list means no applicable constraint. An indexed miss
+// returns a non-nil empty list, including for whole-table aggregates.
+func selectConstraintIndex(ctx context.Context, table *storage.Table, colIndex map[string]int, where Expr, dst []int) ([]int, string, bool, error) {
 	if table == nil || where == nil {
-		return nil, "", false, false
+		return nil, "", false, nil
 	}
-	// Fast path for a single `col = lit` predicate: avoid allocating the map.
+	// Avoid allocating the equality map for a single point lookup.
 	if predicate, single := where.(*Binary); single && predicate.Op == "=" {
-		colIdx, value, ok := extractConstraintEquality(predicate, table, colIndex, false)
-		if !ok || colIdx < 0 || colIdx >= len(table.Cols) {
-			return nil, "", false, false
+		col, value, ok := extractConstraintEquality(predicate, table, colIndex, false)
+		if !ok || col < 0 || col >= len(table.Cols) {
+			return nil, "", false, nil
 		}
-		column := table.Cols[colIdx]
+		column := table.Cols[col]
 		if column.Constraint != storage.PrimaryKey && column.Constraint != storage.Unique {
-			return nil, "", false, false
+			return nil, "", false, nil
 		}
-		rows := lookupConstraintIndexRowsInto(getConstraintIndex(table, colIdx), value, dst)
-		if rows == nil {
-			rows = emptyRowIDs
-		}
-		return rows, column.Name, false, true
+		rows, err := constraintPointRows(ctx, table, col, value, dst)
+		return rows, column.Name, false, err
 	}
 	equalities := make(map[int]any)
 	collectConstraintEqualityTerms(where, table, colIndex, equalities, false)
-	// Only a single equality can be fully covered by this point lookup.
-	// Counting extracted equalities misses other predicates such as IS NULL.
-	predicate, single := where.(*Binary)
-	residual := !single || predicate.Op != "="
-	for colIdx, value := range equalities {
-		if colIdx < 0 || colIdx >= len(table.Cols) {
+	for col, value := range equalities {
+		if col < 0 || col >= len(table.Cols) {
 			continue
 		}
-		column := table.Cols[colIdx]
+		column := table.Cols[col]
 		if column.Constraint != storage.PrimaryKey && column.Constraint != storage.Unique {
 			continue
 		}
-		rows := lookupConstraintIndexRowsInto(getConstraintIndex(table, colIdx), value, dst)
-		// A non-nil empty slice distinguishes an indexed negative lookup from
-		// the nil RowID set used for a table scan.
-		if rows == nil {
-			rows = emptyRowIDs
-		}
-		return rows, column.Name, residual, true
+		// Even one extracted equality can have a residual such as IS NULL.
+		rows, err := constraintPointRows(ctx, table, col, value, dst)
+		return rows, column.Name, true, err
 	}
-	return nil, "", false, false
+	return nil, "", false, nil
+}
+
+func constraintPointRows(ctx context.Context, table *storage.Table, col int, value any, dst []int) ([]int, error) {
+	var hash *constraintIndexEntry
+	if key, integer := integerOperand(value); integer {
+		var ordered bool
+		var err error
+		hash, ordered, err = integerKeyIndex(ctx, table, col)
+		if err != nil {
+			return nil, err
+		}
+		if ordered {
+			if id, ok := orderedIntegerPosition(table.Rows, col, key); ok {
+				return append(dst[:0], id), nil
+			}
+			return emptyRowIDs, nil
+		}
+	} else {
+		hash = getConstraintIndex(table, col)
+	}
+	rows := lookupConstraintIndexRowsInto(hash, value, dst)
+	if rows == nil {
+		rows = emptyRowIDs
+	}
+	return rows, nil
 }
 
 var emptyRowIDs = []int{}

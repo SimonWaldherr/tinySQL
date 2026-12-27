@@ -94,7 +94,7 @@ func (bounds integerBounds) orderedPrimaryKeyRows(ctx context.Context, table *st
 		return nil, false, nil
 	}
 	column := table.Cols[bounds.column]
-	if column.Type != storage.IntType || column.Constraint != storage.PrimaryKey {
+	if (column.Type != storage.IntType && column.Type != storage.Int64Type) || column.Constraint != storage.PrimaryKey {
 		return nil, false, nil
 	}
 	// Avoid validating order for a broad range. The midpoint only guides

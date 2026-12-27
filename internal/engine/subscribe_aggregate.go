@@ -69,7 +69,7 @@ func (s *querySubscriptionState) tryInitializeAggregate(ctx context.Context) err
 	if subscriptionIndexOrderIndependent(plan) {
 		source = &simpleSelectPlan{table: table, colIndex: plan.colIndex, where: plan.where, filter: buildRawFilter(plan.colIndex, plan.where)}
 	} else {
-		source, err = buildSimpleAggregateSourcePlan(plan)
+		source, err = buildSimpleAggregateSourcePlan(ctx, plan)
 		if err != nil {
 			return nil
 		}
@@ -327,7 +327,7 @@ func (s *querySubscriptionState) refreshAggregate(ctx context.Context) (*QueryCh
 	}
 	// Rebind candidates; a changed coverage mode requires rebuilding the state.
 	if a.plan.where != nil && !subscriptionIndexOrderIndependent(a.plan) {
-		source, err := buildSimpleAggregateSourcePlan(a.plan)
+		source, err := buildSimpleAggregateSourcePlan(ctx, a.plan)
 		if err != nil || source.filterFullyCovered != a.source.filterFullyCovered {
 			return fallback()
 		}

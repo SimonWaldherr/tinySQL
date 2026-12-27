@@ -629,7 +629,7 @@ func TestSubscriptionIndexedSumFullyCovered(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("plan: %v %v", ok, err)
 	}
-	source, err := buildSimpleAggregateSourcePlan(plan)
+	source, err := buildSimpleAggregateSourcePlan(env.ctx, plan)
 	if err != nil || !source.filterFullyCovered {
 		t.Fatalf("expected covered seek: %v", err)
 	}

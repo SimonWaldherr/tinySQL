@@ -28,29 +28,15 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 			return nil, ok, err
 		}
 	}
-	leftRows, err := plan.probeRows(env.ctx, s.Where)
+	probe, err := plan.probeRows(env.ctx, s.Where)
 	if err != nil {
 		return nil, true, err
 	}
-	leftFilter := plan.leftFilter
-	var bounds integerBounds
-	var useIntBounds bool
-	if leftFilter != nil {
-		bounds, useIntBounds = bindIntegerBounds(s.Where, plan.leftIndex)
-		if useIntBounds {
-			rows, ordered, err := bounds.orderedPrimaryKeyRows(env.ctx, plan.left)
-			if err != nil {
-				return nil, true, err
-			}
-			if ordered {
-				leftRows, leftFilter = rows, nil
-			}
-		}
-	}
+	leftRows := probe.rows
 	if orderedRange {
 		// The sorted primary-key range supplies the requested left order. Match
 		// the generic hash join's left-first encounter order for duplicate keys.
-		if leftFilter != nil || len(plan.left.Rows) <= len(plan.right.Rows) {
+		if probe.filter != nil || len(plan.left.Rows) <= len(plan.right.Rows) {
 			return nil, false, nil
 		}
 		ok, err := nativeHashJoinKeys(env, leftRows, plan.leftKey)
@@ -86,7 +72,7 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 	capacity := min(len(leftRows), len(rightByKey.rows))
 	var outRows []Row
 	if columns != nil && directJoinColumnarProjections(plan.projs) {
-		if leftFilter == nil && plan.where == nil && rightByKey.next == nil &&
+		if probe.filter == nil && plan.where == nil && rightByKey.next == nil &&
 			len(leftRows) >= joinProjectionBlockRows && uint64(max(len(leftRows), len(rightByKey.rows))) <= maxRankedJoinRows {
 			if err := projectColumnarJoinMatches(env.ctx, leftRows, plan, rightByKey, columns); err != nil {
 				return nil, true, err
@@ -110,19 +96,10 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 				return nil, true, err
 			}
 		}
-		if leftFilter != nil {
-			match, known := false, false
-			if useIntBounds {
-				if value, ok := integerOperand(left[bounds.column]); ok {
-					match, known = value <= bounds.maximum && value >= bounds.minimum, true
-				}
-			}
-			if !known {
-				var err error
-				match, err = leftFilter(left)
-				if err != nil {
-					return nil, true, err
-				}
+		if probe.filter != nil {
+			match, err := probe.matches(left)
+			if err != nil {
+				return nil, true, err
 			}
 			if !match {
 				continue

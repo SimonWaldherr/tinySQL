@@ -136,7 +136,7 @@ func TestFilteredAggregateExplain(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	source, err := buildSimpleAggregateSourcePlan(aggregate)
+	source, err := buildSimpleAggregateSourcePlan(env.ctx, aggregate)
 	if err != nil || source.scanType != "INDEX RANGE SCAN" || len(source.rowIDs) != 10 {
 		t.Fatalf("source: %+v %v", source, err)
 	}
@@ -149,7 +149,7 @@ func TestFilteredAggregateExplain(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	source, err = buildSimpleAggregateSourcePlan(aggregate)
+	source, err = buildSimpleAggregateSourcePlan(env.ctx, aggregate)
 	if err != nil || source.rowIDs == nil || len(source.rowIDs) != 0 {
 		t.Fatalf("empty seek became full scan: %+v %v", source, err)
 	}

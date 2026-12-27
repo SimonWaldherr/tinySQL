@@ -146,7 +146,7 @@ func TestAggregateDateGroupCacheIsBounded(t *testing.T) {
 	if !ok || err != nil {
 		t.Fatalf("plan: %v %v", ok, err)
 	}
-	rawPlan, err := buildSimpleAggregateSourcePlan(plan)
+	rawPlan, err := buildSimpleAggregateSourcePlan(env.ctx, plan)
 	if err != nil {
 		t.Fatal(err)
 	}

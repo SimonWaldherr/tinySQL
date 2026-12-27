@@ -40,7 +40,7 @@ func TestAggregateCountBatchesMatchScalar(t *testing.T) {
 			if err != nil || !ok {
 				t.Fatal(ok, err)
 			}
-			source, err := buildSimpleAggregateSourcePlan(plan)
+			source, err := buildSimpleAggregateSourcePlan(env.ctx, plan)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -64,7 +64,7 @@ func TestAggregateCountBatchesCandidatesAndErrors(t *testing.T) {
 	db := columnarFixture(t, 4099, 4)
 	env := ExecEnv{ctx: t.Context(), db: db, tenant: "default"}
 	plan, _, _ := buildSimpleAggregatePlan(env, mustParse(`SELECT COUNT(amount) AS n,COUNT(*) AS total FROM batch_facts`).(*Select))
-	source, _ := buildSimpleAggregateSourcePlan(plan)
+	source, _ := buildSimpleAggregateSourcePlan(env.ctx, plan)
 	source.rowIDs = make([]int, 2049)
 	for i := range source.rowIDs {
 		source.rowIDs[i] = i * 2
@@ -126,7 +126,7 @@ func TestAggregateCountBatchesPreserveNumericHistory(t *testing.T) {
 			for _, suffix := range []string{"", " GROUP BY grp"} {
 				env := ExecEnv{ctx: t.Context(), db: db, tenant: "default"}
 				plan, _, _ := buildSimpleAggregatePlan(env, mustParse(`SELECT COUNT(amount) AS n,SUM(amount) AS total,AVG(amount) AS mean,COUNT(amount) AS again,COUNT(*) AS rows FROM batch_facts`+suffix).(*Select))
-				source, _ := buildSimpleAggregateSourcePlan(plan)
+				source, _ := buildSimpleAggregateSourcePlan(env.ctx, plan)
 				cols, ops, ok := buildAggregateBatch(plan, source)
 				if !ok {
 					t.Fatal("numeric batch not selected")
@@ -154,7 +154,7 @@ func TestAggregateBatchesTextPairGroups(t *testing.T) {
 	} {
 		env := ExecEnv{ctx: t.Context(), db: db, tenant: "default"}
 		plan, _, _ := buildSimpleAggregatePlan(env, mustParse(query).(*Select))
-		source, _ := buildSimpleAggregateSourcePlan(plan)
+		source, _ := buildSimpleAggregateSourcePlan(env.ctx, plan)
 		cols, ops, _ := buildAggregateBatch(plan, source)
 		got, _, err := executeAggregateBatches(env, plan, source, cols, ops)
 		want, _, wantErr := executeSimpleMultiGroupAggregate(env, plan, source)
@@ -198,7 +198,7 @@ func BenchmarkAggregateCountKernel(b *testing.B) {
 		b.Run(query.name, func(b *testing.B) {
 			env := ExecEnv{ctx: b.Context(), db: db, tenant: "default"}
 			plan, _, _ := buildSimpleAggregatePlan(env, mustParse(query.sql).(*Select))
-			source, _ := buildSimpleAggregateSourcePlan(plan)
+			source, _ := buildSimpleAggregateSourcePlan(env.ctx, plan)
 			for _, batch := range []bool{false, true} {
 				name := "scalar"
 				if batch {

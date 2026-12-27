@@ -388,7 +388,7 @@ func BenchmarkAggregateKernelAblation(b *testing.B) {
 		b.Run(q.name, func(b *testing.B) {
 			env := ExecEnv{ctx: b.Context(), db: db, tenant: "default"}
 			plan, _, _ := buildSimpleAggregatePlan(env, mustParse(q.sql).(*Select))
-			source, _ := buildSimpleAggregateSourcePlan(plan)
+			source, _ := buildSimpleAggregateSourcePlan(env.ctx, plan)
 			b.Run("scalar_no_group_map", func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {

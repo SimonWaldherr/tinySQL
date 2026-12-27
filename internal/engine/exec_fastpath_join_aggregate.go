@@ -46,17 +46,17 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select, columns *Columna
 		_, lookupPhase = startQueryPhase(env, "JOIN LOOKUP", "build or reuse right index; distinct keys")
 		defer lookupPhase.finish(-1)
 	}
-	leftRows, err := plan.join.probeRows(env.ctx, s.Where)
+	probe, err := plan.join.probeRows(env.ctx, s.Where)
 	if err != nil {
 		return nil, true, err
 	}
-	rightByKey, err := plan.join.rightIndexForProbe(env.ctx, leftRows, s.Where)
+	rightByKey, err := plan.join.rightIndexForProbe(env.ctx, probe.rows, s.Where)
 	if err != nil {
 		return nil, true, err
 	}
 	lookupPhase.finish(int64(rightByKey.distinct))
 	if plan.compactCount {
-		return executeSimpleJoinCountStarFastPath(env, plan, leftRows, rightByKey)
+		return executeSimpleJoinCountStarFastPath(env, plan, probe, rightByKey)
 	}
 
 	var probePhase *queryPhase
@@ -80,15 +80,15 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select, columns *Columna
 	// Slots refer to one-based encounter positions in groups.order. A
 	// dimension group without a match keeps the zero value and needs no state.
 	var groupPositions [maxRightJoinTextRows]uint16
-	for i, left := range leftRows {
+	for i, left := range probe.rows {
 		// Check context cancellation every 64 rows to reduce channel-select overhead.
 		if i&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
 				return nil, true, err
 			}
 		}
-		if plan.join.leftFilter != nil {
-			match, err := plan.join.leftFilter(left)
+		if probe.filter != nil {
+			match, err := probe.matches(left)
 			if err != nil {
 				return nil, true, err
 			}
@@ -227,7 +227,7 @@ type simpleJoinCountState struct {
 	count      int
 }
 
-func executeSimpleJoinCountStarFastPath(env ExecEnv, plan *simpleJoinAggregatePlan, leftRows [][]any, rightByKey *simpleJoinRightIndex) (*ResultSet, bool, error) {
+func executeSimpleJoinCountStarFastPath(env ExecEnv, plan *simpleJoinAggregatePlan, probe joinProbe, rightByKey *simpleJoinRightIndex) (*ResultSet, bool, error) {
 	var probePhase *queryPhase
 	if env.profile != nil {
 		_, probePhase = startQueryPhase(env, "JOIN PROBE/FILTER/AGGREGATE", "raw equi-join compact COUNT(*)")
@@ -274,14 +274,14 @@ func executeSimpleJoinCountStarFastPath(env ExecEnv, plan *simpleJoinAggregatePl
 	// A left group is constant across the bucket. Side filters have already
 	// been applied, so a join with no residual needs only its match count.
 	group := plan.groupBy[0]
-	for i, left := range leftRows {
+	for i, left := range probe.rows {
 		if i&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
 				return nil, true, err
 			}
 		}
-		if plan.join.leftFilter != nil {
-			match, err := plan.join.leftFilter(left)
+		if probe.filter != nil {
+			match, err := probe.matches(left)
 			if err != nil {
 				return nil, true, err
 			}

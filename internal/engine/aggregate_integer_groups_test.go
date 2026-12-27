@@ -58,7 +58,7 @@ func TestAggregateIntegerPairGroupsMatchGeneral(t *testing.T) {
 				if err != nil || !ok {
 					t.Fatal("aggregate plan", ok, err)
 				}
-				source, err := buildSimpleAggregateSourcePlan(plan)
+				source, err := buildSimpleAggregateSourcePlan(env.ctx, plan)
 				if err != nil {
 					t.Fatal(err)
 				}

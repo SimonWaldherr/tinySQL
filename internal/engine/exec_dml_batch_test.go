@@ -25,7 +25,7 @@ func TestUpdateInOwnsCandidates(t *testing.T) {
 		ids []int
 	}{{5, []int{0, 2}}, {int64(2), []int{2, 3}}, {nil, []int{2}}} {
 		param.Val = test.key
-		ids, ok := selectUpdateRows(table, simpleColumnIndex(table, ""), stmt.Where)
+		ids, ok := selectUpdateRows(t.Context(), table, simpleColumnIndex(table, ""), stmt.Where)
 		if !ok || !reflect.DeepEqual(ids, test.ids) {
 			t.Fatalf("bound %v: candidates %v, want %v", test.key, ids, test.ids)
 		}
@@ -61,7 +61,7 @@ func TestUpdateInScanFallback(t *testing.T) {
 	table, _ := db.Get("default", "jobs")
 	for _, predicate := range []string{"id IN (1,2)", "id NOT IN (1,2)", "id IN (1,2.5)", "id IN (1,id+1)", "label IN ('y')"} {
 		stmt := mustParse("UPDATE jobs SET label='done' WHERE " + predicate).(*Update)
-		if ids, ok := selectUpdateRows(table, simpleColumnIndex(table, ""), stmt.Where); ok {
+		if ids, ok := selectUpdateRows(t.Context(), table, simpleColumnIndex(table, ""), stmt.Where); ok {
 			t.Fatalf("unexpected candidates for %s: %v", predicate, ids)
 		}
 	}

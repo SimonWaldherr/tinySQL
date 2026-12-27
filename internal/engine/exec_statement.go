@@ -162,7 +162,7 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 		if insert, ok := stmt.(*Insert); ok && canPoolSingleInsertShape(insert) {
 			// Check live trigger and foreign-key metadata before borrowing.
 			var candidate dmlPlan
-			newDMLPlan(&candidate, db, tenant, insert)
+			newDMLPlan(ctx, &candidate, db, tenant, insert)
 			if candidate.table != nil && !candidate.tenantFK && !candidate.hasTriggers() {
 				singleInsert = singleInsertExecutionPool.Get().(*singleInsertExecution)
 				plan = &singleInsert.plan
@@ -172,7 +172,16 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 			*plan = candidate
 		} else {
 			var planStorage dmlPlan
-			plan = newDMLPlan(&planStorage, db, tenant, stmt)
+			plan = newDMLPlan(ctx, &planStorage, db, tenant, stmt)
+			// Cancellation during a key probe must not trigger the full
+			// rollback snapshot used when no index is available.
+			if _, update := stmt.(*Update); update {
+				if err := checkCtx(ctx); err != nil {
+					preparePhase.finish(0)
+					recordAudit(ctx, db, tenant, auditStmt, err)
+					return nil, err
+				}
+			}
 		}
 	}
 	if flush != nil {
@@ -516,7 +525,7 @@ func planTenantHasForeignKeys(env ExecEnv, stmt Statement) bool {
 //
 // The caller supplies the storage so an ordinary statement does not pay a heap
 // allocation for the plan itself.
-func newDMLPlan(out *dmlPlan, db *storage.DB, tenant string, stmt Statement) *dmlPlan {
+func newDMLPlan(ctx context.Context, out *dmlPlan, db *storage.DB, tenant string, stmt Statement) *dmlPlan {
 	var name string
 	var event storage.TriggerEvent
 	switch s := stmt.(type) {
@@ -573,7 +582,7 @@ func newDMLPlan(out *dmlPlan, db *storage.DB, tenant string, stmt Statement) *dm
 		}
 		plan.colIndex = simpleColumnIndex(table, s.Table)
 		if s.Where != nil {
-			plan.rowIDs, plan.rowIDsFound = selectUpdateRows(table, plan.colIndex, s.Where)
+			plan.rowIDs, plan.rowIDsFound = selectUpdateRows(ctx, table, plan.colIndex, s.Where)
 		}
 	case *Delete:
 		// Both consumers (rowDeleteSnapshotTarget and executeDelete's point

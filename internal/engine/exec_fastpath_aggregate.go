@@ -18,6 +18,7 @@ package engine
 
 import (
 	"container/heap"
+	"context"
 	"fmt"
 	"math/big"
 	"sort"
@@ -119,7 +120,7 @@ func executeSimpleAggregatePlan(env ExecEnv, plan *simpleAggregatePlan) (*Result
 		_, accessPhase = startQueryPhase(env, "PLAN/INDEX", "aggregate source access")
 		defer accessPhase.finish(-1)
 	}
-	rawPlan, err := buildSimpleAggregateSourcePlan(plan)
+	rawPlan, err := buildSimpleAggregateSourcePlan(env.ctx, plan)
 	accessPhase.finish(0)
 	if err != nil {
 		return nil, true, err
@@ -330,10 +331,10 @@ func cachedConstraintMaximum(env ExecEnv, table *storage.Table, col int) (any, b
 
 // buildSimpleAggregateSourcePlan is also used by EXPLAIN, so reported
 // candidate access matches execution without running the aggregate itself.
-func buildSimpleAggregateSourcePlan(plan *simpleAggregatePlan) (*simpleSelectPlan, error) {
+func buildSimpleAggregateSourcePlan(ctx context.Context, plan *simpleAggregatePlan) (*simpleSelectPlan, error) {
 	rawPlan := &simpleSelectPlan{table: plan.table, colIndex: plan.colIndex, where: plan.where, filter: buildRawFilter(plan.colIndex, plan.where)}
 	resetSimplePlanAccess(rawPlan, len(plan.table.Rows))
-	if err := selectSimplePlanIndexRows(rawPlan, plan.where, false); err != nil {
+	if err := selectSimplePlanIndexRows(ctx, rawPlan, plan.where, false); err != nil {
 		return nil, err
 	}
 	// Aggregation still consumes stored rows after the candidate seek.

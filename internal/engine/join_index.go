@@ -28,11 +28,11 @@ func indexedJoinRows(ctx context.Context, table *storage.Table, columns map[stri
 				if _, ok := literal.(*Literal); !ok {
 					literal = term.Left
 				}
-				ids, used, err = selectLiteralIndexRows(table, pos, []Expr{literal})
+				ids, used, err = selectLiteralIndexRows(ctx, table, pos, []Expr{literal})
 			}
 		}
 	case *InExpr:
-		ids, used, err = selectInIndexRows(table, columns, term)
+		ids, used, err = selectInIndexRows(ctx, table, columns, term)
 	}
 	if !used || err != nil {
 		return nil, false, err
@@ -49,13 +49,45 @@ func indexedJoinRows(ctx context.Context, table *storage.Table, columns map[stri
 	return rows, true, nil
 }
 
-func (p *simpleJoinPlan) probeRows(ctx context.Context, where Expr) ([][]any, error) {
-	if p.leftFilter != nil {
-		if rows, used, err := indexedJoinRows(ctx, p.left, p.leftIndex, where); used || err != nil {
-			return rows, err
+// Keep bound values and sliced rows local to one execution. Projection
+// and grouping use the same probe order, including for duplicate matches.
+type joinProbe struct {
+	rows      [][]any
+	filter    func([]any) (bool, error)
+	bounds    integerBounds
+	useBounds bool
+}
+
+func (probe *joinProbe) matches(row []any) (bool, error) {
+	if probe.useBounds {
+		bounds := probe.bounds
+		if value, ok := integerOperand(row[bounds.column]); ok {
+			return value >= bounds.minimum && value <= bounds.maximum, nil
 		}
 	}
-	return p.left.Rows, nil
+	return probe.filter(row)
+}
+
+func (p *simpleJoinPlan) probeRows(ctx context.Context, where Expr) (joinProbe, error) {
+	probe := joinProbe{rows: p.left.Rows, filter: p.leftFilter}
+	if probe.filter == nil {
+		return probe, nil
+	}
+	if p.where == nil && p.rightFilter == nil {
+		probe.bounds, probe.useBounds = bindIntegerBounds(where, p.leftIndex)
+		if probe.useBounds {
+			rows, ordered, err := probe.bounds.orderedPrimaryKeyRows(ctx, p.left)
+			if ordered {
+				probe.rows, probe.filter = rows, nil
+			}
+			return probe, err
+		}
+	}
+	rows, used, err := indexedJoinRows(ctx, p.left, p.leftIndex, where)
+	if used {
+		probe.rows = rows
+	}
+	return probe, err
 }
 
 // A selective probe can reuse the constraint hash maintained by writes.
@@ -71,8 +103,18 @@ func (p *simpleJoinPlan) rightIndexForProbe(ctx context.Context, left [][]any, w
 	if len(left) <= len(p.right.Rows)/rowsPerIndexProbe && p.rightTextGroupColumn == 0 {
 		col := p.right.Cols[p.rightKey]
 		if col.Constraint == storage.PrimaryKey || col.Constraint == storage.Unique {
-			if hash := currentConstraintIndex(p.right, p.rightKey); hash != nil && len(hash.multi) == 0 {
-				return p.probeUniqueKeys(ctx, left, hash)
+			if hash := currentConstraintIndex(p.right, p.rightKey); hash != nil {
+				if len(hash.multi) == 0 {
+					return p.probeUniqueKeys(ctx, left, hash.get)
+				}
+			} else if p.rightFilter == nil && len(p.right.Rows) >= minPhysicalOrderRows {
+				order, err := physicalIntegerOrder(ExecEnv{ctx: ctx}, p.right, p.rightKey)
+				if err != nil {
+					return nil, err
+				}
+				if order == integerOrderStrict {
+					return p.probeUniqueKeys(ctx, left, p.orderedJoinKey)
+				}
 			}
 		}
 	}
@@ -88,7 +130,17 @@ func (p *simpleJoinPlan) rightIndexForProbe(ctx context.Context, left [][]any, w
 	return p.rightRowsByKey(ctx)
 }
 
-func (p *simpleJoinPlan) probeUniqueKeys(ctx context.Context, left [][]any, hash *constraintIndexEntry) (*simpleJoinRightIndex, error) {
+func (p *simpleJoinPlan) orderedJoinKey(key any) (int, bool) {
+	value, ok := integerOperand(key)
+	if !ok {
+		return 0, false
+	}
+	id, found := orderedIntegerPosition(p.right.Rows, p.rightKey, value)
+	// Preserve comparableKeyPart's distinction between int and int64.
+	return id, found && p.right.Rows[id][p.rightKey] == key
+}
+
+func (p *simpleJoinPlan) probeUniqueKeys(ctx context.Context, left [][]any, lookup func(any) (int, bool)) (*simpleJoinRightIndex, error) {
 	index := &simpleJoinRightIndex{rows: p.right.Rows, byKey: make(map[any]int, len(left))}
 	for i, row := range left {
 		if i&255 == 0 {
@@ -101,7 +153,7 @@ func (p *simpleJoinPlan) probeUniqueKeys(ctx context.Context, left [][]any, hash
 			continue
 		}
 		key := comparableKeyPart(v)
-		id, found := hash.get(key)
+		id, found := lookup(key)
 		if !found {
 			continue
 		}

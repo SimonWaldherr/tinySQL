@@ -75,7 +75,7 @@ func TestBatchTextGroupsMatchScalar(t *testing.T) {
 				if !ok || err != nil {
 					t.Fatal("plan", query, err)
 				}
-				source, err := buildSimpleAggregateSourcePlan(plan)
+				source, err := buildSimpleAggregateSourcePlan(env.ctx, plan)
 				if err != nil {
 					t.Fatal(err)
 				}

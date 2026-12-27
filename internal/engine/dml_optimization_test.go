@@ -69,7 +69,7 @@ func TestFailedBoundedIndexedUpdateRestoresOldIndexKey(t *testing.T) {
 		t.Fatal(getErr)
 	}
 	update := mustParse(`UPDATE items SET bucket = 30 WHERE id = 1`).(*Update)
-	_, rowIDs, ok := rowUpdateSnapshotTarget(newDMLPlan(&dmlPlan{}, db, "default", update))
+	_, rowIDs, ok := rowUpdateSnapshotTarget(newDMLPlan(t.Context(), &dmlPlan{}, db, "default", update))
 	if !ok || len(rowIDs) != 1 || rowIDs[0] != 0 {
 		t.Fatalf("indexed UPDATE did not select bounded rollback: %#v, %v", rowIDs, ok)
 	}

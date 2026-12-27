@@ -106,7 +106,8 @@ func TestJoinIndexedProbeRebinding(t *testing.T) {
 	if err != nil || !ok || plan.where != nil {
 		t.Fatalf("expected both side filters to be pushed: %v, %v", plan, err)
 	}
-	rows, err := plan.probeRows(t.Context(), stmt.Where)
+	probe, err := plan.probeRows(t.Context(), stmt.Where)
+	rows := probe.rows
 	if err != nil || len(rows) != 3 {
 		t.Fatalf("left candidates: %v, %v", rows, err)
 	}

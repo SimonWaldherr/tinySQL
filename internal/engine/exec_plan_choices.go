@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"slices"
 	"strings"
 
@@ -16,17 +17,17 @@ const rowsPerIndexProbe = 16
 // selectIndexChoices handles a bounded OR/IN term, optionally inside AND.
 // Every alternative must have a safe index seek. The complete WHERE remains
 // the residual, so these row IDs are only a candidate superset.
-func selectIndexChoices(table *storage.Table, colIndex map[string]int, where Expr) ([]int, bool, error) {
+func selectIndexChoices(ctx context.Context, table *storage.Table, colIndex map[string]int, where Expr) ([]int, bool, error) {
 	if binary, ok := where.(*Binary); ok && binary.Op == "AND" {
-		rows, found, err := selectIndexChoices(table, colIndex, binary.Left)
+		rows, found, err := selectIndexChoices(ctx, table, colIndex, binary.Left)
 		if found || err != nil {
 			return rows, found, err
 		}
-		return selectIndexChoices(table, colIndex, binary.Right)
+		return selectIndexChoices(ctx, table, colIndex, binary.Right)
 	}
 	switch ex := where.(type) {
 	case *InExpr:
-		return selectInIndexRows(table, colIndex, ex)
+		return selectInIndexRows(ctx, table, colIndex, ex)
 	case *Binary:
 		if ex.Op != "OR" {
 			return nil, false, nil
@@ -71,9 +72,12 @@ func selectIndexChoices(table *storage.Table, colIndex map[string]int, where Exp
 				return nil, false, err
 			}
 		} else {
-			var ok bool
-			candidates, _, _, ok = selectConstraintIndex(table, colIndex, choice)
-			if !ok {
+			var err error
+			candidates, _, _, err = selectConstraintIndex(ctx, table, colIndex, choice, nil)
+			if err != nil {
+				return nil, false, err
+			}
+			if candidates == nil {
 				return nil, false, nil
 			}
 		}
@@ -89,7 +93,7 @@ func selectIndexChoices(table *storage.Table, colIndex map[string]int, where Exp
 
 // A single IN list needs one index selection, regardless of its length.
 // Avoid expanding it into an OR tree or planning a separate seek for each ID.
-func selectInIndexRows(table *storage.Table, columns map[string]int, in *InExpr) ([]int, bool, error) {
+func selectInIndexRows(ctx context.Context, table *storage.Table, columns map[string]int, in *InExpr) ([]int, bool, error) {
 	ref, ok := in.Expr.(*VarRef)
 	if !ok || in.Negate || in.Subquery {
 		return nil, false, nil
@@ -98,10 +102,10 @@ func selectInIndexRows(table *storage.Table, columns map[string]int, in *InExpr)
 	if !ok {
 		return nil, false, nil
 	}
-	return selectLiteralIndexRows(table, pos, in.Values)
+	return selectLiteralIndexRows(ctx, table, pos, in.Values)
 }
 
-func selectLiteralIndexRows(table *storage.Table, pos int, values []Expr) ([]int, bool, error) {
+func selectLiteralIndexRows(ctx context.Context, table *storage.Table, pos int, values []Expr) ([]int, bool, error) {
 	// Keep the existing allowance for short lists on small tables.
 	if pos < 0 || pos >= len(table.Cols) || len(values) > max(maxIndexChoices, len(table.Rows)/rowsPerIndexProbe) {
 		return nil, false, nil
@@ -124,16 +128,20 @@ func selectLiteralIndexRows(table *storage.Table, pos int, values []Expr) ([]int
 	// Do not run a table-wide numeric encoding check per key. A mixed
 	// secondary index cannot answer the whole list with integer seeks.
 	numeric := false
+	integersOnly := true
 	for _, item := range values {
 		lit, ok := item.(*Literal)
 		if !ok {
 			return nil, false, nil
 		}
 		switch v := lit.Val.(type) {
-		case nil, string, bool:
+		case nil:
+		case string, bool:
+			integersOnly = false
 		case int, int64:
 			numeric = true
 		case float64:
+			integersOnly = false
 			if !(v > -0x1p53 && v < 0x1p53 && float64(int64(v)) == v) {
 				return nil, false, nil
 			}
@@ -146,12 +154,32 @@ func selectLiteralIndexRows(table *storage.Table, pos int, values []Expr) ([]int
 		return nil, false, nil
 	}
 	var hash *constraintIndexEntry
+	ordered := false
+	if idx == nil && numeric && integersOnly {
+		var err error
+		hash, ordered, err = integerKeyIndex(ctx, table, pos)
+		if err != nil {
+			return nil, false, err
+		}
+	}
 	maxRows := max(maxIndexChoices, len(table.Rows)/4)
 	rows := make([]int, 0, len(values))
 	var scratch [4]int
-	for _, item := range values {
+	for i, item := range values {
+		if i&255 == 255 {
+			if err := checkCtx(ctx); err != nil {
+				return nil, false, err
+			}
+		}
 		key := item.(*Literal).Val
 		if key == nil {
+			continue
+		}
+		if ordered {
+			value, _ := integerOperand(key)
+			if id, found := orderedIntegerPosition(table.Rows, pos, value); found {
+				rows = append(rows, id)
+			}
 			continue
 		}
 		var hits []int
