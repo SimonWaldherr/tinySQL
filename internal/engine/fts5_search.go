@@ -229,20 +229,8 @@ func (c *fts5Corpus) bind(e *fts5Expr) ([]int32, error) {
 			return nil, err
 		}
 	default:
-		// Indexed token positions span columns. Verify each column separately
-		// to prevent a phrase from crossing a field boundary.
-		rows := c.cache.postings[terms[0]]
-		if c.filter != nil {
-			rows = ragIntersectFTSCandidates(ftsCandidates{rows: rows}, c.filter.rows)
-		}
-		for i, r := range rows {
-			if i&255 == 0 && c.ctx.Err() != nil {
-				return nil, c.ctx.Err()
-			}
-			if n := e.phraseCount(c.cache.table.Rows[r], c.cols); n > 0 {
-				e.rows = append(e.rows, r)
-				e.counts = append(e.counts, n)
-			}
+		if err := c.bindPhrase(e); err != nil {
+			return nil, err
 		}
 	}
 	rows := e.rows
@@ -319,6 +307,72 @@ func (c *fts5Corpus) sumPrefix(e *fts5Expr, terms []string) error {
 		}
 	}
 	return nil
+}
+
+// Every exact word must be present. Start at the shortest posting list,
+// especially for phrases beginning with a common word. A trailing prefix
+// can match multiple terms and cannot serve as this anchor.
+func (c *fts5Corpus) bindPhrase(e *fts5Expr) error {
+	words := e.words
+	var prefix string
+	if e.prefix {
+		prefix = words[len(words)-1]
+		words = words[:len(words)-1]
+	}
+	ids := make([]int32, len(words))
+	var rows []int32
+	for i, word := range words {
+		postings := c.cache.postings[word]
+		if len(postings) == 0 {
+			return nil
+		}
+		if i == 0 || len(postings) < len(rows) {
+			rows = postings
+		}
+		ids[i] = c.cache.termIDs[word]
+	}
+	if c.filter != nil {
+		rows = ragIntersectFTSCandidates(ftsCandidates{rows: rows}, c.filter.rows)
+	}
+	for i, r := range rows {
+		if i&255 == 0 && c.ctx.Err() != nil {
+			return c.ctx.Err()
+		}
+		tokens := c.cache.docTokens(c.cache.docs[r])
+		n := fts5PhraseFrequency(tokens, ids, prefix, c.cache.metadata.termNames)
+		if n > 0 && len(c.cols) > 1 {
+			// Stored positions span columns. Verify positive matches against
+			// each field to exclude occurrences that straddle a boundary.
+			n = e.phraseCount(c.cache.table.Rows[r], c.cols)
+		}
+		if n > 0 {
+			e.rows = append(e.rows, r)
+			e.counts = append(e.counts, n)
+		}
+	}
+	return nil
+}
+
+// Count overlapping occurrences, including the final token for a prefix.
+func fts5PhraseFrequency(tokens, ids []int32, prefix string, names []string) int32 {
+	last := len(tokens) - len(ids)
+	if prefix != "" {
+		last--
+	}
+	var count int32
+	for i := 0; i <= last; i++ {
+		if tokens[i] != ids[0] || !slices.Equal(tokens[i+1:i+len(ids)], ids[1:]) {
+			continue
+		}
+		if prefix != "" {
+			id := tokens[i+len(ids)]
+			if id < 0 || int(id) >= len(names) || !strings.HasPrefix(names[id], prefix) {
+				continue
+			}
+		}
+		count++
+	}
+	return count
 }
 
 func (e *fts5Expr) phraseCount(row []any, cols []int) int32 {

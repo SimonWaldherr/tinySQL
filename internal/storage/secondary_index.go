@@ -929,8 +929,7 @@ func (t *Table) buildSecondaryIndex(idx *SecondaryIndex) (*SkipList, error) {
 			}
 			key = appendCanonicalIndexValue(key, row[pos])
 		}
-		// Ordered input can link the new key at each tower's tail. After
-		// the first inversion, the general insert handles all later rows.
+		// Ordered input can link the new key at each tower's tail.
 		if ordered {
 			previous := last[0]
 			cmp := -1
@@ -941,10 +940,21 @@ func (t *Table) buildSecondaryIndex(idx *SecondaryIndex) (*SkipList, error) {
 				fast.appendBuildNode(&last, newSinglePostingNode(key, rowID, randomSkipListLevel()), 1)
 				continue
 			}
-			if cmp == 0 && !idx.Unique {
+			if cmp == 0 {
+				if idx.Unique {
+					return nil, fmt.Errorf("unique index %q: duplicate key", idx.Name)
+				}
 				previous.rowIDs = append(previous.rowIDs, rowID)
 				fast.mutations++
 				continue
+			}
+			// A large, disordered coordinate index otherwise makes a random
+			// tower traversal per row. Only restart early in a bulk build.
+			if rowID < 64 && len(t.Rows) >= 4096 && len(positions) == 2 &&
+				validNumericKey(key) && validNumericKey(key[numericComponentLen:]) {
+				if sorted, err := t.buildNumericPairs(idx, positions); sorted != nil || err != nil {
+					return sorted, err
+				}
 			}
 			ordered = false
 		}
@@ -953,4 +963,56 @@ func (t *Table) buildSecondaryIndex(idx *SecondaryIndex) (*SkipList, error) {
 		}
 	}
 	return fast, nil
+}
+
+// Sort fixed-width composite keys before linking towers. Use the same byte
+// ordering as point and range lookups, including type tags and signed zero.
+// Return nil, nil for a nonnumeric or short row so the general builder can
+// preserve its encoding and diagnostics.
+func (t *Table) buildNumericPairs(idx *SecondaryIndex, positions []int) (*SkipList, error) {
+	type pair struct {
+		key [2 * numericComponentLen]byte
+		row int
+	}
+	pairs := make([]pair, len(t.Rows))
+	for i, row := range t.Rows {
+		if len(row) < 2 || positions[0] >= len(row) || positions[1] >= len(row) {
+			return nil, nil
+		}
+		key := pairs[i].key[:0]
+		for _, col := range positions {
+			switch row[col].(type) {
+			case int, int64, float64:
+				key = appendCanonicalIndexValue(key, row[col])
+			default:
+				return nil, nil
+			}
+		}
+		pairs[i].row = i
+	}
+	slices.SortFunc(pairs, func(a, b pair) int {
+		if cmp := bytes.Compare(a.key[:], b.key[:]); cmp != 0 {
+			return cmp
+		}
+		return a.row - b.row
+	})
+
+	list := NewSkipList()
+	var last [skipListMaxLevel]*skipListNode
+	for i := range last {
+		last[i] = list.head
+	}
+	for i := range pairs {
+		key := pairs[i].key[:]
+		if i > 0 && pairs[i-1].key == pairs[i].key {
+			if idx.Unique {
+				return nil, fmt.Errorf("unique index %q: duplicate key", idx.Name)
+			}
+			last[0].rowIDs = append(last[0].rowIDs, pairs[i].row)
+			list.mutations++
+			continue
+		}
+		list.appendBuildNode(&last, newSinglePostingNode(key, pairs[i].row, randomSkipListLevel()), 1)
+	}
+	return list, nil
 }

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -97,5 +98,46 @@ func BenchmarkFTS5Prefix(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestFTS5PhrasePostings(t *testing.T) {
+	table := storage.NewTable("phrases", []storage.Column{
+		{Name: "body", Type: storage.TextType},
+		{Name: "extra", Type: storage.TextType},
+	}, false)
+	table.Rows = [][]any{
+		{"Café cafe cafe", "cafe"},
+		{"cafe", "north cafe north"},
+		{"Cafe\u0301 north east cafe northeast", nil},
+		{"north cafe", "north east"},
+		{nil, "cafe north east"},
+	}
+	t.Cleanup(func() { purgeFTSCachesFor("phrases", table.Name) })
+	for _, tc := range []struct {
+		query        string
+		cols         []int
+		filter       *ragRowFilter
+		rows, counts []int32
+	}{
+		{`"cafe cafe"`, []int{0}, nil, []int32{0}, []int32{2}},
+		{`"cafe cafe"`, []int{0, 1}, nil, []int32{0}, []int32{2}},
+		{`"cafe north east"`, []int{0}, nil, []int32{2}, []int32{1}},
+		{`"cafe north east"`, []int{0, 1}, nil, []int32{2, 4}, []int32{1, 1}},
+		{`"café nor"*`, []int{0}, nil, []int32{2}, []int32{2}},
+		{`"café nor"*`, []int{0, 1}, nil, []int32{1, 2, 4}, []int32{1, 2, 1}},
+		{`"cafe north"`, []int{0, 1}, &ragRowFilter{rows: []int{0, 1, 3}}, []int32{1}, []int32{1}},
+		{`"cafe missing"`, []int{0}, nil, nil, nil},
+	} {
+		cache := ftsUnicode.docCache("phrases", table, ftsColsCacheKey(tc.cols), tc.cols)
+		c := fts5Corpus{ctx: t.Context(), cache: &cache, cols: tc.cols, filter: tc.filter, n: len(table.Rows)}
+		expr, err := parseFTS5(tc.query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := c.bind(expr)
+		if err != nil || !slices.Equal(rows, tc.rows) || !slices.Equal(expr.counts, tc.counts) {
+			t.Errorf("%s cols=%v: got rows %v counts %v err=%v, want %v %v", tc.query, tc.cols, rows, expr.counts, err, tc.rows, tc.counts)
+		}
 	}
 }

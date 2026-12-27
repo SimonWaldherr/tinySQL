@@ -1,0 +1,169 @@
+package benchmarks
+
+import (
+	"database/sql"
+	"fmt"
+	"math/rand"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Use the same prepared batches and one transaction for both engines.
+// Report query costs separately from loading and building the indexes.
+func loadRetrievalRows(b *testing.B, db *sql.DB, tuple string, fill func([]any, int) []any) {
+	b.Helper()
+	const batch = 100
+	tx, err := db.Begin()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare("INSERT INTO items VALUES " + strings.TrimSuffix(strings.Repeat(tuple+",", batch), ","))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer stmt.Close()
+	var args []any
+	for start := 0; start < 1_000_000; start += batch {
+		args = args[:0]
+		for i := range batch {
+			args = fill(args, start+i)
+		}
+		if _, err := stmt.Exec(args...); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		b.Fatal(err)
+	}
+}
+
+type retrievalQuery struct {
+	args []any
+	want []int
+}
+
+func measureRetrieval(b *testing.B, db *sql.DB, query string, probes []retrievalQuery) {
+	b.Helper()
+	stmt, err := db.Prepare(query)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer stmt.Close()
+	read := func(p retrievalQuery) {
+		rows, err := stmt.Query(p.args...)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer rows.Close()
+		n := 0
+		var id int
+		for rows.Next() {
+			if err := rows.Scan(&id); err != nil {
+				b.Fatal(err)
+			}
+			if n >= len(p.want) || id != p.want[n] {
+				b.Fatalf("probe %v: unexpected ID %d at position %d, want %v", p.args, id, n, p.want)
+			}
+			n++
+		}
+		if err := rows.Err(); err != nil || n != len(p.want) {
+			b.Fatalf("probe %v: got %d rows, want %d, err=%v", p.args, n, len(p.want), err)
+		}
+	}
+	read(probes[0]) // Includes any lazy index construction.
+	b.ReportAllocs()
+	i := 0
+	for b.Loop() {
+		read(probes[i%len(probes)])
+		i++
+	}
+}
+
+func BenchmarkMillionViewport(b *testing.B) {
+	// Random insertion order, 1000 x 1000 points, 64 matches per box.
+	ids := rand.New(rand.NewSource(42)).Perm(1_000_000)
+	cells := make([]int, len(ids))
+	for cell, id := range ids {
+		cells[id] = cell
+	}
+	lat := func(y int) float64 { return 48 + float64(y)/1000 }
+	lon := func(x int) float64 { return 11 + float64(x)/1000 }
+	probes := make([]retrievalQuery, 64)
+	for i := range probes {
+		x, y := i*151%990, i*73%990
+		p := &probes[i]
+		p.args = []any{lat(y), lat(y + 7), lon(x), lon(x + 7)}
+		for j := y; j < y+8; j++ {
+			p.want = append(p.want, ids[j*1000+x:j*1000+x+8]...)
+		}
+		slices.Sort(p.want)
+	}
+	for _, eng := range []struct{ name, driver, dsn string }{
+		{"tinySQL", "tinysql", "mem://?tenant=default"},
+		{"SQLite", "sqlite", ":memory:"},
+		{"SQLite-RTree", "sqlite", ":memory:"},
+	} {
+		b.Run(eng.name, func(b *testing.B) {
+			db := openParity(b, eng.driver, eng.dsn)
+			mustExec(b, db, "CREATE TABLE items (id INT, lat REAL, lon REAL)")
+			loadRetrievalRows(b, db, "(?,?,?)", func(args []any, id int) []any {
+				cell := cells[id]
+				return append(args, id, lat(cell/1000), lon(cell%1000))
+			})
+			query := "SELECT id FROM items WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ? ORDER BY id"
+			start := time.Now()
+			if eng.name == "SQLite-RTree" {
+				// SQLite R*Tree rounds its bounds outwards. Check the original
+				// double-precision coordinates before projecting each hit.
+				mustExec(b, db, "CREATE VIRTUAL TABLE boxes USING rtree(item, south, north, west, east)")
+				mustExec(b, db, "INSERT INTO boxes SELECT rowid, lat, lat, lon, lon FROM items")
+				query = `SELECT id FROM boxes JOIN items ON items.rowid = boxes.item
+					WHERE north >= ?1 AND south <= ?2 AND east >= ?3 AND west <= ?4
+					  AND lat BETWEEN ?1 AND ?2 AND lon BETWEEN ?3 AND ?4 ORDER BY id`
+			} else {
+				mustExec(b, db, "CREATE INDEX coords ON items(lat, lon)")
+			}
+			build := time.Since(start)
+			measureRetrieval(b, db, query, probes)
+			b.ReportMetric(build.Seconds()*1000, "ms/build")
+		})
+	}
+}
+
+func BenchmarkMillionPhrase(b *testing.B) {
+	// Equal token counts and term frequencies give equal BM25 scores.
+	// SQLite rowid and tinySQL physical order both follow insertion order.
+	probes := make([]retrievalQuery, 64)
+	texts := make([]string, 1000)
+	for i := range texts {
+		texts[i] = fmt.Sprintf("follow the trail marker%d toward the river and return via the bridge", i)
+	}
+	for i := range probes {
+		marker := i * 73 % len(texts)
+		probes[i].args = []any{fmt.Sprintf(`"trail marker%d"`, marker)}
+		for j := range 10 {
+			probes[i].want = append(probes[i].want, j*len(texts)+marker)
+		}
+	}
+	for _, e := range []struct{ name, driver, dsn, ddl, query string }{
+		{"tinySQL", "tinysql", "mem://?tenant=default", "CREATE TABLE items (id INT, body TEXT)",
+			"SELECT id FROM FTS5_SEARCH('items', ?, 10, 'body') ORDER BY _fts_rank"},
+		{"SQLite", "sqlite", ":memory:", "CREATE VIRTUAL TABLE items USING fts5(id UNINDEXED, body)",
+			"SELECT id FROM items WHERE items MATCH ? ORDER BY rank, rowid LIMIT 10"},
+	} {
+		b.Run(e.name, func(b *testing.B) {
+			db := openParity(b, e.driver, e.dsn)
+			mustExec(b, db, e.ddl)
+			loadRetrievalRows(b, db, "(?,?)", func(args []any, id int) []any {
+				return append(args, id, texts[id%len(texts)])
+			})
+			if e.driver == "sqlite" {
+				mustExec(b, db, "INSERT INTO items(items) VALUES('optimize')")
+			}
+			measureRetrieval(b, db, e.query, probes)
+		})
+	}
+}

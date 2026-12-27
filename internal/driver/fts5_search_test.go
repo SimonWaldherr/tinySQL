@@ -65,7 +65,7 @@ func TestFTS5SearchDifferential(t *testing.T) {
 		}
 		return result
 	}
-	check := func(match string, k int) {
+	check := func(tq, sq *sql.Stmt, match string, k int) {
 		t.Helper()
 		got, want := query(tq, match, k), query(sq, match, k)
 		if len(got) != len(want) {
@@ -79,17 +79,45 @@ func TestFTS5SearchDifferential(t *testing.T) {
 		}
 	}
 	for _, match := range []string{"cafe", "Café", "muNch*", "7", "a", "the", "東京", "backerei", "hidden", "straße", "straß*", "mar*", "the old", `"old town"`, `"am mar"*`, `"cafe am"`, `("mün" * OR "cafe"*) AND ("ma"* OR straß*)`, "(mun* OR cafe*) AND markt", "cafe OR markt", "cafe OR markt AND straße"} {
-		check(match, 20)
+		check(tq, sq, match, 20)
 	}
-	check("cafe", 2)
+	check(tq, sq, "cafe", 2)
 	for _, db := range []*sql.DB{tiny, sqlite} {
 		mustExec(db, "UPDATE places SET title='Bistro' WHERE id=2")
 		mustExec(db, "DELETE FROM places WHERE id=1")
 	}
 	insert(11, "cafeteria", "München")
-	check("caf*", 20)
-	check("bistro", 20)
-	check("mun*", 20)
+	check(tq, sq, "caf*", 20)
+	check(tq, sq, "bistro", 20)
+	check(tq, sq, "mun*", 20)
+
+	// A single indexed field can resolve phrases directly from token IDs.
+	// Compare overlap counts, prefix ranking and index maintenance to FTS5.
+	mustExec(tiny, "CREATE TABLE chunks (id INT PRIMARY KEY, body TEXT)")
+	mustExec(sqlite, "CREATE VIRTUAL TABLE chunks USING fts5(id UNINDEXED, body)")
+	for _, db := range []*sql.DB{tiny, sqlite} {
+		mustExec(db, `INSERT INTO chunks VALUES (1,'café cafe café north'), (2,'cafe cafe'),
+			(3, 'cafe northeast cafe north'), (4, 'north cafe'), (5, NULL)`)
+	}
+	tinyChunks, err := tiny.Prepare("SELECT id, _fts_score FROM FTS5_SEARCH('chunks', ?, ?, 'body') ORDER BY _fts_rank")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tinyChunks.Close()
+	sqliteChunks, err := sqlite.Prepare("SELECT id, bm25(chunks) FROM chunks WHERE chunks MATCH ? ORDER BY bm25(chunks),rowid LIMIT ?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqliteChunks.Close()
+	check(tinyChunks, sqliteChunks, `"cafe cafe"`, 10)
+	check(tinyChunks, sqliteChunks, `"cafe nor"*`, 10)
+	check(tinyChunks, sqliteChunks, `"cafe north" OR "north cafe"`, 10)
+	for _, db := range []*sql.DB{tiny, sqlite} {
+		mustExec(db, "UPDATE chunks SET body='north cafe cafe' WHERE id=2")
+		mustExec(db, "DELETE FROM chunks WHERE id=1")
+	}
+	check(tinyChunks, sqliteChunks, `"cafe cafe"`, 10)
+	check(tinyChunks, sqliteChunks, `"north cafe"`, 10)
 }
 
 func TestFTS5SearchFiltered(t *testing.T) {

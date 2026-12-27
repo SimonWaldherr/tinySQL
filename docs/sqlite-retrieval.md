@@ -112,6 +112,61 @@ for mixed embedding collections. Bind a binary query as a Go `[]byte` of
 Convert other encodings explicitly before importing. A BLOB contains no
 format marker.
 
+## Million-row comparison
+
+The [benchmarks](../benchmarks/large_retrieval_benchmark_test.go) use
+one in-memory `database/sql` connection per engine, prepared statements
+and a deterministic sequence of 64 different queries. They check every
+returned ID in order against the fixture. The timed loop includes binding
+and scanning. It starts after loading, indexing and one warm-up query.
+
+Median time per query over three runs, with the range of run averages in
+parentheses. Apple M2 Max, Go 1.27.5, `GOMAXPROCS=4`, SQLite 3.54.1 via
+`modernc.org/sqlite` v1.64.0. The baseline uses the same queries and
+fixtures with tinySQL at `8a981f4`. Runs were sequential and host load
+varied, so use the ranges when comparing close results.
+
+| One million rows | Median ms/query (range) | Go B/query | Median spatial index build |
+| --- | ---: | ---: | ---: |
+| Viewport, tinySQL baseline | 1.162 (1.144–1.168) | 26,976 | 1.66 s |
+| Viewport, tinySQL | 0.208 (0.107–0.244) | 26,976 | 0.41 s |
+| Viewport, SQLite B-tree | 1.595 (1.067–2.233) | 616 | 2.24 s |
+| Viewport, SQLite R*Tree | 0.156 (0.156–0.315) | 624 | 14.06 s |
+| Phrase, tinySQL baseline | 349.006 (333.519–424.337) | 496,028,381 | — |
+| Phrase, tinySQL | 0.341 (0.301–0.501) | 27,772 | — |
+| Phrase, SQLite FTS5 | 13.980 (12.223–15.600) | 520 | — |
+
+**Viewport.** A shuffled 1,000 × 1,000 grid has 64 points per box.
+Both ordinary indexes use `(lat, lon)`. The R*Tree variant joins back by
+rowid to check original coordinates after outward rounding. Its median
+query time was lowest, with overlapping ranges for R*Tree and tinySQL.
+All queries return IDs in ascending order.
+
+For large disordered numeric pairs, creating the index **after** loading
+lets tinySQL sort encoded keys and link the skip list in order. Neighboring
+keys are then allocated together. Sorting needs about 40 temporary bytes
+per row on this host. Incremental inserts use the usual mutable index.
+Index build times exclude loading the source table and include populating
+the R*Tree from it.
+
+**Lexical retrieval.** Every chunk contains `trail`. Only one in 1,000
+contains a given second word in a phrase such as `"trail marker7"`.
+Scores tie by construction, so both engines return the first ten hits in
+insertion order. tinySQL starts with the rarest exact word and checks
+ordered token IDs. Multi-column searches verify positive matches against
+each field to prevent phrases crossing boundaries. Expect a smaller gain
+when every word is common. This measures `FTS5_SEARCH` only. Vector search,
+hybrid fusion and model inference are outside the comparison.
+
+Go B/query measures heap allocations during a query. It excludes retained
+indexes and does not measure total process memory. SQLite allocated fewer
+Go bytes per query in both workloads.
+
+```sh
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillion(Viewport|Phrase)$' \
+  -benchtime=64x -benchmem -count=3 -cpu=4 -timeout=15m
+```
+
 ## Verify locally
 
 ```sh
