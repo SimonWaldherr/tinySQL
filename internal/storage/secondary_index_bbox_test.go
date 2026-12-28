@@ -126,28 +126,26 @@ func TestNumericBoxSkipsOnlyExcludedKeys(t *testing.T) {
 			}
 		}
 	}
-	check(list)
-	list.buildNumericBands()
 	if len(list.bands) == 0 {
 		t.Fatal("expected second-axis directory")
 	}
 	check(list)
-	check(list.Clone())
+	walk := list.Clone()
+	walk.bands = nil
+	check(walk)
 	check(newSkipListFromEntries(list.All()))
 	list.Remove(CanonicalIndexKey([]any{1, 0}), 4096)
 	check(list)
 	add(2, 999, 4099)
-	if list.bands != nil {
-		t.Fatal("new key left stale bands")
+	if len(list.bands) == 0 {
+		t.Fatal("new numeric key dropped the directory")
 	}
 	check(list)
-	list.buildNumericBands()
 	list.Remove(CanonicalIndexKey([]any{2, 999}), 4099)
 	check(list)
-	list.buildNumericBands()
 	list.renumberAfterRemoval([]int{0, 3, 7})
-	if list.bands != nil {
-		t.Fatal("renumber left stale bands")
+	if len(list.bands) == 0 {
+		t.Fatal("renumber dropped the directory")
 	}
 	check(list)
 }
@@ -155,18 +153,18 @@ func TestNumericBoxSkipsOnlyExcludedKeys(t *testing.T) {
 func TestNumericBoxFallsBackAfterMixedInsert(t *testing.T) {
 	for _, value := range []any{nil, "outside", 42} {
 		list := NewSkipList()
-		for i := range 1000 {
+		for i := range 4096 {
 			list.Insert(CanonicalIndexKey([]any{1.0, float64(i)}), i)
 		}
-		list.Insert(CanonicalIndexKey([]any{1.0, value}), 1000)
-		if list.pairTags != [2]byte{} {
+		list.Insert(CanonicalIndexKey([]any{1.0, value}), 4096)
+		if list.pairTags != [2]byte{} || len(list.bands) != 0 {
 			t.Fatalf("retained numeric tags after inserting %T", value)
 		}
 		idx := &SecondaryIndex{Columns: []string{"x", "y"}, fast: list}
 		x := IndexRangeBound{Value: 1.0, Inclusive: true}
 		y := IndexRangeBound{Value: 90.0, Inclusive: true}
 		got, err := (&Table{}).LookupSecondaryIndexRangeNext(idx, nil, x, x, &IndexNextBounds{Lo: y, Hi: y})
-		if err != nil || !slices.Equal(got, []int{90, 1000}) {
+		if err != nil || !slices.Equal(got, []int{90, 4096}) {
 			t.Fatalf("lost residual candidate for %T: %v, %v", value, got, err)
 		}
 	}
@@ -194,5 +192,74 @@ func TestNumericBandsBulkBuild(t *testing.T) {
 	got, err := table.LookupSecondaryIndexRangeNext(idx, nil, lo, hi, second)
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("got %d rows, want %d, err=%v", len(got), len(want), err)
+	}
+}
+
+func TestNumericBandsSplitAndRemove(t *testing.T) {
+	key := func(x, y int) []byte { return CanonicalIndexKey([]any{x, y}) }
+	list := NewSkipList()
+	for i := range 4 * numericBandSize {
+		list.Insert(key(0, 2*i), i)
+	}
+	clone := list.Clone()
+	// Split inside a run of equal first coordinates, then fill gaps at
+	// both ends. The outer runs also tie on the second coordinate.
+	for i := range numericBandSize {
+		list.Insert(key(0, 2*i-1), 10000+i)
+	}
+	if len(list.bands) != 5 {
+		t.Fatalf("got %d bands after splitting the first run", len(list.bands))
+	}
+	for i := 1; i <= 16; i++ {
+		list.Insert(key(-i, 1), 20000+i)
+		list.Insert(key(i, 1), 30000+i)
+	}
+	check := func() {
+		t.Helper()
+		var all []*skipListNode
+		for i, b := range list.bands {
+			if len(b.nodes) == 0 || !slices.IsSortedFunc(b.nodes, compareBandNodes) {
+				t.Fatalf("empty or disordered band %d", i)
+			}
+			for _, n := range b.nodes {
+				if list.bandForKey(n.key) != i || numericKeyPayload(n.key) < b.lo {
+					t.Fatalf("key %x outside band %d", n.key, i)
+				}
+			}
+			all = append(all, b.nodes...)
+		}
+		slices.SortFunc(all, func(a, b *skipListNode) int { return bytes.Compare(a.key, b.key) })
+		n := list.head.forward[0]
+		for i, got := range all {
+			if got != n {
+				t.Fatalf("directory differs from list at %d", i)
+			}
+			n = n.forward[0]
+		}
+		if n != nil || len(all) != list.Len() {
+			t.Fatal("directory omitted live keys")
+		}
+	}
+	check()
+	for y := numericBandSize - 1; y < 2*numericBandSize-1; y++ {
+		id := y / 2
+		if y%2 != 0 {
+			id += 10001
+		}
+		if !list.Remove(key(0, y), id) {
+			t.Fatalf("missing coordinate %d", y)
+		}
+	}
+	if len(list.bands) != 4 {
+		t.Fatal("empty band survived removal")
+	}
+	list.Insert(key(0, numericBandSize), 50000)
+	check()
+	list.renumberAfterRemoval([]int{0})
+	check()
+	list.renumberAfterRemoval([]int{0, 1, 2, 1024, 20001, 30001})
+	check()
+	if ids, ok := clone.Get(key(0, numericBandSize)); !ok || !slices.Equal(ids, []int{numericBandSize / 2}) || len(clone.bands) != 4 {
+		t.Fatal("edits reached the clone")
 	}
 }

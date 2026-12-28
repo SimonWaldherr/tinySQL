@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"cmp"
 	"slices"
 	"sort"
@@ -52,8 +53,7 @@ func (s *SkipList) lookupNumericBox(seek []byte, lo, hi IndexRangeBound, upper u
 		return s.bandRange(lower, upper, second)
 	}
 
-	// After a key change the towers still skip excluded runs within
-	// each first coordinate, without rebuilding a directory on writes.
+	// Smaller lists can skip excluded runs within each first coordinate.
 	out := make([]int, 0, 16)
 	for node := s.seekGE(seek); node != nil; {
 		x := numericKeyPayload(node.key)
@@ -94,40 +94,92 @@ func (node *skipListNode) skipPairThrough(x, y uint64) *skipListNode {
 	}
 }
 
-// A band covers a consecutive run of first coordinates. Its node references
-// are sorted on the second axis, with no copy of keys or postings.
+const numericBandSize = 1024
+
+// Bands partition the list in (x,y) order. The inclusive upper fence
+// includes y because a run of equal x values can span multiple bands.
+// Deleting an endpoint can leave a conservative fence in the gap.
 type numericBand struct {
-	lo, hi uint64
-	nodes  []*skipListNode
+	lo    uint64
+	upper []byte
+	nodes []*skipListNode
+}
+
+func compareBandNodes(a, b *skipListNode) int {
+	if c := cmp.Compare(numericKeyPayload(a.key[numericComponentLen:]), numericKeyPayload(b.key[numericComponentLen:])); c != 0 {
+		return c
+	}
+	return cmp.Compare(numericKeyPayload(a.key), numericKeyPayload(b.key))
+}
+
+// Take ownership of one run in key order and index it by (y,x).
+func newNumericBand(nodes []*skipListNode) numericBand {
+	b := numericBand{lo: numericKeyPayload(nodes[0].key), upper: nodes[len(nodes)-1].key, nodes: nodes}
+	slices.SortFunc(nodes, compareBandNodes)
+	return b
 }
 
 func (s *SkipList) buildNumericBands() {
-	const size = 1024
-	if s.pairTags[0] == 0 || s.length < 4*size {
+	s.bands = nil
+	if s.pairTags[0] == 0 || s.length < 4*numericBandSize {
 		return
 	}
-	nodes := make([]*skipListNode, s.length)
 	n := s.head.forward[0]
-	s.bands = make([]numericBand, 0, (s.length+size-1)/size)
-	for len(nodes) > 0 {
-		count := min(size, len(nodes))
-		b := numericBand{lo: numericKeyPayload(n.key), nodes: nodes[:count:count]}
-		for i := range b.nodes {
-			b.nodes[i] = n
+	s.bands = make([]numericBand, 0, (s.length+numericBandSize-1)/numericBandSize)
+	for left := s.length; left > 0; left -= numericBandSize {
+		// Independent backing arrays let a growing band release its old nodes.
+		count := min(numericBandSize, left)
+		nodes := make([]*skipListNode, count, count+8)
+		for i := range nodes {
+			nodes[i] = n
 			n = n.forward[0]
 		}
-		b.hi = numericKeyPayload(b.nodes[count-1].key)
-		slices.SortFunc(b.nodes, func(a, b *skipListNode) int {
-			return cmp.Compare(numericKeyPayload(a.key[numericComponentLen:]), numericKeyPayload(b.key[numericComponentLen:]))
-		})
-		s.bands = append(s.bands, b)
-		nodes = nodes[count:]
+		s.bands = append(s.bands, newNumericBand(nodes))
+	}
+}
+
+func (s *SkipList) bandForKey(key []byte) int {
+	return sort.Search(len(s.bands), func(i int) bool {
+		return bytes.Compare(s.bands[i].upper, key) >= 0
+	})
+}
+
+func (s *SkipList) insertBandNode(node *skipListNode) {
+	if s.pairTags[0] == 0 {
+		s.bands = nil
+		return
+	}
+	i := s.bandForKey(node.key)
+	if i == len(s.bands) {
+		i--
+		s.bands[i].upper = node.key
+	}
+	b := &s.bands[i]
+	b.lo = min(b.lo, numericKeyPayload(node.key))
+	j, _ := slices.BinarySearchFunc(b.nodes, node, compareBandNodes)
+	b.nodes = slices.Insert(b.nodes, j, node)
+	if len(b.nodes) == 2*numericBandSize {
+		// Split in primary order so that no key can belong to both halves.
+		slices.SortFunc(b.nodes, func(a, b *skipListNode) int { return bytes.Compare(a.key, b.key) })
+		right := newNumericBand(slices.Clone(b.nodes[numericBandSize:]))
+		*b = newNumericBand(slices.Delete(b.nodes, numericBandSize, len(b.nodes)))
+		s.bands = slices.Insert(s.bands, i+1, right)
+	}
+}
+
+func (s *SkipList) removeBandNode(node *skipListNode) {
+	i := s.bandForKey(node.key)
+	b := &s.bands[i]
+	j, _ := slices.BinarySearchFunc(b.nodes, node, compareBandNodes)
+	b.nodes = slices.Delete(b.nodes, j, j+1)
+	if len(b.nodes) == 0 {
+		s.bands = slices.Delete(s.bands, i, i+1)
 	}
 }
 
 func (s *SkipList) bandRange(lower, upper uint64, second *nextComponentFilter) []int {
 	out := make([]int, 0, 16)
-	start := sort.Search(len(s.bands), func(i int) bool { return s.bands[i].hi >= lower })
+	start := sort.Search(len(s.bands), func(i int) bool { return numericKeyPayload(s.bands[i].upper) >= lower })
 	for _, b := range s.bands[start:] {
 		if b.lo > upper {
 			break

@@ -132,8 +132,10 @@ For scalar operations use an explicit conversion such as
 
 A decoded column can exceed the default 256 MiB vector column cache.
 For an exact flat scan over those BLOBs, each worker checks and widens
-one row at a time into a reusable float64 buffer. Only the winning row
-IDs and distances need to survive the scan. Metadata filters restrict
+one row at a time into a reusable float64 buffer. On ARM64 with NEON the
+decoder widens groups of 16 float32 values while checking for infinities
+and NaNs. A portable loop handles the tail and other architectures.
+Only the winning row IDs and distances need to survive the scan. Metadata filters restrict
 the rows read by the workers. See the [million-row comparison](sqlite-retrieval.md#million-row-comparison)
 for query costs and memory use with 64-dimensional embeddings.
 

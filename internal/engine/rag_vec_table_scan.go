@@ -5,6 +5,7 @@ import (
 	"errors"
 	"runtime"
 
+	"github.com/SimonWaldherr/tinySQL/internal/engine/search"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -139,7 +140,7 @@ func ragVecTableRange(ctx context.Context, rows [][]any, col int, allowed []int,
 				if scratch == nil {
 					scratch = make([]float64, dims)
 				}
-				v, ok = scratch, decodeScanVector(scratch, value)
+				v, ok = scratch, search.DecodePackedVector(scratch, value)
 			case string:
 				if opts.nativeOnly {
 					return nil, errLegacyVectorCell

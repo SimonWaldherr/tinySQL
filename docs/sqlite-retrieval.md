@@ -123,9 +123,49 @@ It does not measure total process memory.
 
 Apple M2 Max, Go 1.27.5, `GOMAXPROCS=4`, SQLite 3.54.1 via
 `modernc.org/sqlite` v1.64.0. Each round ran the same fixtures on the
-tinySQL baseline (`0e943ad`), the updated engine and SQLite in sequence.
-Host load varied considerably. These numbers apply to the given data
-distribution, index state and drivers.
+tinySQL baseline, the updated engine and SQLite in sequence. Host load
+varied considerably. Compare medians within each set of runs, with the
+same data distribution, index state and drivers.
+
+### Viewports after an insert and packed cosine scans
+
+The baseline for these runs was `efbc8d0`. The scattered viewport test
+below also ran with a new point inserted **after** index creation. The
+first box then returns 65 IDs and the other 63 boxes still return 64.
+Both engines index the new point before timing the 512 reads. These
+numbers exclude insert and transaction costs.
+
+| Workload | tinySQL baseline | tinySQL | SQLite R*Tree |
+| --- | ---: | ---: | ---: |
+| Scattered, µs/query | 40.2 (35.5–52.6) | 35.8 (33.0–225.6) | — |
+| After insert, µs/query | 111.5 (106.5–142.5) | 67.1 (34.5–67.2) | 104.3 (102.2–155.3) |
+| After insert, Go B/query | 27,002 | 27,002 | 624 |
+
+The unmodified index showed high variance. After the insert the updated
+index kept its second-axis ordering in all three runs. SQLite R*Tree
+allocated less Go memory per query.
+
+The same rounds included 16 exact top-ten searches over one million
+64-dimensional BLOBs per run, using the cosine fixture described below.
+The ARM64 decoder handles 16 coordinates at a time with NEON. Scoring
+still uses the same float64 arithmetic. SQLite streamed BLOBs to a
+single Go scorer without a vector extension.
+
+| Engine and scoring | ms/query (range) | Go B/query |
+| --- | ---: | ---: |
+| tinySQL baseline, flat | 36.1 (35.0–78.7) | 8,850 |
+| tinySQL, flat | 24.1 (20.2–53.0) | 8,870 |
+| SQLite plus Go scan | 400.4 (347.3–492.2) | 280,001,451 |
+
+```sh
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillion(Appended|Scattered)Viewport$/(tinySQL|SQLite-RTree)$' \
+  -benchtime=512x -benchmem -count=3 -cpu=4 -timeout=15m
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillionCosine$' \
+  -benchtime=16x -benchmem -count=3 -cpu=4 -timeout=15m
+```
+
+The following viewport and cosine tables cover the earlier change from
+`0e943ad` to `efbc8d0`.
 
 ### Viewports
 
@@ -146,22 +186,24 @@ includes populating each spatial index from the loaded table.
 | Scattered, tinySQL | 32.4 (30.6–37.0) | 26,975 | 0.460 s |
 | Scattered, SQLite R*Tree | 122.1 (91.3–157.2) | 624 | 12.03 s |
 
-For read-heavy maps, **load the rows before creating the index**.
-Bulk builds with at least 4,096 distinct pairs of consistent numeric
-types group up to 1,024 adjacent keys per band. Within a band, references
-to the keys are sorted by the second coordinate. A query seeks the
-overlapping bands, then searches the second coordinate within each one.
-The extra work at build time buys faster reads. On a 64-bit host the
-directory uses one pointer per distinct key and about 40 bytes per band,
-roughly 8.04 MB for one million keys. Sorting disordered pairs can also
-require 40 temporary bytes per row.
+For bulk loads, create the index after loading the rows. Sorting disordered
+pairs during the build can require 40 temporary bytes per row.
 
-The directory is local to the live skip list. Adding or removing a
-distinct key or renumbering rows drops it. The mutable index can still
-skip runs of excluded longitudes at a fixed latitude. Mixed encodings
-use the general range walk. Reopened persisted entries keep their
-existing read path. Measure those cases separately for frequently
-updated or disk-backed maps.
+The current engine groups adjacent keys into bands once the live index
+reaches 4,096 distinct pairs with consistent numeric types. A fresh build
+groups up to 1,024 keys per band. Within a band, references to the keys
+are sorted by the second coordinate. A query seeks the overlapping bands,
+then searches the second coordinate within each one. On a 64-bit host a
+fresh directory for a million keys uses about 8.1 MB before allocator
+rounding, including spare slots and 56 bytes of metadata per band.
+
+Inserts maintain the affected band and split it at 2,048 keys. Updating
+an existing posting is visible through its node reference. Removing
+a key can leave conservative bounds, and empty bands are discarded.
+Spare capacity and the number of bands vary with writes. A transaction
+that needs a private copy rebuilds the directory over its own nodes.
+Mixed encodings use the general range walk. Reopened persisted entries
+keep their existing read path until the index is materialized for writes.
 
 ### Exact cosine search
 

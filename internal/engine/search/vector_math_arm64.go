@@ -93,3 +93,18 @@ func vectorAccumulateKernel(dst, src []float64) {
 	}
 	VectorAccumulateUnrolled(dst, src)
 }
+
+//go:noescape
+func decodePackedNEON(dst []float64, data []byte) uint32
+
+func decodePackedBlocks(dst []float64, data []byte) int {
+	if !vectorUseNEON {
+		return 0
+	}
+	// Doubling each bit pattern drops the sign and shifts the exponent
+	// up by one bit. Infinity and NaN then sort above every finite value.
+	if decodePackedNEON(dst, data) >= 0xff000000 {
+		return -1
+	}
+	return len(dst)
+}

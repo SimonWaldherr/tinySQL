@@ -428,3 +428,40 @@ cosine_done:
 	FMOVD F1, normA2+56(FP)
 	FMOVD F2, normB2+64(FP)
 	RET
+
+// Widen complete blocks of 16 float32s. Return the largest unsigned
+// bit pattern with the sign shifted out, so validation needs one branch.
+TEXT ·decodePackedNEON(SB), NOSPLIT, $0-52
+	MOVD dst_base+0(FP), R0
+	MOVD dst_len+8(FP), R1
+	MOVD data_base+24(FP), R2
+	VEOR V16.B16, V16.B16, V16.B16
+	VEOR V17.B16, V17.B16, V17.B16
+
+decodePackedNEON_loop:
+	VLD1.P 64(R2), [V0.S4, V1.S4, V2.S4, V3.S4]
+	VFCVTL V0.S2, V4.D2
+	VFCVTL2 V0.S4, V5.D2
+	VFCVTL V1.S2, V6.D2
+	VFCVTL2 V1.S4, V7.D2
+	VFCVTL V2.S2, V8.D2
+	VFCVTL2 V2.S4, V9.D2
+	VFCVTL V3.S2, V10.D2
+	VFCVTL2 V3.S4, V11.D2
+	VADD V0.S4, V0.S4, V0.S4
+	VADD V1.S4, V1.S4, V1.S4
+	VADD V2.S4, V2.S4, V2.S4
+	VADD V3.S4, V3.S4, V3.S4
+	VST1.P [V4.D2, V5.D2, V6.D2, V7.D2], 64(R0)
+	VST1.P [V8.D2, V9.D2, V10.D2, V11.D2], 64(R0)
+	VUMAX V0.S4, V2.S4, V0.S4
+	VUMAX V1.S4, V3.S4, V1.S4
+	VUMAX V0.S4, V16.S4, V16.S4
+	VUMAX V1.S4, V17.S4, V17.S4
+	SUBS $16, R1
+	BNE decodePackedNEON_loop
+
+	VUMAX V16.S4, V17.S4, V16.S4
+	VUMAXV V16.S4, V16
+	FMOVS F16, ret+48(FP)
+	RET

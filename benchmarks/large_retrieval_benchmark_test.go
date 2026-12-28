@@ -83,16 +83,21 @@ func measureRetrieval(b *testing.B, db *sql.DB, query string, probes []retrieval
 }
 
 func BenchmarkMillionViewport(b *testing.B) {
-	benchmarkMillionViewport(b, false)
+	benchmarkMillionViewport(b, false, false)
 }
 
 // Keep the same number of hits but move each point independently within
 // its cell. Both axes now have high cardinality, as in raw GPS observations.
 func BenchmarkMillionScatteredViewport(b *testing.B) {
-	benchmarkMillionViewport(b, true)
+	benchmarkMillionViewport(b, true, false)
 }
 
-func benchmarkMillionViewport(b *testing.B, scatter bool) {
+// Include a new coordinate in the first probe after both indexes exist.
+func BenchmarkMillionAppendedViewport(b *testing.B) {
+	benchmarkMillionViewport(b, true, true)
+}
+
+func benchmarkMillionViewport(b *testing.B, scatter, appendPoint bool) {
 	// Random insertion order, 1000 x 1000 points, 64 matches per box.
 	ids := rand.New(rand.NewSource(42)).Perm(1_000_000)
 	cells := make([]int, len(ids))
@@ -111,6 +116,9 @@ func benchmarkMillionViewport(b *testing.B, scatter bool) {
 		}
 		for j := y; j < y+8; j++ {
 			p.want = append(p.want, ids[j*1000+x:j*1000+x+8]...)
+		}
+		if appendPoint && i == 0 {
+			p.want = append(p.want, len(ids))
 		}
 		slices.Sort(p.want)
 	}
@@ -146,6 +154,12 @@ func benchmarkMillionViewport(b *testing.B, scatter bool) {
 				mustExec(b, db, "CREATE INDEX coords ON items(lat, lon)")
 			}
 			build := time.Since(start)
+			if appendPoint {
+				mustExec(b, db, "INSERT INTO items VALUES (1000000, 48.0005, 11.0005)")
+				if eng.name == "SQLite-RTree" {
+					mustExec(b, db, "INSERT INTO boxes SELECT rowid, lat, lat, lon, lon FROM items WHERE rowid = 1000001")
+				}
+			}
 			measureRetrieval(b, db, query, probes)
 			b.ReportMetric(build.Seconds()*1000, "ms/build")
 		})

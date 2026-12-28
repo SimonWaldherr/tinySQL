@@ -77,8 +77,7 @@ type SkipList struct {
 	length int // number of distinct keys
 	// Nonzero only when every key is a pair of the same numeric types.
 	pairTags [2]byte
-	// Bulk-built bands reference nodes. Posting edits remain visible, but
-	// adding or unlinking a node drops the directory. Clones own new nodes.
+	// Bands reference this list's nodes and see posting edits directly.
 	bands []numericBand
 	// journal lists the mutations applied since startJournal, so that a second
 	// list that was equal at that point can be brought up to date instead of
@@ -189,6 +188,7 @@ func newSkipListFromEntries(entries []IndexEntry) *SkipList {
 		}
 		list.appendBuildNode(&last, node, len(entry.RowIDs))
 	}
+	list.buildNumericBands()
 	return list
 }
 
@@ -259,6 +259,9 @@ func removeRowIDSorted(rowIDs []int, rowID int) ([]int, bool) {
 // being appended is already known-valid, exactly as today).
 func (s *SkipList) Insert(key []byte, rowID int) {
 	s.insert(key, rowID, false)
+	if s.length == 4*numericBandSize && len(s.bands) == 0 {
+		s.buildNumericBands()
+	}
 }
 
 // insert reports whether the row was accepted. A unique build can reject an
@@ -298,8 +301,10 @@ func (s *SkipList) insert(key []byte, rowID int, unique bool) bool {
 		node.forward[i] = update[i].forward[i]
 		update[i].forward[i] = node
 	}
-	s.bands = nil
 	s.observePairKey(node.key)
+	if len(s.bands) != 0 {
+		s.insertBandNode(node)
+	}
 	s.length++
 	s.mutations++
 	if s.journaling {
@@ -350,7 +355,9 @@ func (s *SkipList) Remove(key []byte, rowID int) (removed bool) {
 	for s.level > 1 && s.head.forward[s.level-1] == nil {
 		s.level--
 	}
-	s.bands = nil
+	if len(s.bands) != 0 {
+		s.removeBandNode(target)
+	}
 	s.length--
 	return true
 }
@@ -447,6 +454,7 @@ func (s *SkipList) Clone() *SkipList {
 			last[i] = node
 		}
 	}
+	out.buildNumericBands()
 	return out
 }
 
@@ -475,6 +483,9 @@ func (s *SkipList) renumberAfterRemoval(removed []int) {
 	for i := range last {
 		last[i] = s.head
 	}
+	// For sparse deletes a local edit costs at most one band's worth
+	// of shifts per removed key. Batch larger changes by band.
+	sparse := len(removed) <= len(s.bands)
 	length := 0
 	for x := s.head.forward[0]; x != nil; {
 		next := x.forward[0]
@@ -491,6 +502,8 @@ func (s *SkipList) renumberAfterRemoval(removed []int) {
 				}
 				last[i] = x
 			}
+		} else if sparse {
+			s.removeBandNode(x)
 		}
 		x = next
 	}
@@ -502,7 +515,14 @@ func (s *SkipList) renumberAfterRemoval(removed []int) {
 	for s.level > 1 && s.head.forward[s.level-1] == nil {
 		s.level--
 	}
-	s.bands = nil
+	if !sparse && len(s.bands) != 0 && length != s.length {
+		// Compact each band once even if a DELETE unlinks many keys.
+		for i := range s.bands {
+			b := &s.bands[i]
+			b.nodes = slices.DeleteFunc(b.nodes, func(n *skipListNode) bool { return len(n.rowIDs) == 0 })
+		}
+		s.bands = slices.DeleteFunc(s.bands, func(b numericBand) bool { return len(b.nodes) == 0 })
+	}
 	s.length = length
 	s.mutations++
 	s.stopJournal()
