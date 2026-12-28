@@ -132,7 +132,7 @@ func ragVecTableRange(ctx context.Context, rows [][]any, col int, allowed []int,
 					continue
 				}
 				if opts.nativeOnly {
-					if !validPackedVector(value) {
+					if !search.ValidPackedVector(value) {
 						continue
 					}
 					return nil, errLegacyVectorCell

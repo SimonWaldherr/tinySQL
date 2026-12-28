@@ -222,9 +222,15 @@ artifacts for inspection but does not publish a release.
 ## x86 builds and measurements
 
 Use `GOARCH=amd64 GOAMD64=v1` for a 64-bit binary that also runs on older
-x86-64 machines. Distance kernels select AVX2/FMA at startup when the CPU
-and operating system support it. The SSE2 baseline also handles conversion
-of packed float32 embeddings and accumulation for centroids and IVF training.
+x86-64 machines. At startup, the engine selects AVX2/FMA when the CPU and
+operating system support it. Both the SSE2 and AVX2 paths handle packed
+float32 embeddings, binary quantization and Hamming distance. Centroid
+and IVF accumulation use SSE2.
+
+The column cache checks packed embeddings for NaN and infinity before
+assigning offsets, then converts valid rows directly into the cache.
+An uncached scan combines both steps in a worker's scratch buffer.
+`VEC_FROM_BYTES` only converts the data and accepts IEEE special values.
 
 On 32-bit Linux, `GOARCH=386 GO386=sse2` uses the same SSE2 code for dot
 product, squared L2, L1, packed conversion and accumulation. Fused cosine
@@ -242,7 +248,12 @@ CGO_ENABLED=0 GOARCH=386 go test . ./internal/engine \
 GOARCH=amd64 GOAMD64=v1 go test ./internal/engine/search ./internal/engine \
   -run '^$' -bench '^Benchmark(DecodePackedVector|VectorCentroidAccumulation|FilteredJoinSQLite)$' \
   -cpu=1 -count=5 -benchmem
+GOARCH=amd64 GOAMD64=v1 go test ./internal/engine/search ./internal/engine \
+  -run '^$' -bench '^Benchmark(PackedEmbedding|BinaryQuantize768|VectorHammingDistance768)$' \
+  -cpu=1 -count=5 -benchmem
 ```
+
+### SSE2 and filtered queries
 
 The following measurements are medians of five interleaved runs per build,
 using Go 1.27.5, `darwin/amd64`, `GOAMD64=v1`, one Go CPU and SSE2 under
@@ -266,3 +277,28 @@ use warm indexes. Ordered pages check only predicates that the index cannot
 prove. Compiling the remaining single-table filter uses 384 extra bytes per
 query in this fixture. Ranked joins reuse the split predicates from the
 plan and validate their column types again after writes.
+
+### Packed embeddings and binary vectors
+
+`BenchmarkPackedEmbedding` measures validation of one BLOB, construction of
+a 4,096-row cache segment including norms, and an uncached top-10 cosine
+search separately. It uses both 96 and 768 dimensions. The throughput
+counts the input bytes once per operation.
+
+`VEC_BINARY_QUANTIZE` stores a one for each strictly positive coordinate.
+`VEC_HAMMING_DISTANCE` counts differences using the same comparison on
+the common prefix of both vectors without allocating quantized copies.
+
+These medians compare the same 768-dimensional benchmarks against
+`017b3c5` over five interleaved runs per build. Both builds used Go 1.27.5,
+`darwin/amd64`, `GOAMD64=v1` and one Go CPU under Rosetta on an M2 Max.
+Rosetta exposed SSE2 or AVX2/FMA in separate runs. Compare each path
+against its own baseline. Native Intel and AMD timings can differ.
+
+| Workload | SSE2 before | SSE2 after | AVX2/FMA before | AVX2/FMA after |
+| --- | ---: | ---: | ---: | ---: |
+| Validate one BLOB | 515 ns | 82.7 ns | 507 ns | 188 ns |
+| Validate and decode one BLOB | 296 ns | 297 ns | 295 ns | 245 ns |
+| Build cache segment | 6.77 ms | 2.45 ms | 7.29 ms | 3.96 ms |
+| Uncached cosine search | 2.00 ms | 1.99 ms | 3.11 ms | 3.10 ms |
+| Hamming distance | 1.47 µs | 141 ns | 1.44 µs | 495 ns |

@@ -917,7 +917,7 @@ func vecBuildWorkerCount(rows int) int {
 // slice per embedding and keeps the original BLOB available for projection.
 func vecPackSource(value any) ([]float64, int, bool) {
 	if data, ok := value.([]byte); ok {
-		return nil, len(data) / 4, validPackedVector(data)
+		return nil, len(data) / 4, search.ValidPackedVector(data)
 	}
 	vec, ok := vecRowValue(value)
 	return vec, len(vec), ok
@@ -927,7 +927,7 @@ func vecPackInto(dst, vector []float64, row []any, col int) []float64 {
 	if vector == nil {
 		if data, ok := row[col].([]byte); ok {
 			n := len(data) / 4
-			decodePackedVector(dst[:n], data)
+			search.WidenPackedVector(dst[:n], data)
 			return dst[:n:n]
 		}
 	}

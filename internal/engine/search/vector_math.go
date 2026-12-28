@@ -131,31 +131,25 @@ func VectorCosineUnrolled(a, b []float64) (dot, normA2, normB2 float64) {
 	return d0 + d1, n0 + n1, m0 + m1
 }
 
-// VectorHammingDistance counts the positions where the (a[i] > 0) sign bit
-// of a differs from that of b, clamped to the shorter of the two lengths.
-//
-// Unlike Dot/L2Squared/L1/Cosine above, this is a comparison-and-count
-// reduction rather than an arithmetic multiply-accumulate or
-// subtract-accumulate, so it doesn't fit the existing AVX2/SSE2/NEON kernel
-// template those metrics share — a real SIMD kernel would need genuinely new
-// instruction selection (packed compare + popcount-style reduction), not a
-// mirror of an existing one. Given VEC_HAMMING_DISTANCE isn't confirmed to
-// sit on any per-row hot path today, and given the same caution
-// vector_math_arm64.go already applies to vectorL1Kernel — hand-derived SIMD
-// bit patterns that can't be validated on real hardware risk silently
-// corrupting results instead of failing to build — the deliberate choice
-// here is to ship a portable scalar Go implementation on every architecture
-// (amd64 included), leaving a real SIMD kernel as a future improvement.
-func VectorHammingDistance(a, b []float64) int {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
+// VectorBinaryQuantize maps strictly positive coordinates to one. NaNs
+// and both signs of zero map to zero, as in VectorHammingDistance.
+func VectorBinaryQuantize(src []float64) []float64 {
+	out := make([]float64, len(src))
+	i := quantizeBlocks(out, src)
+	for ; i < len(src); i++ {
+		if src[i] > 0 {
+			out[i] = 1
+		}
 	}
-	// This compact loop consistently outperforms the manually unrolled variant
-	// on current Go toolchains: the separate accumulators add dependency chains
-	// without enabling a useful SIMD reduction for this comparison-heavy work.
-	count := 0
-	for i := 0; i < n; i++ {
+	return out
+}
+
+// VectorHammingDistance compares the quantized coordinates over the common
+// prefix without materializing either binary vector.
+func VectorHammingDistance(a, b []float64) int {
+	n := min(len(a), len(b))
+	i, count := hammingBlocks(a[:n], b[:n])
+	for ; i < n; i++ {
 		if (a[i] > 0) != (b[i] > 0) {
 			count++
 		}

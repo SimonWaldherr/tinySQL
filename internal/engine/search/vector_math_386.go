@@ -19,3 +19,12 @@ func vectorL1Kernel(a, b []float64) float64 {
 func vectorCosineKernel(a, b []float64) (dot, normA2, normB2 float64) {
 	return VectorCosineUnrolled(a, b)
 }
+
+// DecodePackedVector supplies complete blocks of sixteen float32 values.
+// The kernel returns a nonzero mask if any exponent has all bits set.
+func decodePackedBlocks(dst []float64, data []byte) int {
+	if decodePackedSSE2(dst, data) != 0 {
+		return -1
+	}
+	return len(dst)
+}

@@ -1038,30 +1038,7 @@ func evalVecBinaryQuantize(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("VEC_BINARY_QUANTIZE: %w", err)
 	}
-	out := make([]float64, len(vec))
-	// Each element maps independently to 0/1, so this is a clean 4-way
-	// unroll (same style as search.VectorL1Unrolled in vector_math.go).
-	i := 0
-	for ; i+3 < len(vec); i += 4 {
-		if vec[i] > 0 {
-			out[i] = 1.0
-		}
-		if vec[i+1] > 0 {
-			out[i+1] = 1.0
-		}
-		if vec[i+2] > 0 {
-			out[i+2] = 1.0
-		}
-		if vec[i+3] > 0 {
-			out[i+3] = 1.0
-		}
-	}
-	for ; i < len(vec); i++ {
-		if vec[i] > 0 {
-			out[i] = 1.0
-		}
-	}
-	return out, nil
+	return search.VectorBinaryQuantize(vec), nil
 }
 
 // ---------------------------------------------------------------------------

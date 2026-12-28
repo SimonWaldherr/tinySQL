@@ -17,15 +17,6 @@ func decodePackedSSE2(dst []float64, data []byte) uint32
 //go:noescape
 func vectorAccumulateSSE2(dst, src []float64)
 
-// DecodePackedVector supplies complete blocks of sixteen float32 values.
-// The kernel returns a nonzero mask if any exponent has all bits set.
-func decodePackedBlocks(dst []float64, data []byte) int {
-	if decodePackedSSE2(dst, data) != 0 {
-		return -1
-	}
-	return len(dst)
-}
-
 func vectorAccumulateKernel(dst, src []float64) {
 	// Each packed store follows its two loads immediately. Only a one-cell
 	// forward overlap can change the next source inside the same pair.

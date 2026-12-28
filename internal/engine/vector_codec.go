@@ -1,12 +1,13 @@
 package engine
 
 import (
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
+
+	"github.com/SimonWaldherr/tinySQL/internal/engine/search"
 )
 
 // vecFromValue is toVec after expression evaluation. Native vectors are
@@ -247,7 +248,7 @@ func evalVecFromBytes(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 			return nil, fmt.Errorf("VEC_FROM_BYTES: vector too large")
 		}
 		vec := make([]float64, len(x)/4)
-		decodePackedVector(vec, x)
+		search.WidenPackedVector(vec, x)
 		return vec, nil
 	case nil:
 		return nil, fmt.Errorf("VEC_FROM_BYTES: NULL input")
@@ -258,32 +259,12 @@ func evalVecFromBytes(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 
 // Search accepts headerless little-endian float32 embeddings. Keep this
 // interpretation local to retrieval and the explicit VEC_FROM_BYTES codec.
-func validPackedVector(data []byte) bool {
-	if len(data) == 0 || len(data)%4 != 0 || len(data)/4 > int(^uint(0)>>1)/8 {
-		return false
-	}
-	for len(data) != 0 {
-		// An all-ones exponent denotes NaN or infinity.
-		if binary.LittleEndian.Uint32(data)&0x7f800000 == 0x7f800000 {
-			return false
-		}
-		data = data[4:]
-	}
-	return true
-}
-
-func decodePackedVector(dst []float64, data []byte) {
-	for i := range dst {
-		dst[i] = float64(math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:])))
-	}
-}
-
 func packedSearchVector(data []byte) ([]float64, bool) {
-	if !validPackedVector(data) {
+	if !search.ValidPackedVector(data) {
 		return nil, false
 	}
 	vec := make([]float64, len(data)/4)
-	decodePackedVector(vec, data)
+	search.WidenPackedVector(vec, data)
 	return vec, true
 }
 

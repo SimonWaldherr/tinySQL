@@ -19,7 +19,7 @@ func TestDecodePackedVector(t *testing.T) {
 		buf := make([]float64, dims+2)
 		buf[0], buf[dims+1] = 123, 456
 		dst := buf[1 : dims+1]
-		if !DecodePackedVector(dst, data) {
+		if !ValidPackedVector(data) || !DecodePackedVector(dst, data) {
 			t.Fatalf("rejected finite %d-dimensional vector", dims)
 		}
 		for i, x := range dst {
@@ -31,7 +31,7 @@ func TestDecodePackedVector(t *testing.T) {
 		if buf[0] != 123 || buf[dims+1] != 456 {
 			t.Fatalf("wrote past the output for %d dimensions", dims)
 		}
-		if DecodePackedVector(dst, data[:len(data)-1]) || DecodePackedVector(dst[:dims-1], data) {
+		if ValidPackedVector(data[:len(data)-1]) || DecodePackedVector(dst, data[:len(data)-1]) || DecodePackedVector(dst[:dims-1], data) {
 			t.Fatal("accepted a partial value or shape mismatch")
 		}
 	}
@@ -41,13 +41,13 @@ func TestDecodePackedVectorNonFinite(t *testing.T) {
 	const dims = 51
 	dst := make([]float64, dims)
 	data := make([]byte, 4*dims)
-	if DecodePackedVector(nil, nil) {
+	if ValidPackedVector(nil) || DecodePackedVector(nil, nil) {
 		t.Fatal("accepted an empty vector")
 	}
 	for i := range dims {
 		for _, bits := range []uint32{0x7f800000, 0xff800000, 0x7f800001, 0xffc00001} {
 			binary.LittleEndian.PutUint32(data[4*i:], bits)
-			if DecodePackedVector(dst, data) {
+			if ValidPackedVector(data) || DecodePackedVector(dst, data) {
 				t.Fatalf("accepted non-finite value %x at %d", bits, i)
 			}
 		}
@@ -71,5 +71,29 @@ func BenchmarkDecodePackedVector(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestWidenPackedVector(t *testing.T) {
+	// Unaligned input, guard values and IEEE special values, including
+	// NaN payloads that the explicit binary codec must preserve.
+	values := []uint32{0, 0x80000000, 1, 0x80000001, 0x7f7fffff, 0xff7fffff, 0x7f800000, 0xff800000, 0x7f800001, 0xffc00042}
+	for n := 0; n <= 80; n++ {
+		data := make([]byte, n*4+1)[1:]
+		for i := range n {
+			binary.LittleEndian.PutUint32(data[i*4:], values[i%len(values)])
+		}
+		buf := make([]float64, n+2)
+		buf[0], buf[n+1] = 1, 2
+		WidenPackedVector(buf[1:n+1], data)
+		for i, x := range buf[1 : n+1] {
+			want := float64(math.Float32frombits(values[i%len(values)]))
+			if math.Float64bits(x) != math.Float64bits(want) {
+				t.Fatalf("n=%d, lane=%d: bits %x, want %x", n, i, math.Float64bits(x), math.Float64bits(want))
+			}
+		}
+		if buf[0] != 1 || buf[n+1] != 2 {
+			t.Fatalf("overwrote guard at n=%d", n)
+		}
 	}
 }

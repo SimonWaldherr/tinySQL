@@ -73,14 +73,7 @@ func BenchmarkVectorL1DistanceUnrolled768(b *testing.B) {
 	}
 }
 
-// BenchmarkVectorHammingDistance768 measures VectorHammingDistance (which
-// dispatches to the portable 4-way-unrolled VectorHammingUnrolled — see the
-// design-rationale comment on VectorHammingDistance in vector_math.go for why
-// this metric intentionally has no hand-rolled SIMD kernel) against a plain,
-// non-unrolled reference loop (naiveHamming, already defined in
-// vector_math_unroll_test.go for correctness cross-checking and reused here).
-// Run side by side so any future change to either implementation shows up as
-// a relative regression/improvement, not just an absolute number.
+// Compare the dispatched Hamming kernel with the scalar reference below.
 func BenchmarkVectorHammingDistance768(b *testing.B) {
 	a, vecB := makeVectorMathBenchmarkInputs(768)
 	b.ReportAllocs()

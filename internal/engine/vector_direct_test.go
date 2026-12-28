@@ -246,6 +246,34 @@ func packedANNCorpus(rows, dims, queries int) (*storage.Table, [][]float64) {
 	return table, vectors
 }
 
+func TestPackedEmbeddingScanParity(t *testing.T) {
+	const dims = 97 // six SIMD blocks and a scalar tail
+	table, queries := packedANNCorpus(2*vecBuildChunkRows+1, dims, 3)
+	for i, lane := range []int{0, 15, 16, 95, 96} {
+		blob := table.Rows[vecBuildChunkRows-2+i][1].([]byte)
+		binary.LittleEndian.PutUint32(blob[4*lane:], 0x7f800001)
+	}
+	table.Rows[0][1] = []byte{1, 2, 3}
+	table.Rows[1][1] = nil
+	segment := buildVecColumnSegmentParallel(table.Rows, 1, true, 0, 2)
+	if got, want := len(segment.data), (len(table.Rows)-7)*dims; got != want {
+		t.Fatalf("reserved %d coordinates, want %d", got, want)
+	}
+	direct := directVecColumn(table, 1, len(table.Rows))
+	cached := vecSearchColumnCacheEntry{rows: len(table.Rows), segments: []vecColumnSegment{segment}, normsReady: true}
+	for _, query := range queries {
+		run := func(column vecSearchColumnCacheEntry) []vecScoredRow {
+			t.Helper()
+			hits, err := vecSearchFlat(t.Context(), table.Rows, "cosine", query, vectorL2Norm(query), 10, column)
+			if err != nil || len(hits) != 10 {
+				t.Fatalf("got %d hits, err %v", len(hits), err)
+			}
+			return hits
+		}
+		assertVecResultBits(t, run(direct), run(cached))
+	}
+}
+
 func TestVecDirectPackedANN(t *testing.T) {
 	const dims = 33
 	table, queries := packedANNCorpus(512, dims, 4)

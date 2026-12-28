@@ -1,6 +1,7 @@
 package search
 
 import (
+	"math"
 	"math/rand"
 	"testing"
 )
@@ -173,4 +174,31 @@ func randomVec(n int, seed int64) []float64 {
 		out[i] = rng.NormFloat64()
 	}
 	return out
+}
+
+func TestBinaryVectorBoundaries(t *testing.T) {
+	values := []float64{math.Inf(-1), math.Inf(1), math.NaN(), math.Copysign(0, -1), 0, 1, -1, math.SmallestNonzeroFloat64, -math.SmallestNonzeroFloat64, math.MaxFloat64}
+	for _, n := range []int{0, 1, 7, 8, 15, 16, 17, 23, 24, 31, 32, 63, 64, 65, 385, 768, 1536} {
+		a, b := make([]float64, n+1)[1:], make([]float64, n+3)
+		for i := range a {
+			a[i], b[i] = values[i%len(values)], values[(3*i+1)%len(values)]
+		}
+		got := VectorBinaryQuantize(a)
+		if len(got) != n {
+			t.Fatalf("quantized length %d, want %d", len(got), n)
+		}
+		for i, x := range a {
+			var want float64
+			if x > 0 {
+				want = 1
+			}
+			if math.Float64bits(got[i]) != math.Float64bits(want) {
+				t.Fatalf("quantized %g at %d/%d = %g", x, i, n, got[i])
+			}
+		}
+		want := naiveHamming(a, b)
+		if VectorHammingDistance(a, b) != want || VectorHammingDistance(b, a) != want || VectorHammingDistance(got, b) != want {
+			t.Fatalf("Hamming mismatch at length %d, want %d", n, want)
+		}
+	}
 }

@@ -180,7 +180,7 @@ jobs:
           set -o pipefail
           go test ./internal/engine/search ./internal/engine \
             -run '^$' \
-            -bench 'BenchmarkVector(Dot768|DotUnrolled768|L2Squared768|L2SquaredUnrolled768|L1Distance768|L1DistanceUnrolled768|CentroidAccumulation)|BenchmarkDecodePackedVector|BenchmarkVecSearchIndexModesSameTable' \
+            -bench 'BenchmarkVector(Dot768|DotUnrolled768|L2Squared768|L2SquaredUnrolled768|L1Distance768|L1DistanceUnrolled768|CentroidAccumulation|HammingDistance768)|Benchmark(DecodePackedVector|PackedEmbedding|BinaryQuantize768|VecSearchIndexModesSameTable)' \
             -benchmem \
             -benchtime=500ms \
             -count=3 | tee vector-amd64-bench.txt
