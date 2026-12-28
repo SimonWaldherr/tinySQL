@@ -141,3 +141,53 @@ func TestFTS5PhrasePostings(t *testing.T) {
 		}
 	}
 }
+
+func TestFTS5TermBlockRanking(t *testing.T) {
+	const block = storage.FTSPostingBlockSize
+	table := storage.NewTable("term_blocks", []storage.Column{{Name: "body", Type: storage.TextType}}, false)
+	for i := range 12*block + 17 {
+		body := "route " + strings.Repeat("north ", i%7)
+		switch {
+		case i%11 == 0:
+			body = ""
+		case i%47 == 0:
+			body += "route route"
+		case i == 12*block+16:
+			body = "route route route route"
+		}
+		table.Rows = append(table.Rows, []any{body})
+	}
+	cols := []int{0}
+	cache := ftsUnicode.docCache("blocks", table, "0", cols)
+	t.Cleanup(func() { purgeFTSCachesFor("blocks", table.Name) })
+	// A one-word prefix resolves to the same posting list through the
+	// general FTS5 scorer. Compare scores as well as deterministic ties.
+	for _, term := range []string{"route", "north"} {
+		for _, k := range []int{1, 10, block - 1, block, block + 1, len(table.Rows)} {
+			run := func(query string) []ftsScored {
+				t.Helper()
+				expr, err := parseFTS5(query)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hits, err := fts5TopK(t.Context(), &cache, cols, expr, k, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return hits
+			}
+			got, want := run(term), run(term+"*")
+			if len(got) == 0 || !slices.Equal(got, want) {
+				t.Fatalf("posting block ranking differs for %q at k=%d", term, k)
+			}
+		}
+	}
+}
+
+func TestFTSBlockBoundTie(t *testing.T) {
+	block := storage.FTSPostingBlock{MinDocLen: 3, MaxFrequency: 1}
+	worst := ftsScored{rowIdx: 42, score: 1}
+	if ftsSkipBlock(block, 3, 1, 41, worst) || !ftsSkipBlock(block, 3, 1, 43, worst) {
+		t.Fatal("an equal score must prefer the earlier physical row")
+	}
+}

@@ -181,6 +181,38 @@ func BenchmarkMillionPhrase(b *testing.B) {
 			probes[i].want = append(probes[i].want, j*len(texts)+marker)
 		}
 	}
+	benchmarkMillionFTS(b, texts, probes)
+}
+
+// Each term occurs in 125,000 documents. The shortest documents contain
+// two occurrences, so their BM25 scores tie above all longer matches.
+// Distribute those winners across the corpus instead of front-loading them.
+func BenchmarkMillionTerm(b *testing.B) {
+	terms := []string{"bridge", "forest", "trail", "station", "lake", "museum", "park", "summit"}
+	probes := make([]retrievalQuery, len(terms))
+	texts := make([]string, 4093*len(terms))
+	for i, term := range terms {
+		probes[i].args = []any{term}
+		for j := range 10 {
+			probes[i].want = append(probes[i].want, j*len(texts)+i)
+		}
+		for j := i; j < len(texts); j += len(terms) {
+			switch {
+			case j == i:
+				texts[j] = term + " " + term
+			case j%29 == 0:
+				texts[j] = term + " access and directions to the " + term
+			case j%3 == 0:
+				texts[j] = "route to the " + term
+			default:
+				texts[j] = "follow the signs to the nearest " + term
+			}
+		}
+	}
+	benchmarkMillionFTS(b, texts, probes)
+}
+
+func benchmarkMillionFTS(b *testing.B, texts []string, probes []retrievalQuery) {
 	for _, e := range []struct{ name, driver, dsn, ddl, query string }{
 		{"tinySQL", "tinysql", "mem://?tenant=default", "CREATE TABLE items (id INT, body TEXT)",
 			"SELECT id FROM FTS5_SEARCH('items', ?, 10, 'body') ORDER BY _fts_rank"},

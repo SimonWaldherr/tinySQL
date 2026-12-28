@@ -127,6 +127,51 @@ tinySQL baseline, the updated engine and SQLite in sequence. Host load
 varied considerably. Compare medians within each set of runs, with the
 same data distribution, index state and drivers.
 
+### Ordered map results and frequent search terms
+
+These [benchmarks](../benchmarks/large_retrieval_benchmark_test.go)
+compare the engine at `f6a64af` with direct result columns for unpaged
+single-key sorts and block pruning for exact FTS5 terms.
+
+The scattered map fixture runs 8,192 prepared reads across 64 boxes.
+The post-insert variant adds one point before timing and checks its ID
+in the first box. Both queries order by ID. SQLite joins R*Tree hits
+back to the original coordinates and rechecks the double-precision bounds.
+
+| Viewport | tinySQL baseline | tinySQL | SQLite R*Tree |
+| --- | ---: | ---: | ---: |
+| Scattered, µs/query | 52.4 (51.6–64.9) | 52.1 (35.0–154.5) | 105.3 (103.6–520.4) |
+| After insert, µs/query | 53.1 (53.0–76.6) | 29.7 (29.0–62.6) | 373.9 (109.8–838.2) |
+| Scattered, Go B/query | 26,976 | 6,151 | 624 |
+| After insert, Go B/query | 27,002 | 6,172 | 624 |
+
+The clearest change is the 77% reduction in Go allocation volume across
+both layouts. The driver can read the sorted columns without one map per
+hit. The scattered table showed little change in median latency. Host
+load varied sharply, particularly during the SQLite runs.
+
+The text fixture rotates eight exact terms for 128 queries. Each term
+matches 125,000 documents of varying lengths and frequencies. The ten
+highest-ranked IDs are checked in order. Both engines prefer earlier
+rows when scores tie. SQLite uses `ORDER BY rank, rowid LIMIT 10`, which
+can cost more than ordering by rank alone. tinySQL bounds the best
+possible BM25 score per block of 128 postings and skips blocks that
+cannot improve the heap. This applies to unfiltered single terms.
+Phrases, prefixes and filtered searches keep their own scoring paths.
+
+| Term search | ms/query (range) | Go B/query |
+| --- | ---: | ---: |
+| tinySQL baseline | 2.812 (2.246–3.341) | 1,889 |
+| tinySQL | 0.641 (0.541–0.847) | 1,888 |
+| SQLite FTS5 | 235.473 (222.263–554.539) | 521 |
+
+```sh
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillion(Scattered|Appended)Viewport$/(tinySQL|SQLite-RTree)$' \
+  -benchtime=8192x -benchmem -count=3 -cpu=4 -timeout=15m
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillionTerm$' \
+  -benchtime=128x -benchmem -count=3 -cpu=4 -timeout=15m
+```
+
 ### Viewports after an insert and packed cosine scans
 
 The baseline for these runs was `efbc8d0`. The scattered viewport test

@@ -977,6 +977,26 @@ func ftsPostingRange[ID int | int32](postings []int32, allowed []ID) (start, end
 	return start, end, true
 }
 
+// ftsSkipBlock bounds BM25 using the highest frequency and shortest
+// document. For a single occurrence the numerator is fixed and only the
+// denominator can increase. Equal scores then favor the earlier row.
+func ftsSkipBlock(block storage.FTSPostingBlock, avg, idf float64, firstRow int, worst ftsScored) bool {
+	norm := block.MinDocLen
+	if avg > 0 {
+		norm /= avg
+	}
+	tf := float64(block.MaxFrequency)
+	bound := ((tf * (bm25K1 + 1)) / (tf + ftsLengthNorm(norm))) * idf
+	if block.MaxFrequency == 1 {
+		return bound < worst.score || bound == worst.score && firstRow >= worst.rowIdx
+	}
+	// Round outwards when frequencies can vary within the block.
+	for n := 0; n < 8; n++ {
+		bound = math.Nextafter(bound, math.Inf(1))
+	}
+	return bound < worst.score
+}
+
 // ftsTermPostingTopK scores one term with the same conservative block bounds
 // as OR retrieval. Single-term queries need no union map or second heap.
 func ftsTermPostingTopK(ctx context.Context, cache *ftsDocCacheEntry, term string, termID int32, idf float64, k int, local *ftsScoredHeap, allowed []int32, slots []uint16) error {
@@ -997,17 +1017,7 @@ func ftsTermPostingTopK(ctx context.Context, cache *ftsDocCacheEntry, term strin
 	for pi := start; pi < end; pi++ {
 		if pi%storage.FTSPostingBlockSize == 0 && len(*local) == k && pi/storage.FTSPostingBlockSize < len(blocks) {
 			block := blocks[pi/storage.FTSPostingBlockSize]
-			norm := block.MinDocLen
-			if cache.avgDocLen > 0 {
-				norm /= cache.avgDocLen
-			}
-			tf := float64(block.MaxFrequency)
-			bound := ((tf * (bm25K1 + 1)) / (tf + ftsLengthNorm(norm))) * idf
-			// Outward rounding keeps pruning conservative at floating-point ties.
-			for n := 0; n < 8; n++ {
-				bound = math.Nextafter(bound, math.Inf(1))
-			}
-			if bound < (*local)[0].score {
+			if ftsSkipBlock(block, cache.avgDocLen, idf, int(postings[pi]), (*local)[0]) {
 				if err := checkCtx(ctx); err != nil {
 					return err
 				}
@@ -1108,17 +1118,7 @@ func ftsFilteredTermPostingTopK(ctx context.Context, cache *ftsDocCacheEntry, te
 		allowedPos++
 		if pi%storage.FTSPostingBlockSize == 0 && len(*local) == k && pi/storage.FTSPostingBlockSize < len(blocks) {
 			block := blocks[pi/storage.FTSPostingBlockSize]
-			norm := block.MinDocLen
-			if cache.avgDocLen > 0 {
-				norm /= cache.avgDocLen
-			}
-			tf := float64(block.MaxFrequency)
-			bound := ((tf * (bm25K1 + 1)) / (tf + ftsLengthNorm(norm))) * idf
-			// Outward rounding keeps pruning conservative at floating-point ties.
-			for n := 0; n < 8; n++ {
-				bound = math.Nextafter(bound, math.Inf(1))
-			}
-			if bound < (*local)[0].score {
+			if ftsSkipBlock(block, cache.avgDocLen, idf, int(postings[pi]), (*local)[0]) {
 				if err := checkCtx(ctx); err != nil {
 					return err
 				}

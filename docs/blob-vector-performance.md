@@ -135,9 +135,42 @@ For an exact flat scan over those BLOBs, each worker checks and widens
 one row at a time into a reusable float64 buffer. On ARM64 with NEON the
 decoder widens groups of 16 float32 values while checking for infinities
 and NaNs. A portable loop handles the tail and other architectures.
-Only the winning row IDs and distances need to survive the scan. Metadata filters restrict
-the rows read by the workers. See the [million-row comparison](sqlite-retrieval.md#million-row-comparison)
+Only the winning row IDs and distances need to survive the scan.
+Metadata filters restrict the rows read by the workers. See the [million-row comparison](sqlite-retrieval.md#million-row-comparison)
 for query costs and memory use with 64-dimensional embeddings.
+
+### Indexed search above the vector cache budget
+
+For packed columns that exceed the decoded cache budget, HNSW and IVF
+now reuse one float64 buffer per traversal. The scorer consumes each
+candidate before decoding the next. Graph construction still owns any
+vectors it must retain together. The ranking metric and probe settings
+are unchanged.
+
+The [oversized ANN benchmark](../internal/engine/vector_oversized_benchmark_test.go)
+uses a 1 MiB column budget with 8,192 packed 96-dimensional embeddings
+to exercise this path without building a million-node graph. Each run
+rotates 64 cosine queries over a warm index for 2,048 top-ten searches.
+The table reports the median and range of three runs on an M2 Max with
+Go 1.27.5 and four Go workers available. The baseline uses the scorer
+from `f6a64af`. Host load varied during these runs.
+
+| Index | µs/query (range) | Go B/query | Allocations/query |
+| --- | ---: | ---: | ---: |
+| HNSW baseline | 273.5 (269.9–368.9) | 206,029 | 270 |
+| HNSW | 57.9 (46.9–78.8) | 960 | 3 |
+| IVF baseline | 1,463.3 (1,170.1–2,063.2) | 852,674 | 1,112 |
+| IVF | 367.7 (138.1–385.9) | 960 | 3 |
+
+These are engine timings for approximate retrieval. They exclude index
+construction, SQL result transfer and model inference. See the
+[SQLite comparison](sqlite-retrieval.md#million-row-comparison) for
+end-to-end SQL queries, including an exact vector scan.
+
+```sh
+go test ./internal/engine -run '^$' -bench '^BenchmarkVecOversizedPackedANN$' \
+  -benchtime=2048x -benchmem -count=3 -cpu=4
+```
 
 ### Conversion and scoring
 

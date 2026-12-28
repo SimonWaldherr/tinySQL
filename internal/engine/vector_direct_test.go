@@ -232,3 +232,72 @@ func TestDirectPackedScanBufferReuse(t *testing.T) {
 		t.Errorf("got %.0f allocations for one worker, expected bounded scratch space", allocs)
 	}
 }
+
+func packedANNCorpus(rows, dims, queries int) (*storage.Table, [][]float64) {
+	table, vectors := hnswRecallCorpus(rows, dims, queries)
+	table.Cols[1].Type = storage.BlobType
+	for _, row := range table.Rows {
+		data := make([]byte, 4*dims)
+		for j, x := range row[1].([]float64) {
+			binary.LittleEndian.PutUint32(data[j*4:], math.Float32bits(float32(x)))
+		}
+		row[1] = data
+	}
+	return table, vectors
+}
+
+func TestVecDirectPackedANN(t *testing.T) {
+	const dims = 33
+	table, queries := packedANNCorpus(512, dims, 4)
+	table.Rows[5][1] = make([]byte, dims*4-1)
+	table.Rows[6][1] = make([]byte, dims*4+1)
+	binary.LittleEndian.PutUint32(table.Rows[7][1].([]byte), math.Float32bits(float32(math.Inf(1))))
+	table.Rows[8][1] = queries[0]
+	packed := buildVecColumnCache(table, 1, true)
+	direct := directVecColumn(table, 1, len(table.Rows))
+	for _, mode := range []string{vecIndexHNSW, vecIndexIVF} {
+		t.Run(mode, func(t *testing.T) {
+			defer purgeVectorCachesFor("packed-ann", table.Name)
+			for _, query := range queries {
+				args := vecSearchArgs{queryVec: query, metric: "cosine", indexMode: mode, k: 10}
+				run := func(cache vecSearchColumnCacheEntry) []vecScoredRow {
+					t.Helper()
+					hits, err := vecSearchTopKWithIndex(t.Context(), "packed-ann", table, 1, args, vectorL2Norm(query), cache)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return hits
+				}
+				assertVecResultBits(t, run(direct), run(packed))
+			}
+		})
+	}
+
+	// A compact graph addresses rows through a physical ID map. Bad
+	// vectors must never reuse the preceding candidate's decoded values.
+	direct.direct.ids = []int{20, 5, 6, 7, 8, 41}
+	direct.rows = len(direct.direct.ids)
+	for _, metric := range []string{"cosine", "dot", "l2", "manhattan"} {
+		query := queries[0]
+		norm := vectorL2Norm(query)
+		scorer := func(c *vecSearchColumnCacheEntry) vecRowScorer {
+			return newVecRowScorer(metric, query, norm, newVecRowResolver(c, metricNeedsNorms(metric)))
+		}
+		a, b := scorer(&direct), scorer(&packed)
+		for i, physical := range direct.direct.ids {
+			got, ok := a.distance(i)
+			want, valid := b.distance(physical)
+			if ok != valid || math.Float64bits(got) != math.Float64bits(want) {
+				t.Fatalf("%s row %d: got (%g,%t), want (%g,%t)", metric, physical, got, ok, want, valid)
+			}
+		}
+		if n := testing.AllocsPerRun(5, func() {
+			for range 100 {
+				a.distance(0)
+				a.distance(5)
+			}
+		}); n != 0 {
+			t.Fatalf("%s: %.0f allocations after scorer warmup", metric, n)
+		}
+	}
+}

@@ -40,6 +40,15 @@ func BenchmarkVecOversizedFlat(b *testing.B) {
 // time out of the way when measuring warm, changing ANN queries.
 func BenchmarkVecOversizedANN(b *testing.B) {
 	table, queries := hnswRecallCorpus(8192, 96, 64)
+	benchmarkOversizedANN(b, table, queries)
+}
+
+func BenchmarkVecOversizedPackedANN(b *testing.B) {
+	table, queries := packedANNCorpus(8192, 96, 64)
+	benchmarkOversizedANN(b, table, queries)
+}
+
+func benchmarkOversizedANN(b *testing.B, table *storage.Table, queries [][]float64) {
 	for _, mode := range []string{vecIndexHNSW, vecIndexIVF} {
 		b.Run(mode, func(b *testing.B) {
 			isolateVecColumnCacheForBudgetTest(b, 1<<20)

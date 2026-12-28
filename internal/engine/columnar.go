@@ -64,9 +64,9 @@ func SelectForOrderedColumns(s *Select) bool {
 	if s == nil || s.Distinct || !simpleSelectEligible(s) {
 		return false
 	}
-	multiOrder := len(s.OrderBy) >= 2 && s.Limit == nil && s.Offset == nil
+	unpaged := len(s.OrderBy) != 0 && s.Limit == nil && s.Offset == nil
 	singlePage := len(s.OrderBy) == 1 && s.Limit != nil && *s.Limit > 0
-	if !multiOrder && !singlePage {
+	if !unpaged && !singlePage {
 		return false
 	}
 	for _, projection := range s.Projs {

@@ -1964,14 +1964,24 @@ type vecRowScorer struct {
 	kind      int
 	query     []float64
 	queryNorm float64
+	scratch   []float64
 }
 
 func newVecRowScorer(metric string, query []float64, queryNorm float64, rows vecRowResolver) vecRowScorer {
 	return vecRowScorer{rows: rows, kind: vecMetricKind(metric), query: query, queryNorm: queryNorm}
 }
 
+// A scorer belongs to one traversal. Consume the candidate before
+// resolving another, even for graphs with a local-to-physical row map.
+func (s *vecRowScorer) candidate(row, dims int) ([]float64, float64, bool) {
+	if s.rows.cache.direct != nil {
+		return s.rows.cache.resolveDirectInto(row, s.rows.needNorm, dims, &s.scratch)
+	}
+	return s.rows.resolve(row)
+}
+
 func (s *vecRowScorer) distance(row int) (float64, bool) {
-	vec, norm, ok := s.rows.resolve(row)
+	vec, norm, ok := s.candidate(row, len(s.query))
 	if !ok {
 		return 0, false
 	}
@@ -1980,7 +1990,7 @@ func (s *vecRowScorer) distance(row int) (float64, bool) {
 
 // distanceBetween scores row against another row's already-resolved vector.
 func (s *vecRowScorer) distanceBetween(vec []float64, norm float64, row int) (float64, bool) {
-	other, otherNorm, ok := s.rows.resolve(row)
+	other, otherNorm, ok := s.candidate(row, len(vec))
 	if !ok {
 		return 0, false
 	}

@@ -3,6 +3,7 @@ package engine
 import (
 	"unsafe"
 
+	"github.com/SimonWaldherr/tinySQL/internal/engine/search"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -48,6 +49,12 @@ func (c *vecSearchColumnCacheEntry) loadGraphRow(source *vecSearchColumnCacheEnt
 }
 
 func (c *vecSearchColumnCacheEntry) resolveDirect(row int, needNorm bool) (vec []float64, norm float64, valid bool) {
+	return c.resolveDirectInto(row, needNorm, 0, nil)
+}
+
+// Only transient distance calculations supply scratch. Graph construction
+// can retain several resolved vectors at once and needs independent storage.
+func (c *vecSearchColumnCacheEntry) resolveDirectInto(row int, needNorm bool, dims int, scratch *[]float64) (vec []float64, norm float64, valid bool) {
 	if row < 0 || row >= c.rows {
 		return nil, 0, false
 	}
@@ -58,7 +65,18 @@ func (c *vecSearchColumnCacheEntry) resolveDirect(row int, needNorm bool) (vec [
 	if c.direct.col >= len(cells) {
 		return nil, 0, false
 	}
-	vec, valid = vecRowValue(cells[c.direct.col])
+	cell := cells[c.direct.col]
+	if data, ok := cell.([]byte); ok && scratch != nil {
+		if dims == 0 || len(data)/4 != dims || len(data)%4 != 0 {
+			return nil, 0, false
+		}
+		if len(*scratch) != dims {
+			*scratch = make([]float64, dims)
+		}
+		vec, valid = *scratch, search.DecodePackedVector(*scratch, data)
+	} else {
+		vec, valid = vecRowValue(cell)
+	}
 	if !valid || !needNorm {
 		return
 	}

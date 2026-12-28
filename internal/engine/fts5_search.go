@@ -166,6 +166,17 @@ func fts5TopK(ctx context.Context, cache *ftsDocCacheEntry, cols []int, expr *ft
 		return nil, err
 	}
 	heap := make(ftsScoredHeap, 0, min(k, len(rows)))
+	// Only an exact, unrestricted term shares the native posting blocks.
+	// Keep FTS5's IDF and its average over all rows, including empty ones.
+	if filter == nil && expr.op == "" && len(expr.words) == 1 && !expr.prefix && len(rows) > storage.FTSPostingBlockSize && k > 0 {
+		term := expr.words[0]
+		scoring := *cache
+		scoring.avgDocLen = c.avg
+		if err := ftsTermPostingTopK(ctx, &scoring, term, cache.termIDs[term], expr.idf, k, &heap, nil, nil); err != nil {
+			return nil, err
+		}
+		return ftsTopKFromHeap(&heap, k), nil
+	}
 	for i, r := range rows {
 		if i&1023 == 0 && ctx.Err() != nil {
 			return nil, ctx.Err()
