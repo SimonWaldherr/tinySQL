@@ -1,5 +1,10 @@
 # RAG serving: cache reuse and result allocations
 
+The default byte budgets below assume at least 4 GiB of Go memory or
+an unset `GOMEMLIMIT`. [Smaller guests](memory-optimization.md#virtual-machines)
+scale the eight retrieval caches at startup. Explicit byte settings and
+the optional result cache keep their configured limits.
+
 These changes reduce repeated work when tinySQL serves retrieval requests from
 several embedded databases and when SQL qualifies the final hit rows. They also
 fix document identity and authorization edge cases. SQL signatures, result

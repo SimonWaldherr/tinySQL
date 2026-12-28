@@ -18,10 +18,8 @@ import (
 	"math"
 	"math/big"
 	"math/bits"
-	"os"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -162,15 +160,8 @@ var (
 	ragRowFilterCacheMu       sync.RWMutex
 	ragRowFilterCache         = make(map[ragRowFilterCacheKey]*ragRowFilter)
 	ragRowFilterCacheBytes    uint64
-	ragRowFilterCacheMaxBytes = ragFilterCacheLimit("TINYSQL_RAG_CACHE_FILTER_BYTES", ragRowFilterCacheDefaultBytes)
+	ragRowFilterCacheMaxBytes = retrievalCacheLimit("TINYSQL_RAG_CACHE_FILTER_BYTES", ragRowFilterCacheDefaultBytes)
 )
-
-func ragFilterCacheLimit(variable string, fallback uint64) uint64 {
-	if bytes, err := strconv.ParseUint(os.Getenv(variable), 10, 64); err == nil {
-		return bytes
-	}
-	return fallback
-}
 
 type ragEqualityPredicate struct {
 	column string
@@ -1671,7 +1662,7 @@ var (
 	ragFilteredFTSQueryCacheMu       sync.RWMutex
 	ragFilteredFTSQueryCache         = make(map[ragFilteredFTSQueryCacheKey]ragFilteredFTSQuery)
 	ragFilteredFTSQueryCacheBytes    uint64
-	ragFilteredFTSQueryCacheMaxBytes = ragFilterCacheLimit("TINYSQL_RAG_CACHE_FILTERED_FTS_QUERY_BYTES", ragFilteredFTSQueryCacheDefaultBytes)
+	ragFilteredFTSQueryCacheMaxBytes = retrievalCacheLimit("TINYSQL_RAG_CACHE_FILTERED_FTS_QUERY_BYTES", ragFilteredFTSQueryCacheDefaultBytes)
 )
 
 // BM25 statistics are independent of the textual query, so cache the

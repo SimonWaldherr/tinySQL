@@ -2,10 +2,10 @@ package engine
 
 import (
 	"math"
-	"runtime"
 	"slices"
 	"sync"
 
+	"github.com/SimonWaldherr/tinySQL/internal/resources"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -29,7 +29,7 @@ func ftsBuildWorkerCount(rows int) int {
 	if rows < ftsParallelBuildMinRows {
 		return 1
 	}
-	workers := runtime.GOMAXPROCS(0)
+	workers := resources.Workers()
 	if maxByRows := rows / ftsParallelBuildChunkRows; workers > maxByRows {
 		workers = maxByRows
 	}

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -832,9 +831,6 @@ func TestVecCosineRankingDistanceMatchesGenericPath(t *testing.T) {
 // exercises the parallel path directly with a distFn that panics on one row
 // and asserts the panic surfaces as an ordinary error instead of escaping.
 func TestVecSearchTopKWorkerPanicRecovered(t *testing.T) {
-	if runtime.GOMAXPROCS(0) < 2 {
-		t.Skip("requires GOMAXPROCS >= 2 to exercise the parallel worker path")
-	}
 	const numRows = vecSearchParallelMinRows
 	const dims = 4
 
@@ -859,8 +855,8 @@ func TestVecSearchTopKWorkerPanicRecovered(t *testing.T) {
 		return vec[0], true
 	}
 
-	fakeRows := make([][]any, numRows)
-	_, err := vecSearchTopK(context.Background(), fakeRows, dims, 5, cache, distFn, false)
+	scan := vecFlatScan{cache: cache, distance: distFn}
+	_, err := scan.topKParallel(context.Background(), numRows, dims, 5, 2)
 	if err == nil {
 		t.Fatal("expected the worker panic to surface as an error; a nil error here means it either crashed the process or was silently swallowed")
 	}

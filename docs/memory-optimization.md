@@ -7,6 +7,82 @@ closing a database does not change `GOGC` or `GOMEMLIMIT`, disable collection,
 or force a collection. The host can choose those settings for its entire
 workload; see the [Go GC guide](https://go.dev/doc/gc-guide).
 
+## Virtual machines
+
+Set the Go soft limit before starting the process. Leave room in the guest
+for the OS, other services and memory outside Go. For example, a 1 GiB
+guest serving one database could start with
+
+```sh
+export GOMEMLIMIT=640MiB
+export TINYSQL_MAX_WORKERS=2
+```
+
+The worker setting caps each parallel search, index build or row-block
+operation. The engine also checks the current `GOMAXPROCS` and uses fewer
+workers for small inputs. An unset, invalid or nonpositive worker limit
+leaves the runtime in control. Concurrent requests each have their own
+workers. The setting does not change the embedding application's scheduler.
+
+Inspect the effective settings from SQL.
+
+```sql
+SELECT name, value FROM sys.variables
+WHERE name IN ('max_procs', 'max_workers', 'startup_memory_limit_bytes',
+               'geo_cache_max_bytes', 'vector_column_cache_max_bytes');
+```
+
+Cache sizes use the Go limit at startup. Subsequent changes to the runtime
+memory limit leave the budgets unchanged. At 640 MiB the following apply.
+
+| Resource | Default at 640 MiB |
+| --- | ---: |
+| Vector columns, HNSW and filtered ANN | 40 MiB each |
+| IVF and context indexes | 10 MiB each |
+| Row filters, prepared FTS and filtered FTS plans | 5 MiB each |
+| Spatial grids | 40 MiB total, up to 64 grids |
+| Row-block reads and writes | Up to two workers |
+
+The eight retrieval budgets scale proportionally below 4 GiB. Spatial
+grids use one sixteenth of the limit. Set `TINYSQL_GEO_CACHE_BYTES` or
+the individual [retrieval cache settings](rag-serving-performance.md)
+in decimal bytes to override a budget. Zero disables retention for that
+cache. These are estimates for retained data. Tables, active builds,
+queries and the optional result cache can use additional memory.
+
+For [row-block files](storage-guide.md) with the default 32 MiB block
+target, reads and writes use at most
+one worker per 256 MiB of soft limit, with a minimum of one. A single
+reader reuses one payload buffer. Block boundaries and checksums remain
+independent of worker count. A large row can still exceed the target.
+
+### Measuring the trade-off
+
+With a 192 MiB soft limit, 8,192 packed embeddings of 384 dimensions need
+about 24 MiB when widened, exceeding the default 12 MiB column budget.
+Direct cosine scans avoid the initial copy. Repeated searches can benefit
+from retaining the widened column when there is room.
+
+| Operation | Before | With scaled defaults |
+| --- | ---: | ---: |
+| First top-10 cosine scan | 8.16 ms | 1.24 ms |
+| Bytes allocated on the first scan | 24.26 MiB | 3.30 KiB |
+| Repeat scan without result caching | 0.57 ms | 1.24 ms |
+| Bytes allocated loading 16,384 rows | 23.98 MiB | 22.57 MiB |
+
+These are medians of five alternating runs against `2dddb75` with ten
+operations per run on an Apple M2 Max, Go 1.27.5, one Go CPU and
+`GOMEMLIMIT=192MiB`. The limits simulate a small guest on the host.
+The load benchmark decodes in-memory frames, excluding disk latency.
+Setting `TINYSQL_RAG_CACHE_VECTOR_COLUMN_BYTES=33554432` brought the
+repeat scan to 0.55 ms in the same fixture.
+
+```sh
+GOMAXPROCS=1 GOMEMLIMIT=192MiB go test -p 1 ./internal/storage ./internal/engine \
+  -run '^$' -bench '^Benchmark(RowBlockConstrainedLoad|VectorColdColumn|VectorWarmColumn)$' \
+  -benchmem -benchtime=10x -count=5
+```
+
 ## Measure allocation and retention separately
 
 - **Allocation churn:** bytes and objects allocated per operation. Short-lived

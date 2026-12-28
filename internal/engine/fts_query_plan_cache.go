@@ -1,8 +1,6 @@
 package engine
 
 import (
-	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -43,7 +41,7 @@ var (
 	ftsPreparedQueryCacheMu       sync.RWMutex
 	ftsPreparedQueryCache         = make(map[ftsPreparedQueryCacheKey]ftsPreparedQueryCacheEntry)
 	ftsPreparedQueryCacheBytes    uint64
-	ftsPreparedQueryCacheMaxBytes = ftsPreparedQueryCacheLimit()
+	ftsPreparedQueryCacheMaxBytes = retrievalCacheLimit("TINYSQL_RAG_CACHE_FTS_PREPARED_BYTES", ftsPreparedQueryCacheDefaultBytes)
 	// ftsPreparedQueryCacheSnapshot mirrors the map above for lock-free reads,
 	// the same way vecSearchColumnCacheSnapshot does for the vector column cache
 	// (vector_search.go).
@@ -61,13 +59,6 @@ var (
 	// immutable once published (see the type's doc comment).
 	ftsPreparedQueryCacheSnapshot atomic.Pointer[map[ftsPreparedQueryCacheKey]ftsPreparedQueryCacheEntry]
 )
-
-func ftsPreparedQueryCacheLimit() uint64 {
-	if bytes, err := strconv.ParseUint(os.Getenv("TINYSQL_RAG_CACHE_FTS_PREPARED_BYTES"), 10, 64); err == nil {
-		return bytes
-	}
-	return ftsPreparedQueryCacheDefaultBytes
-}
 
 func init() {
 	empty := make(map[ftsPreparedQueryCacheKey]ftsPreparedQueryCacheEntry)

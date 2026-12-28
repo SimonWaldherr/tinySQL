@@ -12,7 +12,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SimonWaldherr/tinySQL/internal/resources"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -723,10 +723,10 @@ func TestFTSParallelScanMatchesSerialScan(t *testing.T) {
 	idf := ftsIDFLookup(cache)
 	ctx := context.Background()
 
-	workers, procs := ftsScanWorkerCount(len(cache.docs)), runtime.GOMAXPROCS(0)
+	workers, procs := ftsScanWorkerCount(len(cache.docs)), resources.Workers()
 	if procs == 1 {
 		if workers != 1 {
-			t.Fatalf("GOMAXPROCS=1 must scan serially, workers=%d", workers)
+			t.Fatalf("single-worker limit must scan serially, workers=%d", workers)
 		}
 	} else if workers < 2 || workers > procs {
 		t.Fatalf("fixture of %d docs should use 2..%d workers, got %d", len(cache.docs), procs, workers)

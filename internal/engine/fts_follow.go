@@ -4,12 +4,12 @@
 package engine
 
 import (
-	"runtime"
 	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
 
+	"github.com/SimonWaldherr/tinySQL/internal/resources"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -285,7 +285,7 @@ func ftsRebuildBlocksOf(index *storage.FTSIndex, first map[string]int) {
 	for term, from := range first {
 		entries += len(index.Postings[term]) - from
 	}
-	workers := min(runtime.GOMAXPROCS(0), len(first))
+	workers := min(resources.Workers(), len(first))
 	if workers < 2 || entries < parallelMinEntries {
 		for term, from := range first {
 			ftsRebuildPostingBlocks(index, term, from)
@@ -322,7 +322,7 @@ func ftsRebuildBlocksOf(index *storage.FTSIndex, first map[string]int) {
 // returns how many of the lists are empty.
 func ftsShiftPostings(postings map[string][]int32, dead []int) (empty int) {
 	const parallelMinLists = 8192
-	workers := runtime.GOMAXPROCS(0)
+	workers := resources.Workers()
 	if workers < 2 || len(postings) < parallelMinLists {
 		for _, list := range postings {
 			if len(list) == 0 {

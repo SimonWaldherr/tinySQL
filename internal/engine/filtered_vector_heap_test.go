@@ -10,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/SimonWaldherr/tinySQL/internal/resources"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -111,8 +112,8 @@ func TestFilteredVectorHeapParallelLargeK(t *testing.T) {
 	for i := range allowed {
 		allowed[i] = i * 2
 	}
-	if vecSearchWorkerCount(len(allowed), 3) != 2 {
-		t.Fatal("fixture must exercise the parallel merge")
+	if got, want := vecSearchWorkerCount(len(allowed), 3), resources.Workers(); got != want {
+		t.Fatalf("scan uses %d workers, want %d", got, want)
 	}
 	query := []float64{1, 0, 0}
 	distance := buildVecDistanceFunc("l2", query, 0)

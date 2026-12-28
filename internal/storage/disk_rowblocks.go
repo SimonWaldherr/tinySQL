@@ -50,11 +50,11 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
-	"runtime"
 	"sync"
 	"sync/atomic"
 
 	"github.com/SimonWaldherr/tinySQL/internal/bson"
+	"github.com/SimonWaldherr/tinySQL/internal/resources"
 )
 
 var rowBlockMagic = [8]byte{0, 'T', 'S', 'Q', 'L', 'R', 'B', '1'}
@@ -75,8 +75,17 @@ var (
 	// so that a table of rows the estimate undervalues cannot put its whole
 	// content into one message.
 	rowBlockMaxRows = 1 << 18
-	rowBlockWorkers = func() int { return runtime.GOMAXPROCS(0) }
+	rowBlockWorkers = func() int {
+		return rowBlockWorkerCount(resources.Workers(), resources.MemoryLimit())
+	}
 )
+
+// A writer can have two target-sized frames per worker in flight, plus
+// gob scratch and the source rows. Budget a quarter of the soft limit for
+// the frame window. Individual wide rows can exceed the target.
+func rowBlockWorkerCount(cpus int, limit int64) int {
+	return int(max(1, min(int64(cpus), limit/8/int64(rowBlockTargetBytes))))
+}
 
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 
@@ -500,27 +509,58 @@ func decodeRowBlockFile(r io.Reader) (diskTable, error) {
 		rows = make([][]any, total)
 	}
 
-	workers := min(rowBlockWorkers(), len(hdr.BlockRows))
-	if workers < 1 {
-		workers = 1
-	}
-	var (
-		wg       sync.WaitGroup
-		failed   atomic.Pointer[error]
-		buffers  = make(chan []byte, min(workers+1, len(hdr.BlockRows)))
-		jobs     = make(chan blockJob)
-		fail     = func(err error) { failed.CompareAndSwap(nil, &err) }
-		decodeAt = func(idx int, data []byte) error {
-			var blk diskRowBlock
-			if err := decodeFramePayload(data, compressed, &blk); err != nil {
-				return fmt.Errorf("%w: block %d: %v", errRowBlockCorrupt, idx, err)
-			}
-			if len(blk.Rows) != hdr.BlockRows[idx] {
-				return fmt.Errorf("%w: block %d holds %d rows, header says %d", errRowBlockCorrupt, idx, len(blk.Rows), hdr.BlockRows[idx])
-			}
-			copy(rows[offsets[idx]:], blk.Rows)
-			return nil
+	decodeAt := func(idx int, data []byte) error {
+		// Decode into the final row headers. Clip capacity at the next
+		// block so a bad count cannot overwrite another worker's range.
+		start, end := offsets[idx], offsets[idx+1]
+		blk := diskRowBlock{Rows: rows[start:start:end]}
+		if err := decodeFramePayload(data, compressed, &blk); err != nil {
+			return fmt.Errorf("%w: block %d: %v", errRowBlockCorrupt, idx, err)
 		}
+		if len(blk.Rows) != hdr.BlockRows[idx] {
+			return fmt.Errorf("%w: block %d holds %d rows, header says %d", errRowBlockCorrupt, idx, len(blk.Rows), hdr.BlockRows[idx])
+		}
+		if &blk.Rows[0] != &rows[start] {
+			copy(rows[start:end], blk.Rows)
+		}
+		return nil
+	}
+	workers := min(rowBlockWorkers(), len(hdr.BlockRows))
+	if workers <= 1 {
+		// A single worker can reuse the same frame immediately, without
+		// queuing a spare read buffer or handing work to another goroutine.
+		var buffer []byte
+		for i := range hdr.BlockRows {
+			data, _, err := readFrameInto(r, blockBinding(headerCRC, i), buffer)
+			if err != nil {
+				return diskTable{}, fmt.Errorf("block %d of %d: %w", i, len(hdr.BlockRows), err)
+			}
+			if err := decodeAt(i, data); err != nil {
+				return diskTable{}, err
+			}
+			buffer = reusableFramePayload(data)
+		}
+	} else if err := readBlocksParallel(r, headerCRC, len(hdr.BlockRows), workers, decodeAt); err != nil {
+		return diskTable{}, err
+	}
+	var extra [1]byte
+	if _, err := io.ReadFull(r, extra[:]); err == nil {
+		return diskTable{}, fmt.Errorf("%w: data after the last block", errRowBlockCorrupt)
+	} else if err != io.EOF {
+		return diskTable{}, fmt.Errorf("check end of row-block file: %w", err)
+	}
+	dt := hdr.Table
+	dt.Rows = rows
+	return dt, nil
+}
+
+func readBlocksParallel(r io.Reader, headerCRC uint32, blocks, workers int, decodeAt func(int, []byte) error) error {
+	var (
+		wg      sync.WaitGroup
+		failed  atomic.Pointer[error]
+		buffers = make(chan []byte, min(workers+1, blocks))
+		jobs    = make(chan blockJob)
+		fail    = func(err error) { failed.CompareAndSwap(nil, &err) }
 	)
 	// Each worker owns its payload through decoding, with one spare for the
 	// reader to fill while workers are busy. Decoded rows own their values.
@@ -542,13 +582,13 @@ func decodeRowBlockFile(r io.Reader) (diskTable, error) {
 		}()
 	}
 	var readErr error
-	for i := range hdr.BlockRows {
+	for i := range blocks {
 		if failed.Load() != nil {
 			break
 		}
 		data, _, err := readFrameInto(r, blockBinding(headerCRC, i), <-buffers)
 		if err != nil {
-			readErr = fmt.Errorf("block %d of %d: %w", i, len(hdr.BlockRows), err)
+			readErr = fmt.Errorf("block %d of %d: %w", i, blocks, err)
 			break
 		}
 		jobs <- blockJob{idx: i, data: data}
@@ -556,20 +596,12 @@ func decodeRowBlockFile(r io.Reader) (diskTable, error) {
 	close(jobs)
 	wg.Wait()
 	if readErr != nil {
-		return diskTable{}, readErr
+		return readErr
 	}
 	if e := failed.Load(); e != nil {
-		return diskTable{}, *e
+		return *e
 	}
-	var extra [1]byte
-	if _, err := io.ReadFull(r, extra[:]); err == nil {
-		return diskTable{}, fmt.Errorf("%w: data after the last block", errRowBlockCorrupt)
-	} else if err != io.EOF {
-		return diskTable{}, fmt.Errorf("check end of row-block file: %w", err)
-	}
-	dt := hdr.Table
-	dt.Rows = rows
-	return dt, nil
+	return nil
 }
 
 // blockJob is one frame payload waiting for a decode worker.

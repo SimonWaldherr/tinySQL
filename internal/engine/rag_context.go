@@ -6,10 +6,8 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"os"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"unsafe"
@@ -65,15 +63,8 @@ var (
 	ragContextIndexCacheMu       sync.RWMutex
 	ragContextIndexCache         = make(map[ragContextIndexCacheKey]ragContextIndexCacheEntry)
 	ragContextIndexCacheBytes    uint64
-	ragContextIndexCacheMaxBytes = ragContextCacheLimit()
+	ragContextIndexCacheMaxBytes = retrievalCacheLimit("TINYSQL_RAG_CACHE_CONTEXT_BYTES", ragContextIndexCacheDefaultBytes)
 )
-
-func ragContextCacheLimit() uint64 {
-	if limit, err := strconv.ParseUint(os.Getenv("TINYSQL_RAG_CACHE_CONTEXT_BYTES"), 10, 64); err == nil {
-		return limit
-	}
-	return ragContextIndexCacheDefaultBytes
-}
 
 // purgeRAGContextCachesFor drops cached neighbor indexes for one table, called
 // from DROP TABLE. Purging is always safe: the index rebuilds lazily.

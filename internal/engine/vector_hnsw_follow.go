@@ -5,9 +5,9 @@ package engine
 
 import (
 	"context"
-	"runtime"
 	"sync/atomic"
 
+	"github.com/SimonWaldherr/tinySQL/internal/resources"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -238,7 +238,7 @@ func vecHNSWApplyRemovals(idx *vecHNSWIndex, cache vecSearchColumnCacheEntry, de
 			}
 		}
 	}
-	if workers := min(runtime.GOMAXPROCS(0), max(1, built/vecHNSWFollowChunk)); workers > 1 {
+	if workers := min(resources.Workers(), max(1, built/vecHNSWFollowChunk)); workers > 1 {
 		ftsRunWorkers(workers, remap)
 	} else {
 		remap()

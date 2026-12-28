@@ -31,11 +31,8 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"os"
-	"runtime"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +41,7 @@ import (
 
 	"github.com/SimonWaldherr/tinySQL/internal/engine/search"
 	"github.com/SimonWaldherr/tinySQL/internal/engine/sqlval"
+	"github.com/SimonWaldherr/tinySQL/internal/resources"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -423,7 +421,7 @@ var (
 	vecSearchColumnCacheMu       sync.RWMutex
 	vecSearchColumnCache         = make(map[vecSearchColumnCacheKey]vecColumnCacheRecord)
 	vecSearchColumnCacheBytes    uint64
-	vecSearchColumnCacheMaxBytes = vecColumnCacheLimit()
+	vecSearchColumnCacheMaxBytes = retrievalCacheLimit("TINYSQL_RAG_CACHE_VECTOR_COLUMN_BYTES", vecColumnCacheDefaultBytes)
 	// vecSearchColumnBuilds coalesces concurrent cold reads for the same
 	// vector column. Without it, a RAG request burst can make every caller
 	// scan and normalize the whole column before any one cache entry wins.
@@ -438,13 +436,6 @@ var (
 	// VEC_SEARCH/RAG_SEARCH call still contends on the same single mutex).
 	vecSearchColumnCacheSnapshot atomic.Pointer[map[vecSearchColumnCacheKey]vecSearchColumnCacheEntry]
 )
-
-func vecColumnCacheLimit() uint64 {
-	if bytes, err := strconv.ParseUint(os.Getenv("TINYSQL_RAG_CACHE_VECTOR_COLUMN_BYTES"), 10, 64); err == nil {
-		return bytes
-	}
-	return vecColumnCacheDefaultBytes
-}
 
 func init() {
 	empty := make(map[vecSearchColumnCacheKey]vecSearchColumnCacheEntry)
@@ -909,7 +900,7 @@ func vecBuildWorkerCount(rows int) int {
 	if rows < vecBuildParallelMinRows {
 		return 1
 	}
-	return min(runtime.GOMAXPROCS(0), rows/vecBuildChunkRows)
+	return min(resources.Workers(), rows/vecBuildChunkRows)
 }
 
 // Size BLOBs during the first pass, then widen their coordinates directly
@@ -1317,7 +1308,7 @@ func vecSearchWorkerCount(rows, dims int) int {
 	if rows < vecSearchParallelMinRows || dims == 0 {
 		return 1
 	}
-	workers := runtime.GOMAXPROCS(0)
+	workers := resources.Workers()
 	if workers < 2 {
 		return 1
 	}

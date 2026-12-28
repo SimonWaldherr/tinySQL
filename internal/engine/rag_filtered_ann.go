@@ -2,8 +2,6 @@ package engine
 
 import (
 	"context"
-	"os"
-	"strconv"
 	"sync"
 	"unsafe"
 
@@ -50,14 +48,7 @@ var ragFilteredANNCache = struct {
 }{
 	entries:  make(map[ragFilteredANNKey]ragFilteredANNCacheEntry),
 	builds:   make(map[ragFilteredANNKey]*ragFilteredANNBuildCall),
-	maxBytes: ragFilteredANNCacheLimit(),
-}
-
-func ragFilteredANNCacheLimit() uint64 {
-	if bytes, err := strconv.ParseUint(os.Getenv("TINYSQL_RAG_CACHE_FILTERED_ANN_BYTES"), 10, 64); err == nil {
-		return bytes
-	}
-	return ragFilteredANNDefaultBytes
+	maxBytes: retrievalCacheLimit("TINYSQL_RAG_CACHE_FILTERED_ANN_BYTES", ragFilteredANNDefaultBytes),
 }
 
 func getRAGFilteredANNIndex(ctx context.Context, tenant string, table *storage.Table, colIdx int, metric string, dims int, filter *ragRowFilter, cache vecSearchColumnCacheEntry) (*vecHNSWIndex, error) {

@@ -3,9 +3,7 @@ package engine
 import (
 	"context"
 	"math"
-	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,9 +46,6 @@ type vecIndexCacheKey struct {
 	colIdx int
 	metric string
 }
-
-// vecIndexBuildCall lets index waiters wait for a build without owning it.
-type vecIndexBuildCall struct{ done chan struct{} }
 
 type vecHNSWBuildCall struct {
 	done  chan struct{}
@@ -212,7 +207,7 @@ var (
 	vecIVFCacheMu       sync.RWMutex
 	vecIVFCache         = make(map[vecIndexCacheKey]*vecIVFIndex)
 	vecIVFCacheBytes    uint64
-	vecIVFCacheMaxBytes = vecIVFCacheLimit()
+	vecIVFCacheMaxBytes = retrievalCacheLimit("TINYSQL_RAG_CACHE_IVF_BYTES", vecIVFCacheDefaultBytes)
 	// vecIVFBuilds coalesces concurrent cold IVF builds for the same
 	// (tenant, table, colIdx, metric) key, mirroring vecSearchColumnBuilds in
 	// vector_search.go. Keying the in-flight-build map by the same cache key
@@ -231,27 +226,13 @@ var (
 	vecHNSWCacheMu       sync.RWMutex
 	vecHNSWCache         = make(map[vecIndexCacheKey]*vecHNSWIndex)
 	vecHNSWCacheBytes    uint64
-	vecHNSWCacheMaxBytes = vecHNSWCacheLimit()
+	vecHNSWCacheMaxBytes = retrievalCacheLimit("TINYSQL_RAG_CACHE_HNSW_BYTES", vecHNSWCacheDefaultBytes)
 	vecHNSWBuilds        = make(map[vecIndexCacheKey]*vecHNSWBuildCall)
 )
 
 func init() {
 	empty := make(map[vecIndexCacheKey]*vecIVFIndex)
 	vecIVFCacheSnapshot.Store(&empty)
-}
-
-func vecIVFCacheLimit() uint64 {
-	if bytes, err := strconv.ParseUint(os.Getenv("TINYSQL_RAG_CACHE_IVF_BYTES"), 10, 64); err == nil {
-		return bytes
-	}
-	return vecIVFCacheDefaultBytes
-}
-
-func vecHNSWCacheLimit() uint64 {
-	if bytes, err := strconv.ParseUint(os.Getenv("TINYSQL_RAG_CACHE_HNSW_BYTES"), 10, 64); err == nil {
-		return bytes
-	}
-	return vecHNSWCacheDefaultBytes
 }
 
 // publishVecIVFCacheSnapshotLocked refreshes the lock-free snapshot from the

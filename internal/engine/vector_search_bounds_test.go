@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/SimonWaldherr/tinySQL/internal/resources"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -47,8 +48,8 @@ func TestVecSearchParallelLargeKIsBounded(t *testing.T) {
 	previous := runtime.GOMAXPROCS(2)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 	const rows = 4096
-	if vecSearchWorkerCount(rows, 2) != 2 {
-		t.Fatal("fixture must use the parallel merge")
+	if got, want := vecSearchWorkerCount(rows, 2), resources.Workers(); got != want {
+		t.Fatalf("scan uses %d workers, want %d", got, want)
 	}
 	db := makeVecSearchBenchmarkTable(rows, 2)
 	table, err := db.Get("default", "vec_docs")

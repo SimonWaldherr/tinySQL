@@ -22,12 +22,12 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 
+	"github.com/SimonWaldherr/tinySQL/internal/resources"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -119,17 +119,16 @@ type geoGridIndex struct {
 	// subtracting holes whose signed areas almost cancel the exterior.
 	// Keep these rows available to centroid queries separately.
 	centroidOutliers []int32
+	postingBytes     uint64
+	cacheBytes       uint64
 }
 
 var (
-	geoGridCacheMu sync.RWMutex
-	geoGridCache   = make(map[geoIndexCacheKey]*geoGridIndex)
-	// geoGridBuilds coalesces concurrent cold index builds for the same
-	// (tenant, table, colIdx) key, mirroring vecIVFBuilds/vecHNSWBuilds
-	// (vector_index.go) -- reusing the exact same vecIndexBuildCall type,
-	// since the coalescing pattern (a done channel guarding one in-flight
-	// build) has nothing vector-specific about it.
-	geoGridBuilds = make(map[geoIndexCacheKey]*vecIndexBuildCall)
+	geoGridCacheMu       sync.RWMutex
+	geoGridCache         = make(map[geoIndexCacheKey]*geoGridIndex)
+	geoGridCacheBytes    uint64
+	geoGridCacheMaxBytes = cacheByteLimit("TINYSQL_GEO_CACHE_BYTES", uint64(resources.MemoryLimit())/16)
+	geoGridBuilds        = make(map[geoIndexCacheKey]*geoGridBuild)
 )
 
 // purgeGeoGridCachesFor drops every cached grid index for one table, the
@@ -140,7 +139,7 @@ func purgeGeoGridCachesFor(tenant, table string) {
 	geoGridCacheMu.Lock()
 	for k := range geoGridCache {
 		if k.tenant == tenant && k.table == table {
-			delete(geoGridCache, k)
+			deleteGeoGridLocked(k)
 		}
 	}
 	geoGridCacheMu.Unlock()
@@ -176,24 +175,30 @@ func getGeoGridIndex(ctx context.Context, tenant string, table *storage.Table, c
 			geoGridCacheMu.Unlock()
 			select {
 			case <-call.done:
+				// Share even a grid too large to retain. The same key may refer
+				// to a different database, or the builder may have been canceled.
+				if idx := call.idx; idx != nil && idx.table == table && idx.version == table.Version {
+					return idx, nil
+				}
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
 			continue
 		}
-		call := &vecIndexBuildCall{done: make(chan struct{})}
+		call := &geoGridBuild{done: make(chan struct{})}
 		geoGridBuilds[key] = call
 		geoGridCacheMu.Unlock()
 
 		idx, err := buildGeoGridIndex(ctx, table, colIdx)
+		if err == nil {
+			idx.cacheBytes = idx.estimatedBytes(key)
+		}
 
 		geoGridCacheMu.Lock()
 		delete(geoGridBuilds, key)
 		if err == nil {
-			if _, exists := geoGridCache[key]; !exists {
-				evictOverCap(geoGridCache, geoGridCacheMaxEntries)
-			}
-			geoGridCache[key] = idx
+			call.idx = idx
+			putGeoGridLocked(key, idx)
 		}
 		close(call.done)
 		geoGridCacheMu.Unlock()
@@ -212,7 +217,7 @@ const geoGridParallelMinRows = 4096
 // depend on order). It returns the union and the number of indexed rows.
 func (idx *geoGridIndex) scanRows(ctx context.Context, table *storage.Table, colIdx int) (geoEditBBox, int, error) {
 	n := len(table.Rows)
-	workers := min(runtime.GOMAXPROCS(0), n/geoGridParallelMinRows*2, 16)
+	workers := min(resources.Workers(), n/geoGridParallelMinRows*2, 16)
 	if workers <= 1 {
 		return idx.scanRange(ctx, table, colIdx, 0, n)
 	}
@@ -399,7 +404,9 @@ func buildGeoGridIndex(ctx context.Context, table *storage.Table, colIdx int) (*
 
 func (idx *geoGridIndex) buildColumns() {
 	keys := make([]geoCellID, 0, len(idx.cells))
-	for key := range idx.cells {
+	idx.postingBytes = 0
+	for key, rows := range idx.cells {
+		idx.postingBytes += 4 * uint64(cap(rows))
 		keys = append(keys, key)
 	}
 	sort.Slice(keys, func(i, j int) bool {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SimonWaldherr/tinySQL/internal/resources"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -736,6 +737,10 @@ func sysVariablesRows(env ExecEnv) []Row {
 		{"storage_mode", env.db.StorageMode().String()},
 		{"pid", fmt.Sprintf("%d", os.Getpid())},
 		{"max_procs", fmt.Sprintf("%d", runtime.GOMAXPROCS(0))},
+		{"max_workers", fmt.Sprintf("%d", resources.Workers())},
+		{"startup_memory_limit_bytes", fmt.Sprintf("%d", resources.MemoryLimit())},
+		{"vector_column_cache_max_bytes", fmt.Sprintf("%d", vecSearchColumnCacheMaxBytes)},
+		{"geo_cache_max_bytes", fmt.Sprintf("%d", geoGridCacheMaxBytes)},
 		{"num_cpu", fmt.Sprintf("%d", runtime.NumCPU())},
 	}
 	if cfg := env.db.Config(); cfg != nil {

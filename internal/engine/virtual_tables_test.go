@@ -423,6 +423,8 @@ func TestSysVariables(t *testing.T) {
 	wantKeys := map[string]bool{
 		"version": false, "go_version": false, "os": false,
 		"arch": false, "storage_mode": false, "pid": false,
+		"max_workers": false, "startup_memory_limit_bytes": false,
+		"vector_column_cache_max_bytes": false, "geo_cache_max_bytes": false,
 	}
 	for _, r := range rs.Rows {
 		if key, ok := r["name"].(string); ok {

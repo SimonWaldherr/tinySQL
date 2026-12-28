@@ -3,9 +3,9 @@ package engine
 import (
 	"context"
 	"errors"
-	"runtime"
 
 	"github.com/SimonWaldherr/tinySQL/internal/engine/search"
+	"github.com/SimonWaldherr/tinySQL/internal/resources"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -80,7 +80,7 @@ func ragVecTopKTableRows(ctx context.Context, table *storage.Table, col int, all
 	// Native rows require chasing cell pointers across the table. Use
 	// shorter ranges than a packed scan for wide embeddings.
 	if workers > 1 && dims >= 64 {
-		workers = min(runtime.GOMAXPROCS(0), (len(allowed)+1023)/1024)
+		workers = min(resources.Workers(), (len(allowed)+1023)/1024)
 	}
 	if workers > 1 {
 		hits, err = ragParallelVectorScan(len(allowed), k, workers, func(start, end int) (vecScoredHeap, error) {

@@ -31,12 +31,12 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 
+	"github.com/SimonWaldherr/tinySQL/internal/resources"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -53,7 +53,7 @@ func ftsScanWorkerCount(docs int) int {
 	if docs < ftsScanParallelMinDocs {
 		return 1
 	}
-	workers := runtime.GOMAXPROCS(0)
+	workers := resources.Workers()
 	if workers < 2 {
 		return 1
 	}

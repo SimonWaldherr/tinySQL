@@ -888,3 +888,58 @@ func TestOpenDBRefusesRowBlockFilesWhereTheyCannotApply(t *testing.T) {
 		_ = db.Close()
 	}
 }
+
+func TestRowBlockWorkerBudget(t *testing.T) {
+	for _, tc := range []struct {
+		cpus int
+		mib  int64
+		want int
+	}{
+		{8, 0, 1}, {4, 192, 1}, {4, 511, 1}, {4, 512, 2}, {8, 1024, 4}, {1, 4096, 1}, {2, 4096, 2},
+	} {
+		if got := rowBlockWorkerCount(tc.cpus, tc.mib<<20); got != tc.want {
+			t.Fatalf("%d CPUs, %d MiB: got %d workers, want %d", tc.cpus, tc.mib, got, tc.want)
+		}
+	}
+}
+
+// Use valid checksums but lie about the number of rows in the first
+// frame. Neither decoding path may write into its neighbor's row headers.
+func TestRowBlockDecodeBoundaries(t *testing.T) {
+	for _, workers := range []int{1, 2} {
+		setRowBlockTuning(t, 1024, workers)
+		for _, gzip := range []bool{false, true} {
+			for _, n := range []int{0, 1, 2, 3} {
+				var buf bytes.Buffer
+				prefix := append([]byte(nil), rowBlockMagic[:]...)
+				prefix = append(prefix, 0)
+				if gzip {
+					prefix[8] = rowBlockFlagGzip
+				}
+				buf.Write(prefix)
+				frame := func(binding []byte, value any) uint32 {
+					data, err := encodeFramePayload(value, gzip)
+					if err != nil {
+						t.Fatal(err)
+					}
+					crc, err := writeFrame(&buf, binding, data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return crc
+				}
+				crc := frame(prefix, diskRowBlockHeader{BlockRows: []int{2, 1}})
+				frame(blockBinding(crc, 0), diskRowBlock{Rows: [][]any{{1}, {2}, {3}}[:n]})
+				frame(blockBinding(crc, 1), diskRowBlock{Rows: [][]any{{4}}})
+				got, err := decodeRowBlockFile(&buf)
+				if n == 2 {
+					if err != nil || !reflect.DeepEqual(got.Rows, [][]any{{1}, {2}, {4}}) {
+						t.Fatalf("workers=%d gzip=%v rows=%v err=%v", workers, gzip, got.Rows, err)
+					}
+				} else if !errors.Is(err, errRowBlockCorrupt) {
+					t.Fatalf("workers=%d gzip=%v count=%d err=%v", workers, gzip, n, err)
+				}
+			}
+		}
+	}
+}

@@ -155,8 +155,8 @@ func TestFTSParallelTokenizeWrapsRowStamps(t *testing.T) {
 // The parallel build is what ftsExtendPersistent now produces for large fresh
 // indexes; extending it append-only must match a sequential fresh build too.
 func TestFTSParallelBuildExtendsLikeSequential(t *testing.T) {
-	if runtime.GOMAXPROCS(0) < 2 {
-		t.Skip("needs GOMAXPROCS >= 2 to take the parallel path")
+	if ftsBuildWorkerCount(6000) < 2 {
+		t.Skip("needs two workers to take the parallel path")
 	}
 	table := ftsParallelBuildCorpus(6000)
 	cols := []int{0, 1}
