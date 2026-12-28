@@ -221,7 +221,13 @@ func TestNumericBandsSplitAndRemove(t *testing.T) {
 			if len(b.nodes) == 0 || !slices.IsSortedFunc(b.nodes, compareBandNodes) {
 				t.Fatalf("empty or disordered band %d", i)
 			}
-			for _, n := range b.nodes {
+			if len(b.nodes) != len(b.y) {
+				t.Fatalf("band %d has %d nodes and %d coordinates", i, len(b.nodes), len(b.y))
+			}
+			for j, n := range b.nodes {
+				if b.y[j] != numericKeyPayload(n.key[numericComponentLen:]) {
+					t.Fatalf("stale coordinate in band %d at %d", i, j)
+				}
 				if list.bandForKey(n.key) != i || numericKeyPayload(n.key) < b.lo {
 					t.Fatalf("key %x outside band %d", n.key, i)
 				}

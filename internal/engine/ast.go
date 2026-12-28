@@ -340,7 +340,8 @@ type Insert struct {
 	OnConflictDoNothing bool
 	OnConflict          *OnConflictClause
 	Returning           []SelectItem
-	stagedRows          [][]any // typed rows supplied by FLUSH INSERTS
+	stagedRows          [][]any // owned typed rows for bulk append
+	batch               *insertBatch
 }
 
 // FlushInserts represents FLUSH INSERTS [INTO] table.

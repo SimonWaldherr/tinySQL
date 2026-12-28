@@ -49,6 +49,40 @@ class ConnectionTests(unittest.TestCase):
         view = memoryview(b"abcdef")[::2]
         self.assertEqual(self.conn.execute("SELECT ?", (view,)).fetchone()[0], b"ace")
 
+    def test_query_column(self):
+        db = self.conn
+        db.execute("CREATE TABLE p (id INT, payload BLOB)")
+        db.begin()
+        db.executemany("INSERT INTO p VALUES (?, ?)", [(1, None), (2, b"abc")])
+        db.row_factory = tinysql.dict_row
+        self.assertEqual(db.query_column("SELECT id FROM p ORDER BY id DESC"), [2, 1])
+        self.assertEqual(db.query_column("SELECT payload FROM p WHERE id >= :n ORDER BY id", {"n": 1}),
+                         [None, b"abc"])
+        self.assertEqual(db.query_column("SELECT id FROM p WHERE id > ?", (2,)), [])
+        with self.assertRaises(tinysql.ProgrammingError):
+            db.query_column("SELECT * FROM p WHERE id > 2")
+        with self.assertRaises(tinysql.ProgrammingError):
+            db.query_column("DELETE FROM p")
+        self.assertEqual(db.query_column("SELECT COUNT(*) FROM p"), [2])
+        self.assertTrue(db.in_transaction)
+        db.rollback()
+        self.assertEqual(db.query_column("SELECT id FROM p"), [])
+        for value in (3.0, -0.0, 1e-20, 1e30):
+            result = db.query_column("SELECT ?", (value,))[0]
+            self.assertIsInstance(result, float)
+            self.assertEqual(result.hex(), value.hex())
+
+    def test_cursor_iteration_tracks_position(self):
+        cur = self.conn.execute("SELECT 1")
+        it = iter(cur)
+        self.assertEqual(next(it), (1,))
+        cur.execute("SELECT 2")
+        self.assertEqual(next(it), (2,))
+        self.assertIsNone(cur.fetchone())
+        cur.close()
+        with self.assertRaises(tinysql.InterfaceError):
+            next(it)
+
     def test_packed_records(self):
         db = self.conn
         db.execute("CREATE TABLE p (id INT, lat FLOAT, lon FLOAT)")

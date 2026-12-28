@@ -46,8 +46,8 @@ func executePacked(id uint64, query string, data []byte, dimensions uint32) (res
 			}
 		}
 
-		// database/sql consumes each argument list synchronously. The driver's
-		// parameter checker detaches BLOBs before the next record is bound.
+		// Each argument list is consumed synchronously. Both insertion
+		// paths detach BLOBs before the borrowed input is released.
 		var args [3]any
 		return runBatch(d, query, count, func(i int) []any {
 			row := data[i*stride : (i+1)*stride : (i+1)*stride]

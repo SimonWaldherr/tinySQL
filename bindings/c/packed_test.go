@@ -80,3 +80,79 @@ func TestPackedPoints(t *testing.T) {
 		t.Fatalf("point: %+v, %v", rows, err)
 	}
 }
+
+func TestPackedBatchOwnsRowsAndRespectsSavepoints(t *testing.T) {
+	id := testDatabase(t)
+	exec := func(query string) {
+		t.Helper()
+		if _, err := runSQL(id, query, "", modeExec); err != nil {
+			t.Fatal(query, err)
+		}
+	}
+	exec("CREATE TABLE v (id INT, vec BLOB)")
+	exec("BEGIN")
+	const insert = "INSERT INTO v (id, vec) VALUES (?, ?)"
+	var data []byte
+	for i := range 130 {
+		data = binary.LittleEndian.AppendUint64(data, uint64(i))
+		data = binary.LittleEndian.AppendUint32(data, math.Float32bits(float32(i)))
+	}
+	appendBlock := func() {
+		t.Helper()
+		r, err := executePacked(id, insert, data, 1)
+		if err != nil || !r.InTransaction || r.RowsAffected != 130 || r.Statements != 130 {
+			t.Fatalf("batch: %+v, %v", r, err)
+		}
+	}
+	appendBlock()
+	exec("SAVEPOINT loaded")
+	appendBlock()
+	clear(data)
+	exec("ROLLBACK TO loaded")
+	rows, err := runSQL(id, "SELECT id,vec FROM v ORDER BY id", "", modeQuery)
+	if err != nil || len(rows.Rows) != 130 {
+		t.Fatalf("after rollback to savepoint: %d rows, %v", len(rows.Rows), err)
+	}
+	for i, row := range rows.Rows {
+		if row[0] != int64(i) || binary.LittleEndian.Uint32(row[1].([]byte)) != math.Float32bits(float32(i)) {
+			t.Fatalf("row %d: %v", i, row)
+		}
+	}
+	exec("ROLLBACK")
+	if r, err := runSQL(id, "SELECT id FROM v", "", modeQuery); err != nil || len(r.Rows) != 0 {
+		t.Fatalf("rollback: %+v, %v", r, err)
+	}
+}
+
+func TestPackedBatchSchemaAndColumnOrder(t *testing.T) {
+	id := testDatabase(t)
+	const insert = "INSERT INTO p VALUES (?, ?, ?)"
+	var data []byte
+	for i := range 2 {
+		data = binary.LittleEndian.AppendUint64(data, uint64(i))
+		data = binary.LittleEndian.AppendUint64(data, math.Float64bits(1.25))
+		data = binary.LittleEndian.AppendUint64(data, math.Float64bits(-3.5))
+	}
+	if _, err := executeScript(id, "CREATE TABLE p (id INT, x FLOAT, y FLOAT)"); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{insert, "INSERT INTO p (id,y,x) VALUES (?, ?, ?)"} {
+		if r, err := executePacked(id, query, data, 0); err != nil || r.RowsAffected != 2 {
+			t.Fatalf("%s: %+v, %v", query, r, err)
+		}
+	}
+	r, err := runSQL(id, "SELECT x,y FROM p WHERE id=1 ORDER BY x", "", modeQuery)
+	if err != nil || len(r.Rows) != 2 || r.Rows[0][0] != -3.5 || r.Rows[0][1] != 1.25 || r.Rows[1][0] != 1.25 || r.Rows[1][1] != -3.5 {
+		t.Fatalf("column order: %+v, %v", r, err)
+	}
+	// Reuse exactly the cached SQL text against a different schema.
+	if _, err := executeScript(id, "DROP TABLE p; CREATE TABLE p (id INT CHECK (id < 1), x FLOAT, y FLOAT)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executePacked(id, insert, data, 0); err == nil || !strings.Contains(err.Error(), "row 1:") {
+		t.Fatalf("CHECK: %v", err)
+	}
+	if r, err := runSQL(id, "SELECT id FROM p", "", modeQuery); err != nil || len(r.Rows) != 1 || r.Rows[0][0] != int64(0) {
+		t.Fatalf("earlier row lost: %+v, %v", r, err)
+	}
+}

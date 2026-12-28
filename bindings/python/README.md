@@ -165,3 +165,23 @@ immutable bytes containing consecutive Int64 IDs and 64-component Float32
 vectors. Omit `dimensions` for two Float64 coordinates per ID. See
 [packed imports](../../docs/language-bindings.md#packed-gis-and-embedding-imports)
 for the little-endian layouts and NumPy example.
+
+## Fetching one column
+
+Use `query_column` when a SELECT returns a list of IDs or scores. This
+skips cursor and Row construction and ignores `row_factory`. The result
+is fully materialized, including an empty list for zero matches. The
+statement must start with SELECT and project exactly one column.
+
+```python
+conn.execute("CREATE INDEX coords ON points(lat, lon)")
+ids = conn.query_column(
+    "SELECT id FROM points WHERE lat BETWEEN ? AND ? "
+    "AND lon BETWEEN ? AND ? ORDER BY id",
+    (48.0, 48.5, 11.0, 11.5),
+)
+```
+
+For bulk loading, create the index after inserting the points. See the
+[million-row comparison](../../docs/language-bindings.md#million-row-comparison)
+for timings and workload details.

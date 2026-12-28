@@ -184,6 +184,17 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 			}
 		}
 	}
+	if insert, ok := stmt.(*Insert); ok && insert.batch != nil {
+		rows := insert.batch.stage(plan, insert.Cols)
+		if rows == nil {
+			notifyTables = []storage.TableRef{}
+			return nil, ErrBatchUnsupported
+		}
+		// The entire block is owned and in schema order. Reuse the staged
+		// append path including its snapshot, invalidations and notifications.
+		stmt = &Insert{Table: insert.Table, stagedRows: rows}
+		plan.stmt = stmt
+	}
 	if flush != nil {
 		target := planTable(plan)
 		if target == nil {

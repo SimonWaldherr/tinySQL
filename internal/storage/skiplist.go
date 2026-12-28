@@ -519,7 +519,15 @@ func (s *SkipList) renumberAfterRemoval(removed []int) {
 		// Compact each band once even if a DELETE unlinks many keys.
 		for i := range s.bands {
 			b := &s.bands[i]
-			b.nodes = slices.DeleteFunc(b.nodes, func(n *skipListNode) bool { return len(n.rowIDs) == 0 })
+			kept := 0
+			for j, node := range b.nodes {
+				if len(node.rowIDs) != 0 {
+					b.nodes[kept], b.y[kept] = node, b.y[j]
+					kept++
+				}
+			}
+			clear(b.nodes[kept:])
+			b.nodes, b.y = b.nodes[:kept], b.y[:kept]
 		}
 		s.bands = slices.DeleteFunc(s.bands, func(b numericBand) bool { return len(b.nodes) == 0 })
 	}

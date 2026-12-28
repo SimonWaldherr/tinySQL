@@ -3,6 +3,7 @@
 package main
 
 import (
+	"math"
 	"strconv"
 	"unicode/utf8"
 )
@@ -66,4 +67,10 @@ func appendUint(dst []byte, v uint64) []byte { return strconv.AppendUint(dst, v,
 
 // appendFloat writes the shortest representation that parses back to the
 // same float64. Callers reject NaN and infinities first.
-func appendFloat(dst []byte, v float64) []byte { return strconv.AppendFloat(dst, v, 'g', -1, 64) }
+func appendFloat(dst []byte, v float64) []byte {
+	// Integer JSON decoders discard the sign of -0 before unwrapping REAL.
+	if v == 0 && math.Signbit(v) {
+		return append(dst, "-0.0"...)
+	}
+	return strconv.AppendFloat(dst, v, 'g', -1, 64)
+}

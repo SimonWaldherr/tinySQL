@@ -10,6 +10,7 @@ import (
 	"compress/gzip"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -20,9 +21,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	tsql "github.com/SimonWaldherr/tinySQL"
 	tsqldriver "github.com/SimonWaldherr/tinySQL/driver"
+	native "github.com/SimonWaldherr/tinySQL/internal/driver"
 	"github.com/SimonWaldherr/tinySQL/internal/errutil"
 	"github.com/SimonWaldherr/tinySQL/internal/sqlbind"
 	"github.com/SimonWaldherr/tinySQL/sqlutil"
@@ -493,42 +497,68 @@ func (d *database) withTransactionState(r response) response {
 }
 
 func queryRows(conn *sql.Conn, query string, args []any) (out response, err error) {
-	rows, err := conn.QueryContext(context.Background(), query, args...)
-	if err != nil {
-		return response{}, err
-	}
+	// The handle owns a pinned tinySQL connection. Drain its driver rows
+	// under one Raw call instead of locking and scanning each row again.
+	err = conn.Raw(func(raw any) error {
+		c := raw.(interface {
+			driver.QueryerContext
+			driver.NamedValueChecker
+		})
+		params := make([]driver.NamedValue, len(args))
+		for i, value := range args {
+			arg := &params[i]
+			arg.Ordinal, arg.Value = i+1, value
+			if named, ok := value.(sql.NamedArg); ok {
+				// Preserve database/sql's validation before the driver sees it.
+				if first, _ := utf8.DecodeRuneInString(named.Name); !unicode.IsLetter(first) {
+					return fmt.Errorf("name %q does not begin with a letter", named.Name)
+				}
+				arg.Name, arg.Value = named.Name, named.Value
+			}
+			if err := c.CheckNamedValue(arg); err != nil {
+				return err
+			}
+		}
+		rows, err := c.QueryContext(context.Background(), query, params)
+		if err != nil {
+			return err
+		}
+		out, err = collectRows(rows)
+		return err
+	})
+	return out, err
+}
+
+func collectRows(rows driver.Rows) (out response, err error) {
 	defer errutil.Close(rows, &err, "close query rows")
-	columns, err := rows.Columns()
-	if err != nil {
-		return response{}, err
-	}
+	columns := rows.Columns()
 	result := response{Columns: columns}
 	// Grow in whole-row blocks so scanning a new row never copies earlier
 	// cells. Start small for single-row lookups and cap the block size for
 	// wide projections. Publish only the populated part of the last block.
 	width := len(columns)
-	destinations := make([]any, width)
+	values := make([]driver.Value, width)
 	var blocks [][]any
 	var block []any
 	count := 0
 	blockRows := 1
-	for rows.Next() {
+	for {
+		if err := rows.Next(values); err == io.EOF {
+			break
+		} else if err != nil {
+			return response{}, err
+		}
 		if len(block) == 0 && width > 0 {
 			block = make([]any, blockRows*width)
 			blocks = append(blocks, block)
 			blockRows = min(blockRows*4, max(1, 2048/width))
 		}
-		for i := range destinations {
-			destinations[i] = &block[i]
-		}
-		if err := rows.Scan(destinations...); err != nil {
-			return response{}, err
+		// tinySQL's driverResultValue already returns owned BLOBs.
+		for i, value := range values {
+			block[i] = value
 		}
 		block = block[width:]
 		count++
-	}
-	if err := rows.Err(); err != nil {
-		return response{}, err
 	}
 	if width > 0 && count > 0 {
 		result.Rows = make([][]any, 0, count)
@@ -554,6 +584,11 @@ func executeBatch(id uint64, query, parameters string) (response, error) {
 }
 
 func runBatch(d *database, query string, count int, argsAt func(int) []any) (out response, err error) {
+	if used, err := native.TryInsertBatch(d.conn, query, count, argsAt); err != nil {
+		return response{}, err
+	} else if used {
+		return response{RowsAffected: int64(count), Statements: count}, nil
+	}
 	ctx := context.Background()
 	stmt, err := d.conn.PrepareContext(ctx, query)
 	if err != nil {

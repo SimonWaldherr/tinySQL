@@ -178,7 +178,9 @@ def _encode_parameter(value: Any) -> Any:
     if isinstance(value, float):
         if not math.isfinite(value):
             raise DataError("SQL REAL values must be finite")
-        return {"real": value}
+        # The JSON encoder keeps a decimal point or exponent for every
+        # float, including integral values and signed zero.
+        return value
     if isinstance(value, (bytes, bytearray, memoryview)):
         if isinstance(value, memoryview) and not value.c_contiguous:
             value = value.tobytes()
@@ -207,8 +209,7 @@ def _encode_parameters(parameters: Any) -> Any:
     return [_encode_parameter(v) for v in parameters]
 
 
-def _dumps(value: Any) -> str:
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+_dumps = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False).encode
 
 
 def _validate_text(value: str, label: str = "SQL") -> None:
@@ -391,6 +392,15 @@ class Cursor:
         return rows
 
     def __iter__(self) -> Iterator[Any]:
+        if type(self) is Cursor and self.row_factory is None:
+            while True:
+                if self._closed or not self.connection._handle:
+                    self._check()
+                pos = self._position
+                if pos >= len(self._rows):
+                    return
+                self._position = pos + 1
+                yield self._rows[pos]
         while True:
             row = self.fetchone()
             if row is None:
@@ -449,6 +459,18 @@ class Connection:
     def execute(self, sql: str, parameters: Any = None) -> Cursor:
         """Run one statement and return a cursor with its result."""
         return self.cursor().execute(sql, parameters)
+
+    def query_column(self, sql: str, parameters: Any = None) -> List[Any]:
+        """Return a single SELECT column as a list, bypassing row_factory."""
+        self._check()
+        _validate_text(sql)
+        if _first_word(sql) != "SELECT":
+            raise ProgrammingError("query_column requires a SELECT")
+        values = _encode_parameters(parameters)
+        result = self._call("TinySQLDatabaseQuery", sql, _dumps(values) if values else "")
+        if len(result.get("columns", ())) != 1:
+            raise ProgrammingError("query_column requires one result column")
+        return [row[0] for row in result.get("rows", ())]
 
     def executemany(self, sql: str, seq_of_parameters: Iterable[Any], *, batch_size: Optional[int] = None) -> Cursor:
         """Run parameter sequences in one native batch or bounded chunks."""

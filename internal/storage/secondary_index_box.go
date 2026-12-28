@@ -103,6 +103,9 @@ type numericBand struct {
 	lo    uint64
 	upper []byte
 	nodes []*skipListNode
+	// Parallel sorted coordinates avoid chasing a skip-list node and its
+	// key for every binary search probe. Row IDs stay on the mutable node.
+	y []uint64
 }
 
 func compareBandNodes(a, b *skipListNode) int {
@@ -116,6 +119,10 @@ func compareBandNodes(a, b *skipListNode) int {
 func newNumericBand(nodes []*skipListNode) numericBand {
 	b := numericBand{lo: numericKeyPayload(nodes[0].key), upper: nodes[len(nodes)-1].key, nodes: nodes}
 	slices.SortFunc(nodes, compareBandNodes)
+	b.y = make([]uint64, len(nodes), cap(nodes))
+	for i, n := range nodes {
+		b.y[i] = numericKeyPayload(n.key[numericComponentLen:])
+	}
 	return b
 }
 
@@ -158,6 +165,7 @@ func (s *SkipList) insertBandNode(node *skipListNode) {
 	b.lo = min(b.lo, numericKeyPayload(node.key))
 	j, _ := slices.BinarySearchFunc(b.nodes, node, compareBandNodes)
 	b.nodes = slices.Insert(b.nodes, j, node)
+	b.y = slices.Insert(b.y, j, numericKeyPayload(node.key[numericComponentLen:]))
 	if len(b.nodes) == 2*numericBandSize {
 		// Split in primary order so that no key can belong to both halves.
 		slices.SortFunc(b.nodes, func(a, b *skipListNode) int { return bytes.Compare(a.key, b.key) })
@@ -172,28 +180,29 @@ func (s *SkipList) removeBandNode(node *skipListNode) {
 	b := &s.bands[i]
 	j, _ := slices.BinarySearchFunc(b.nodes, node, compareBandNodes)
 	b.nodes = slices.Delete(b.nodes, j, j+1)
+	b.y = slices.Delete(b.y, j, j+1)
 	if len(b.nodes) == 0 {
 		s.bands = slices.Delete(s.bands, i, i+1)
 	}
 }
 
 func (s *SkipList) bandRange(lower, upper uint64, second *nextComponentFilter) []int {
-	out := make([]int, 0, 16)
+	out := make([]int, 0, 64)
 	start := sort.Search(len(s.bands), func(i int) bool { return numericKeyPayload(s.bands[i].upper) >= lower })
-	for _, b := range s.bands[start:] {
+	for i := start; i < len(s.bands); i++ {
+		b := &s.bands[i]
 		if b.lo > upper {
 			break
 		}
-		j := sort.Search(len(b.nodes), func(j int) bool {
-			return numericKeyPayload(b.nodes[j].key[numericComponentLen:]) >= second.lo
-		})
-		for _, node := range b.nodes[j:] {
-			if numericKeyPayload(node.key[numericComponentLen:]) > second.hi {
-				break
-			}
-			x := numericKeyPayload(node.key)
-			if x < lower || x > upper {
-				continue
+		covered := lower <= b.lo && numericKeyPayload(b.upper) <= upper
+		j, _ := slices.BinarySearch(b.y, second.lo)
+		for ; j < len(b.y) && b.y[j] <= second.hi; j++ {
+			node := b.nodes[j]
+			if !covered {
+				x := numericKeyPayload(node.key)
+				if x < lower || x > upper {
+					continue
+				}
 			}
 			out = append(out, node.rowIDs...)
 		}

@@ -280,7 +280,7 @@ Rust archive and Swift XCFramework together with the wrappers. Existing
 ABI 2 callers can continue to use their functions. Python can still load
 an ABI 2 library and raises `NotSupportedError` for packed imports on it.
 
-Each call prepares one SQL statement for a contiguous block of little-endian
+Each call applies one SQL statement to a contiguous block of little-endian
 records. There is no header or padding. Use positional placeholders in the
 same order as the record fields. Choose the layout with `dimensions`.
 
@@ -295,6 +295,15 @@ in the block before executing any of them. A later SQL error can leave
 earlier records applied. Wrap the calls in a transaction for atomicity.
 SQL error positions are zero-based within each block. The input is borrowed
 only for the call. Query results still use JSON.
+
+For large imports, start with blocks of 4,096 records and create the
+coordinate index after loading. Both packed and JSON batches can append
+a whole block in one write to an in-memory table. Use a single VALUES
+tuple with one `?` per column in schema order and matching native types.
+The engine checks the live schema under the write lock and copies BLOBs
+before returning. Secondary indexes, key constraints, CHECK clauses,
+triggers, expressions, RETURNING and durable storage use the ordinary
+per-record path. A batch that needs type conversion takes that path too.
 
 For a table `points(id INT, lat FLOAT, lon FLOAT)`, encode one point as follows.
 In an import loop, append complete records and submit a block at a time.
@@ -334,6 +343,59 @@ def import_vectors(db, ids, vectors):
 
 ### Million-row comparison
 
+Medians of three Python runs on an Apple M2 Max with four Go workers,
+SQLite 3.55.0 and in-memory databases. Each dataset contains one million
+records. Import includes reading blocks of 4,096 records from disk and
+committing. tinySQL uses packed input and default autocommit. SQLite uses
+`executemany` in one transaction. Index construction is timed separately.
+
+| Python workload | tinySQL | SQLite |
+| --- | ---: | ---: |
+| Import grid points | 0.1015 s | 0.5644 s |
+| Import jittered points | 0.0854 s | 0.5597 s |
+| Import 64-dimensional Float32 embeddings | 0.1792 s | 0.6803 s |
+| Build grid index | 0.1348 s | 4.1493 s |
+| Build jittered index | 0.3719 s | 4.4220 s |
+| Exact L2 top ten | 8.881 ms | 529.405 ms |
+
+For each window, both clients return a Python list of 64 ordered IDs.
+The grid has 1,000 × 1,000 cells. The second fixture places a point at
+a random offset inside each cell and shuffles insertion order. Both use
+coordinates exactly representable in Float32, so SQLite reads IDs directly
+from R*Tree. tinySQL uses `BETWEEN` on an index over `(lat, lon)`. The
+index caches the second coordinate alongside each node in large numeric
+bands, adding about eight bytes per distinct key plus spare capacity.
+
+| Python viewport | tinySQL `query_column` | tinySQL cursor | SQLite R*Tree cursor |
+| --- | ---: | ---: | ---: |
+| Grid | 26.75 µs | 42.37 µs | 43.33 µs |
+| Jittered | 28.92 µs | 47.08 µs | 34.08 µs |
+
+`query_column` skips Python Row objects. The regular cursor was slower
+than SQLite on jittered points. Each run checked every ID for 1,000
+timed windows per case. Query figures are medians of within-run medians
+after one warm-up. For vectors, all six ordered top-ten results per run
+matched. SQLite transfers BLOBs to Python for an exact NumPy 2.5.5 scan
+without a vector extension. tinySQL uses in-engine flat search.
+
+The separate Go benchmark uses prepared statements through `database/sql`,
+64 rotating windows and random insertion order on both datasets. With
+double-precision bounds, the SQLite query joins R*Tree hits to the base
+table for an exact coordinate check. One run of 4,096 queries per case
+on the same machine gave the following means. Each query validates all
+64 IDs in order. The SQLite driver is `modernc.org/sqlite` v1.64.0.
+
+| Go query | tinySQL | SQLite R*Tree |
+| --- | ---: | ---: |
+| Grid | 12.66 µs | 88.36 µs |
+| Jittered | 12.51 µs | 78.10 µs |
+
+```sh
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillion(Scattered)?Viewport$/^(tinySQL|SQLite-RTree)$' -benchtime=4096x -cpu=4 -count=1 -timeout=20m
+```
+
+### Earlier binding measurements at `65b6e79`
+
 Medians of three runs on an Apple M2 Max with four Go workers, release
 builds for Swift and Rust, and in-memory databases. Each client reads the
 same files in blocks of 4,096 records. Timings include file reads, input
@@ -371,9 +433,12 @@ the engine. Both paths returned identical ordered neighbors for six
 queries per run, including one warm-up. Query times are medians of the
 three within-run medians.
 
-To reproduce, build the bindings and install NumPy in the Python
+### Reproduction
+
+Build the bindings and install NumPy in the Python
 environment. Run each command from the repository root. Repeat with
-`--reuse` on the Python command to keep the fixtures.
+`--reuse` on the Python command to keep the fixtures. Add `--skip-json` for
+the packed-versus-SQLite comparison. The three files need 312 MB.
 
 ```sh
 make -C bindings/python build

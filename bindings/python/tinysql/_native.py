@@ -42,6 +42,9 @@ def _decode_value(obj: dict) -> Any:
     return obj
 
 
+_decoder = json.JSONDecoder(object_hook=_decode_value)
+
+
 class Library:
     """A loaded libtinysql shared library."""
 
@@ -94,7 +97,7 @@ class Library:
             payload = ctypes.string_at(pointer)
         finally:
             self._lib.TinySQLDatabaseFree(pointer)
-        result = json.loads(payload, object_hook=_decode_value)
+        result = _decoder.decode(payload.decode("utf-8"))
         error = result.get("error")
         if error:
             raise NativeError(error, bool(result.get("inTransaction", False)))
