@@ -34,9 +34,8 @@ type hfFixture struct {
 	metric  string
 	queries [][]float64
 	rng     *rand.Rand
-	live    []int          // sources that still exist
-	deleted map[int]bool   // ids that were deleted
-	vectors map[int]string // id -> vector literal of rows added by add
+	live    []int        // sources that still exist
+	deleted map[int]bool // ids that were deleted
 	nextID  int
 }
 
@@ -413,14 +412,14 @@ func TestVecHNSWFollowRenumbersDeltaRows(t *testing.T) {
 	}
 	f.exec(fmt.Sprintf(`UPDATE hf SET embedding = '%s' WHERE id = 900`, hfLiteral(moved)))
 	f.exec(fmt.Sprintf(`UPDATE hf SET embedding = '%s' WHERE id = 1000`, hfLiteral(moved)))
-	idx, cache := f.warm() // a refresh: two delta rows
+	idx, _ := f.warm() // a refresh: two delta rows
 	if len(idx.deltaRows) != 2 {
 		t.Fatalf("delta rows %v", idx.deltaRows)
 	}
 	// Remove sources before and including the second updated row.
 	f.exec(`DELETE FROM hf WHERE src = 3 OR src = 40 OR src = 125`) // 125*8 = 1000: removes id 1000
 	f.deleted[1000] = true
-	idx, cache = f.warm()
+	idx, cache := f.warm()
 	hnswCheckInvariants(t, idx, f.table, cache, "removal with delta rows")
 	// id 900 was at position 900, 16 rows (src 3 and 40 are before it) are gone.
 	wantRow := 900 - 16
@@ -988,7 +987,7 @@ func TestVecHNSWFollowWithDeltaRowsIsNotHydratedStaleAfterAReopen(t *testing.T) 
 		f.deleted[id] = true
 	}
 	followsBefore := vecHNSWFollowCount.Load()
-	idx, cache := f.warm()
+	idx, _ := f.warm()
 	if vecHNSWFollowCount.Load() != followsBefore+1 || len(idx.deltaRows) == 0 {
 		t.Fatalf("expected a followed graph with delta rows: follows %d, delta rows %v", vecHNSWFollowCount.Load()-followsBefore, idx.deltaRows)
 	}
@@ -1015,7 +1014,7 @@ func TestVecHNSWFollowWithDeltaRowsIsNotHydratedStaleAfterAReopen(t *testing.T) 
 	previous := vecPersistentHNSWHydrateHook
 	vecPersistentHNSWHydrateHook = func() { hydrated = true }
 	t.Cleanup(func() { vecPersistentHNSWHydrateHook = previous })
-	cache = getVecColumnCache("default", table, hfEmbedding, true)
+	cache := getVecColumnCache("default", table, hfEmbedding, true)
 	loaded, err := getVecHNSWIndex(context.Background(), "default", table, hfEmbedding, "cosine", hfDims, cache)
 	if err != nil {
 		t.Fatal(err)

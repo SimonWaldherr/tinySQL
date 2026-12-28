@@ -23,8 +23,7 @@ func vector(p Point) vec3 {
 func coordinate(v vec3) Point {
 	return Point{math.Atan2(v.y, v.x) * 180 / math.Pi, math.Atan2(v.z, math.Hypot(v.x, v.y)) * 180 / math.Pi}
 }
-func angle(a, b vec3) float64     { return math.Atan2(a.cross(b).norm(), a.dot(b)) }
-func distance(a, b Point) float64 { return angle(vector(a), vector(b)) * earthRadius }
+func angle(a, b vec3) float64 { return math.Atan2(a.cross(b).norm(), a.dot(b)) }
 
 // Project to the minor great-circle arc, not to longitude/latitude degrees.
 func project(p, a, b vec3) (vec3, float64, float64) {

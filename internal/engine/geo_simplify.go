@@ -257,12 +257,12 @@ func simplifyGeoJSONObject(object map[string]any, tolerance float64, method stri
 	case "polygon":
 		rings, err := geoCoordinateGroups(object["coordinates"])
 		if err != nil {
-			return fmt.Errorf("Polygon coordinates: %w", err)
+			return fmt.Errorf("polygon coordinates: %w", err)
 		}
 		for i, ring := range rings {
 			simplified, err := simplifyGeoCoordinateSequence(ring, true, tolerance, method)
 			if err != nil {
-				return fmt.Errorf("Polygon ring %d: %w", i, err)
+				return fmt.Errorf("polygon ring %d: %w", i, err)
 			}
 			rings[i] = simplified
 		}

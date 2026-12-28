@@ -775,7 +775,7 @@ func (b *DiskBackend) readTableFile(path, tenant, name string) (*Table, error) {
 		if err != nil {
 			return nil, err
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		reader := borrowDiskReader(f)
 		defer releaseDiskReader(reader)
 		source = reader
@@ -929,7 +929,8 @@ func checkJSONTableEnd(r io.Reader) error {
 // tableFromDisk turns a decoded file image into a table, applying the
 // configuration's view of the search-index images.
 func (b *DiskBackend) tableFromDisk(dt diskTable, tenant, name string) (*Table, error) {
-	if normalizeTenantKey(dt.Tenant) != normalizeTenantKey(tenant) || strings.ToLower(dt.Name) != strings.ToLower(name) {
+	tableKey := strings.ToLower(name)
+	if normalizeTenantKey(dt.Tenant) != normalizeTenantKey(tenant) || strings.ToLower(dt.Name) != tableKey {
 		return nil, fmt.Errorf("table file belongs to tenant %q, table %q", dt.Tenant, dt.Name)
 	}
 	if b.skipSearchIndexes.Load() {

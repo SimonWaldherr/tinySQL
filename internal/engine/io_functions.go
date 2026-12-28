@@ -94,7 +94,7 @@ func gunzipText(ctx context.Context, src io.Reader, limit int) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("gunzip(): %w", err)
 	}
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 	var data strings.Builder
 	var buf [4 << 10]byte
 	for {

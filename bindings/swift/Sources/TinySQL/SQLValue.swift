@@ -163,3 +163,18 @@ public enum TinySQLError: Error, Sendable, Equatable, LocalizedError {
         }
     }
 }
+
+extension SQLValue {
+    /// Packs a nonempty vector as a headerless little-endian Float32 BLOB
+    /// for storage and VEC_SEARCH parameters.
+    public static func embedding(_ values: [Float]) throws -> SQLValue {
+        guard !values.isEmpty, values.allSatisfy(\.isFinite) else {
+            throw TinySQLError.invalidInput("Embeddings require finite values and at least one dimension")
+        }
+        #if _endian(little)
+        return .blob(values.withUnsafeBytes { Data($0) })
+        #else
+        return .blob(values.map { $0.bitPattern.littleEndian }.withUnsafeBytes { Data($0) })
+        #endif
+    }
+}

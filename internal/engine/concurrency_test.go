@@ -178,7 +178,7 @@ func TestConcurrentUpdateDeleteDoesNotPanic(t *testing.T) {
 	}
 }
 
-// TestTriggerBodyDoesNotDeadlock guards the fireTriggers -> execStmt
+// TestTriggerBodyDoesNotDeadlock guards the triggerListRunner.fire -> execStmt
 // recursion path (internal/engine/triggers.go). If that were wired through
 // Execute instead of execStmt, an INSERT into a triggering table would try
 // to re-acquire the already-held write lock on the same goroutine and hang

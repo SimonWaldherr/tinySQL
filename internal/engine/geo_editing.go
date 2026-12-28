@@ -169,9 +169,10 @@ func parseGeoPositionXY(positions []any) (x, y float64, err error) {
 			}
 			return 0, 0, fmt.Errorf("coordinate %d: %w", i, ferr)
 		}
-		if i == 0 {
+		switch i {
+		case 0:
 			x = coordinate
-		} else if i == 1 {
+		case 1:
 			y = coordinate
 		}
 	}

@@ -82,7 +82,8 @@ func TestSubscriptionStopsWhenTheOutputBufferIsFull(t *testing.T) {
 func TestSubscribeSQLAcceptsNilContext(t *testing.T) {
 	db := storage.NewDB()
 	t.Cleanup(func() { db.Close() })
-	sub, err := SubscribeSQL(nil, db, "default", "SELECT 1 AS id")
+	var nilContext context.Context
+	sub, err := SubscribeSQL(nilContext, db, "default", "SELECT 1 AS id")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -386,10 +386,10 @@ func executeCallProcedure(env ExecEnv, s *CallProcedure) (rs *ResultSet, err err
 }
 
 func procedureArityError(proc storedProcedure, got int) error {
-	switch {
-	case proc.minArgs == proc.maxArgs:
+	switch proc.minArgs {
+	case proc.maxArgs:
 		return fmt.Errorf("procedure %s expects %d arguments, got %d", proc.name, proc.minArgs, got)
-	case proc.minArgs == 0:
+	case 0:
 		return fmt.Errorf("procedure %s expects at most %d arguments, got %d", proc.name, proc.maxArgs, got)
 	default:
 		return fmt.Errorf("procedure %s expects %d to %d arguments, got %d", proc.name, proc.minArgs, proc.maxArgs, got)

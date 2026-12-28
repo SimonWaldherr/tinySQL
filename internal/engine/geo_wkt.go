@@ -888,7 +888,7 @@ func evalGeoAsEWKT(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 
 // evalGeoObjectArg is the shared "decode argument idx as a GeoJSON geometry
 // object" step for every function in the newer geo files. It differs from
-// evalGeoPolygonArg/evalGeoLineStringArg only in not constraining the type.
+// evalGeoLineStringArg only in not constraining the type.
 func evalGeoObjectArg(env ExecEnv, ex *FuncCall, row Row, idx int) (map[string]any, error) {
 	v, err := evalExpr(env, ex.Args[idx], row)
 	if err != nil {

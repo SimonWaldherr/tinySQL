@@ -99,7 +99,7 @@ func TestAggregateExpressionBatchMatchesGeneral(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatal(fmt.Sprintf("got %#v, want %#v", got, want))
+		t.Fatalf("got %#v, want %#v", got, want)
 	}
 }
 

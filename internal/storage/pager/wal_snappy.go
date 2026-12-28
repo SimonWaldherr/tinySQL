@@ -105,7 +105,7 @@ func decodeSnappyWALPage(page, payload []byte) ([]byte, error) {
 		return nil, errInvalidSnappyPage
 	}
 	if size != uint64(len(page)) {
-		return nil, fmt.Errorf("Snappy page size %d, want %d", size, len(page))
+		return nil, fmt.Errorf("invalid Snappy page size %d, want %d", size, len(page))
 	}
 	payload = payload[prefix:]
 	pos := 0

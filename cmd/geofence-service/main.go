@@ -17,7 +17,6 @@ import (
 	"log"
 	"math"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -472,12 +471,6 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 		return fmt.Errorf("request must contain one JSON value")
 	}
 	return nil
-}
-
-// sortedEvents is only used by tests and keeps expected output deterministic.
-func sortedEvents(in []event) []event {
-	sort.Slice(in, func(i, j int) bool { return in[i].ID < in[j].ID })
-	return in
 }
 
 // handler assembles the complete HTTP stack: the application routes, the

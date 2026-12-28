@@ -270,7 +270,7 @@ func TestPersistentHNSWSurvivesTouchAcrossReopen(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	table := vecMaskTable(t, db, 80)
 	cache := getVecColumnCache("default", table, vecMaskColVector, true)
-	idx, err := getVecHNSWIndex(context.Background(), "default", table, vecMaskColVector, "cosine", 3, cache)
+	_, err = getVecHNSWIndex(context.Background(), "default", table, vecMaskColVector, "cosine", 3, cache)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +299,7 @@ func TestPersistentHNSWSurvivesTouchAcrossReopen(t *testing.T) {
 	table.Version++
 	touchLoadedAt(table, 3, 9)
 	cache = getVecColumnCache("default", table, vecMaskColVector, true)
-	idx, err = getVecHNSWIndex(context.Background(), "default", table, vecMaskColVector, "cosine", 3, cache)
+	idx, err := getVecHNSWIndex(context.Background(), "default", table, vecMaskColVector, "cosine", 3, cache)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -229,12 +229,12 @@ func fzWord(r *rand.Rand, vocab int) string {
 
 // fzText returns a SQL literal (already quoted) or NULL, and the Go value.
 func fzText(r *rand.Rand, vocab int) any {
-	switch k := r.Intn(40); {
-	case k == 0:
+	switch k := r.Intn(40); k {
+	case 0:
 		return nil
-	case k == 1:
+	case 1:
 		return ""
-	case k == 2:
+	case 2:
 		return "   ,, ... "
 	}
 	var n int
@@ -460,7 +460,6 @@ type fzHarness struct {
 	t       *testing.T
 	r       *rand.Rand
 	db      *storage.DB
-	refDB   *storage.DB
 	disk    bool
 	path    string
 	state   *fzState

@@ -17,6 +17,22 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
+// mbtilesDefaultBatchSize is the tile batch size used by ImportMBTiles,
+// OpenMBTiles and ExportMBTiles when the caller leaves BatchSize unset.
+const mbtilesDefaultBatchSize = 1000
+
+// mbtilesDefaultTableNames fills in "tiles" and "<tiles>_metadata" for
+// whichever of the two names the caller left blank.
+func mbtilesDefaultTableNames(tiles, metadata string) (string, string) {
+	if tiles == "" {
+		tiles = "tiles"
+	}
+	if metadata == "" {
+		metadata = tiles + "_metadata"
+	}
+	return tiles, metadata
+}
+
 const mbtilesPreviewMaxBytes = 4096
 
 // ImportMBTiles imports MBTiles tiles into tableName and metadata into

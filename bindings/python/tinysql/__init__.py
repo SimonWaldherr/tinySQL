@@ -16,6 +16,7 @@ for explicit transactions.
 
 from __future__ import annotations
 
+import array
 import base64
 import contextlib
 import datetime
@@ -23,6 +24,7 @@ import decimal
 import json
 import math
 import re
+import sys
 import uuid
 from collections.abc import Mapping
 from typing import Any, Callable, Iterable, Iterator, List, Optional, Sequence, Tuple
@@ -30,7 +32,7 @@ from typing import Any, Callable, Iterable, Iterator, List, Optional, Sequence, 
 from ._native import Library, NativeError, load_library
 
 __all__ = [
-    "connect", "Connection", "Cursor", "Row", "dict_row", "engine_version", "load_library",
+    "connect", "embedding", "Connection", "Cursor", "Row", "dict_row", "engine_version", "load_library",
     "apilevel", "threadsafety", "paramstyle",
     "Warning", "Error", "InterfaceError", "DatabaseError", "DataError", "OperationalError",
     "IntegrityError", "InternalError", "ProgrammingError", "NotSupportedError",
@@ -153,6 +155,19 @@ ROWID = _TypeObject("ROWID")
 _INT64_MIN, _INT64_MAX = -(2 ** 63), 2 ** 63 - 1
 
 
+def embedding(values: Iterable[float]) -> bytes:
+    """Pack finite components as a little-endian Float32 BLOB for VEC_SEARCH."""
+    try:
+        packed = array.array("f", iter(values))
+    except OverflowError as exc:
+        raise DataError("embedding component exceeds Float32 range") from exc
+    if not packed or not all(map(math.isfinite, packed)):
+        raise DataError("embeddings require finite values and at least one dimension")
+    if sys.byteorder == "big":
+        packed.byteswap()
+    return packed.tobytes()
+
+
 def _encode_parameter(value: Any) -> Any:
     if value is None or isinstance(value, (bool, str)):
         return value
@@ -165,7 +180,9 @@ def _encode_parameter(value: Any) -> Any:
             raise DataError("SQL REAL values must be finite")
         return {"real": value}
     if isinstance(value, (bytes, bytearray, memoryview)):
-        return {"blob": base64.b64encode(bytes(value)).decode("ascii")}
+        if isinstance(value, memoryview) and not value.c_contiguous:
+            value = value.tobytes()
+        return {"blob": base64.b64encode(value).decode("ascii")}
     if isinstance(value, datetime.datetime):
         if value.tzinfo is not None:
             value = value.astimezone(datetime.timezone.utc)

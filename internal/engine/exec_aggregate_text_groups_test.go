@@ -147,9 +147,10 @@ func TestLinkedTextGroupRowsPreserveChainsAcrossIndexGrowth(t *testing.T) {
 	rows := make([][]any, groupCount*3)
 	for i := range groupCount {
 		var key any = fmt.Sprint(i)
-		if i == 0 {
+		switch i {
+		case 0:
 			key = nil
-		} else if i == 1 {
+		case 1:
 			key = ""
 		}
 		row := []any{key}

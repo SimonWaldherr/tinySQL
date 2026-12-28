@@ -117,13 +117,6 @@ func getAllFunctions() map[string]funcHandler {
 	return allFunctions
 }
 
-// funcHandlerTable and funcHandlerIndex expose the flattened registry, both
-// initialized by the same sync.Once as allFunctions.
-func funcHandlerTable() []funcHandler {
-	getAllFunctions()
-	return allFuncTable
-}
-
 func funcHandlerIndex() map[string]int32 {
 	getAllFunctions()
 	return allFuncIndex

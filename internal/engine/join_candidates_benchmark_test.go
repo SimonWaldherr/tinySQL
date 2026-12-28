@@ -12,9 +12,10 @@ func BenchmarkJoinCandidateBuild(b *testing.B) {
 				outer, inner := make([]Row, 400), make([]Row, 400)
 				for i := range outer {
 					var key any = i % distinct
-					if domain == "Int64" {
+					switch domain {
+					case "Int64":
 						key = int64(i % distinct)
-					} else if domain == "Text" {
+					case "Text":
 						key = fmt.Sprintf("key-%d", i%distinct)
 					}
 					outer[i], inner[i] = Row{"l.id": key}, Row{"r.id": key}

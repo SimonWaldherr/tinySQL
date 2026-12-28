@@ -28,7 +28,7 @@ type replScanRows struct {
 func (replScanDriver) Open(string) (driver.Conn, error) { return nil, errors.New("use connector") }
 func (c replScanConnector) Driver() driver.Driver       { return replScanDriver{} }
 func (c replScanConnector) Connect(context.Context) (driver.Conn, error) {
-	return replScanConn{terminal: c.terminal}, nil
+	return replScanConn(c), nil
 }
 func (replScanConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unsupported") }
 func (replScanConn) Begin() (driver.Tx, error)           { return nil, errors.New("unsupported") }

@@ -141,17 +141,8 @@ func addCompoundOrderAliases(aliases map[string]string, sourceCols, targetCols [
 	}
 }
 
-// alignSetOperationRows renames a SELECT term's result maps to the output
-// columns of the left-most term, preserving values by ordinal position.  A
-// no-op when the names already match keeps the common same-alias path free of
-// extra row-map allocations.
-func alignSetOperationRows(rows []Row, sourceCols, targetCols []string) []Row {
-	aligned, _ := alignSetOperationRowsWithContext(context.Background(), rows, sourceCols, targetCols)
-	return aligned
-}
-
-// alignSetOperationRowsWithContext is the execution-path counterpart of
-// alignSetOperationRows. Compound SELECT terms can contain millions of rows;
+// alignSetOperationRowsWithContext renames result columns by ordinal position.
+// Compound SELECT terms can contain millions of rows;
 // checking every small batch lets a request deadline stop the otherwise pure
 // in-memory remapping work before it allocates another complete result slice.
 func alignSetOperationRowsWithContext(ctx context.Context, rows []Row, sourceCols, targetCols []string) ([]Row, error) {
@@ -201,11 +192,6 @@ func sameSetOperationColumns(left, right []string) bool {
 	return true
 }
 
-func exceptRows(leftRows, rightRows []Row, cols []string) []Row {
-	result, _ := exceptRowsWithContext(context.Background(), leftRows, rightRows, cols)
-	return result
-}
-
 func exceptRowsWithContext(ctx context.Context, leftRows, rightRows []Row, cols []string) ([]Row, error) {
 	columnKeys := setOperationColumnKeys(cols)
 	// Create a set of right rows for fast lookup
@@ -242,11 +228,6 @@ func exceptRowsWithContext(ctx context.Context, leftRows, rightRows []Row, cols 
 		result = append(result, l)
 	}
 	return result, nil
-}
-
-func intersectRows(leftRows, rightRows []Row, cols []string) []Row {
-	result, _ := intersectRowsWithContext(context.Background(), leftRows, rightRows, cols)
-	return result
 }
 
 func intersectRowsWithContext(ctx context.Context, leftRows, rightRows []Row, cols []string) ([]Row, error) {
@@ -443,16 +424,4 @@ func setOperationNumberBits(number float64) uint64 {
 		return math.Float64bits(math.NaN())
 	}
 	return math.Float64bits(number)
-}
-
-func rowSignature(row Row, cols []string) string {
-	buf := make([]byte, 0, 64)
-	for i, col := range cols {
-		if i > 0 {
-			buf = append(buf, '|')
-		}
-		val, _ := getVal(row, col)
-		buf = writeFmtKeyPart(buf, val)
-	}
-	return string(buf)
 }

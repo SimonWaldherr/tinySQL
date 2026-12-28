@@ -119,9 +119,9 @@ func tableDataSHA256(rows [][]any) string {
 		for _, cell := range row {
 			writeManifestCell(out, cell)
 		}
-		out.WriteByte(0xff)
+		_ = out.WriteByte(0xff)
 	}
-	out.Flush()
+	_ = out.Flush()
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -154,7 +154,7 @@ func writeManifestCell(out *bufio.Writer, v any) {
 	size := len(text) + len(value) + base64.StdEncoding.EncodedLen(len(blob))
 	// Leave room for the header, any formatted scalar and its terminator.
 	if out.Available() < 128 {
-		out.Flush()
+		_ = out.Flush()
 	}
 	buf := append(out.AvailableBuffer(), kind...)
 	buf = strconv.AppendInt(append(buf, ':'), int64(size), 10)
@@ -165,21 +165,21 @@ func writeManifestCell(out *bufio.Writer, v any) {
 		if len(blob) > 0 {
 			buf = base64.StdEncoding.AppendEncode(buf, blob)
 		}
-		out.Write(append(buf, 0))
+		_, _ = out.Write(append(buf, 0))
 		return
 	}
-	out.Write(buf)
-	out.WriteString(text)
+	_, _ = out.Write(buf)
+	_, _ = out.WriteString(text)
 	for len(blob) > 0 {
 		// Encode complete triples except at the end of the cell.
 		if out.Available() < 4 {
-			out.Flush()
+			_ = out.Flush()
 		}
 		n := min(len(blob), out.Available()/4*3)
-		out.Write(base64.StdEncoding.AppendEncode(out.AvailableBuffer(), blob[:n]))
+		_, _ = out.Write(base64.StdEncoding.AppendEncode(out.AvailableBuffer(), blob[:n]))
 		blob = blob[n:]
 	}
-	out.WriteByte(0)
+	_ = out.WriteByte(0)
 }
 
 func valueToString(v any, binaryEncoding string) string {
@@ -286,14 +286,6 @@ func ExportCSV(w io.Writer, rs *engine.ResultSet, opts Options) error {
 	}
 	csvw.Flush()
 	return csvw.Error()
-}
-
-// jsonRowMap converts one ResultSet row into a map keyed by display column
-// name, applying jsonValue's BLOB envelope handling per Options.
-func jsonRowMap(r engine.Row, cols []string, opts Options) map[string]any {
-	m := make(map[string]any, len(cols))
-	fillJSONRowMap(m, r, cols, resultColumnKeys(cols), opts)
-	return m
 }
 
 func resultColumnKeys(cols []string) []string {

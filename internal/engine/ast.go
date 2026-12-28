@@ -53,7 +53,7 @@ type (
 		Filter   Expr        // FILTER (WHERE predicate), evaluated before arguments
 		Over     *OverClause // For window functions
 		// handlerIdx is 1 + the position of Name's handler in
-		// funcHandlerTable, resolved once at parse time (bindFuncHandler) so
+		// allFuncTable, resolved once at parse time (bindFuncHandler) so
 		// per-row evaluation skips the registry map lookup. Zero means
 		// unresolved — hand-constructed nodes and unknown names — and falls
 		// back to the lookup in evalFuncCall.

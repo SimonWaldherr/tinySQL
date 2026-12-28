@@ -1276,7 +1276,7 @@ func writeLiteralSQL(sb *strings.Builder, v any) {
 	case int64:
 		sb.Write(strconv.AppendInt(scratch[:0], x, 10))
 	default:
-		sb.WriteString(fmt.Sprintf("%v", v))
+		fmt.Fprintf(sb, "%v", v)
 	}
 }
 

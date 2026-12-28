@@ -1423,7 +1423,7 @@ func openDatabaseWithOptions(path string, opts cliStorageOptions) (*tsql.DB, str
 		return nil, "", err
 	}
 	if path == ":memory:" && mode != tsql.ModeMemory {
-		return nil, "", fmt.Errorf("-storage %s requires a filesystem path, not :memory:", modeName)
+		return nil, "", fmt.Errorf("-storage %s requires a filesystem path, not %q", modeName, ":memory:")
 	}
 	// MemoryBackend uses its configured Path as a save-on-Close target. For a
 	// read-only snapshot that would be a surprising write, so load it through

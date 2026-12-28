@@ -149,9 +149,10 @@ func elapsedDateDiff(unit string, a, b time.Time) (int64, error) {
 		if b.Day() < a.Day() || b.Day() == a.Day() && clock(b) < clock(a) {
 			n--
 		}
-		if unit == "YEAR" {
+		switch unit {
+		case "YEAR":
 			n /= 12
-		} else if unit == "QUARTER" {
+		case "QUARTER":
 			n /= 3
 		}
 		return n, nil

@@ -138,7 +138,8 @@ func TestFetchHTTPAcceptsNilContext(t *testing.T) {
 			Request:    req,
 		}, nil
 	})}
-	if body, err := fetchHTTP(nil, client, "https://example.com/data", 64); err != nil || body != "ok" {
+	var nilContext context.Context
+	if body, err := fetchHTTP(nilContext, client, "https://example.com/data", 64); err != nil || body != "ok" {
 		t.Fatalf("fetchHTTP(nil) = %q, %v", body, err)
 	}
 }

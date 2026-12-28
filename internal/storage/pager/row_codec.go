@@ -317,17 +317,18 @@ func unmarshalRowInto(data []byte, copyBytes bool, row []any, exactIntegers bool
 			if slen < 0 || slen > MaxValueBytes || off+slen > len(data) {
 				return nil, fmt.Errorf("truncated long string data at column %d", i)
 			}
-			if tag == tagBSON {
+			switch tag {
+			case tagBSON:
 				v, err := decodeBSONCell(data[off : off+slen])
 				if err != nil {
 					return nil, err
 				}
 				row[i] = v
-			} else if tag == tagJSON {
+			case tagJSON:
 				if err := json.Unmarshal(data[off:off+slen], &row[i]); err != nil {
 					return nil, fmt.Errorf("invalid JSON at column %d: %w", i, err)
 				}
-			} else {
+			default:
 				row[i] = string(data[off : off+slen])
 			}
 			off += slen

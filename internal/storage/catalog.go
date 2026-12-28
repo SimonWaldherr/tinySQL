@@ -1231,9 +1231,10 @@ func (c *CatalogManager) GetTriggersForEvent(table string, event TriggerEvent) (
 func (c *CatalogManager) addTriggerEventLocked(trigger *CatalogTrigger) {
 	key := triggerEventKey{table: strings.ToLower(trigger.Table), event: trigger.Event}
 	lists := c.triggerEvents[key]
-	if trigger.Timing == TriggerBefore {
+	switch trigger.Timing {
+	case TriggerBefore:
 		lists.before = append(append([]*CatalogTrigger(nil), lists.before...), trigger)
-	} else if trigger.Timing == TriggerAfter {
+	case TriggerAfter:
 		lists.after = append(append([]*CatalogTrigger(nil), lists.after...), trigger)
 	}
 	c.triggerEvents[key] = lists

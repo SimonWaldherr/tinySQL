@@ -665,7 +665,7 @@ func ftsCompileWildcard(s string) ([]ftsWildcardAtom, bool) {
 	var atoms []ftsWildcardAtom
 	escaped := false
 	hasWildcard := false
-	for _, r := range []rune(strings.ToLower(s)) {
+	for _, r := range strings.ToLower(s) {
 		if escaped {
 			atoms = append(atoms, ftsWildcardAtom{rune: r, kind: ftsWildcardLiteral})
 			escaped = false

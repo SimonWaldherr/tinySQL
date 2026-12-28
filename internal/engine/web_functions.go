@@ -81,7 +81,7 @@ func evalHTMLTemplate(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 		}
 		return nil, fmt.Errorf("HTML_TEMPLATE execute: %w", err)
 	}
-	result := string(buffer.Bytes())
+	result := buffer.String()
 	if buffer.Cap() <= 64<<10 {
 		htmlBuffers.Put(buffer)
 	}

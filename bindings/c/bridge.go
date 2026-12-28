@@ -276,7 +276,7 @@ func closeDatabase(id uint64) (response, error) {
 }
 
 func decodeParameters(input string) ([]any, error) {
-	if input == "" {
+	if input == "" || input == "[]" {
 		return nil, nil
 	}
 	if strings.HasPrefix(strings.TrimLeft(input, " \t\r\n"), "{") {
@@ -298,7 +298,10 @@ func decodeParameters(input string) ([]any, error) {
 	if values == nil {
 		return nil, errors.New("parameters must be a JSON array")
 	}
-	return convertParameters(values, "parameter")
+	if err := convertParameters(values); err != nil {
+		return nil, err
+	}
+	return values, nil
 }
 
 // decodeBatch accepts a JSON array of parameter arrays or named objects.
@@ -319,11 +322,9 @@ func decodeBatch(input string) ([][]any, error) {
 		if set == nil {
 			return nil, fmt.Errorf("row %d: parameters must be a JSON array", i)
 		}
-		converted, err := convertParameters(set, fmt.Sprintf("row %d parameter", i))
-		if err != nil {
-			return nil, err
+		if err := convertParameters(set); err != nil {
+			return nil, fmt.Errorf("row %d %w", i, err)
 		}
-		sets[i] = converted
 	}
 	return sets, nil
 }
@@ -402,15 +403,15 @@ func readNamedParameters(dec *json.Decoder) ([]any, error) {
 	return args, err
 }
 
-func convertParameters(values []any, label string) ([]any, error) {
+func convertParameters(values []any) error {
 	for i, value := range values {
 		converted, err := convertParameter(value)
 		if err != nil {
-			return nil, fmt.Errorf("%s %d: %w", label, i, err)
+			return fmt.Errorf("parameter %d: %w", i, err)
 		}
 		values[i] = converted
 	}
-	return values, nil
+	return nil
 }
 
 func convertParameter(value any) (any, error) {
@@ -502,30 +503,40 @@ func queryRows(conn *sql.Conn, query string, args []any) (out response, err erro
 		return response{}, err
 	}
 	result := response{Columns: columns}
-	// One backing array holds every cell; rows are windows into it. This
-	// replaces a per-row slice allocation plus a per-row copy.
+	// Grow in whole-row blocks so scanning a new row never copies earlier
+	// cells. Start small for single-row lookups and cap the block size for
+	// wide projections. Publish only the populated part of the last block.
 	width := len(columns)
 	destinations := make([]any, width)
-	var cells []any
+	var blocks [][]any
+	var block []any
+	count := 0
+	blockRows := 1
 	for rows.Next() {
-		start := len(cells)
-		for range width {
-			cells = append(cells, nil)
+		if len(block) == 0 && width > 0 {
+			block = make([]any, blockRows*width)
+			blocks = append(blocks, block)
+			blockRows = min(blockRows*4, max(1, 2048/width))
 		}
 		for i := range destinations {
-			destinations[i] = &cells[start+i]
+			destinations[i] = &block[i]
 		}
 		if err := rows.Scan(destinations...); err != nil {
 			return response{}, err
 		}
+		block = block[width:]
+		count++
 	}
 	if err := rows.Err(); err != nil {
 		return response{}, err
 	}
-	if width > 0 && len(cells) > 0 {
-		result.Rows = make([][]any, len(cells)/width)
-		for i := range result.Rows {
-			result.Rows[i] = cells[i*width : (i+1)*width : (i+1)*width]
+	if width > 0 && count > 0 {
+		result.Rows = make([][]any, 0, count)
+		for _, cells := range blocks {
+			for len(cells) > 0 && len(result.Rows) < count {
+				result.Rows = append(result.Rows, cells[:width:width])
+				cells = cells[width:]
+			}
 		}
 	}
 	return result, nil
@@ -677,11 +688,37 @@ func encodeResponse(fn func() (response, error)) (encoded []byte) {
 		// An error response carries no result, only the transaction state.
 		return appendResponseError(nil, err.Error(), value.InTransaction)
 	}
-	encoded, err = appendResponse(make([]byte, 0, 64), value)
+	encoded, err = appendResponse(make([]byte, 0, responseCapacity(value)), value)
 	if err != nil {
 		return appendError(nil, "encode result: "+err.Error())
 	}
 	return encoded
+}
+
+// Account for variable-length payloads before encoding. Repeated growth
+// otherwise copies the entire JSON prefix for each new allocation. Small
+// scalar estimates keep this pass cheaper than formatting each cell twice.
+func responseCapacity(r response) int {
+	size := 64
+	for _, col := range r.Columns {
+		size += len(col) + 3
+	}
+	for _, row := range r.Rows {
+		size += 3
+		for _, cell := range row {
+			switch v := cell.(type) {
+			case []byte:
+				size += base64.StdEncoding.EncodedLen(len(v)) + 12
+			case string:
+				size += len(v) + 3
+			case float64:
+				size += 20
+			default:
+				size += 6
+			}
+		}
+	}
+	return size
 }
 
 func appendError(dst []byte, message string) []byte {

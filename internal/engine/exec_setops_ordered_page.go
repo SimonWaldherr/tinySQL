@@ -46,7 +46,7 @@ func executeOrderedUnionAllPage(env ExecEnv, s *Select) (*ResultSet, bool, error
 			// EqualFold can match aliases with different lowercase row keys.
 			// The materialized path retains those original right-side keys.
 			for i, col := range first.cols {
-				if strings.ToLower(col) != strings.ToLower(bound.cols[i]) {
+				if key := strings.ToLower(col); key != strings.ToLower(bound.cols[i]) {
 					return nil, false, nil
 				}
 			}

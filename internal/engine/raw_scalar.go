@@ -358,7 +358,7 @@ func compileRawStringSlice(columns map[string]int, call *FuncCall) rawValueEvalu
 
 func rawSliceBounds(call *FuncCall) (start, length int, ok bool) {
 	substring := call.Name == "SUBSTR" || call.Name == "SUBSTRING"
-	if len(call.Args) != 2 && !(substring && len(call.Args) == 3) {
+	if len(call.Args) != 2 && (!substring || len(call.Args) != 3) {
 		return 0, 0, false
 	}
 	start, ok = rawStringPosition(call.Args[1])

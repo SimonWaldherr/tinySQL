@@ -23,7 +23,7 @@ func TestPreparedLeadingWithInsertAndModulo(t *testing.T) {
 	}
 	defer insert.Close()
 	for _, v := range []int64{5, 8} {
-		if _, err := insert.Exec([]driver.Value{v}); err != nil {
+		if _, err := insert.(driver.StmtExecContext).ExecContext(ctx, []driver.NamedValue{{Ordinal: 1, Value: v}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -36,7 +36,7 @@ func TestPreparedLeadingWithInsertAndModulo(t *testing.T) {
 		divisor int64
 		want    []int64 // INT % INT is an integer
 	}{{2, []int64{1, 0}}, {3, []int64{2, 2}}} {
-		rows, err := selectStmt.Query([]driver.Value{tc.divisor})
+		rows, err := selectStmt.(driver.StmtQueryContext).QueryContext(ctx, []driver.NamedValue{{Ordinal: 1, Value: tc.divisor}})
 		if err != nil {
 			t.Fatal(err)
 		}

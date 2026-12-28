@@ -11,7 +11,7 @@ import (
 type rollbackConnector struct{ err error }
 
 func (c rollbackConnector) Connect(context.Context) (driver.Conn, error) {
-	return rollbackConn{c.err}, nil
+	return rollbackConn(c), nil
 }
 func (c rollbackConnector) Driver() driver.Driver { return rollbackDriver{} }
 
@@ -28,7 +28,7 @@ func (rollbackConn) Prepare(string) (driver.Stmt, error) {
 }
 func (rollbackConn) Close() error { return nil }
 func (c rollbackConn) Begin() (driver.Tx, error) {
-	return rollbackTx{c.err}, nil
+	return rollbackTx(c), nil
 }
 
 type rollbackTx struct{ err error }

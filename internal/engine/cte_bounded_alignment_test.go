@@ -28,9 +28,10 @@ func setupBoundedRecursiveCTE(tb testing.TB, count int) *storage.DB {
 	}, false)
 	for id := 1; id <= count; id++ {
 		var label any = fmt.Sprintf("label%d", id)
-		if id == 2 {
+		switch id {
+		case 2:
 			label = nil
-		} else if id == 3 {
+		case 3:
 			label = "α🙂"
 		}
 		table.Rows = append(table.Rows, []any{id, label})

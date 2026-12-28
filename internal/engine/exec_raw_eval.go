@@ -430,9 +430,10 @@ func evalRawFuncCall(plan *simpleSelectPlan, raw []any, ex *FuncCall) (any, erro
 			}
 		}
 		side := trimBoth
-		if ex.Name == "LTRIM" {
+		switch ex.Name {
+		case "LTRIM":
 			side = trimLeft
-		} else if ex.Name == "RTRIM" {
+		case "RTRIM":
 			side = trimRight
 		}
 		return trimStringValue(value, str, cutset, side)

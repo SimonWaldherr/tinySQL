@@ -236,13 +236,6 @@ func seedPOIs(ctx context.Context, db *tinysql.DB) error {
 	return nil
 }
 
-func searchPOIs(ctx context.Context, db *tinysql.DB, query string) ([]poi, error) {
-	if strings.TrimSpace(query) == "" {
-		return nil, fmt.Errorf("query must not be empty")
-	}
-	return queryPOIs(ctx, db, query, nil)
-}
-
 // parseProximity accepts the same longitude,latitude ordering as GeoJSON and
 // the routing demos. The empty pair selects ordinary text-only search.
 func parseProximity(coords, radius string) (*proximity, error) {

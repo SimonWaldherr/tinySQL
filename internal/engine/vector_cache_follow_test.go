@@ -22,16 +22,16 @@ const vcEmbeddingCol = 4 // column index of fz.embedding
 // vectors, now and then NULL, a ragged length, an all-zero vector or a duplicate.
 func vcVector(h *fzHarness) string {
 	r := h.r
-	switch k := r.Intn(40); {
-	case k == 0, k == 1:
+	switch k := r.Intn(40); k {
+	case 0, 1:
 		return "NULL"
-	case k == 2:
+	case 2:
 		return fmt.Sprintf("'[%.3f,%.3f,%.3f]'", r.Float64(), r.Float64(), r.Float64())
-	case k == 3:
+	case 3:
 		return fmt.Sprintf("'[%.3f,%.3f,%.3f,%.3f,%.3f]'", r.Float64(), r.Float64(), r.Float64(), r.Float64(), r.Float64())
-	case k == 4:
+	case 4:
 		return "'[0,0,0,0]'"
-	case k == 5:
+	case 5:
 		return "'[0.5,0.5,0.5,0.5]'"
 	}
 	return fzVec(r)
@@ -273,8 +273,8 @@ func (h *vcHarness) run(ops int) {
 	h.checkpoint("initial", 4)
 	for i := 0; i < ops; i++ {
 		label := fmt.Sprintf("op %d", i)
-		switch k := h.r.Intn(40); {
-		case k == 0:
+		switch k := h.r.Intn(40); k {
+		case 0:
 			h.transaction()
 		default:
 			h.apply(h.db, h.state, h.randomOp(h.state, false))

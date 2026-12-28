@@ -55,7 +55,7 @@ func TestOptimizedPredicatesSQL(t *testing.T) {
 	}
 	defer stmt.Close()
 	for _, v := range []int64{1, 2, 1} {
-		rows, err := stmt.Query([]driver.Value{v})
+		rows, err := stmt.(driver.StmtQueryContext).QueryContext(ctx, []driver.NamedValue{{Ordinal: 1, Value: v}})
 		if err != nil {
 			t.Fatal(err)
 		}

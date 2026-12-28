@@ -95,29 +95,6 @@ func executeDropTrigger(env ExecEnv, s *DropTrigger) (*ResultSet, error) {
 	return nil, nil
 }
 
-// fireTriggers executes all matching triggers for the given table/timing/event.
-// newRow contains the NEW pseudo-row values (for INSERT/UPDATE).
-// oldRow contains the OLD pseudo-row values (for UPDATE/DELETE).
-func fireTriggers(env ExecEnv, table string, timing string, event string, newRow Row, oldRow Row) error {
-	before, after := env.db.Catalog().GetTriggersForEvent(table, storage.TriggerEvent(event))
-	var triggers []*storage.CatalogTrigger
-	switch storage.TriggerTiming(timing) {
-	case storage.TriggerBefore:
-		triggers = before
-	case storage.TriggerAfter:
-		triggers = after
-	}
-	return fireTriggerList(env, triggers, newRow, oldRow)
-}
-
-// fireTriggerList runs a list resolved before the DML row loop. Trigger
-// definitions cannot change while the outer statement holds the write lock,
-// so reusing this list prevents catalog scans and slice allocations per row.
-func fireTriggerList(env ExecEnv, triggers []*storage.CatalogTrigger, newRow Row, oldRow Row) error {
-	runner := triggerListRunner{triggers: triggers}
-	return runner.fire(env, newRow, oldRow)
-}
-
 type preparedTrigger struct {
 	trigger *storage.CatalogTrigger
 	when    Expr

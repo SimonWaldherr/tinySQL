@@ -120,11 +120,25 @@ fn encode_params(params: &[Value]) -> Result<CString> {
     if params.is_empty() {
         return Ok(CString::default());
     }
-    let values = params
-        .iter()
-        .map(Value::to_json)
-        .collect::<Result<Vec<_>>>()?;
-    cstring(&serde_json::Value::Array(values).to_string(), "parameters")
+    let mut out = Vec::new();
+    append_params(&mut out, params)?;
+    parameter_string(out)
+}
+
+fn append_params(out: &mut Vec<u8>, params: &[Value]) -> Result<()> {
+    out.push(b'[');
+    for (i, value) in params.iter().enumerate() {
+        if i != 0 {
+            out.push(b',');
+        }
+        value.append_json(out)?;
+    }
+    out.push(b']');
+    Ok(())
+}
+
+fn parameter_string(bytes: Vec<u8>) -> Result<CString> {
+    CString::new(bytes).map_err(|_| Error::Protocol("unescaped NUL in encoded parameters".into()))
 }
 
 /// Storage backends accepted by [`OpenOptions::mode`].
@@ -374,20 +388,19 @@ impl Database {
         I: IntoIterator<Item = R>,
         R: AsRef<[Value]>,
     {
-        let mut sets = Vec::new();
+        let mut sets = vec![b'['];
         for row in rows {
-            let values = row
-                .as_ref()
-                .iter()
-                .map(Value::to_json)
-                .collect::<Result<Vec<_>>>()?;
-            sets.push(serde_json::Value::Array(values));
+            if sets.len() > 1 {
+                sets.push(b',');
+            }
+            append_params(&mut sets, row.as_ref())?;
         }
-        if sets.is_empty() {
+        if sets.len() == 1 {
             return Ok(Summary::default());
         }
+        sets.push(b']');
         let sql = cstring(sql, "SQL")?;
-        let sets = cstring(&serde_json::Value::Array(sets).to_string(), "parameters")?;
+        let sets = parameter_string(sets)?;
         // SAFETY: both strings outlive the call.
         let response = self.statement(|h| unsafe {
             ffi::TinySQLDatabaseExecuteBatch(h, sql.as_ptr(), sets.as_ptr())
@@ -423,19 +436,10 @@ impl Database {
         if batch_size == 0 {
             return Err(Error::InvalidInput("batch_size must be positive".into()));
         }
-        let mut chunk = Vec::new();
+        let mut rows = rows.into_iter().peekable();
         let mut total = Summary::default();
-        for row in rows {
-            chunk.push(row);
-            if chunk.len() == batch_size {
-                let result = self.execute_batch(sql, &chunk)?;
-                total.statements += result.statements;
-                total.rows_affected += result.rows_affected;
-                chunk.clear();
-            }
-        }
-        if !chunk.is_empty() {
-            let result = self.execute_batch(sql, &chunk)?;
+        while rows.peek().is_some() {
+            let result = self.execute_batch(sql, rows.by_ref().take(batch_size))?;
             total.statements += result.statements;
             total.rows_affected += result.rows_affected;
         }

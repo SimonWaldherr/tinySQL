@@ -102,7 +102,7 @@ func TestVecHNSWFollowRenumberingIsExact(t *testing.T) {
 				t.Cleanup(func() { vecHNSWFollowChunk = saved })
 			}
 			f := newHF(t, tc.rows, "cosine")
-			idx, _ := f.warm()
+			f.warm()
 			// Two rows get a changed vector so the delta rows are in play too.
 			for _, id := range []int{700, 2500} {
 				if id < tc.rows {
@@ -113,7 +113,7 @@ func TestVecHNSWFollowRenumberingIsExact(t *testing.T) {
 					f.exec(fmt.Sprintf(`UPDATE hf SET embedding = '%s' WHERE id = %d`, hfLiteral(v), id))
 				}
 			}
-			idx, _ = f.warm()
+			idx, _ := f.warm()
 			before := f.topology(idx)
 			wantEntry := before.entry
 			if tc.ids != "" {

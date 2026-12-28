@@ -110,6 +110,40 @@ Timestamps and other engine types arrive as text (RFC 3339 for timestamps).
 Swift reads and writes `Date`, `UUID` and `URL` through that text form (see the
 [Swift guide](../bindings/swift/README.md#typed-models)).
 
+### Float32 embeddings
+
+Store embeddings in a BLOB column and use the same helper for query
+parameters. All three helpers produce headerless little-endian Float32
+bytes and reject empty or non-finite vectors. Use the same dimensions
+for stored and query vectors. For cosine distance use nonzero vectors.
+
+Given `CREATE TABLE docs (id INT, v BLOB)`, these examples insert one
+vector and look up its nearest neighbor on an open database.
+
+```swift
+let v = try SQLValue.embedding([1, 0])
+try await db.execute("INSERT INTO docs VALUES (?, ?)", parameters: [1, v])
+let result = try await db.query(
+    "SELECT id FROM VEC_SEARCH('docs','v',?,1,'cosine','flat')", parameters: [v])
+```
+
+```rust
+let v = tinysql::Value::embedding(&[1., 0.])?;
+db.execute("INSERT INTO docs VALUES (?, ?)", &[1.into(), v.clone()])?;
+let id = db.query_value::<i64>("SELECT id FROM VEC_SEARCH('docs','v',?,1,'cosine','flat')", &[v])?;
+```
+
+```python
+v = tinysql.embedding([1., 0.])
+db.execute("INSERT INTO docs VALUES (?, ?)", (1, v))
+row = db.execute("SELECT id FROM VEC_SEARCH('docs','v',?,1,'cosine','flat')", (v,)).fetchone()
+```
+
+For large imports, [send bounded batches](#large-data-imports).
+Existing packed BLOBs can be bound directly. The C ABI still transports
+BLOBs as Base64 in JSON. For index selection, compare [recall and query
+time on one million vectors](sqlite-retrieval.md#exact-and-approximate-search-on-one-million-embeddings).
+
 ## Transactions and concurrency
 
 - Every native database handle pins one engine connection, so `BEGIN`,

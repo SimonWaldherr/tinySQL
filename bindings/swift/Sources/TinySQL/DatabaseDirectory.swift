@@ -103,7 +103,9 @@ public enum DatabaseDirectory {
         var values = URLResourceValues()
         values.isExcludedFromBackup = excludeFromBackup
         try directory.setResourceValues(values)
-        return url
+        // The input URL may still cache the previous backup preference.
+        directory.removeCachedResourceValue(forKey: .isExcludedFromBackupKey)
+        return directory
     }
 }
 

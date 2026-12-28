@@ -496,10 +496,10 @@ func rmCheckIndexes(t *testing.T, table *storage.Table, label string) {
 				t.Fatalf("%s: index %s key %v holds rows %v, want %v (%v)", label, name, g.values, got, g.rows, err)
 			}
 			if len(idx.Columns) > 1 {
-				first := string(storage.CanonicalIndexKey(g.values[:1]))
+				want := prefixes[string(storage.CanonicalIndexKey(g.values[:1]))]
 				got, err := table.LookupSecondaryIndexPrefix(idx, g.values[:1])
-				if err != nil || !slices.Equal(got, prefixes[first]) {
-					t.Fatalf("%s: index %s prefix %v holds rows %v, want %v (%v)", label, name, g.values[:1], got, prefixes[first], err)
+				if err != nil || !slices.Equal(got, want) {
+					t.Fatalf("%s: index %s prefix %v holds rows %v, want %v (%v)", label, name, g.values[:1], got, want, err)
 				}
 			}
 		}

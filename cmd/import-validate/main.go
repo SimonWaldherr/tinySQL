@@ -17,7 +17,6 @@ import (
 	"log"
 	"net/http"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -614,17 +613,6 @@ func (a *app) commit(ctx context.Context, id string) (importRun, error) {
 	}
 	run.Status = "committed"
 	return run, nil
-}
-
-// stableIssues makes unit tests and API output stable if rules evolve.
-func stableIssues(issues []importError) []importError {
-	sort.Slice(issues, func(i, j int) bool {
-		if issues[i].Row == issues[j].Row {
-			return issues[i].Column < issues[j].Column
-		}
-		return issues[i].Row < issues[j].Row
-	})
-	return issues
 }
 
 // handler assembles the complete HTTP stack: the application routes, the

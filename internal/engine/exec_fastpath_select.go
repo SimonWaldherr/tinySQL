@@ -756,11 +756,11 @@ func (h *floatOrderedRawRowHeap) pushBounded(item floatOrderedRawRow, keepCount 
 	}
 	// Equal keys keep the incumbent's earlier scan position.
 	if h.desc {
-		if !(item.key > h.items[0].key) {
+		if item.key <= h.items[0].key {
 			return
 		}
 	} else {
-		if !(item.key < h.items[0].key) {
+		if item.key >= h.items[0].key {
 			return
 		}
 	}

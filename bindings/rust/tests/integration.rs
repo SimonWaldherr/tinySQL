@@ -26,7 +26,7 @@ fn values_round_trip() {
         Value::Integer(i64::MAX),
         Value::Real(0.1),
         Value::Real(3.0),
-        Value::Text("Grüße ' 🦊 ;".into()),
+        Value::Text("Grüße ' 🦊 ;\0\n\"\\".into()),
         Value::Boolean(true),
         Value::Blob(vec![0, 255, 16]),
         Value::Blob(vec![]),
@@ -369,4 +369,29 @@ fn chunked_ingestion_and_reusable_column_positions() {
             .unwrap(),
         Some(0)
     );
+}
+
+#[test]
+fn packed_embedding_search() -> tinysql::Result<()> {
+    assert!(Value::embedding(&[]).is_err());
+    assert!(Value::embedding(&[f32::INFINITY]).is_err());
+    let x = Value::embedding(&[1., 0.])?;
+    assert_eq!(x, Value::Blob(vec![0, 0, 128, 63, 0, 0, 0, 0]));
+    let db = Database::open_in_memory()?;
+    db.execute("CREATE TABLE docs (id INT, v BLOB)", &[])?;
+    db.execute_batch(
+        "INSERT INTO docs VALUES (?, ?)",
+        [
+            [1.into(), x.clone()],
+            [2.into(), Value::embedding(&[0., 1.])?],
+        ],
+    )?;
+    assert_eq!(
+        db.query_value::<i64>(
+            "SELECT id FROM VEC_SEARCH('docs','v',?,1,'cosine','flat')",
+            &[x]
+        )?,
+        Some(1)
+    );
+    Ok(())
 }

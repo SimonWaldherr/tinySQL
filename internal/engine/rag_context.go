@@ -1201,25 +1201,6 @@ func ragCopyOutputRow(cols []string, src Row) Row {
 	return out
 }
 
-// ragHitRank resolves a retrieval hit's rank for context-expansion provenance
-// ordering. _rrf_rank is checked before _vec_rank: a RAG_SEARCH hybrid-mode
-// hit set can carry both (a row matched by the vector pass keeps its partial
-// _vec_rank alongside the final fused _rrf_rank), and _rrf_rank — reflecting
-// the combined vector+text ranking — is the more authoritative signal for a
-// hybrid hit set. Callers whose rows never carry "_rrf_rank" (every existing
-// RAG_CONTEXT_FROM caller before RAG_SEARCH) are unaffected: the lookup for
-// that column simply never matches, falling through exactly as before.
-func ragHitRank(hit Row, fallback int) int {
-	for _, col := range []string{"_rrf_rank", "_vec_rank", "_hit_rank", "rank"} {
-		if v, ok := ragValue(hit, col); ok {
-			if n, err := toInt(v); err == nil {
-				return n
-			}
-		}
-	}
-	return fallback
-}
-
 func init() {
 	RegisterTableFunc(&RAGContextTableFunc{})
 	RegisterTableFunc(&RAGContextFromTableFunc{})

@@ -734,18 +734,6 @@ type geoMultiPolygon struct {
 // geoLineString is a GeoJSON LineString: an ordered sequence of vertices.
 type geoLineString []geoPoint
 
-func evalGeoPolygonArg(env ExecEnv, ex *FuncCall, row Row, idx int) (geoMultiPolygon, error) {
-	v, err := evalExpr(env, ex.Args[idx], row)
-	if err != nil {
-		return geoMultiPolygon{}, err
-	}
-	mp, err := geoMultiPolygonFromValue(v)
-	if err != nil {
-		return geoMultiPolygon{}, fmt.Errorf("%s arg%d: %w", ex.Name, idx+1, err)
-	}
-	return mp, nil
-}
-
 // geoMultiPolygonFromValue accepts either a GeoJSON Polygon (returned as a
 // single-element geoMultiPolygon) or a MultiPolygon (every part parsed the
 // same way polygonFromRingsValue parses a Polygon's own coordinates).

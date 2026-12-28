@@ -21,8 +21,8 @@ final class PlatformTests: XCTestCase {
         XCTAssertEqual(try target.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
 
         // Preparing again is harmless and can lift the exclusion.
-        try DatabaseDirectory.prepare(target, excludeFromBackup: false)
-        XCTAssertEqual(try target.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, false)
+        let included = try DatabaseDirectory.prepare(target, excludeFromBackup: false)
+        XCTAssertEqual(try included.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, false)
 
         XCTAssertThrowsError(try DatabaseDirectory.prepare(URL(string: "https://example.com/db")!))
     }

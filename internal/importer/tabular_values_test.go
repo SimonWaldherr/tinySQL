@@ -13,9 +13,10 @@ func TestPreparedNullMatcherPreservesLowercaseSemantics(t *testing.T) {
 		matcher := newNullMatcher(literals)
 		for _, value := range []string{"", " NA\t", "non-null", "İ", "K", "Σ", "ς", "𐐀", string([]byte{0xff})} {
 			trimmed := strings.TrimSpace(value)
+			key := strings.ToLower(trimmed)
 			want := false
 			for _, literal := range literals {
-				want = want || strings.ToLower(trimmed) == strings.ToLower(strings.TrimSpace(literal))
+				want = want || key == strings.ToLower(strings.TrimSpace(literal))
 			}
 			if got := matcher.contains(trimmed); got != want {
 				t.Errorf("contains(%q, %q) = %t, want %t", value, literals, got, want)

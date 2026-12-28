@@ -1204,7 +1204,7 @@ func ragRowsForEqualities(table *storage.Table, predicates []ragEqualityPredicat
 	// already the sorted unique form ragRowFilter needs (no defensive copy).
 	rows := make([]int, 0, len(candidates))
 	for _, rowID := range candidates {
-		if rowID < 0 || rowID >= len(table.Rows) || ragRowMatchesEqualities(table.Rows[rowID], predicates) == false {
+		if rowID < 0 || rowID >= len(table.Rows) || !ragRowMatchesEqualities(table.Rows[rowID], predicates) {
 			continue
 		}
 		rows = append(rows, rowID)

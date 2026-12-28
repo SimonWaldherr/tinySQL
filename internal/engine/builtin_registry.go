@@ -202,10 +202,8 @@ func bindFuncHandler(fc *FuncCall) *FuncCall {
 // boundFuncHandler returns the handler bound at parse time, or nil when the
 // call was not bound (hand-constructed node, or an unknown function name).
 //
-// It reads allFuncTable directly rather than through funcHandlerTable(),
-// deliberately: this runs once per function call per row, and going through
-// the accessor would re-enter getAllFunctions() — a sync.Once check — on
-// every evaluation. A non-zero handlerIdx is itself proof the table is built,
+// It reads allFuncTable directly. Calling getAllFunctions() here would add
+// a sync.Once check to every evaluation. A non-zero handlerIdx is itself proof the table is built,
 // because only bindFuncHandler sets it and it obtains the index from
 // funcHandlerIndex(), which completes the Once first. The table write
 // therefore happens-before the handlerIdx write, which happens-before this

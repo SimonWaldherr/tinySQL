@@ -226,7 +226,7 @@ func collectIndexChoices(expr Expr, out *[]*Binary) bool {
 		_, rightLit := ex.Right.(*Literal)
 		_, rightRef := ex.Right.(*VarRef)
 		_, leftLit := ex.Left.(*Literal)
-		if !(leftRef && rightLit || rightRef && leftLit) {
+		if (!leftRef || !rightLit) && (!rightRef || !leftLit) {
 			return false
 		}
 		*out = append(*out, ex)

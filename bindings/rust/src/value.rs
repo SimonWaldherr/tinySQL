@@ -33,21 +33,47 @@ impl Value {
         matches!(self, Value::Null)
     }
 
-    pub(crate) fn to_json(&self) -> Result<serde_json::Value> {
-        use serde_json::{json, Value as J};
-        Ok(match self {
-            Value::Null => J::Null,
-            Value::Integer(i) => J::from(*i),
-            Value::Real(f) => {
+    /// Packs a headerless little-endian Float32 BLOB for storage or VEC_SEARCH.
+    pub fn embedding(values: &[f32]) -> Result<Self> {
+        if values.is_empty() || !values.iter().all(|v| v.is_finite()) {
+            return Err(Error::InvalidInput(
+                "embeddings require finite values and at least one dimension".into(),
+            ));
+        }
+        let mut bytes = Vec::with_capacity(std::mem::size_of_val(values));
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        Ok(Self::Blob(bytes))
+    }
+
+    pub(crate) fn append_json(&self, out: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Self::Null => out.extend_from_slice(b"null"),
+            Self::Boolean(true) => out.extend_from_slice(b"true"),
+            Self::Boolean(false) => out.extend_from_slice(b"false"),
+            Self::Blob(bytes) => {
+                out.extend_from_slice(br#"{"blob":""#);
+                crate::base64::append(out, bytes);
+                out.extend_from_slice(br#""}"#);
+            }
+            Self::Real(f) => {
                 if !f.is_finite() {
                     return Err(Error::InvalidInput("SQL REAL values must be finite".into()));
                 }
-                json!({ "real": f })
+                out.extend_from_slice(br#"{"real":"#);
+                serde_json::to_writer(&mut *out, f)
+                    .map_err(|e| Error::InvalidInput(e.to_string()))?;
+                out.push(b'}');
             }
-            Value::Text(s) => J::String(s.clone()),
-            Value::Boolean(b) => J::Bool(*b),
-            Value::Blob(bytes) => json!({ "blob": crate::base64::encode(bytes) }),
-        })
+            Self::Integer(i) => {
+                serde_json::to_writer(out, i).map_err(|e| Error::InvalidInput(e.to_string()))?
+            }
+            Self::Text(s) => {
+                serde_json::to_writer(out, s).map_err(|e| Error::InvalidInput(e.to_string()))?
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn from_json(value: serde_json::Value) -> Result<Value> {

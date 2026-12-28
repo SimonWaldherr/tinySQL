@@ -230,7 +230,7 @@ func TestResponseEncodingMatchesJSON(t *testing.T) {
 		Columns: []string{"a\"b", "ü"},
 		Rows: [][]any{
 			{int64(math.MinInt64), 0.1, 1e21, true, false, nil, "line\n\t\"q\" \\ \x01   🦊", string([]byte{0xff, 'x'})},
-			{[]byte{0, 1, 2}, when, 7, map[string]int{"k": 1}, -0.0, 5e-324, "", []byte{}},
+			{[]byte{0, 1, 2}, when, 7, map[string]int{"k": 1}, math.Copysign(0, -1), 5e-324, "", []byte{}},
 		},
 		RowsAffected: 3,
 	}
@@ -333,5 +333,88 @@ func TestResponsesReportTransactionState(t *testing.T) {
 	}
 	if got := decode(func() (response, error) { return runSQL(id, "SELECT COUNT(*) FROM t", "", modeAuto) }); got["rows"].([]any)[0].([]any)[0] != float64(0) {
 		t.Fatalf("rolled back row visible: %v", got)
+	}
+}
+
+func BenchmarkDecodeBatch(b *testing.B) {
+	const row = `[123,"text",true,null]`
+	input := "[" + strings.Repeat(row+",", 999) + row + "]"
+	b.ReportAllocs()
+	for b.Loop() {
+		if rows, err := decodeBatch(input); err != nil || len(rows) != 1000 {
+			b.Fatalf("decoded %d rows: %v", len(rows), err)
+		}
+	}
+}
+
+func TestBatchParameterErrorPosition(t *testing.T) {
+	_, err := decodeBatch(`[[1,2],[3,{"bad":4}]]`)
+	if err == nil || !strings.HasPrefix(err.Error(), "row 1 parameter 1: ") {
+		t.Fatalf("unexpected batch error: %v", err)
+	}
+}
+
+func BenchmarkEmbeddingQueryEncoding(b *testing.B) {
+	opened, err := openDatabase("")
+	if err != nil {
+		b.Fatal(err)
+	}
+	id := opened.Handle
+	defer closeDatabase(id)
+	if _, err := executeScript(id, "CREATE TABLE docs (id INT, embedding BLOB)"); err != nil {
+		b.Fatal(err)
+	}
+	const count = 1000
+	blob := base64.StdEncoding.EncodeToString(make([]byte, 384*4))
+	row := `[1,{"blob":"` + blob + `"}]`
+	batch := "[" + strings.Repeat(row+",", count-1) + row + "]"
+	if _, err := executeBatch(id, "INSERT INTO docs VALUES (?, ?)", batch); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		encoded := encodeResponse(func() (response, error) {
+			return runSQL(id, "SELECT id, embedding FROM docs", "", modeQuery)
+		})
+		if len(encoded) < count*len(blob) {
+			b.Fatalf("short response: %d bytes", len(encoded))
+		}
+	}
+}
+
+func TestQueryRowBlocks(t *testing.T) {
+	id := testDatabase(t)
+	if _, err := executeScript(id, "CREATE TABLE pages (id INT, payload BLOB)"); err != nil {
+		t.Fatal(err)
+	}
+	const count = 1500
+	var batch strings.Builder
+	batch.WriteByte('[')
+	for i := range count {
+		if i > 0 {
+			batch.WriteByte(',')
+		}
+		blob := base64.StdEncoding.EncodeToString([]byte{byte(i), byte(i >> 8)})
+		batch.WriteString(`[` + itoa(i) + `,{"blob":"` + blob + `"}]`)
+	}
+	batch.WriteByte(']')
+	if _, err := executeBatch(id, "INSERT INTO pages VALUES (?, ?)", batch.String()); err != nil {
+		t.Fatal(err)
+	}
+	// Include exact block ends, a partial block and a capped block.
+	for _, n := range []int{0, 1, 5, 6, 21, 85, 341, 1365, count} {
+		result, err := runSQL(id, "SELECT id, payload FROM pages ORDER BY id LIMIT "+itoa(n), "", modeAuto)
+		if err != nil || len(result.Rows) != n || len(result.Columns) != 2 {
+			t.Fatalf("limit %d: got %d rows, columns %v, error %v", n, len(result.Rows), result.Columns, err)
+		}
+		for i, row := range result.Rows {
+			if len(row) != 2 || cap(row) != 2 || row[0] != int64(i) {
+				t.Fatalf("limit %d, row %d: %v (cap %d)", n, i, row, cap(row))
+			}
+			blob, ok := row[1].([]byte)
+			if !ok || len(blob) != 2 || blob[0] != byte(i) || blob[1] != byte(i>>8) {
+				t.Fatalf("limit %d, row %d: unexpected payload %v", n, i, row[1])
+			}
+		}
 	}
 }

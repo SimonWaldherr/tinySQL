@@ -302,3 +302,21 @@ final class DatabaseTests: XCTestCase {
 private extension Database {
     func isOnMainThreadForTesting() -> Bool { Thread.isMainThread }
 }
+
+extension DatabaseTests {
+    func testEmbeddingParameters() async throws {
+        let db = try Database()
+        XCTAssertThrowsError(try SQLValue.embedding([]))
+        XCTAssertThrowsError(try SQLValue.embedding([.nan]))
+        let x = try SQLValue.embedding([1, 0])
+        XCTAssertEqual(x, .blob(Data([0, 0, 128, 63, 0, 0, 0, 0])))
+        try await db.execute("CREATE TABLE docs (id INT, v BLOB)")
+        try await db.executeBatch("INSERT INTO docs VALUES (?, ?)", parameterSets: [
+            [1, x], [2, try .embedding([0, 1])]
+        ])
+        let result = try await db.query(
+            "SELECT id FROM VEC_SEARCH('docs','v',?,1,'cosine','flat')", parameters: [x])
+        XCTAssertEqual(result.rows, [[1]])
+        try await db.close()
+    }
+}

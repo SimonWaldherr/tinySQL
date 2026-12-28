@@ -754,21 +754,6 @@ func validateArtifactTiles(ctx context.Context, db *storage.DB, schema MBTilesAr
 	return digest.sumHex(), nil
 }
 
-func artifactInt(value any) (int, bool) {
-	switch v := value.(type) {
-	case int:
-		return v, true
-	case int64:
-		return int(v), int64(int(v)) == v
-	case int32:
-		return int(v), true
-	case float64:
-		return int(v), v == float64(int(v))
-	default:
-		return 0, false
-	}
-}
-
 func sameStrings(a, b []string) bool {
 	if len(a) != len(b) {
 		return false

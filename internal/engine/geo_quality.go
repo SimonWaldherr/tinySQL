@@ -160,7 +160,7 @@ func cleanGeoJSONObject(object map[string]any) error {
 			return err
 		}
 		if len(rings) == 0 {
-			return fmt.Errorf("Polygon needs an exterior ring")
+			return fmt.Errorf("polygon needs an exterior ring")
 		}
 		for i := range rings {
 			rings[i], err = cleanGeoSequence(rings[i], true)

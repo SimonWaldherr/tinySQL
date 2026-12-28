@@ -1225,7 +1225,7 @@ func TestRAGSearchHybridConcurrentDeterministic(t *testing.T) {
 		}
 		x := math.Cos(0.05 * float64(i))
 		y := math.Sin(0.05 * float64(i))
-		sb.WriteString(fmt.Sprintf("(%d, '%s', '[%.6f, %.6f]')", i, content, x, y))
+		fmt.Fprintf(&sb, "(%d, '%s', '[%.6f, %.6f]')", i, content, x, y)
 	}
 	Execute(ctx, db, "default", mustParse(sb.String()))
 

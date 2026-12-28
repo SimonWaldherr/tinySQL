@@ -19,9 +19,10 @@ func TestGeoCandidateMergeOwnershipDifferential(t *testing.T) {
 		for i := range groups {
 			for j := 0; j < trial; j++ {
 				row := int32(rng.Intn(1000))
-				if trial%3 == 1 {
+				switch trial % 3 {
+				case 1:
 					row *= 1000000 // Sparse IDs must not allocate a huge bitmap.
-				} else if trial%3 == 2 {
+				case 2:
 					row += -1 << 31 // Exercise signed range arithmetic.
 				}
 				groups[i] = append(groups[i], row)

@@ -26,7 +26,7 @@ func TestPreparedLikePatternsRemainDynamic(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, prefix := range []string{"alpha", "beta"} {
-			rows, err := stmt.Query([]driver.Value{prefix + "%middle%tail"})
+			rows, err := stmt.(driver.StmtQueryContext).QueryContext(ctx, []driver.NamedValue{{Ordinal: 1, Value: prefix + "%middle%tail"}})
 			if err != nil {
 				t.Fatal(err)
 			}

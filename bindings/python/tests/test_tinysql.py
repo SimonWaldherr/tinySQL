@@ -31,6 +31,23 @@ class ConnectionTests(unittest.TestCase):
         self.conn = tinysql.connect()
         self.addCleanup(self.conn.close)
 
+    def test_embedding_parameters(self):
+        for invalid in ([], [math.inf], [math.nan], [1e100]):
+            with self.assertRaises(tinysql.DataError):
+                tinysql.embedding(invalid)
+        x = tinysql.embedding(iter([1., 0.]))
+        self.assertEqual(x, bytes([0, 0, 128, 63, 0, 0, 0, 0]))
+        self.conn.execute("CREATE TABLE docs (id INT, v BLOB)")
+        self.conn.executemany("INSERT INTO docs VALUES (?, ?)", [
+            (1, memoryview(x)), (2, bytearray(tinysql.embedding([0., 1.])))
+        ])
+        row = self.conn.execute(
+            "SELECT id FROM VEC_SEARCH('docs','v',?,1,'cosine','flat')", (x,)
+        ).fetchone()
+        self.assertEqual(row[0], 1)
+        view = memoryview(b"abcdef")[::2]
+        self.assertEqual(self.conn.execute("SELECT ?", (view,)).fetchone()[0], b"ace")
+
     def test_module_attributes(self):
         self.assertEqual(tinysql.apilevel, "2.0")
         self.assertEqual(tinysql.paramstyle, "qmark")

@@ -49,9 +49,10 @@ func filteredANNSelectionFixture(tb testing.TB, rows, dims int, metric string) (
 		for d := range vec {
 			vec[d] = math.Sin(float64(i/2+1)*0.3 + float64(d)*0.2) // paired ties
 		}
-		if i == 3 {
+		switch i {
+		case 3:
 			vec = vec[:dims-1]
-		} else if i == 5 {
+		case 5:
 			clear(vec) // no cosine distance, valid for the other metrics
 		}
 		table.Rows = append(table.Rows, []any{vec})

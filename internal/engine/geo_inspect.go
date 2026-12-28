@@ -100,7 +100,7 @@ func inspectGeoValue(v any, index int) (geoInspection, error) {
 		var ok bool
 		obj, ok = g.(map[string]any)
 		if !ok {
-			return geoInspection{}, fmt.Errorf("Feature requires a geometry object or null")
+			return geoInspection{}, fmt.Errorf("GeoJSON Feature requires a geometry object or null")
 		}
 	}
 	return inspectGeoObject(obj, index, 0)

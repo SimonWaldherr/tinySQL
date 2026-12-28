@@ -54,7 +54,7 @@ func TestConvertSQL(t *testing.T) {
 	} {
 		t.Run(tc.expression, func(t *testing.T) {
 			got := evalScalarSQL(t, "SELECT "+tc.expression+" AS v")
-			if !rawEqual(got, tc.want) && !(got == nil && tc.want == nil) {
+			if !rawEqual(got, tc.want) && (got != nil || tc.want != nil) {
 				t.Fatalf("got %#v (%T); want %#v (%T)", got, got, tc.want, tc.want)
 			}
 		})

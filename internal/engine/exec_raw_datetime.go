@@ -57,9 +57,10 @@ func rawDateCallNeedsOrder(ex *FuncCall) bool {
 func evalRawDateFuncCall(plan *simpleSelectPlan, raw []any, ex *FuncCall) (any, error) {
 	env := ExecEnv{now: plan.now}
 	name := ex.Name
-	if name == "DATEADD" {
+	switch name {
+	case "DATEADD":
 		name = "DATE_ADD"
-	} else if name == "DATESUB" {
+	case "DATESUB":
 		name = "DATE_SUB"
 	}
 	switch name {

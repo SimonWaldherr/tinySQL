@@ -43,8 +43,6 @@ func (r *ragLCG) next() uint64 {
 	return uint64(*r >> 11)
 }
 
-func (r *ragLCG) intn(n int) int { return int(r.next() % uint64(n)) }
-
 // ragVocabulary builds a Zipf-weighted term list. Term i has weight 1/(i+1),
 // so term 0 lands in most documents and the tail terms land in very few — the
 // distribution that makes BM25 IDF meaningful and that decides how much work a

@@ -117,7 +117,7 @@ func ReadOSM(ctx context.Context, src io.Reader) (Data, error) {
 // Execute takes a consistent snapshot; later DB writes do not mutate a Router.
 func FromDB(ctx context.Context, db *tinysql.DB, tenant, table string, profile Profile, opts Options) (*Router, error) {
 	if table == "" || strings.IndexFunc(table, func(r rune) bool {
-		return !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
+		return r != '_' && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9')
 	}) >= 0 {
 		return nil, fmt.Errorf("routing: table must be a simple SQL identifier")
 	}

@@ -7,7 +7,11 @@ import Foundation
 public actor Database {
     private var handle: UInt64
     private let executor = DatabaseExecutor()
-    private let encoder = JSONEncoder()
+    private let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        return encoder
+    }()
 
     /// True while the database is inside `BEGIN` ... `COMMIT`/`ROLLBACK`,
     /// including transactions started by SQL text or scripts.
@@ -151,13 +155,12 @@ public actor Database {
         try Task.checkCancellation()
         guard !parameterSets.isEmpty else { return 0 }
         guard !sql.utf8.contains(0) else { throw TinySQLError.invalidInput("SQL must not contain NUL") }
-        let data = try encoder.encode(parameterSets)
-        let json = String(decoding: data, as: UTF8.self)
+        var data = try encoder.encode(parameterSets)
         // Earlier rows of a failing batch stay applied outside a transaction.
         hasUnpublishedWrite = true
         defer { publishChanges() }
         let result = try sql.withCString { statement in
-            try json.withCString { values in
+            try data.withJSONCString { values in
                 try Self.decode(TinySQLDatabaseExecuteBatch(handle, statement, values))
             }
         }
@@ -265,14 +268,13 @@ public actor Database {
         try requireOpen()
         try Task.checkCancellation()
         guard !sql.utf8.contains(0) else { throw TinySQLError.invalidInput("SQL must not contain NUL") }
-        let data = try encoder.encode(parameters)
-        let json = String(decoding: data, as: UTF8.self)
+        var data = parameters.isEmpty ? Data() : try encoder.encode(parameters)
         if !query {
             hasUnpublishedWrite = true
         }
         defer { if !query { publishChanges() } }
         let result = try sql.withCString { statement in
-            try json.withCString { values in
+            try data.withJSONCString { values in
                 try Self.decode(query
                     ? TinySQLDatabaseQuery(handle, statement, values)
                     : TinySQLDatabaseExecute(handle, statement, values))
@@ -341,5 +343,15 @@ public actor Database {
             throw TinySQLError.invalidResponse
         }
         return result
+    }
+}
+
+private extension Data {
+    // JSON escapes embedded NULs. Only the trailing terminator is literal.
+    mutating func withJSONCString<T>(_ body: (UnsafePointer<CChar>?) throws -> T) rethrows -> T {
+        append(0)
+        return try withUnsafeBytes { bytes in
+            try body(bytes.bindMemory(to: CChar.self).baseAddress)
+        }
     }
 }

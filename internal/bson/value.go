@@ -95,7 +95,7 @@ func (v Value) String() string {
 		return s
 	}
 	if b, ok := x.([]byte); ok {
-		return fmt.Sprint(b)
+		return fmt.Sprintf("%v", b)
 	}
 	p, err := json.Marshal(x)
 	if err != nil {

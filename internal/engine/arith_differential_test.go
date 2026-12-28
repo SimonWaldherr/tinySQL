@@ -30,7 +30,7 @@ func arithFixture(t *testing.T) (*storage.DB, [][]any) {
 		{2, math.MaxInt64, 1, 2.0},
 		{3, math.MinInt64, -1, nil},
 		{4, int64(9007199254740993), int64(-9007199254740993), 1e300},
-		{5, 0, 7, -0.0},
+		{5, 0, 7, math.Copysign(0, -1)},
 		{6, nil, 4, 3.5},
 		{7, 17, -5, 1.0},
 	}

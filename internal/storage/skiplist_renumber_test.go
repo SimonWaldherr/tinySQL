@@ -161,7 +161,7 @@ func TestSkipListRenumberAfterRemovalMatchesAModel(t *testing.T) {
 		model = renumberModel(model, removed)
 		checkSkipListShape(t, s)
 		want := skipListModelEntries(model)
-		if got := s.All(); !(len(got) == 0 && len(want) == 0) && !reflect.DeepEqual(got, want) {
+		if got := s.All(); (len(got) != 0 || len(want) != 0) && !reflect.DeepEqual(got, want) {
 			t.Fatalf("round %d removed %v:\n got %v\nwant %v", round, removed, got, want)
 		}
 		for key, ids := range model {

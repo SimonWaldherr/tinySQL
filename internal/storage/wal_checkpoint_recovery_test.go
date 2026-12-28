@@ -17,7 +17,6 @@ package storage
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -360,7 +359,7 @@ func TestTornWALTailIsTruncatedExactly(t *testing.T) {
 	if len(truncated) != cleanLen {
 		t.Errorf("wal is %d bytes after truncation, want the clean length %d: %s",
 			len(truncated), cleanLen,
-			fmt.Sprintf("a shorter file dropped a good record, a longer one left damage behind"))
+			"a shorter file dropped a good record, a longer one left damage behind")
 	}
 
 	second, err := OpenDB(StorageConfig{Mode: ModeWAL, Path: base})

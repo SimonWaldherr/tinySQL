@@ -659,14 +659,16 @@ func simpleJoinSelectEligible(s *Select) bool {
 	unpaged := len(s.OrderBy) == 0 && s.Limit == nil && s.Offset == nil
 	ranked := len(s.OrderBy) > 0 && s.Limit != nil && *s.Limit > 0 && s.Where == nil
 	orderedRange := len(s.OrderBy) == 1 && !s.OrderBy[0].Desc && s.Limit == nil && s.Offset == nil && s.Where != nil
-	if !(!s.Distinct && len(s.DistinctOn) <= 0 && len(s.CTEs) <= 0 && len(s.GroupBy) <= 0 &&
-		s.Having == nil && s.Union == nil && (unpaged || ranked || orderedRange) &&
-		s.From.Table != "" && s.From.Subquery == nil && s.From.TableFunc == nil && len(s.Joins) == 1 &&
-		s.Joins[0].Type == JoinInner && s.Joins[0].Right.Table != "" && !s.reshapesRows() &&
-		s.Joins[0].Right.Subquery == nil && s.Joins[0].Right.TableFunc == nil && !isSQLiteSchemaTable(s.From.Table) && !isSQLiteSchemaTable(s.Joins[0].Right.Table)) {
+	if s.Distinct || len(s.DistinctOn) != 0 || len(s.CTEs) != 0 || len(s.GroupBy) != 0 ||
+		s.Having != nil || s.Union != nil || (!unpaged && !ranked && !orderedRange) || len(s.Joins) != 1 {
 		return false
 	}
-	return !isCatalogOrSysTableRef(s.From.Table) && !isCatalogOrSysTableRef(s.Joins[0].Right.Table)
+	join := s.Joins[0]
+	return join.Type == JoinInner && !s.reshapesRows() &&
+		s.From.Table != "" && s.From.Subquery == nil && s.From.TableFunc == nil &&
+		join.Right.Table != "" && join.Right.Subquery == nil && join.Right.TableFunc == nil &&
+		!isSQLiteSchemaTable(s.From.Table) && !isSQLiteSchemaTable(join.Right.Table) &&
+		!isCatalogOrSysTableRef(s.From.Table) && !isCatalogOrSysTableRef(join.Right.Table)
 }
 
 // isCatalogOrSysTableRef reports whether name refers to a virtual catalog.*

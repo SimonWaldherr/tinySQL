@@ -268,7 +268,6 @@ func (c tableFileConfig) writeRowBlocks(tmp string, dt diskTable) error {
 	if err != nil {
 		return err
 	}
-	payload = nil
 
 	hasJSON := hasDiskJSONColumns(dt.Cols)
 	prepareBlock := func(i int) [][]any {
@@ -486,7 +485,6 @@ func decodeRowBlockFile(r io.Reader) (diskTable, error) {
 	if len(hdr.Table.Rows) != 0 {
 		return diskTable{}, fmt.Errorf("%w: table header contains rows", errRowBlockCorrupt)
 	}
-	payload = nil
 	offsets := make([]int, len(hdr.BlockRows)+1)
 	for i, n := range hdr.BlockRows {
 		if n <= 0 || offsets[i]+n < offsets[i] {

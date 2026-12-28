@@ -230,9 +230,10 @@ func TestFilteredFTSNarrowDisjunctionMatchesAuthorizedCorpus(t *testing.T) {
 	table := storage.NewTable("fts_narrow_disjunction", []storage.Column{{Name: "body", Type: storage.TextType}}, false)
 	for i := range 256 {
 		body := "hidden alpha alpha alpha"
-		if i%16 == 0 {
+		switch i % 16 {
+		case 0:
 			body = "alpha"
-		} else if i%16 == 1 {
+		case 1:
 			body = "beta beta"
 		}
 		table.Rows = append(table.Rows, []any{body})

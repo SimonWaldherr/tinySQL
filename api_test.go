@@ -1260,13 +1260,13 @@ func TestModeJSONReloadKeepsIntegerColumns(t *testing.T) {
 func TestPublicColumnarAPI(t *testing.T) {
 	db := tsql.NewDB()
 	defer db.Close()
+	var result *tsql.ColumnarResultSet
 	result, err := tsql.ExecSQLColumnar(t.Context(), db, "default", `SELECT 42 AS answer,NULL AS missing`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var typed *tsql.ColumnarResultSet = result
-	if typed.RowCount != 1 || len(typed.Values) != 2 || typed.Values[1][0] != nil {
-		t.Fatal(typed)
+	if result.RowCount != 1 || len(result.Values) != 2 || result.Values[1][0] != nil {
+		t.Fatal(result)
 	}
 	stmt, err := tsql.ParseSQL(`SELECT 'ok' AS status`)
 	if err != nil {

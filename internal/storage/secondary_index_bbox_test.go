@@ -23,8 +23,8 @@ func TestViewportNextComponentFilter(t *testing.T) {
 			for _, hi := range bounds {
 				f := newNextComponentFilter(IndexNextBounds{Lo: lo, Hi: hi})
 				if f == nil {
-					if !(lo.Absent && hi.Absent || lo.Value == int64(math.MaxInt64) && !lo.Inclusive ||
-						hi.Value == int64(math.MinInt64) && !hi.Inclusive) {
+					if (!lo.Absent || !hi.Absent) && (lo.Value != int64(math.MaxInt64) || lo.Inclusive) &&
+						(hi.Value != int64(math.MinInt64) || hi.Inclusive) {
 						t.Fatalf("unexpectedly disabled filtering for %+v and %+v", lo, hi)
 					}
 					continue // disabled pre-filter keeps all rows for the residual

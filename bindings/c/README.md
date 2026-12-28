@@ -135,3 +135,21 @@ bridge and remain exported for existing callers.
 ```sh
 make test-c        # go test -race ./bindings/c and the C smoke program
 ```
+
+## Measuring bridge overhead
+
+Run from the repository root with cgo enabled.
+
+```sh
+go test ./bindings/c -run '^$' -bench 'QueryEncoding$|DecodeBatch$' -benchmem -count=3 -benchtime=100x
+```
+
+The query benchmarks include SQL execution, scanning and JSON encoding for
+1,000 rows. The embedding case returns 384 Float32 components per BLOB.
+The batch benchmark isolates decoding 1,000 positional parameter sets.
+These measurements exclude the final C buffer copy and host-side decoding.
+
+The bridge fills blocks of rows and estimates JSON capacity from the actual
+text and BLOB lengths. Each response still contains the full result.
+For nearest-neighbor queries, project IDs and distances and fetch large
+payloads only for the hits you need.

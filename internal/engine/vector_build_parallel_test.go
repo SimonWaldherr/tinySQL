@@ -16,28 +16,28 @@ func vecBuildTestRows(rng *rand.Rand, n int) [][]any {
 	dims := []int{3, 3, 3, 4, 8, 3, 3, 16}
 	rows := make([][]any, n)
 	for i := range rows {
-		switch k := rng.Intn(40); {
-		case k == 0:
+		switch k := rng.Intn(40); k {
+		case 0:
 			rows[i] = []any{i, nil}
-		case k == 1:
+		case 1:
 			rows[i] = []any{i} // the cell is missing
-		case k == 2:
+		case 2:
 			rows[i] = []any{i, []float64{}}
-		case k == 3:
+		case 3:
 			rows[i] = []any{i, []float64{0, 0, 0}}
-		case k == 4:
+		case 4:
 			rows[i] = []any{i, "[0.5, 1.5, -2.5]"}
-		case k == 5:
+		case 5:
 			rows[i] = []any{i, "not a vector"}
-		case k == 6:
+		case 6:
 			rows[i] = []any{i, 42}
-		case k == 7:
+		case 7:
 			rows[i] = []any{i, []float32{1, 2, 3}}
-		case k == 8:
+		case 8:
 			rows[i] = []any{i, []byte{0, 0, 128, 63, 0, 0, 0, 192}}
-		case k == 9:
+		case 9:
 			rows[i] = []any{i, []byte{0, 0, 128, 127}} // +Inf
-		case k == 10:
+		case 10:
 			rows[i] = []any{i, []byte{0, 0, 128}}
 		default:
 			v := make([]float64, dims[rng.Intn(len(dims))])

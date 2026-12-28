@@ -416,7 +416,7 @@ func (h *mdHarness) verify(metric, index string, k int, q []float64, rows []Row,
 	// An IVF list whose cosine centroid is the zero vector is never probed (the
 	// centroid has no cosine distance), so cosine IVF may return fewer rows than
 	// asked for; everything else must return exactly min(k, searchable rows).
-	strict := !(index == "ivf" && metric == "cosine")
+	strict := index != "ivf" || metric != "cosine"
 	if len(rows) > want || (strict && len(rows) != want) {
 		fail("%s %s k=%d returned %d rows, want %d", index, metric, k, len(rows), want)
 	}

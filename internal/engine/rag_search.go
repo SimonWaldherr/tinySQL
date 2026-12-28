@@ -421,7 +421,7 @@ func (r ragFusionRanks[Rank]) rowIdx(vecRows []vecScoredRow, ftsRows []ftsScored
 // sets carries only that pass's rank/score columns in its output Row — an
 // FTS-only hit has no "_vec_rank"/"_vec_distance"/"_vec_similarity" keys at
 // all, rather than a zero or NULL sentinel for them. Callers should test key
-// presence (as ragValue/ragHitRank already do) rather than compare against a
+// presence (as ragValue already does) rather than compare against a
 // placeholder to tell whether a row was retrieved by a given pass.
 // _rrf_score/_rrf_rank are always present on every output row.
 func ragFuseNativeCandidates(table *storage.Table, vecRows []vecScoredRow, ftsRows []ftsScored, rrfK float64, k int) []ragNativeCandidate {
