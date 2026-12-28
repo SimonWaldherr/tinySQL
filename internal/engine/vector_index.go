@@ -88,6 +88,8 @@ type vecIVFIndex struct {
 	centroids     [][]float64
 	centroidNorms []float64
 	lists         [][]int
+	cellCounts    []int
+	labels        []uint8 // dense columns retain training assignments instead of row ID lists
 	cacheBytes    uint64
 }
 
@@ -669,6 +671,7 @@ func vecIVFIndexBytes(key vecIndexCacheKey, idx *vecIVFIndex) uint64 {
 		bytes += uint64(unsafe.Sizeof(vecColumnShapeCache{}))
 	}
 	bytes += uint64(cap(idx.centroids))*uint64(unsafe.Sizeof([]float64(nil))) + uint64(cap(idx.centroidNorms))*8
+	bytes += uint64(cap(idx.labels)) + uint64(cap(idx.cellCounts))*uint64(unsafe.Sizeof(int(0)))
 	bytes += uint64(cap(idx.lists)) * uint64(unsafe.Sizeof([]int(nil)))
 	for _, centroid := range idx.centroids {
 		bytes += uint64(cap(centroid)) * 8
@@ -784,7 +787,6 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 	}
 
 	fillCentroidNorms(idx.centroidNorms, idx.centroids)
-	idx.lists = make([][]int, nlist)
 	// A moving final centroid invalidates its pass's labels; reassign unless
 	// the centroids stayed bit-identical. Convergence retains that pass's
 	// counts too, so the packed-list sizes always match the captured labels.
@@ -811,6 +813,14 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 			counts[assignments[i]]++
 		}
 	}
+	// With one assignment per physical row the training labels already
+	// encode the entire index. Sparse columns still need explicit row IDs.
+	if rows.ids == nil && rows.count >= ivfLargeRows {
+		idx.labels = assignments
+		idx.cellCounts = counts
+		return idx, nil
+	}
+	idx.lists = make([][]int, nlist)
 	listRows := make([]int, rows.count)
 	offset := 0
 	for c, count := range counts {
@@ -863,6 +873,10 @@ func (idx *vecIVFIndex) search(ctx context.Context, query []float64, queryNorm f
 		return nil, nil
 	}
 	probes := chooseIVFNProbe(len(idx.centroids), k)
+	// On large columns, cover at least half the cells for better recall.
+	if cache.rows >= ivfLargeRows {
+		probes = max(probes, len(idx.centroids)/2)
+	}
 	// Rank every centroid, not just the first `probes`. The probe budget is a
 	// recall/latency trade, but it must not cap the result *count*: if the
 	// probed lists between them hold fewer than k rows, the scan continues
@@ -873,7 +887,7 @@ func (idx *vecIVFIndex) search(ctx context.Context, query []float64, queryNorm f
 	// once, then pop them as needed instead of fully sorting every centroid.
 	// Production indexes have at most 64 centroids. Their per-query frontier
 	// fits on the stack; larger hand-built indexes keep the dynamic path.
-	var centroidScratch [64]vecScoredRow
+	var centroidScratch [ivfMaxCells]vecScoredRow
 	centroidHeap := vecMinScoredHeap(centroidScratch[:0])
 	if len(idx.centroids) > len(centroidScratch) {
 		centroidHeap = make(vecMinScoredHeap, 0, len(idx.centroids))
@@ -896,6 +910,10 @@ func (idx *vecIVFIndex) search(ctx context.Context, query []float64, queryNorm f
 		vecMinHeapDown(centroidHeap, i)
 	}
 
+	scorer := newVecRowScorer(idx.metric, query, queryNorm, newVecRowResolver(&cache, metricNeedsNorms(idx.metric)))
+	if idx.labels != nil {
+		return idx.searchLabels(ctx, centroidHeap, probes, k, scorer)
+	}
 	capHint := min(k, cache.rowCount())
 	if capHint > len(centroidScratch) {
 		// A sparse vector column may index far fewer rows than the table
@@ -910,11 +928,10 @@ func (idx *vecIVFIndex) search(ctx context.Context, query []float64, queryNorm f
 		}
 		capHint -= remaining
 	}
-	scorer := newVecRowScorer(idx.metric, query, queryNorm, newVecRowResolver(&cache, metricNeedsNorms(idx.metric)))
 	segmented := len(cache.segments) > 1 && cache.directScanSegments(0, cache.rows)
 	resultHeap := newScoredHeap(k, capHint)
 	probed := 0
-	if cache.rows >= 65536 && k > 0 && k <= 256 && cache.direct != nil {
+	if cache.rows >= ivfLargeRows && k > 0 && k <= 256 && cache.direct != nil {
 		// The first probes are mandatory. Split only these lists, then
 		// resume the ordinary frontier if too few rows could be scored.
 		probed = min(probes, len(centroidHeap))
@@ -953,13 +970,73 @@ func (idx *vecIVFIndex) search(ctx context.Context, query []float64, queryNorm f
 	return topKFromHeap(resultHeap, k), nil
 }
 
+const (
+	ivfLargeRows = 1 << 16
+	ivfMaxCells  = 64
+)
+
+// Read selected cells in row order, even when many clusters overlap.
+// The label stream is immutable and shared. Each worker owns its heap
+// and decoder, and equal distances prefer the earlier physical row.
+func (idx *vecIVFIndex) searchLabels(ctx context.Context, frontier vecMinScoredHeap, probes, k int, scorer vecRowScorer) ([]vecScoredRow, error) {
+	var selected [ivfMaxCells]bool
+	// Include enough cells for large pages before scanning the labels.
+	// Only unscorable rows can then require a second pass.
+	candidates := 0
+	for len(frontier) > 0 && (probes > 0 || candidates < k) {
+		cell := vecMinHeapPop(&frontier).rowIdx
+		selected[cell] = true
+		candidates += idx.cellCounts[cell]
+		probes--
+	}
+	workers := vecSearchWorkerCount(len(idx.labels), len(scorer.query))
+	hits, err := ragParallelVectorScan(len(idx.labels), k, workers, func(start, end int) (vecScoredHeap, error) {
+		local := scorer
+		h := newScoredHeap(k, end-start)
+		for row := start; row < end; row++ {
+			if (row-start)&1023 == 0 {
+				if err := checkCtx(ctx); err != nil {
+					return nil, err
+				}
+			}
+			if selected[idx.labels[row]] {
+				if d, ok := local.distance(row); ok {
+					pushAscendingVecTopK(h, row, d, k)
+				}
+			}
+		}
+		return *h, nil
+	})
+	if err != nil || len(hits) >= k || len(frontier) == 0 {
+		return hits, err
+	}
+
+	// A short page must extend one centroid at a time, just like list
+	// probing. Keep the existing hits eligible for replacement.
+	h := newScoredHeap(k, len(idx.labels))
+	for _, hit := range hits {
+		pushTopK(h, hit.rowIdx, hit.distance, k)
+	}
+	for len(frontier) > 0 && h.Len() < k {
+		next := vecMinHeapPop(&frontier).rowIdx
+		for row, label := range idx.labels {
+			if row&1023 == 0 {
+				if err := checkCtx(ctx); err != nil {
+					return nil, err
+				}
+			}
+			if int(label) == next {
+				if d, ok := scorer.distance(row); ok {
+					pushTopK(h, row, d, k)
+				}
+			}
+		}
+	}
+	return topKFromHeap(h, k), nil
+}
+
 func (idx *vecIVFIndex) popIVFList(frontier *vecMinScoredHeap) []int {
-	h := *frontier
-	last := len(h) - 1
-	h.Swap(0, last)
-	vecMinHeapDown(h[:last], 0)
-	*frontier = h[:last]
-	return idx.lists[h[last].rowIdx]
+	return idx.lists[vecMinHeapPop(frontier).rowIdx]
 }
 
 // Partition the concatenated posting lists by row count without copying
@@ -2233,10 +2310,7 @@ func chooseIVFListCount(rows int) int {
 	if nlist < 4 {
 		nlist = min(rows, 4)
 	}
-	if nlist > 64 {
-		nlist = 64
-	}
-	return nlist
+	return min(nlist, ivfMaxCells)
 }
 
 func chooseIVFNProbe(nlist, k int) int {

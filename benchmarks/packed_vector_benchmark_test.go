@@ -3,9 +3,12 @@ package benchmarks
 import (
 	"database/sql"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"math/rand"
+	"os"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -59,21 +62,32 @@ func packedSample(rng *rand.Rand) (v [packedDimensions]float64, norm float64) {
 // BenchmarkMillionCosine uses a column larger than the default 256 MiB
 // decoded cache. Plain SQLite streams BLOBs to a Go top-k scorer.
 func BenchmarkMillionCosine(b *testing.B) {
-	benchmarkMillionCosine(b, false)
+	benchmarkMillionCosine(b, "flat")
 }
 
 // Measure the first IVF lookup separately and compare its pages with
 // exhaustive top tens computed while loading the same million vectors.
 func BenchmarkMillionIVFCosine(b *testing.B) {
-	benchmarkMillionCosine(b, true)
+	benchmarkMillionCosine(b, "ivf")
 }
 
-func benchmarkMillionCosine(b *testing.B, ivf bool) {
+// Retain the graph across all probes. An undersized cache can force a
+// complete rebuild on each request.
+func BenchmarkMillionHNSWCosine(b *testing.B) {
+	budget, err := strconv.ParseUint(os.Getenv("TINYSQL_RAG_CACHE_HNSW_BYTES"), 10, 64)
+	if err != nil || budget < 512<<20 {
+		b.Skip("set TINYSQL_RAG_CACHE_HNSW_BYTES=536870912 for the million-node graph")
+	}
+	benchmarkMillionCosine(b, "hnsw")
+}
+
+func benchmarkMillionCosine(b *testing.B, mode string) {
+	approximate := mode != "flat"
 	for _, e := range []struct{ name, driver, dsn string }{
 		{"tinySQL", "tinysql", "mem://?tenant=default"},
 		{"SQLite-Go", "sqlite", ":memory:"},
 	} {
-		if ivf && e.driver == "sqlite" {
+		if approximate && e.driver == "sqlite" {
 			continue
 		}
 		b.Run(e.name, func(b *testing.B) {
@@ -101,10 +115,7 @@ func benchmarkMillionCosine(b *testing.B, ivf bool) {
 				return append(args, id, vectorBlob(v[:]))
 			})
 
-			query := "SELECT id, _vec_distance FROM VEC_SEARCH('items','embedding',?,10,'cosine','flat') ORDER BY _vec_rank"
-			if ivf {
-				query = "SELECT id, _vec_distance FROM VEC_SEARCH('items','embedding',?,10,'cosine','ivf') ORDER BY _vec_rank"
-			}
+			query := fmt.Sprintf("SELECT id, _vec_distance FROM VEC_SEARCH('items','embedding',?,10,'cosine','%s') ORDER BY _vec_rank", mode)
 			if e.driver == "sqlite" {
 				query = "SELECT id, embedding FROM items ORDER BY rowid"
 			}
@@ -169,21 +180,22 @@ func benchmarkMillionCosine(b *testing.B, ivf bool) {
 			var allocated uint64
 			var cold time.Duration
 			var recalled int
-			if ivf {
+			if approximate {
 				var before, after runtime.MemStats
 				runtime.ReadMemStats(&before)
 				start := time.Now()
 				first := run(&probes[0])
 				cold = time.Since(start)
+				b.Logf("%s first query: %v", mode, cold)
 				runtime.ReadMemStats(&after)
 				allocated = after.TotalAlloc - before.TotalAlloc
 				for i := range probes {
 					p := &probes[i]
 					page := run(p)
 					if i == 0 && page != first {
-						b.Fatal("cold and warm IVF pages differ")
+						b.Fatal("cold and warm ANN pages differ")
 					}
-					recalled += checkIVFPage(b, page, p.want)
+					recalled += checkANNPage(b, page, p.want)
 					// Subsequent warm requests must reproduce the observed page.
 					p.want = page
 				}
@@ -196,7 +208,7 @@ func benchmarkMillionCosine(b *testing.B, ivf bool) {
 				check(&probes[i%len(probes)])
 				i++
 			}
-			if ivf {
+			if approximate {
 				b.ReportMetric(float64(allocated), "B/first")
 				b.ReportMetric(cold.Seconds()*1000, "ms/first")
 				b.ReportMetric(float64(recalled)/float64(len(probes)*10), "recall@10")
@@ -205,22 +217,22 @@ func benchmarkMillionCosine(b *testing.B, ivf bool) {
 	}
 }
 
-func checkIVFPage(b *testing.B, page, want cosinePage) int {
+func checkANNPage(b *testing.B, page, want cosinePage) int {
 	b.Helper()
 	recalled := 0
 	for j, hit := range page {
 		if hit.id < 0 || hit.id >= 1_000_000 || math.IsNaN(hit.distance) || math.IsInf(hit.distance, 0) || j > 0 && hit.distance < page[j-1].distance {
-			b.Fatalf("invalid IVF hit %v", hit)
+			b.Fatalf("invalid ANN hit %v", hit)
 		}
 		for _, prior := range page[:j] {
 			if prior.id == hit.id {
-				b.Fatalf("duplicate IVF hit %v", hit)
+				b.Fatalf("duplicate ANN hit %v", hit)
 			}
 		}
 		for _, exact := range want {
 			if hit.id == exact.id {
 				if hit.distance != exact.distance {
-					b.Fatalf("wrong distance for IVF hit %d", hit.id)
+					b.Fatalf("wrong distance for ANN hit %d", hit.id)
 				}
 				recalled++
 			}

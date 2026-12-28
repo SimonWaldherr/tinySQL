@@ -117,7 +117,7 @@ format marker.
 One million rows in memory, one `database/sql` connection, prepared
 statements and an untimed warm-up before steady-state measurements.
 The timed loop includes parameter binding, scanning and checking the
-ordered results. Each table
+ordered results. Unless indicated otherwise, each table
 reports the median of three run averages and their range. Go B/query
 measures allocation volume during the query, excluding retained indexes.
 It does not measure total process memory.
@@ -189,47 +189,58 @@ go test ./benchmarks -run '^$' -bench '^BenchmarkMillion(Disjunction|Phrase)$' \
 ### Exact and approximate search on one million embeddings
 
 The [vector benchmark](../benchmarks/packed_vector_benchmark_test.go)
-uses the same 16 queries and one million 64-dimensional little-endian
-float32 BLOBs for all three methods. The decoded column exceeds the
-default 256 MiB budget. Integer-valued components allow an independent
-exhaustive calculation of all ten expected IDs and distances per query.
-The IVF benchmark checks the observed page on every repeat and reports
-the fraction of exact hits recovered across the 16 queries.
+uses the same 16 queries and one million synthetic, unclustered vectors
+for each method. Each BLOB holds 64 little-endian float32 components.
+The decoded column exceeds the default 256 MiB budget. Integer components
+allow an independent exhaustive calculation of all ten expected IDs and
+distances per query during ingestion. The approximate searches check
+repeatability and report the fraction of those 160 neighbors recovered.
 
-| Cosine top ten | ms/query (range) | Go B/query | Recall@10 |
+| Cosine top ten | Warm ms/query (range) | Go B/query | Recall@10 |
 | --- | ---: | ---: | ---: |
-| tinySQL flat | 14.68 (13.62–15.52) | 9,048 | 100% |
-| tinySQL IVF | 14.19 (13.81–14.36) | 7,675 | 58.75% |
-| SQLite plus Go scan | 317.79 (312.23–322.34) | 280,001,458 | 100% |
+| tinySQL flat | 13.95 (13.62–15.84) | 9,093 | 100% |
+| tinySQL IVF at `91a826d` | 14.17 (14.08–16.34) | 7,813 | 58.75% |
+| tinySQL IVF | 10.68 (9.91–11.22) | 7,580 | 93.125% |
+| tinySQL HNSW (one run) | 0.370 | 3,457 | 8.125% |
+| SQLite plus Go scan | 341.16 (325.43–395.05) | 280,001,563 | 100% |
 
-Prefer the flat scan for this distribution. Its timing overlaps IVF and
-it returns all exact matches. The IVF index recovers 94 of 160 neighbors
-with the default probe count on these synthetic, unclustered vectors.
-Measure recall on the intended embeddings before choosing an index.
-The SQLite driver streams every BLOB to one Go scorer without a vector
-extension. The difference includes row transfer and parallelism.
+SQLite streams every BLOB to one Go scorer without a vector extension.
+The comparison includes row transfer and parallelism. Compare both exact
+scans for workloads that require all ten neighbors. Measure recall on the
+target embeddings before choosing an approximate index.
 
-A separate comparison against `4e94729` used 32 warm IVF queries per
-run. The first request includes training, index creation and one search.
-Allocation volume for this request uses the change in Go's cumulative
-`TotalAlloc` counter, excluding ingestion. It does not measure peak RAM.
+For tables with at least 65,536 rows, IVF now probes at least half the
+centroids. On this corpus that raises the initial probe count from 8 to
+32 of 64. Dense columns retain the final training labels, one byte per
+row, and the population of each cell. Workers read selected vectors in
+physical row order. Sparse columns keep explicit lists of eligible rows.
+The first request includes training, index creation and one query.
+Allocation volume uses Go's cumulative `TotalAlloc` change, excluding
+ingestion. Peak memory can differ substantially.
 
-| IVF metric | Baseline | Updated |
-| --- | ---: | ---: |
-| First request, seconds | 2.277 (2.272–2.421) | 1.214 (1.204–1.473) |
-| First request, allocated MB | 4,105.13 | 9.14 |
-| Warm ms/query | 59.50 (49.66–62.15) | 16.07 (14.10–16.88) |
-| Warm Go B/query | 3,458 | 7,724 |
-| Recall@10 | 58.75% | 58.75% |
+IVF recovered 149 of 160 neighbors, up from 94. The median first request
+took 1.310 s (1.188–1.481), compared with 1.286 s (1.190–2.253) at
+`91a826d`. First-request allocations fell from 9.14 MB to 1.14 MB.
 
-Training reuses decoding buffers while accumulating centroids in source
-order. Large direct scans divide the mandatory probe lists among workers.
-This adds a small heap and buffer per worker. If too few valid neighbors
-remain, the search continues in centroid order as before.
+HNSW recovered only 13 of 160 neighbors at its default search width of
+40. On this distribution use IVF for higher recall or flat for exact
+answers. The first HNSW request took 434.07 seconds and allocated 1.19 GB
+in total. The graph build overlapped other tests on the same host, so
+treat the build time as indicative. The HNSW implementation was unchanged
+from `91a826d` for this comparison.
+
+The exact benchmarks run 16 warm queries per trial and IVF runs 32.
+HNSW uses one build and 256 warm requests. Set a 512 MiB graph cache so
+the index can stay resident between queries. The benchmark skips HNSW
+unless that budget is explicitly configured.
 
 ```sh
-go test ./benchmarks -run '^$' -bench '^BenchmarkMillion(IVF)?Cosine$' \
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillionCosine$' \
   -benchtime=16x -benchmem -count=3 -cpu=4 -timeout=15m
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillionIVFCosine$' \
+  -benchtime=32x -benchmem -count=3 -cpu=4 -timeout=15m
+TINYSQL_RAG_CACHE_HNSW_BYTES=536870912 go test ./benchmarks -run '^$' \
+  -bench '^BenchmarkMillionHNSWCosine$' -benchtime=256x -benchmem -cpu=4 -timeout=60m
 ```
 
 ### Scattered map points
