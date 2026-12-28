@@ -743,7 +743,7 @@ type simpleSelectPlan struct {
 	// rowIDs is nil for a table scan. A non-nil slice is a materialized
 	// secondary-index point/prefix seek and contains table row positions.
 	rowIDs []int
-	// An ordered index page contains only the positions needed for OFFSET + LIMIT.
+	// Ordered index pages hold positions up to OFFSET + LIMIT or the decoded page in rows.
 	orderedIndexPage bool
 	// rowIDBuf is a stack/inline buffer for small point-lookup results so
 	// single-row PK/UNIQUE seeks do not allocate a slice on the heap.

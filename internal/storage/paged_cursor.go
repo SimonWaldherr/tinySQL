@@ -1,5 +1,11 @@
 package storage
 
+import (
+	"context"
+	"fmt"
+	"slices"
+)
+
 // PagedRowCursor advances through one immutable PagedIndex table or index
 // interval in bounded decoded batches. It is intentionally single-consumer:
 // ResultStream owns one producer goroutine, and retaining a mutex here would
@@ -17,6 +23,10 @@ type PagedRowCursor struct {
 	startKey   []byte
 	endKey     []byte
 	includeKey func([]byte) bool
+
+	locator    *PagedIndexLocator
+	rowIDs     []int64
+	decodeJSON func(string) (any, bool)
 
 	resumeKey  []byte
 	resumeSkip int
@@ -57,6 +67,49 @@ func (db *DB) OpenPagedIndexRangeCursor(tenant, table, indexName string, startKe
 	}, true, nil
 }
 
+// TextKeyScan selects a window of the matching rows. Keys is scratch
+// space owned by the query. Start and End count matches, including the
+// skipped prefix, so missing keys never truncate a page.
+type TextKeyScan struct {
+	Keys           []string
+	KeyOrder, Desc bool
+	Start, End     int
+	DecodeJSON     func(string) (any, bool)
+}
+
+// OpenTextKeyCursor resolves a list of complete keys for a unique text
+// index. A writable database must keep its content read lock for the entire
+// cursor lifetime. A read-only stream can release it between batches.
+func (locator *PagedIndexLocator) OpenTextKeyCursor(ctx context.Context, scan TextKeyScan) (*PagedRowCursor, error) {
+	if scan.Start < 0 || scan.End < scan.Start {
+		return nil, fmt.Errorf("invalid text key scan bounds")
+	}
+	keys := scan.Keys
+	maxHits := len(keys)
+	if scan.KeyOrder {
+		// Sort the original strings. The encoded keys include length prefixes.
+		slices.Sort(keys)
+		keys = slices.Compact(keys)
+		if scan.Desc {
+			slices.Reverse(keys)
+		}
+		maxHits = scan.End
+	}
+	ids, err := locator.page.ResolveUniqueKeys(ctx, locator.indexRoot, locator.indexName, len(keys), maxHits, func(dst []byte, i int) []byte {
+		return AppendCanonicalIndexText(dst, []byte(keys[i]))
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !scan.KeyOrder {
+		// Preserve table order and emit repeated matches only once.
+		slices.Sort(ids)
+		ids = slices.Compact(ids)
+	}
+	ids = ids[min(scan.Start, len(ids)):min(scan.End, len(ids))]
+	return &PagedRowCursor{locator: locator, rowIDs: ids, decodeJSON: scan.DecodeJSON, done: len(ids) == 0}, nil
+}
+
 // FilterNextComponent checks the numeric component after the range column
 // before fetching table rows. prefixBytes is the encoded equality prefix.
 // Leave ambiguous keys to the query's residual predicate.
@@ -78,6 +131,19 @@ func (c *PagedRowCursor) FilterNextComponent(prefixBytes int, bounds IndexNextBo
 func (c *PagedRowCursor) NextBatch(limit int) ([][]any, error) {
 	if c == nil || c.done {
 		return nil, nil
+	}
+	if l := c.locator; l != nil {
+		if limit <= 0 {
+			return nil, fmt.Errorf("index lookup batch limit must be positive")
+		}
+		n := min(limit, len(c.rowIDs))
+		rows, err := l.page.ReadIndexRows(l.tableRoot, l.indexName, c.rowIDs[:n], c.decodeJSON)
+		if err != nil {
+			return nil, err
+		}
+		c.rowIDs = c.rowIDs[n:]
+		c.done = len(c.rowIDs) == 0
+		return rows, nil
 	}
 	if c.indexName == "" {
 		rows, nextKey, done, err := c.backend.page.ScanTableRowsBatch(c.tenant, c.table, c.resumeKey, limit)

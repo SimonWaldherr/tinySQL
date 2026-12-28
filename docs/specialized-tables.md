@@ -52,7 +52,7 @@ err := tinysql.CreateSpecializedTable(ctx, db, "default", "cache", tinysql.KeyVa
 Use normal SQL, the builder or database/sql prepared statements for operations.
 Creation through the Go API builds an AST directly without parsing generated SQL.
 Keys are case-sensitive TEXT values. BLOB values can be NULL; duplicate keys fail.
-INSERT and UPDATE remain distinct operations: no atomic upsert/Set API is added.
+Use `INSERT ... ON CONFLICT ... DO UPDATE` for an atomic replacement by key.
 DELETE uses the existing SQL row-removal path and is not promised O(1).
 
 Document writes validate JSON and require a top-level object or array and decode it into owned maps/arrays.
@@ -69,6 +69,130 @@ convert time zones. Equal series/time pairs are allowed. The internal index
 `__timeseries_series_time` is table-local and persisted with the table; it is
 not a separately registered user-created catalog index. There is no automatic
 retention, compaction, downsampling or append-only restriction.
+
+## Keyed reads and replacements
+
+Prepare these statements once and bind the keys, payloads and paths on each
+call. For example, a cache can replace a value without first checking whether
+the key exists. A document reader can fetch just `items[0].name` by binding
+that path and the document ID.
+
+```sql
+INSERT INTO cache (key, value) VALUES (?, ?)
+ON CONFLICT (key) DO UPDATE SET value = excluded.value;
+
+SELECT key, value FROM cache WHERE key IN (?, ?, ?) ORDER BY key;
+
+INSERT INTO documents (id, document) VALUES (?, ?)
+ON CONFLICT (id) DO UPDATE SET document = excluded.document;
+
+SELECT JSON_GET(document, ?) AS field FROM documents WHERE id = ?;
+
+SELECT JSON_GET(document, 'meta.name') AS name
+FROM documents WHERE id IN (?, ?, ?, ?) ORDER BY id LIMIT 2 OFFSET 1;
+```
+
+A positive `IN` list returns each matching row once. Missing keys and NULL
+parameters add no matches. Use `ORDER BY` when order matters. A missing
+document returns no row, while an absent field in an existing document
+returns a row with SQL NULL.
+
+For selective lists of text keys, the planner can reuse the hash table
+maintained for primary keys or unique constraints. It resolves the bound
+keys on every execution and caches only the query shape. A cold table can
+still use its persisted index. Additional predicates, mixed parameter types
+and `NOT IN` retain the ordinary filter logic.
+
+Paged Index uses the persisted single-column unique index for a positive
+list of text keys. After a reopen, `PAGED INDEX MULTI SEEK` resolves row
+positions without loading the table. Read-only streams decode at most 32
+rows per batch and release page pins before sending results. Memory for the
+input list and row positions scales with the number of requested keys.
+Materialized results also need space for the selected rows.
+
+When ordering by the unique key, tinySQL sorts the distinct input strings
+and stops probing after enough hits for the requested page. Missing keys
+do not count toward the limit. The cursor skips the offset before reading
+payloads. For a single `JSON_GET` or `JSON_EXTRACT` on a document column,
+the decoder can validate the remaining branches without building maps
+for them. Ordering by another expression or selecting the full document
+retains ordinary document decoding.
+
+Direct replacement from `excluded.document` uses the already validated
+document. Compact objects and arrays with unescaped ASCII strings use
+the same decoder as GeoJSON. Other inputs fall back to Go's standard
+JSON decoder. Invalid replacements leave the previous document intact.
+
+### Prepared statement measurements
+
+Median of three in-memory runs of 10,000 operations on an Apple M2 Max
+with one Go worker. Both databases use prepared statements through
+`database/sql` on 16,384 keys. SQLite uses `modernc.org/sqlite` v1.64.0,
+`WITHOUT ROWID` tables, `json_valid` on writes and `json_extract` on reads.
+tinySQL enforces an object or array and stores the decoded document.
+The replacement workload writes about 2 KiB of compact ASCII JSON per key.
+
+| Operation | tinySQL at `43ffda1` | tinySQL now | SQLite |
+| --- | ---: | ---: | ---: |
+| Read 32 BLOBs ordered by key | 17.58 µs | 10.35 µs | 24.66 µs |
+| Read one field, alternating paths | 1.17 µs | 1.02 µs | 2.35 µs |
+| Replace one document by ID | 15.05 µs | 3.75 µs | 8.43 µs |
+
+With one million keys in each table, three samples of the same operations
+gave the following medians. These timings exclude creating and populating
+the tables. Each read checks the values returned by the driver.
+
+| Operation | tinySQL | SQLite |
+| --- | ---: | ---: |
+| Read 32 BLOBs ordered by key | 15.303 µs | 28.541 µs |
+| Read 256 BLOBs ordered by key | 111.661 µs | 223.526 µs |
+| Read one field, alternating paths | 2.585 µs | 2.441 µs |
+| Replace one document by ID | 5.202 µs | 5.543 µs |
+
+```sh
+go test ./benchmarks -run '^$' -bench '^Benchmark(Million)?KeyedProfiles$' -benchtime=10000x -cpu=1 -count=3 -benchmem
+```
+
+### Key lists after reopening a database
+
+The file-backed benchmark builds one million entries per table and opens
+both databases read-only. Each uses one connection and a 24 MiB page cache.
+tinySQL reserves the other 8 MiB of its backend budget for table objects.
+SQLite uses `WITHOUT ROWID` tables and `PRAGMA cache_size=-24576`. Both use
+the same keys and return the same values. A BLOB contains its key, and
+`meta.key` in each compact JSON document contains the corresponding ID.
+
+Each prepared query binds keys in reverse order, 97 entries apart. The
+starting position advances by 73 entries between queries. The driver
+scans and verifies every returned value in ascending key order. The table
+shows medians of five runs of 2,048 queries on the same Apple M2 Max with
+one Go worker. Timings exclude creation, reopening and statement preparation.
+The OS file cache remains enabled and subsequent queries reuse cached pages.
+
+| Ordered query | tinySQL | SQLite | tinySQL Go B/op | SQLite Go B/op |
+| --- | ---: | ---: | ---: | ---: |
+| Read 32 BLOBs | 30.308 µs | 35.070 µs | 11,376 | 5,760 |
+| Read 256 BLOBs | 240.377 µs | 228.105 µs | 91,120 | 38,528 |
+| Read 32 document fields | 33.467 µs | 49.498 µs | 11,520 | 5,488 |
+| Read 256 document fields | 266.275 µs | 350.576 µs | 91,264 | 36,464 |
+| Read 8 fields from 256 IDs, offset 16 | 25.177 µs | 90.155 µs | 23,232 | 24,560 |
+
+A separate single-iteration run measured the first query against each
+table after reopening, starting with the BLOB table. The first 32 BLOBs
+took 763 µs in tinySQL and 122 µs in SQLite. The first 32 document fields
+took 384 µs and 182 µs respectively. Before the paged key-list change, the
+same tinySQL queries took 261 ms and 1.32 s and allocated 273 MB and
+1.01 GB in Go. These are individual samples with the OS file cache enabled.
+Use `-benchtime=1x -count=1` to repeat this check.
+
+Go B/op measures cumulative Go allocations per query. These figures exclude
+external allocations and do not measure peak process memory. The small
+test values emphasize lookup and decoding costs. Larger payloads and
+less local access patterns can change the relative costs.
+
+```sh
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillionReopenedKeyedProfiles$' -benchtime=2048x -cpu=1 -count=5 -benchmem
+```
 
 ## Rolling forecasts
 
@@ -180,8 +304,9 @@ not enforce the new strict-JSON metadata.
 ## Cold access and verification
 
 New key-value and document tables include the internal unique index
-`__profile_key`. It serves point SELECTs immediately from the persisted index
-and permits Paged Index to fetch individual rows without loading the full table.
+`__profile_key`. It serves point SELECTs and text key lists immediately from
+the persisted index. Paged Index can fetch matching rows without loading the
+full table.
 The primary-key constraint retains its existing hash cache for enforcement.
 Existing tables are not automatically migrated: add a normal unique index on
 the key to enable the same persisted access path.

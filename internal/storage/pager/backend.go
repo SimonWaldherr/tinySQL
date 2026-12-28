@@ -859,11 +859,11 @@ func (lookup *SequentialIndexBytesLookup) visitRow(key []byte, scratch *overflow
 	if tableRoot == InvalidPageID || indexRoot == InvalidPageID {
 		return false, nil
 	}
-	rowID, found, err := lookup.resolve(key)
+	rowID, found, err := lookup.index.resolveUniqueKey(key, lookup.indexName)
 	if err != nil || !found {
 		return found, err
 	}
-	return lookup.visitID(rowID, scratch, visit)
+	return lookup.table.visitIndexedRow(rowID, lookup.indexName, scratch, visit)
 }
 
 // ResolveRowID follows only the index half of an immutable lookup. The result
@@ -875,14 +875,14 @@ func (lookup *SequentialIndexBytesLookup) ResolveRowID(key []byte) (int64, bool,
 	}
 	pb.mu.RLock()
 	defer pb.mu.RUnlock()
-	return lookup.resolve(key)
+	return lookup.index.resolveUniqueKey(key, lookup.indexName)
 }
 
-func (lookup *SequentialIndexBytesLookup) resolve(key []byte) (int64, bool, error) {
+func (lookup *btreeLeafLookup) resolveUniqueKey(key []byte, name string) (int64, bool, error) {
 	var rowID int64
-	found, err := lookup.index.visitValue(key, nil, func(value []byte, _ bool) error {
+	found, err := lookup.visitValue(key, nil, func(value []byte, _ bool) error {
 		var err error
-		rowID, err = uniqueIndexRowID(value, lookup.indexName)
+		rowID, err = uniqueIndexRowID(value, name)
 		return err
 	})
 	return rowID, found, err
@@ -897,7 +897,7 @@ func (lookup *SequentialIndexBytesLookup) LookupRowID(rowID int64, visit func([]
 	}
 	pb.mu.RLock()
 	defer pb.mu.RUnlock()
-	return lookup.visitID(rowID, nil, func(encoded []byte, owned bool) error {
+	return lookup.table.visitIndexedRow(rowID, lookup.indexName, nil, func(encoded []byte, owned bool) error {
 		value, err := unmarshalRowBytesColumn(encoded, lookup.column, !owned)
 		if err != nil {
 			return err
@@ -906,11 +906,11 @@ func (lookup *SequentialIndexBytesLookup) LookupRowID(rowID int64, visit func([]
 	})
 }
 
-func (lookup *SequentialIndexBytesLookup) visitID(rowID int64, scratch *overflowReadScratch, visit func([]byte, bool) error) (bool, error) {
+func (lookup *btreeLeafLookup) visitIndexedRow(rowID int64, name string, scratch *overflowReadScratch, visit func([]byte, bool) error) (bool, error) {
 	var rowKey [8]byte
 	binary.BigEndian.PutUint64(rowKey[:], uint64(rowID))
-	found, err := lookup.table.visitValue(rowKey[:], scratch, visit)
-	return checkedUniqueIndexRow(found, err, lookup.indexName, rowID)
+	found, err := lookup.visitValue(rowKey[:], scratch, visit)
+	return checkedUniqueIndexRow(found, err, name, rowID)
 }
 
 // Close releases the retained leaves. Call it before closing the backend.

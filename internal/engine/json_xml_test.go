@@ -96,9 +96,20 @@ func TestCompiledJSONPathMatchesRawEvaluator(t *testing.T) {
 	}
 
 	call := mustParse("SELECT JSON_GET(doc, 'items[0].v')").(*Select).Projs[0].Expr.(*FuncCall)
-	call.Args[1].(*Literal).Parameter = true
-	if compileRawValue(columns, call) != nil {
-		t.Fatal("a rebound path must be evaluated at execution time")
+	path := call.Args[1].(*Literal)
+	path.Parameter = true
+	bound := compileRawValue(columns, call)
+	if bound == nil {
+		t.Fatal("parameterized path was not bound")
+	}
+	row := []any{document}
+	for _, key := range []any{"items[0].v", "items[1].v", nil, "missing", 42, "", "items.0.v"} {
+		path.BindValue(key, false)
+		want, wantErr := evalRawExpr(plan, row, call)
+		got, err := bound(row)
+		if !reflect.DeepEqual(got, want) || fmt.Sprint(err) != fmt.Sprint(wantErr) {
+			t.Fatalf("rebound path %#v: got %v / %v, want %v / %v", key, got, err, want, wantErr)
+		}
 	}
 }
 

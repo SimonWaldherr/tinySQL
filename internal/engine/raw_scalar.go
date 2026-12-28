@@ -176,10 +176,7 @@ func compileRawScalar(columns map[string]int, call *FuncCall) rawValueEvaluator 
 		if doc == nil {
 			return nil
 		}
-		if literal, ok := call.Args[1].(*Literal); ok {
-			if literal.Parameter {
-				return nil
-			}
+		if literal, ok := call.Args[1].(*Literal); ok && !literal.Parameter {
 			path, ok := literal.Val.(string)
 			if !ok || path == "" {
 				return nil

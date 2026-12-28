@@ -33,7 +33,7 @@ func executeSimpleSelectFastPath(env ExecEnv, s *Select, columns *ColumnarResult
 		return &ResultSet{Cols: plan.outputCols, Rows: []Row{}}, true, nil
 	}
 	if len(plan.orderBy) > 0 {
-		if columns != nil && (!SelectForOrderedColumns(s) || !directColumnarProjections(plan.projs)) {
+		if columns != nil && (!SelectForOrderedColumns(s) || !columnarProjections(plan.projs, true)) {
 			columns = nil
 		}
 		return executeSimpleSelectOrderedFastPath(env, plan, columns)
@@ -811,6 +811,9 @@ func executeSimpleSelectOrderedFastPath(env ExecEnv, plan *simpleSelectPlan, out
 	}
 	sourceRows := simplePlanRows(plan)
 	if plan.orderedIndexPage {
+		if plan.rows != nil && plan.rowIDs == nil {
+			return projectSequentialRawPage(env, plan, sourceRows, out, 0, 1, len(sourceRows), "ordered key page")
+		}
 		return projectOrderedIndexPage(env, plan, sourceRows, out)
 	}
 	if rs, ok, err := executePhysicalIntegerPage(env, plan, sourceRows, out); ok || err != nil {

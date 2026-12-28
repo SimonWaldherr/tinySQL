@@ -220,6 +220,12 @@ func unmarshalRow(data []byte, copyBytes bool) ([]any, error) {
 }
 
 func unmarshalRowInto(data []byte, copyBytes bool, row []any, exactIntegers bool) ([]any, error) {
+	return unmarshalRowWithJSON(data, copyBytes, row, exactIntegers, nil)
+}
+
+// An optional document decoder can handle compact objects and arrays. Pass
+// it owned text so results never retain references to unpinned pages.
+func unmarshalRowWithJSON(data []byte, copyBytes bool, row []any, exactIntegers bool, decodeJSON func(string) (any, bool)) ([]any, error) {
 	if len(data) < 2 {
 		return nil, fmt.Errorf("row data too short")
 	}
@@ -325,6 +331,12 @@ func unmarshalRowInto(data []byte, copyBytes bool, row []any, exactIntegers bool
 				}
 				row[i] = v
 			case tagJSON:
+				if decodeJSON != nil {
+					if value, ok := decodeJSON(string(data[off : off+slen])); ok {
+						row[i] = value
+						break
+					}
+				}
 				if err := json.Unmarshal(data[off:off+slen], &row[i]); err != nil {
 					return nil, fmt.Errorf("invalid JSON at column %d: %w", i, err)
 				}

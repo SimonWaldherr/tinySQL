@@ -37,10 +37,8 @@ func buildSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (
 	}
 
 	// ModePagedIndex exposes table schema and index roots without loading row
-	// pages. For a complete composite equality predicate, resolve the B+Tree
-	// key first and materialize only the located rows. All other query shapes
-	// deliberately fall through to the established full-table compatibility
-	// path rather than pretending a scan is a page seek.
+	// pages. For a complete equality predicate or list of unique text keys,
+	// resolve the B+Tree entries and materialize only the located rows.
 	if metadata, paged, metaErr := env.db.PagedIndexMetadata(env.tenant, s.From.Table); metaErr != nil {
 		return true, metaErr
 	} else if paged {
@@ -58,6 +56,14 @@ func buildSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (
 			return true, nil
 		}
 		colIndex := simpleColumnIndex(metadata, aliasOr(s.From))
+		if list, err := planPagedKeyList(env, metadata, s, colIndex); err != nil {
+			return true, err
+		} else if list != nil {
+			if ok, err := list.prepare(plan, env, metadata, s); !ok || err != nil {
+				return ok, err
+			}
+			return true, list.load(env, plan)
+		}
 		if idx, values, residual := selectSecondaryIndex(metadata, colIndex, s.Where); idx != nil && len(values) == len(idx.Columns) {
 			rows, exists, seekErr := env.db.PagedIndexRows(env.tenant, s.From.Table, idx.Name, values)
 			if seekErr != nil {
@@ -112,7 +118,20 @@ func buildLoadedSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Sel
 			return true, err
 		}
 	}
-	template, ok, err := loadSimpleSelectPlanTemplate(table, s, false)
+	// Probe a complete text-key list before compiling its membership filter.
+	// Only the projection and ordering are reusable across parameter sets.
+	predicate := s.Where
+	var keyRows []int
+	if in, ok := predicate.(*InExpr); ok && (s.Limit == nil || *s.Limit != 0) {
+		keyRows, err = warmTextKeyRows(env.ctx, table, simpleColumnIndex(table, aliasOr(s.From)), in)
+		if err != nil {
+			return true, err
+		}
+		if keyRows != nil {
+			predicate = nil
+		}
+	}
+	template, ok, err := loadSimpleTemplateForPredicate(table, s, false, predicate)
 	if !ok || err != nil {
 		return ok, err
 	}
@@ -125,6 +144,14 @@ func buildLoadedSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Sel
 		return true, nil
 	}
 	resetSimplePlanAccess(plan, len(table.Rows))
+	if keyRows != nil {
+		plan.where = s.Where
+		plan.rowIDs = keyRows
+		plan.scanType = "INDEX MULTI SEEK"
+		plan.filterFullyCovered = true
+		plan.estimatedRows = len(keyRows)
+		return true, nil
+	}
 	if s.Where != nil {
 		if err := selectSimplePlanIndexRows(env.ctx, plan, s.Where, !s.Distinct && len(s.DistinctOn) == 0); err != nil {
 			return true, err
@@ -150,9 +177,10 @@ func selectSimplePlanIndexRows(ctx context.Context, plan *simpleSelectPlan, wher
 					if found {
 						plan.rowIDs = append(plan.rowIDs, rowID)
 					}
-					plan.scanType = "CONSTRAINT INDEX POINT SEEK"
-					plan.indexName = column.Name
-					plan.estimatedRows = len(plan.rowIDs)
+					setConstraintIndexAccess(plan, plan.rowIDs, column.Name, false)
+					// Non-text cells can use a formatted hash key. Only an
+					// exact stored string makes the comparison redundant.
+					plan.filterFullyCovered = !found || exactTextKey(table, rowID, pos, key)
 					return nil
 				}
 			}
@@ -343,15 +371,21 @@ func resetSimplePlanAccess(plan *simpleSelectPlan, rows int) {
 }
 
 func loadSimpleSelectPlanTemplate(table *storage.Table, s *Select, reusableSchema bool) (*simpleSelectPlan, bool, error) {
+	return loadSimpleTemplateForPredicate(table, s, reusableSchema, s.Where)
+}
+
+// The same statement can require its full filter again after a key type
+// changes or the constraint cache is dropped. Never mix the two templates.
+func loadSimpleTemplateForPredicate(table *storage.Table, s *Select, reusableSchema bool, predicate Expr) (*simpleSelectPlan, bool, error) {
 	cache := s.simplePlanCache
-	cacheable := cache != nil && simplePlanCacheSafe(s.Where)
+	cacheable := cache != nil && simplePlanCacheSafe(predicate)
 	if cacheable {
-		if entry := cache.entry.Load(); simpleSelectPlanCacheEntryMatches(entry, table, reusableSchema) {
+		if entry := cache.entry.Load(); simpleSelectPlanCacheEntryMatches(entry, table, reusableSchema, predicate) {
 			return entry.plan, true, nil
 		}
 		cache.mu.Lock()
 		defer cache.mu.Unlock()
-		if entry := cache.entry.Load(); simpleSelectPlanCacheEntryMatches(entry, table, reusableSchema) {
+		if entry := cache.entry.Load(); simpleSelectPlanCacheEntryMatches(entry, table, reusableSchema, predicate) {
 			return entry.plan, true, nil
 		}
 	}
@@ -379,7 +413,7 @@ func loadSimpleSelectPlanTemplate(table *storage.Table, s *Select, reusableSchem
 	if !ok {
 		return nil, false, nil
 	}
-	filter := buildRawFilter(colIndex, s.Where)
+	filter := buildRawFilter(colIndex, predicate)
 	if filter == nil {
 		return nil, false, nil
 	}
@@ -391,7 +425,7 @@ func loadSimpleSelectPlanTemplate(table *storage.Table, s *Select, reusableSchem
 		orderBy:       s.OrderBy,
 		orderExprs:    orderExprs,
 		orderCols:     simpleSelectOrderCols(orderExprs, colIndex, len(table.Cols)),
-		where:         s.Where,
+		where:         predicate,
 		filter:        filter,
 		limit:         s.Limit,
 		offset:        s.Offset,
@@ -410,8 +444,8 @@ func loadSimpleSelectPlanTemplate(table *storage.Table, s *Select, reusableSchem
 	return plan, true, nil
 }
 
-func simpleSelectPlanCacheEntryMatches(entry *simpleSelectPlanCacheEntry, table *storage.Table, reusableSchema bool) bool {
-	return entry != nil && entry.plan != nil && entry.colCount == len(table.Cols) &&
+func simpleSelectPlanCacheEntryMatches(entry *simpleSelectPlanCacheEntry, table *storage.Table, reusableSchema bool, predicate Expr) bool {
+	return entry != nil && entry.plan != nil && (entry.plan.where == nil) == (predicate == nil) && entry.colCount == len(table.Cols) &&
 		(entry.table == table || (reusableSchema && sameSimplePlanSchema(entry.table, table)))
 }
 

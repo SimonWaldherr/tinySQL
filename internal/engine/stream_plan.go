@@ -32,6 +32,7 @@ type pagedSimpleSelectSource struct {
 	endKey      []byte
 	prefixBytes int
 	next        *storage.IndexNextBounds
+	keyList     *pagedKeyList
 }
 
 // buildStreamingSimpleSelectPlanInto is the direct-stream counterpart of
@@ -57,6 +58,22 @@ func buildStreamingSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *
 		return buildSimpleSelectPlanInto(plan, env, s)
 	}
 
+	source := &pagedSimpleSelectSource{tenant: env.tenant, table: s.From.Table}
+
+	if _, ok := s.Where.(*InExpr); ok {
+		list, err := planPagedKeyList(env, metadata, s, simpleColumnIndex(metadata, aliasOr(s.From)))
+		if err != nil {
+			return true, err
+		}
+		if list != nil {
+			if ok, err := list.prepare(plan, env, metadata, s); !ok || err != nil {
+				return ok, err
+			}
+			source.keyList = list
+			plan.pagedSource = source
+			return true, nil
+		}
+	}
 	template, ok, err := loadSimpleSelectPlanTemplate(metadata, s, true)
 	if !ok || err != nil {
 		return ok, err
@@ -65,7 +82,6 @@ func buildStreamingSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *
 	bindSimplePlanClock(plan, env)
 	plan.table = metadata
 	resetSimplePlanAccess(plan, 0)
-	source := &pagedSimpleSelectSource{tenant: env.tenant, table: s.From.Table}
 
 	// A complete equality predicate on a unique index maps to one physical key.
 	if idx, values, residual := selectSecondaryIndex(metadata, plan.colIndex, s.Where); idx != nil && len(values) == len(idx.Columns) {

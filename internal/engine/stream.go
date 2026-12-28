@@ -232,7 +232,7 @@ type resultStreamHeader struct {
 }
 
 // CompletedSelectRow is a synchronous SELECT result with at most one row.
-// Cols is borrowed read-only metadata. A direct single-column projection may
+// Cols is borrowed read-only metadata. A single-column projection may
 // carry its value inline, otherwise the receiver owns Row and must release it.
 type CompletedSelectRow struct {
 	Cols []string
@@ -448,7 +448,8 @@ func streamSmallSelect(ctx context.Context, db *storage.DB, tenant string, sel *
 	}
 
 	valueColumn := -1
-	if result != nil && candidates <= 1 && len(plan.projs) == 1 && len(plan.outputCols) == 1 {
+	inline := result != nil && candidates <= 1 && len(plan.projs) == 1 && len(plan.outputCols) == 1
+	if inline {
 		valueColumn = plan.projs[0].colIdx
 	}
 	if valueColumn >= 0 && plan.filterFullyCovered {
@@ -523,6 +524,11 @@ func streamSmallSelect(ctx context.Context, db *storage.DB, tenant string, sel *
 			}
 			if valueColumn >= 0 {
 				value = raw[valueColumn]
+			} else if inline {
+				value, evalErr = evalRawProjection(plan, raw, plan.projs[0])
+				if evalErr != nil {
+					return
+				}
 			} else {
 				row, err := projectRawRowPooled(plan, raw)
 				if err != nil {
@@ -547,7 +553,7 @@ func streamSmallSelect(ctx context.Context, db *storage.DB, tenant string, sel *
 	}
 	if evalErr != nil || finished || st.next >= candidates {
 		recordAudit(ctx, db, tenant, sel, evalErr)
-		if valueColumn >= 0 {
+		if inline {
 			*result = CompletedSelectRow{Cols: plan.outputCols, Err: evalErr, value: value,
 				singleValue: true, hasValue: produced == 1, ready: true}
 			return nil, nil
@@ -958,7 +964,10 @@ func streamPagedSimpleSelectPlan(stream *ResultStream, plan *simpleSelectPlan, d
 		ok     bool
 		err    error
 	)
-	if source.indexName == "" {
+	if list := source.keyList; list != nil {
+		cursor, err = list.locator.OpenTextKeyCursor(stream.ctx, list.scan)
+		ok = cursor != nil
+	} else if source.indexName == "" {
 		cursor, ok, err = db.OpenPagedTableCursor(source.tenant, source.table)
 	} else {
 		cursor, ok, err = db.OpenPagedIndexRangeCursor(source.tenant, source.table, source.indexName, source.startKey, source.endKey)

@@ -89,8 +89,14 @@ func coerceColumnValue(v any, col storage.Column) (any, error) {
 		var data []byte
 		switch value := v.(type) {
 		case string:
+			if doc, ok := decodeDocumentFast(value); ok {
+				return doc, nil
+			}
 			data = []byte(value)
 		case []byte:
+			if doc, ok := decodeDocumentFast(string(value)); ok {
+				return doc, nil
+			}
 			data = value
 		default:
 			var err error
@@ -211,6 +217,23 @@ func coerceBlob(v any, owned bool) (any, error) {
 	// Driver callers commonly reuse their parameter buffer. The database owns
 	// its row bytes, so retain neither the input nor a caller-visible alias.
 	return append([]byte(nil), b...), nil
+}
+
+// Reuse the compact JSON decoder for objects and arrays. It owns every
+// decoded string. Leave escaped text, deep nesting and diagnostics to
+// encoding/json, including its validation of any trailing bytes.
+func decodeDocumentFast(text string) (any, bool) {
+	s := fastJSON{b: text}
+	s.skipSpace()
+	if s.i == len(text) || (text[s.i] != '{' && text[s.i] != '[') {
+		return nil, false
+	}
+	doc, ok := s.value(0)
+	if !ok {
+		return nil, false
+	}
+	s.skipSpace()
+	return doc, s.i == len(text)
 }
 
 func isNativeBlobColumn(column storage.Column) bool {

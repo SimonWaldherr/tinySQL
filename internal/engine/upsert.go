@@ -336,9 +336,9 @@ func applyOnConflictUpdate(
 		var v any
 		if prep.directExcluded {
 			v = proposedRow[a.excludedCol]
-			if a.excludedCol == a.colIdx && s.stagedRows == nil && isNativeBlobColumn(column) {
-				// Building the proposed row already checked this native BLOB
-				// and took an owned copy. The conflict path consumes it once.
+			if a.excludedCol == a.colIdx && s.stagedRows == nil && (isNativeBlobColumn(column) || column.StrictJSON) {
+				// The proposed row already owns the validated BLOB or decoded
+				// document. Assigning it to the same column needs no conversion.
 				nextRow[a.colIdx] = v
 				continue
 			}

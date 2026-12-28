@@ -91,6 +91,59 @@ func selectIndexChoices(ctx context.Context, table *storage.Table, colIndex map[
 	return rows, true, nil
 }
 
+// A warm PRIMARY KEY or UNIQUE hash answers a positive list of text keys
+// without encoding each key for the secondary index. Only use it when the
+// stored cells match exactly and the entire predicate is covered.
+func warmTextKeyRows(ctx context.Context, table *storage.Table, columns map[string]int, in *InExpr) ([]int, error) {
+	ref, ok := in.Expr.(*VarRef)
+	if !ok || in.Negate || in.Subquery || len(in.Values) > max(maxIndexChoices, len(table.Rows)/rowsPerIndexProbe) {
+		return nil, nil
+	}
+	pos, ok := columns[strings.ToLower(ref.Name)]
+	if !ok {
+		return nil, nil
+	}
+	col := table.Cols[pos]
+	if !dmlTextColumn(col) || (col.Constraint != storage.PrimaryKey && col.Constraint != storage.Unique) {
+		return nil, nil
+	}
+	hash := currentConstraintIndex(table, pos)
+	if hash == nil {
+		return nil, nil
+	}
+	ids := make([]int, 0, len(in.Values))
+	for i, item := range in.Values {
+		if i&255 == 255 {
+			if err := checkCtx(ctx); err != nil {
+				return nil, err
+			}
+		}
+		lit, ok := item.(*Literal)
+		if !ok {
+			return nil, nil
+		}
+		if lit.Val == nil {
+			continue
+		}
+		if _, ok := lit.Val.(string); !ok {
+			return nil, nil
+		}
+		if id, found := hash.get(lit.Val); found {
+			if !exactTextKey(table, id, pos, lit.Val) {
+				return nil, nil
+			}
+			ids = append(ids, id)
+		}
+	}
+	// Match table order and emit repeated keys just once.
+	slices.Sort(ids)
+	return slices.Compact(ids), nil
+}
+
+func exactTextKey(table *storage.Table, id, col int, key any) bool {
+	return id >= 0 && id < len(table.Rows) && col < len(table.Rows[id]) && table.Rows[id][col] == key
+}
+
 // A single IN list needs one index selection, regardless of its length.
 // Avoid expanding it into an OR tree or planning a separate seek for each ID.
 func selectInIndexRows(ctx context.Context, table *storage.Table, columns map[string]int, in *InExpr) ([]int, bool, error) {

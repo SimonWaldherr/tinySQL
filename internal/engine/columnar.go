@@ -59,7 +59,7 @@ func newColumnarResult(cols []string, capacity int) ColumnarResultSet {
 }
 
 // SelectForOrderedColumns reports supported ORDER BY shapes that can write
-// plain column projections directly into result columns.
+// column references and document fields directly into result columns.
 func SelectForOrderedColumns(s *Select) bool {
 	if s == nil || s.Distinct || !simpleSelectEligible(s) {
 		return false
@@ -70,16 +70,22 @@ func SelectForOrderedColumns(s *Select) bool {
 		return false
 	}
 	for _, projection := range s.Projs {
-		if _, ok := projection.Expr.(*VarRef); !ok || projection.Star {
+		if projection.Star {
+			return false
+		}
+		if _, ok := projection.Expr.(*VarRef); ok {
+			continue
+		}
+		if _, _, ok := documentFieldArgs(projection.Expr); !ok {
 			return false
 		}
 	}
 	return true
 }
 
-func directColumnarProjections(projs []simpleProjection) bool {
+func columnarProjections(projs []simpleProjection, allowCompiled bool) bool {
 	for _, projection := range projs {
-		if projection.colIdx < 0 || projection.altKey != "" {
+		if (projection.colIdx < 0 && (!allowCompiled || projection.value == nil)) || projection.altKey != "" {
 			return false
 		}
 	}
@@ -200,7 +206,7 @@ func executeSimpleColumnarSelect(env ExecEnv, s *Select, out *ColumnarResultSet)
 	rows := simplePlanRows(plan)
 	n := len(rows)
 	if plan.where == nil && plan.rowIDs == nil && (plan.limit == nil || *plan.limit >= 0) &&
-		directColumnarProjections(plan.projs) {
+		columnarProjections(plan.projs, false) {
 		if n > 0 {
 			if err := checkCtx(env.ctx); err != nil {
 				return true, err
@@ -306,7 +312,7 @@ func executeSimpleColumnarSelect(env ExecEnv, s *Select, out *ColumnarResultSet)
 	return true, nil
 }
 
-// Project direct column references from a known-size page. Work on small
+// Project a known-size page. Work on small
 // blocks so copying one output column at a time keeps the source rows hot.
 func projectSequentialRawColumns(ctx context.Context, plan *simpleSelectPlan, rows [][]any, out *ColumnarResultSet, first, step, count int) error {
 	result := newColumnarResult(plan.outputCols, count)
@@ -323,6 +329,17 @@ func projectSequentialRawColumns(ctx context.Context, plan *simpleSelectPlan, ro
 		for c, projection := range plan.projs {
 			values := result.Values[c][start:end]
 			row := first + start*step
+			if projection.colIdx < 0 {
+				for i := range values {
+					v, err := evalRawProjection(plan, rows[row], projection)
+					if err != nil {
+						return err
+					}
+					values[i] = v
+					row += step
+				}
+				continue
+			}
 			for i := range values {
 				values[i] = rows[row][projection.colIdx]
 				row += step
@@ -344,7 +361,7 @@ func appendColumnarRow(plan *simpleSelectPlan, raw []any, out *ColumnarResultSet
 			v = raw[p.colIdx]
 		} else {
 			var err error
-			v, err = evalRawExpr(plan, raw, p.expr)
+			v, err = evalRawProjection(plan, raw, p)
 			if err != nil {
 				return err
 			}
