@@ -1,12 +1,13 @@
 #ifndef TINYSQL_H
 #define TINYSQL_H
 #include <stdint.h>
+#include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /*
- * tinySQL C ABI, version 2. Build the library from the repository root:
+ * tinySQL C ABI, version 3. Build the library from the repository root:
  *
  *   go build -buildmode=c-archive -o libtinysql.a  ./bindings/c   (static)
  *   go build -buildmode=c-shared  -o libtinysql.so ./bindings/c   (shared)
@@ -14,7 +15,7 @@ extern "C" {
  * The Swift package, the Python package and the Rust crate all wrap exactly
  * these functions; see docs/language-bindings.md.
  *
- * Memory: inputs are borrowed, NUL-terminated UTF-8 strings; NULL is treated
+ * Memory: text inputs are borrowed, NUL-terminated UTF-8 strings; NULL is treated
  * as an empty string. Every returned char* is owned by the caller and MUST be
  * released with TinySQLDatabaseFree. Do not free a buffer while another
  * thread still reads it.
@@ -23,7 +24,7 @@ extern "C" {
  * member means the operation failed; apart from "inTransaction" no other
  * member is then present. Zero or empty members may be omitted.
  *
- * Transaction state (version 2): Execute, Query, Run, ExecuteBatch and
+ * Transaction state (version 2): Execute, Query, Run, ExecuteBatch, ExecutePacked and
  * ExecuteScript responses, including their errors, contain
  * "inTransaction": true while the handle is inside BEGIN ... COMMIT/ROLLBACK.
  *
@@ -69,10 +70,10 @@ void TinySQLDatabaseFree(char *buffer);
 
 /* Version 2 ------------------------------------------------------------- */
 
-/* Returns the ABI version implemented by the library (2). No allocation. */
+/* Returns the ABI version implemented by the library (3). No allocation. */
 int32_t TinySQLABIVersion(void);
 
-/* Returns {"version": "engine version", "abi": 2}. */
+/* Returns {"version": "engine version", "abi": 3}. */
 char *TinySQLInfo(void);
 
 /* Opens a database described by a JSON object (NULL/empty: in-memory):
@@ -108,6 +109,17 @@ char *TinySQLDatabaseExecuteScript(uint64_t handle, const char *script);
 
 /* Flushes dirty tables of durable storage modes; a no-op otherwise. */
 char *TinySQLDatabaseSync(uint64_t handle);
+
+/* Version 3 ------------------------------------------------------------- */
+
+/* Like ExecuteBatch, with borrowed binary records instead of JSON. Keep
+ * data readable and unchanged during the call. length is in bytes.
+ * Each little-endian record starts with a signed int64 ID, followed by
+ * two finite float64 coordinates (dimensions == 0, three SQL parameters)
+ * or dimensions finite float32 values bound as one BLOB (two parameters).
+ * No header or padding. A zero-length batch is a no-op. */
+char *TinySQLDatabaseExecutePacked(uint64_t handle, const char *sql, const void *data,
+                                   size_t length, uint32_t dimensions);
 
 /* Legacy single-database ABI ------------------------------------------- */
 /* Kept for callers of the former bindings/python library. Results use

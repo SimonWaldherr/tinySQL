@@ -194,7 +194,7 @@ final class DatabaseTests: XCTestCase {
             XCTFail("Expected application error")
         } catch ApplicationFailure.failed { }
         do {
-            try await database.transaction { db in
+            _ = try await database.transaction { db in
                 try db.transaction { nested in try nested.execute("INSERT INTO scoped VALUES (4)") }
             }
             XCTFail("Nested transaction was accepted")
@@ -213,7 +213,7 @@ final class DatabaseTests: XCTestCase {
         XCTAssertFalse(active)
         let rows = try await database.query("SELECT id FROM scoped ORDER BY id")
         XCTAssertEqual(rows.rows, [[1], [2]])
-        try await database.transaction { db in try db.execute("INSERT INTO scoped VALUES (6)") }
+        _ = try await database.transaction { db in try db.execute("INSERT INTO scoped VALUES (6)") }
         try await database.close()
     }
 
@@ -280,7 +280,7 @@ final class DatabaseTests: XCTestCase {
         }
         try await database.execute("DELETE FROM chunks")
         do {
-            try await database.transaction { db in
+            _ = try await database.transaction { db in
                 try db.executeBatchChunked("INSERT INTO chunks (id) VALUES (?)", parameterSets: [[1], [2], [1]], batchSize: 2)
             }
             XCTFail("Duplicate key was accepted")

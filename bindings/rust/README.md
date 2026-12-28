@@ -134,3 +134,9 @@ relative to their native chunk. Each chunk prepares the statement separately.
 Memory depends on chunk size and row width; an already collected input is still
 retained by its owner. Query results remain materialized. Column lookup chooses
 the first ASCII case-insensitive name, as existing `Row::get` does.
+
+For fixed-width GIS or embedding records, link the ABI 3 archive and call
+`db.execute_packed(sql, &bytes, dimensions)?`. A width of zero binds an
+ID and two coordinates. A positive width binds an ID and a Float32 BLOB.
+See [record layouts](../../docs/language-bindings.md#packed-gis-and-embedding-imports)
+and the [file import example](examples/packed_import.rs).

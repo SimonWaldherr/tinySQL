@@ -8,7 +8,10 @@ package main
 */
 import "C"
 
-import "unsafe"
+import (
+	"errors"
+	"unsafe"
+)
 
 // cResponse copies an encoded response into a NUL-terminated C buffer owned
 // by the caller. Encoded JSON never contains a NUL byte.
@@ -65,6 +68,16 @@ func TinySQLDatabaseRun(handle C.uint64_t, query, parameters *C.char) *C.char {
 func TinySQLDatabaseExecuteBatch(handle C.uint64_t, query, parameterSets *C.char) *C.char {
 	return cResponse(func() (response, error) {
 		return executeBatch(uint64(handle), C.GoString(query), C.GoString(parameterSets))
+	})
+}
+
+//export TinySQLDatabaseExecutePacked
+func TinySQLDatabaseExecutePacked(handle C.uint64_t, query *C.char, data unsafe.Pointer, length C.size_t, dimensions C.uint32_t) *C.char {
+	return cResponse(func() (response, error) {
+		if int(length) < 0 || data == nil && length != 0 {
+			return response{}, errors.New("invalid packed buffer")
+		}
+		return executePacked(uint64(handle), C.GoString(query), unsafe.Slice((*byte)(data), int(length)), uint32(dimensions))
 	})
 }
 

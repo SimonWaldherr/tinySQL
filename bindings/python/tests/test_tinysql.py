@@ -10,6 +10,7 @@ import json
 import math
 import os
 import pathlib
+import struct
 import sys
 import tempfile
 import threading
@@ -47,6 +48,26 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(row[0], 1)
         view = memoryview(b"abcdef")[::2]
         self.assertEqual(self.conn.execute("SELECT ?", (view,)).fetchone()[0], b"ace")
+
+    def test_packed_records(self):
+        db = self.conn
+        db.execute("CREATE TABLE p (id INT, lat FLOAT, lon FLOAT)")
+        sql = "INSERT INTO p VALUES (?, ?, ?)"
+        record = struct.pack("<qdd", -7, 0.125, -3.5)
+        self.assertEqual(db.execute_packed(sql, record), 1)
+        self.assertEqual(db.execute("SELECT * FROM p").fetchone(), (-7, 0.125, -3.5))
+        db.execute("CREATE TABLE v (id INT, vec BLOB)")
+        db.begin()
+        with self.assertRaises(tinysql.DatabaseError):
+            db.execute_packed(sql, record[:-1])
+        self.assertTrue(db.in_transaction)
+        db.execute_packed("INSERT INTO v VALUES (?, ?)", struct.pack("<qff", 8, 1, 0), dimensions=2)
+        self.assertEqual(db.execute("SELECT vec FROM v").fetchone()[0], tinysql.embedding([1, 0]))
+        db.rollback()
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM v").fetchone()[0], 0)
+        for width in (-1, 2**32, True, 1.5):
+            with self.assertRaises(tinysql.ProgrammingError):
+                db.execute_packed(sql, record, dimensions=width)
 
     def test_module_attributes(self):
         self.assertEqual(tinysql.apilevel, "2.0")

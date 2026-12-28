@@ -167,6 +167,26 @@ public actor Database {
         return try statementResult(result).rowsAffected ?? 0
     }
 
+    /// Bind little-endian records of an Int64 ID and two Double coordinates
+    /// or, for positive dimensions, a Float32 vector bound as one BLOB.
+    /// Use a transaction for atomicity across records.
+    @discardableResult
+    public func executePacked(_ sql: String, records: Data, dimensions: UInt32 = 0) throws -> Int64 {
+        try requireOpen()
+        try Task.checkCancellation()
+        guard !sql.utf8.contains(0) else { throw TinySQLError.invalidInput("SQL must not contain NUL") }
+        guard !records.isEmpty else { return 0 }
+        hasUnpublishedWrite = true
+        defer { publishChanges() }
+        let result = try sql.withCString { statement in
+            try records.withUnsafeBytes { bytes in
+                try Self.decode(TinySQLDatabaseExecutePacked(
+                    handle, statement, bytes.baseAddress, bytes.count, dimensions))
+            }
+        }
+        return try statementResult(result).rowsAffected ?? 0
+    }
+
     /// Consumes a sequence in bounded native batches, including lazy sequences.
     /// Earlier chunks remain applied on failure unless wrapped in transaction.
     /// Native row numbers in errors are relative to the failing chunk.

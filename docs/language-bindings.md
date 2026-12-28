@@ -17,7 +17,7 @@ the host process: there is no server, socket or runtime download.
  Go application ──────────────────────────────┐
                                               ▼
  Rust crate ──┐                        tinySQL engine
- Python pkg ──┼─► C ABI v2 (bindings/c) ─► database/sql driver ─► storage
+ Python pkg ──┼─► C ABI v3 (bindings/c) ─► database/sql driver ─► storage
  Swift pkg ───┤    handles, JSON values      (pinned connection)   (memory,
  C / C++ ─────┘                                                     WAL, disk…)
 ```
@@ -140,8 +140,8 @@ row = db.execute("SELECT id FROM VEC_SEARCH('docs','v',?,1,'cosine','flat')", (v
 ```
 
 For large imports, [send bounded batches](#large-data-imports).
-Existing packed BLOBs can be bound directly. The C ABI still transports
-BLOBs as Base64 in JSON. For index selection, compare [recall and query
+Existing packed BLOBs can be bound directly. Ordinary SQL parameters use Base64 for BLOBs.
+[Packed imports](#packed-gis-and-embedding-imports) bypass JSON input. For index selection, compare [recall and query
 time on one million vectors](sqlite-retrieval.md#exact-and-approximate-search-on-one-million-embeddings).
 
 ## Transactions and concurrency
@@ -191,12 +191,12 @@ encryption scope.
 ## The C ABI
 
 `bindings/c/include/tinysql.h` is the contract; its comments are normative.
-In short: functions take NUL-terminated UTF-8 strings, return one JSON object
+SQL text uses NUL-terminated UTF-8. Calls return one JSON object
 per call that the caller frees with `TinySQLDatabaseFree`, and report failures
 in an `"error"` member. Positional parameters use a JSON array. Named
 `:name` parameters use a JSON object, for example `{"id":42}` for `:id`.
 Handles are opaque integers that are never reused.
-`TinySQLABIVersion()` returns `2`; later versions only add functions and
+`TinySQLABIVersion()` returns `3`; later versions only add functions and
 optional response members. The former single-database functions of the Python
 bridge (`TinySQLExec`, ...) remain exported for compatibility.
 
@@ -227,7 +227,7 @@ runs the Swift tests on macOS. CI runs all of them.
 
 tinySQL lässt sich in Go direkt als Paket einbinden. Rust, Python, Swift und
 C/C++ nutzen eine gemeinsame native Bibliothek aus `bindings/c` mit einer
-stabilen C-ABI (Version 2): Handles statt Zeiger, JSON-Antworten, gebundene
+stabilen C-ABI (Version 3): Handles statt Zeiger, JSON-Antworten, gebundene
 Parameter (`?`, `$1`, `:1`), typisierte Werte inklusive BLOBs und exakter
 64-Bit-Integer. Alle Bindings bieten In-Memory-Datenbanken, Snapshots,
 dauerhafte Storage-Modi (`wal`, `disk`, `json`, `hybrid` …) mit optionaler
@@ -240,8 +240,8 @@ mit `make test-swift`.
 
 ## Large data imports
 
-All three bindings offer opt-in bounded parameter batches without a C ABI
-change. Existing calls continue to submit a single native batch.
+The JSON batch APIs support bounded imports with ABI 2 and later.
+Existing calls continue to submit a single native batch by default.
 
 | Binding | Bounded import | Reusable column position |
 | --- | --- | --- |
@@ -272,3 +272,115 @@ storage are excluded. These figures demonstrate reduced Python parameter memory,
 not an end-to-end speedup or measured Swift/Rust memory usage. Reproduce with
 `python3 bindings/python/benchmarks/batch_memory.py`. See each binding README for
 transaction examples, error semantics and ownership constraints.
+
+## Packed GIS and embedding imports
+
+ABI 3 adds `TinySQLDatabaseExecutePacked`. Rebuild the native library,
+Rust archive and Swift XCFramework together with the wrappers. Existing
+ABI 2 callers can continue to use their functions. Python can still load
+an ABI 2 library and raises `NotSupportedError` for packed imports on it.
+
+Each call prepares one SQL statement for a contiguous block of little-endian
+records. There is no header or padding. Use positional placeholders in the
+same order as the record fields. Choose the layout with `dimensions`.
+
+| Dimensions | Bytes per record | Parameters |
+| --- | ---: | --- |
+| 0 | 24 | Signed int64 ID, float64 first coordinate, float64 second coordinate |
+| d > 0 | 8 + 4d | Signed int64 ID, one BLOB containing d float32 components |
+
+Pass coordinate values in the order expected by the target columns.
+Coordinates and components must be finite. The bridge checks every record
+in the block before executing any of them. A later SQL error can leave
+earlier records applied. Wrap the calls in a transaction for atomicity.
+SQL error positions are zero-based within each block. The input is borrowed
+only for the call. Query results still use JSON.
+
+For a table `points(id INT, lat FLOAT, lon FLOAT)`, encode one point as follows.
+In an import loop, append complete records and submit a block at a time.
+
+```swift
+var data = Data()
+for bits in [UInt64(bitPattern: 7), Double(48.5).bitPattern, Double(11.25).bitPattern] {
+    withUnsafeBytes(of: bits.littleEndian) { data.append(contentsOf: $0) }
+}
+try await db.executePacked("INSERT INTO points VALUES (?, ?, ?)", records: data)
+```
+
+```rust
+let bytes = [7_i64.to_le_bytes(), 48.5_f64.to_le_bytes(), 11.25_f64.to_le_bytes()].concat();
+db.execute_packed("INSERT INTO points VALUES (?, ?, ?)", &bytes, 0)?;
+```
+
+```python
+import struct
+db.execute_packed("INSERT INTO points VALUES (?, ?, ?)", struct.pack("<qdd", 7, 48.5, 11.25))
+```
+
+For `docs(id INT, embedding BLOB)`, a NumPy producer can pack each
+two-dimensional batch without creating a Python SQL value per component.
+
+```python
+import numpy as np
+
+def import_vectors(db, ids, vectors):
+    rows, dims = vectors.shape
+    if dims == 0 or len(ids) != rows:
+        raise ValueError("expected one ID per nonempty vector")
+    block = np.empty(rows, dtype=[("id", "<i8"), ("embedding", "<f4", dims)])
+    block["id"], block["embedding"] = ids, vectors
+    return db.execute_packed("INSERT INTO docs VALUES (?, ?)", block.tobytes(), dimensions=dims)
+```
+
+### Million-row comparison
+
+Medians of three runs on an Apple M2 Max with four Go workers, release
+builds for Swift and Rust, and in-memory databases. Each client reads the
+same files in blocks of 4,096 records. Timings include file reads, input
+conversion and insertion. They exclude fixture generation, DDL, indexing
+and verification. JSON uses the existing batch API. The SQLite baseline
+uses Python's sqlite3 with `executemany` and a single implicit transaction.
+tinySQL uses its default in-memory autocommit. The SQLite figures are a
+shared Python reference across languages.
+
+| Import | 1M points, seconds | 1M 64-dimensional vectors, seconds |
+| --- | ---: | ---: |
+| Swift JSON | 5.534 | 6.250 |
+| Swift packed | 0.940 | 1.279 |
+| Rust JSON | 2.204 | 2.861 |
+| Rust packed | 0.876 | 1.046 |
+| Python JSON | 3.868 | 4.391 |
+| Python packed | 0.957 | 1.048 |
+| Python SQLite 3.55.0 | 0.567 | 0.682 |
+
+The Swift JSON vector import varied from 4.88 to 13.94 seconds.
+Recheck on the target device before sizing batches.
+
+| Python query workload | tinySQL after packed import | SQLite |
+| --- | ---: | ---: |
+| Build coordinate index | 0.138 s | 4.131 s |
+| 64 ordered IDs in a viewport | 58.08 µs | 43.08 µs |
+| Exact L2 top ten | 27.02 ms | 521.93 ms |
+
+The 1,000 × 1,000 grid uses coordinates exactly representable by SQLite
+R*Tree. tinySQL uses a composite index on `(lat, lon)`. The benchmark
+checks every ID for 1,000 timed viewports per run. SQLite scans BLOBs
+through Python and ranks each block with NumPy 2.5.5. This includes
+transfer costs and uses no vector extension. tinySQL runs flat search in
+the engine. Both paths returned identical ordered neighbors for six
+queries per run, including one warm-up. Query times are medians of the
+three within-run medians.
+
+To reproduce, build the bindings and install NumPy in the Python
+environment. Run each command from the repository root. Repeat with
+`--reuse` on the Python command to keep the fixtures.
+
+```sh
+make -C bindings/python build
+make build-apple-macos
+export GOMAXPROCS=4
+export TINYSQL_PACKED_FIXTURES="$(mktemp -d)"
+python3 bindings/python/benchmarks/packed_import.py "$TINYSQL_PACKED_FIXTURES"
+cargo run --release --manifest-path bindings/rust/Cargo.toml --example packed_import -- "$TINYSQL_PACKED_FIXTURES"
+swift test -c release --package-path bindings/swift --filter PackedTests
+```

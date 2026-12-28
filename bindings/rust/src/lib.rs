@@ -36,7 +36,7 @@ pub use error::{Error, Result};
 pub use value::{FromValue, Value};
 
 /// ABI version this crate was written against.
-pub const REQUIRED_ABI: i32 = 2;
+pub const REQUIRED_ABI: i32 = 3;
 
 mod ffi {
     use std::ffi::c_char;
@@ -59,6 +59,13 @@ mod ffi {
             handle: u64,
             sql: *const c_char,
             sets: *const c_char,
+        ) -> *mut c_char;
+        pub fn TinySQLDatabaseExecutePacked(
+            handle: u64,
+            sql: *const c_char,
+            records: *const u8,
+            length: usize,
+            dimensions: u32,
         ) -> *mut c_char;
         pub fn TinySQLDatabaseExecuteScript(handle: u64, script: *const c_char) -> *mut c_char;
         pub fn TinySQLDatabaseSave(handle: u64, path: *const c_char) -> *mut c_char;
@@ -404,6 +411,24 @@ impl Database {
         // SAFETY: both strings outlive the call.
         let response = self.statement(|h| unsafe {
             ffi::TinySQLDatabaseExecuteBatch(h, sql.as_ptr(), sets.as_ptr())
+        })?;
+        Ok(summary(&response))
+    }
+
+    /// Bind little-endian records of an i64 ID followed by two f64 coordinates
+    /// (dimensions == 0) or a vector of `dimensions` f32 components as one BLOB.
+    /// Use a transaction for atomicity across records.
+    pub fn execute_packed(&self, sql: &str, records: &[u8], dimensions: u32) -> Result<Summary> {
+        let sql = cstring(sql, "SQL")?;
+        // SAFETY: the SQL and immutable record bytes outlive the synchronous call.
+        let response = self.statement(|h| unsafe {
+            ffi::TinySQLDatabaseExecutePacked(
+                h,
+                sql.as_ptr(),
+                records.as_ptr(),
+                records.len(),
+                dimensions,
+            )
         })?;
         Ok(summary(&response))
     }

@@ -395,3 +395,40 @@ fn packed_embedding_search() -> tinysql::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn packed_batches_preserve_values_and_transactions() -> tinysql::Result<()> {
+    let db = Database::open_in_memory()?;
+    db.execute_script(
+        "CREATE TABLE p (id INT, x FLOAT, y FLOAT); CREATE TABLE v (id INT, vec BLOB)",
+    )?;
+    let sql = "INSERT INTO p VALUES (?, ?, ?)";
+    let point = [
+        (-7_i64).to_le_bytes(),
+        0.125_f64.to_le_bytes(),
+        (-3.5_f64).to_le_bytes(),
+    ]
+    .concat();
+    let summary = db.execute_packed(sql, &point, 0)?;
+    assert_eq!((summary.rows_affected, summary.statements), (1, 1));
+    let rows = db.query("SELECT * FROM p", &[])?;
+    assert_eq!(
+        rows[0].values(),
+        &[(-7).into(), 0.125.into(), (-3.5).into()]
+    );
+    let mut record = 8_i64.to_le_bytes().to_vec();
+    record.extend_from_slice(&1_f32.to_le_bytes());
+    record.extend_from_slice(&0_f32.to_le_bytes());
+    db.execute_packed("INSERT INTO v VALUES (?, ?)", &record, 2)?;
+    record.fill(0);
+    assert_eq!(
+        db.query_value::<Vec<u8>>("SELECT vec FROM v", &[])?
+            .unwrap(),
+        [1_f32.to_le_bytes(), 0_f32.to_le_bytes()].concat()
+    );
+    db.execute("BEGIN", &[])?;
+    assert!(db.execute_packed(sql, &point[1..], 0).is_err());
+    assert!(db.in_transaction());
+    db.execute("ROLLBACK", &[])?;
+    Ok(())
+}

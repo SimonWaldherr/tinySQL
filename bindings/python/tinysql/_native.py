@@ -71,6 +71,11 @@ class Library:
             "TinySQLDatabaseSync": [handle],
             "TinySQLDatabaseClose": [handle],
         }
+        self.abi = abi
+        if abi >= 3:
+            signatures["TinySQLDatabaseExecutePacked"] = [
+                handle, text, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32
+            ]
         for name, argtypes in signatures.items():
             function = getattr(lib, name)
             function.argtypes = argtypes

@@ -457,6 +457,26 @@ class Connection:
             return self.cursor().executemany(sql, seq_of_parameters)
         return self.cursor().executemany(sql, seq_of_parameters, batch_size=batch_size)
 
+    def execute_packed(self, sql: str, records: bytes, *, dimensions: int = 0) -> int:
+        """Bind little-endian records of int64 ID and two doubles or a Float32 vector.
+
+        A positive dimensions value binds the vector as one BLOB. Returns
+        affected rows. Use a transaction for atomicity across records.
+        """
+        self._check()
+        _validate_text(sql)
+        if self._library.abi < 3:
+            raise NotSupportedError("execute_packed requires tinySQL ABI 3")
+        if isinstance(dimensions, bool) or not isinstance(dimensions, int) or not 0 <= dimensions <= 0xffffffff:
+            raise ProgrammingError("dimensions must be an unsigned 32-bit integer")
+        if not isinstance(records, bytes):
+            raise ProgrammingError("packed records must be bytes")
+        if not records:
+            return 0
+        self._before_statement(sql)
+        result = self._call("TinySQLDatabaseExecutePacked", sql, records, len(records), dimensions)
+        return result.get("rowsAffected", 0)
+
     def executescript(self, script: str) -> Cursor:
         """Run a multi-statement script. A pending implicit transaction is committed first."""
         return self.cursor().executescript(script)
@@ -573,7 +593,7 @@ class Connection:
 
 _STATEMENT_FUNCTIONS = frozenset({
     "TinySQLDatabaseExecute", "TinySQLDatabaseQuery", "TinySQLDatabaseRun",
-    "TinySQLDatabaseExecuteBatch", "TinySQLDatabaseExecuteScript",
+    "TinySQLDatabaseExecuteBatch", "TinySQLDatabaseExecutePacked", "TinySQLDatabaseExecuteScript",
 })
 
 _OPTION_NAMES = {

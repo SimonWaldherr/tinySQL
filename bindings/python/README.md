@@ -159,3 +159,9 @@ Each chunk prepares the statement again; tune the size for row width, memory
 and call overhead. This bounds parameter assembly, not query result memory:
 results remain materialized, including when fetched using `fetchmany`.
 See [bulk integration measurements](../../docs/language-bindings.md#large-data-imports).
+
+With ABI 3, `conn.execute_packed(sql, records, dimensions=64)` accepts
+immutable bytes containing consecutive Int64 IDs and 64-component Float32
+vectors. Omit `dimensions` for two Float64 coordinates per ID. See
+[packed imports](../../docs/language-bindings.md#packed-gis-and-embedding-imports)
+for the little-endian layouts and NumPy example.

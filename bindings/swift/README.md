@@ -391,3 +391,9 @@ Native error row numbers are relative to the failing chunk. Parameter memory
 scales with chunk size and row width; query results still materialize in full.
 Resolve a column name once and use the checked integer accessor in row loops;
 invalid row or column positions return nil, as named access does.
+
+Rebuild the XCFramework for ABI 3 before using this package.
+`try await db.executePacked(sql, records: data, dimensions: 64)` binds
+Int64 IDs and 64-component Float32 vectors directly from Data. Omit
+`dimensions` for two Double coordinates per ID. See the [little-endian
+record layouts](../../docs/language-bindings.md#packed-gis-and-embedding-imports).

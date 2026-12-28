@@ -68,7 +68,7 @@ int main(void) {
 
 | Function | Returns |
 | --- | --- |
-| `TinySQLABIVersion()` | `2` (no allocation) |
+| `TinySQLABIVersion()` | `3` (no allocation) |
 | `TinySQLInfo()` | `{"version","abi"}` |
 | `TinySQLDatabaseOpen(path)` | In-memory database, or a loaded snapshot: `{"handle"}` |
 | `TinySQLDatabaseOpenWithOptions(json)` | Any storage mode (see below): `{"handle"}` |
@@ -76,6 +76,7 @@ int main(void) {
 | `TinySQLDatabaseQuery(h, sql, params)` | `{"columns","rows"}` |
 | `TinySQLDatabaseRun(h, sql, params)` | Either shape, chosen from the statement |
 | `TinySQLDatabaseExecuteBatch(h, sql, [[params], ...])` | `{"rowsAffected","statements"}` |
+| `TinySQLDatabaseExecutePacked(h, sql, data, length, dimensions)` | `{"rowsAffected","statements"}` |
 | `TinySQLDatabaseExecuteScript(h, script)` | `{"rowsAffected","statements"}` |
 | `TinySQLDatabaseSave(h, path)` | `{}`; writes a snapshot (gzip for `.gz`) |
 | `TinySQLDatabaseSync(h)` | `{}`; flushes table-file storage modes |
@@ -84,6 +85,10 @@ int main(void) {
 
 Statement responses carry `"inTransaction": true` while the handle is inside a
 transaction, also next to an `"error"`.
+
+With ABI 3, `TinySQLDatabaseExecutePacked` borrows a binary buffer of
+`length` bytes for one synchronous call. Keep it readable and unchanged
+until the call returns. See [packed record formats and import benchmarks](../../docs/language-bindings.md#packed-gis-and-embedding-imports).
 
 ### Open options
 
@@ -111,7 +116,7 @@ of `disk`, `json`, `index` and `hybrid`.
 
 ## Rules
 
-- Inputs are borrowed NUL-terminated UTF-8 strings; `NULL` means empty.
+- Text inputs are borrowed NUL-terminated UTF-8 strings; `NULL` means empty.
 - Every returned `char *` must be released with `TinySQLDatabaseFree`.
 - A response is one JSON object; a nonempty `"error"` means failure.
 - Use a JSON array for `?`, `$1` or `:1`, or a JSON object for `:name`.

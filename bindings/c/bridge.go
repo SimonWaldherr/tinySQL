@@ -30,7 +30,7 @@ import (
 
 // abiVersion increases whenever functions are added to include/tinysql.h.
 // Existing functions keep their signatures and response shapes.
-const abiVersion = 2
+const abiVersion = 3
 
 type database struct {
 	mu     sync.Mutex
@@ -548,25 +548,29 @@ func executeBatch(id uint64, query, parameters string) (response, error) {
 	if err != nil {
 		return response{}, err
 	}
-	return withStatement(id, func(d *database) (out response, err error) {
-		ctx := context.Background()
-		stmt, err := d.conn.PrepareContext(ctx, query)
-		if err != nil {
-			return response{}, err
-		}
-		defer errutil.Close(stmt, &err, "close batch statement")
-		var total int64
-		for i, args := range sets {
-			result, err := stmt.ExecContext(ctx, args...)
-			if err != nil {
-				return response{}, fmt.Errorf("row %d: %w", i, err)
-			}
-			if count, err := result.RowsAffected(); err == nil && count > 0 {
-				total += count
-			}
-		}
-		return response{RowsAffected: total, Statements: len(sets)}, nil
+	return withStatement(id, func(d *database) (response, error) {
+		return runBatch(d, query, len(sets), func(i int) []any { return sets[i] })
 	})
+}
+
+func runBatch(d *database, query string, count int, argsAt func(int) []any) (out response, err error) {
+	ctx := context.Background()
+	stmt, err := d.conn.PrepareContext(ctx, query)
+	if err != nil {
+		return response{}, err
+	}
+	defer errutil.Close(stmt, &err, "close batch statement")
+	var total int64
+	for i := range count {
+		result, err := stmt.ExecContext(ctx, argsAt(i)...)
+		if err != nil {
+			return response{}, fmt.Errorf("row %d: %w", i, err)
+		}
+		if affected, err := result.RowsAffected(); err == nil && affected > 0 {
+			total += affected
+		}
+	}
+	return response{RowsAffected: total, Statements: count}, nil
 }
 
 // executeScript runs every statement of script on the pinned connection, so
