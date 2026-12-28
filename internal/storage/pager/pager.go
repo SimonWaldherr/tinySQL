@@ -558,15 +558,69 @@ func (p *Pager) writePageRaw(id PageID, buf []byte) error {
 // ReadPage returns a page by ID. The bytes are valid until UnpinPage and
 // must be treated as immutable when the pager is read-only.
 func (p *Pager) ReadPage(id PageID) ([]byte, error) {
+	return p.readPageWithRun(id, nil)
+}
+
+func (p *Pager) readPageWithRun(id PageID, run *overflowRunRead) ([]byte, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	if p.closed {
 		return nil, os.ErrClosed
 	}
-	return p.readPageCached(id)
+	return p.readPageCachedRun(id, run)
 }
 
 func (p *Pager) readPageCached(id PageID) ([]byte, error) {
+	return p.readPageCachedRun(id, nil)
+}
+
+// A cold point lookup may read the entire overflow chain in one syscall.
+// The normal first-page reservation still deduplicates loads, and makes a
+// second read warm the remaining pages as usual. Extra pages stay private
+// to this lookup and are verified only when linked by the chain.
+const pointRunBytes = 128 << 10
+
+var pointRuns = make(chan *[pointRunBytes]byte, 4)
+
+type overflowRunRead struct {
+	count int
+	buf   *[pointRunBytes]byte
+}
+
+func (r *overflowRunRead) release() {
+	if r.buf != nil {
+		select {
+		case pointRuns <- r.buf:
+		default:
+		}
+		r.buf = nil
+	}
+}
+
+// readHead is called with p.mu held and only by the owner of the cache miss.
+func (r *overflowRunRead) readHead(p *Pager, id PageID, head []byte) error {
+	if r == nil || uint64(id)+uint64(r.count)-1 > uint64(^PageID(0)) {
+		return p.readPageInto(id, head)
+	}
+	select {
+	case r.buf = <-pointRuns:
+	default:
+		r.buf = new([pointRunBytes]byte)
+	}
+	run := r.buf[:r.count*p.pageSize]
+	if _, err := p.file.ReadAt(run, int64(id)*int64(p.pageSize)); err != nil {
+		// Adjacent pages are speculative. A fragmented chain can cross EOF
+		// in the physical run but still be entirely readable.
+		r.release()
+		return p.readPageInto(id, head)
+	}
+	p.cacheMisses.Add(int64(r.count - 1))
+	p.pageReads.Add(int64(r.count - 1))
+	copy(head, run[:p.pageSize])
+	return VerifyPageCRC(head)
+}
+
+func (p *Pager) readPageCachedRun(id PageID, run *overflowRunRead) ([]byte, error) {
 	p.pool.mu.Lock()
 	if f, ok := p.pool.get(id); ok {
 		f.pinned++
@@ -607,7 +661,7 @@ func (p *Pager) readPageCached(id PageID) ([]byte, error) {
 	} else {
 		buf = make([]byte, p.pageSize)
 	}
-	if err := p.readPageInto(id, buf); err != nil {
+	if err := run.readHead(p, id, buf); err != nil {
 		if p.readOnly {
 			recycleReadOnlyPageBuffer(buf)
 		}

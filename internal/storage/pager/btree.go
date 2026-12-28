@@ -1141,14 +1141,30 @@ func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scra
 	// a chain is warm, retain the normal pager path without taking an extra
 	// buffer-pool lock for every following overflow page.
 	coalesceColdTail := readAhead == nil && targetSize > OverflowCapacity(bt.pager.pageSize) && bt.pager.readOnly && !bt.pager.pageCached(headID)
+	var run overflowRunRead
+	if coalesceColdTail && scratch == nil {
+		count := 1 + (targetSize-1)/OverflowCapacity(bt.pager.pageSize)
+		if count <= pointRunBytes/bt.pager.pageSize {
+			run.count = count
+			defer run.release()
+		}
+	}
 	for pid != InvalidPageID {
 		var buf []byte
 		var err error
 		if readAhead != nil {
 			buf, err = readAhead.page(bt.pager, pid)
 		}
+		if run.buf != nil && pid >= headID && uint64(pid-headID) < uint64(run.count) {
+			offset := int(pid-headID) * bt.pager.pageSize
+			buf = run.buf[offset : offset+bt.pager.pageSize]
+			err = VerifyPageCRC(buf)
+		}
 		pinned := buf == nil && err == nil
-		if pinned {
+		if pinned && pid == headID && run.count > 0 {
+			buf, err = bt.pager.readPageWithRun(pid, &run)
+			coalesceColdTail = false
+		} else if pinned {
 			buf, err = bt.pager.ReadPage(pid)
 		}
 		if err != nil {

@@ -634,3 +634,33 @@ func TestInternalSplitIndexBalancesEncodedBytes(t *testing.T) {
 		t.Fatalf("invalid internal byte split: left=%d right=%d", left, right)
 	}
 }
+
+func TestBTreePointRunRead(t *testing.T) {
+	tree, key, value := coldOverflowFixture(t, 64<<10)
+	head := fixtureOverflowHead(t, tree, key)
+	for i := 0; i < 2; i++ {
+		got, found, err := tree.Get(key)
+		if err != nil || !found || !bytes.Equal(got, value) {
+			t.Fatalf("read %d: size=%d found=%v err=%v", i, len(got), found, err)
+		}
+		if !tree.pager.pageCached(head) || tree.pager.pageCached(head+1) != (i == 1) {
+			t.Fatalf("unexpected overflow cache state after read %d", i)
+		}
+		got[0]++
+	}
+}
+
+func TestPointRunShortReadFallsBackToHead(t *testing.T) {
+	tree, key, _ := coldOverflowFixture(t, 16<<10)
+	head := fixtureOverflowHead(t, tree, key)
+	run := &overflowRunRead{count: pointRunBytes / tree.pager.pageSize}
+	defer run.release()
+	page, err := tree.pager.readPageWithRun(head, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.pager.UnpinPage(head)
+	if run.buf != nil || VerifyPageCRC(page) != nil {
+		t.Fatal("expected a verified individual page after speculative EOF")
+	}
+}

@@ -825,29 +825,91 @@ func (lookup *SequentialIndexBytesLookup) Lookup(key []byte, visit func([]byte) 
 	if !pb.pager.readOnly {
 		return pb.lookupUniqueIndexRowBytesColumn(tableRoot, indexRoot, lookup.indexName, key, lookup.column, scratch, visit)
 	}
-	pb.mu.RLock()
-	defer pb.mu.RUnlock()
-	if tableRoot == InvalidPageID || indexRoot == InvalidPageID {
-		return false, nil
-	}
-	var rowID int64
-	found, err := lookup.index.visitValue(key, nil, func(value []byte, _ bool) error {
-		var err error
-		rowID, err = uniqueIndexRowID(value, lookup.indexName)
-		return err
-	})
-	if err != nil || !found {
-		return found, err
-	}
-	var rowKey [8]byte
-	binary.BigEndian.PutUint64(rowKey[:], uint64(rowID))
-	found, err = lookup.table.visitValue(rowKey[:], scratch, func(encoded []byte, owned bool) error {
+	return lookup.visitRow(key, scratch, func(encoded []byte, owned bool) error {
 		value, err := unmarshalRowBytesColumn(encoded, lookup.column, !lookup.borrow && !owned)
 		if err != nil {
 			return err
 		}
 		return visit(value)
 	})
+}
+
+// VisitText visits a text column without copying it. The slice is valid only
+// during the callback, including on an overflow-backed row.
+func (lookup *SequentialIndexBytesLookup) VisitText(key []byte, visit func([]byte)) (bool, error) {
+	pb := lookup.backend
+	if !pb.pager.readOnly {
+		return pb.VisitUniqueIndexRowTextByRoot(lookup.table.tree.root, lookup.index.tree.root, lookup.indexName, key, lookup.column, visit)
+	}
+	return lookup.visitRow(key, nil, func(encoded []byte, _ bool) error {
+		text, err := rowColumnPayload(encoded, lookup.column, tagString, tagLongString)
+		if err != nil {
+			return err
+		}
+		visit(text)
+		return nil
+	})
+}
+
+func (lookup *SequentialIndexBytesLookup) visitRow(key []byte, scratch *overflowReadScratch, visit func([]byte, bool) error) (bool, error) {
+	pb := lookup.backend
+	tableRoot, indexRoot := lookup.table.tree.root, lookup.index.tree.root
+	pb.mu.RLock()
+	defer pb.mu.RUnlock()
+	if tableRoot == InvalidPageID || indexRoot == InvalidPageID {
+		return false, nil
+	}
+	rowID, found, err := lookup.resolve(key)
+	if err != nil || !found {
+		return found, err
+	}
+	return lookup.visitID(rowID, scratch, visit)
+}
+
+// ResolveRowID follows only the index half of an immutable lookup. The result
+// is valid only for this table on this open, read-only database.
+func (lookup *SequentialIndexBytesLookup) ResolveRowID(key []byte) (int64, bool, error) {
+	pb := lookup.backend
+	if !pb.pager.readOnly {
+		return 0, false, errors.New("row locator requires read-only pager")
+	}
+	pb.mu.RLock()
+	defer pb.mu.RUnlock()
+	return lookup.resolve(key)
+}
+
+func (lookup *SequentialIndexBytesLookup) resolve(key []byte) (int64, bool, error) {
+	var rowID int64
+	found, err := lookup.index.visitValue(key, nil, func(value []byte, _ bool) error {
+		var err error
+		rowID, err = uniqueIndexRowID(value, lookup.indexName)
+		return err
+	})
+	return rowID, found, err
+}
+
+// LookupRowID returns the same caller-owned bytes as Lookup, using a locator
+// resolved earlier on this immutable table. It cannot be used in borrow mode.
+func (lookup *SequentialIndexBytesLookup) LookupRowID(rowID int64, visit func([]byte) error) (bool, error) {
+	pb := lookup.backend
+	if !pb.pager.readOnly || lookup.borrow {
+		return false, errors.New("expected read-only, owning row lookup")
+	}
+	pb.mu.RLock()
+	defer pb.mu.RUnlock()
+	return lookup.visitID(rowID, nil, func(encoded []byte, owned bool) error {
+		value, err := unmarshalRowBytesColumn(encoded, lookup.column, !owned)
+		if err != nil {
+			return err
+		}
+		return visit(value)
+	})
+}
+
+func (lookup *SequentialIndexBytesLookup) visitID(rowID int64, scratch *overflowReadScratch, visit func([]byte, bool) error) (bool, error) {
+	var rowKey [8]byte
+	binary.BigEndian.PutUint64(rowKey[:], uint64(rowID))
+	found, err := lookup.table.visitValue(rowKey[:], scratch, visit)
 	return checkedUniqueIndexRow(found, err, lookup.indexName, rowID)
 }
 

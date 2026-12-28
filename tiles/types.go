@@ -145,6 +145,15 @@ type Reader interface {
 	Scan(ctx context.Context, tileRange Range, fn func(Tile) error) error
 }
 
+// IndexedReader can prepare a bounded coordinate directory before serving a
+// normalized artifact. Budget is in bytes (1 KiB to 64 MiB) in addition to
+// the pager budget. Uncovered coordinates use the ordinary B-tree lookup.
+// Like Reader, it is for a single concurrent user.
+type IndexedReader interface {
+	Reader
+	PrepareMBTiles(ctx context.Context, budget int) error
+}
+
 // TileExistenceReader is an optional Reader capability implemented by the
 // reader returned by OpenArtifact. HasTile checks a TMS key without reading
 // the tile payload.

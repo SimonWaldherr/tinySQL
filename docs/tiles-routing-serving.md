@@ -65,6 +65,54 @@ GOMAXPROCS=1 go test ./server -run '^$' \
   -bench '^BenchmarkTileCacheEviction$' -benchmem -benchtime=250ms -count=5
 ```
 
+## Optional directory for normalized tiles
+
+For a validated normalized artifact, type-assert the result of
+`tiles.OpenArtifact` to `tiles.IndexedReader` and call
+`PrepareMBTiles(ctx, 4<<20)` once per reader before sharing the pool.
+This keeps the normal publication audit, key validation and TMS semantics.
+Flat artifacts use their existing single-index lookup. Readers remain
+single-user. The directory accelerates both existence checks and tile reads.
+
+For a separate `database/sql` projection, use `driver.MBTilesLookup` inside
+`sql.Conn.Raw` on a `mode=paged_index&read_only=1` pool. The required column
+order is `map(zoom_level INT, tile_column INT, tile_row INT, tile_id TEXT)`
+and `images(tile_id TEXT, tile_data BLOB)`, with unique indexes on the
+first three map columns and the first images column. Only use this path for
+immutable published projections. It does not validate an archive manifest.
+Transactions, mutable databases, active RBAC and unsupported schemas must
+use ordinary queries. Handle `database/sql/driver.ErrSkip` by releasing
+the connection and using those queries. Propagate other errors. A missing
+tile returns `found=false` and successful reads transfer ownership of the bytes.
+Never keep the physical connection outside the callback.
+
+```go
+// conn is a *sql.Conn. Optionally call PrepareMBTiles once at startup
+// via the same Raw pattern. Lookup also works without a directory.
+var data []byte
+var found bool
+err := conn.Raw(func(raw any) error {
+    lookup, ok := raw.(driver.MBTilesLookup) // tinySQL/driver
+    if !ok {
+        return sqldriver.ErrSkip // database/sql/driver
+    }
+    var err error
+    data, found, err = lookup.LookupMBTile(ctx, z, x, tmsY)
+    return err
+})
+```
+
+Preparation scans at most 1,048,576 ordered coordinates and resolves image
+row IDs without fetching image data. Adjacent runs of identical images share
+one span. Gaps in the scanned prefix are known misses. Further coordinates
+use the B-trees. The SQL pool shares one directory, while each physical
+connection retains its own leaf cursors. The budget limits the logical
+capacity of spans and temporary keys. Only spans (at most half the budget)
+are retained. Allow extra space for growth during preparation, GC, the pager,
+pinned leaves and responses. Cold read-only overflow reads may use a 128 KiB
+scratch buffer per active read. The process retains up to four idle buffers.
+The head is cached normally and each linked page still undergoes CRC checks.
+
 ## Route over an explicit graph
 
 This minimal directed example uses metres as edge weights:

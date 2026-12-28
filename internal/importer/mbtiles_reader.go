@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
+	"github.com/SimonWaldherr/tinySQL/internal/tileindex"
 )
 
 // OpenMBTilesReader validates the complete artifact before returning a reader.
@@ -217,6 +218,32 @@ func (r *MBTilesReader) ScanMetadata(ctx context.Context, fn func(name, value st
 	return callbackErr
 }
 
+// PrepareMBTiles enables bounded coordinate lookups on a single-user
+// normalized reader. The artifact has already passed the full open audit.
+func (r *MBTilesReader) PrepareMBTiles(ctx context.Context, budget int) error {
+	if r == nil || r.db == nil {
+		return errors.New("MBTiles reader is closed")
+	}
+	if r.imageIndex == nil {
+		return errors.New("tile directory requires a normalized artifact")
+	}
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if r.directory != nil {
+		return nil
+	}
+	rows := r.imageIndex.NewSequentialBytesLookup(1, false)
+	defer rows.Close()
+	dir, err := tileindex.Build(ctx, "default", r.tileIndex, &rows, budget)
+	if err != nil {
+		return err
+	}
+	r.directory = dir
+	r.imageRows = r.imageIndex.NewSequentialBytesLookup(1, false)
+	return nil
+}
+
 // LookupTile performs one exact TMS lookup. The returned BLOB is owned by the
 // caller: the pager decoder has already copied it out of its page cache, so no
 // second defensive payload copy is necessary here.
@@ -239,6 +266,9 @@ func (r *MBTilesReader) HasTile(ctx context.Context, z, x, y int) (bool, error) 
 	}
 	if err := validateTileCoordinate(z, x, y); err != nil {
 		return false, err
+	}
+	if _, found, covered := r.directory.Find("default", z, x, y); covered {
+		return found, nil
 	}
 	var keyBuffer [64]byte
 	key := appendTileIndexKey(keyBuffer[:0], z, x, y)
@@ -268,6 +298,12 @@ func (r *MBTilesReader) LookupTileFunc(ctx context.Context, z, x, y int, fn func
 	}
 	if fn == nil {
 		return false, errors.New("tile callback is nil")
+	}
+	if row, found, covered := r.directory.Find("default", z, x, y); covered {
+		if !found {
+			return false, nil
+		}
+		return r.imageRows.LookupRowID(row, fn)
 	}
 	var keyBuffer [64]byte
 	key := appendTileIndexKey(keyBuffer[:0], z, x, y)
@@ -397,6 +433,10 @@ func (r *MBTilesReader) ScanTileRange(ctx context.Context, z, xMin, xMax, yMin, 
 func (r *MBTilesReader) Close() error {
 	if r == nil || r.db == nil {
 		return nil
+	}
+	if r.directory != nil {
+		r.imageRows.Close()
+		r.directory = nil
 	}
 	err := r.db.Close()
 	r.db = nil

@@ -16,6 +16,7 @@ import (
 )
 
 type conn struct {
+	tiles  *mbtilesPlan
 	srv    *server
 	tenant string
 
@@ -85,6 +86,11 @@ func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 }
 
 func (c *conn) Close() error {
+	if c.tiles != nil {
+		c.tiles.coords.Close()
+		c.tiles.images.Close()
+		c.tiles = nil
+	}
 	// A connection can be closed with a SQL-level BEGIN still open, because
 	// database/sql does not know about a transaction started by Exec("BEGIN")
 	// rather than by BeginTx. Discard it here so the shadow is not leaked and no

@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"context"
 	"database/sql"
 
 	tinysql "github.com/SimonWaldherr/tinySQL"
@@ -41,3 +42,16 @@ func SetDefaultDB(db *tinysql.DB) { id.SetDefaultDB(db) }
 // CurrentDefaultDB returns the public tinySQL database currently backing the
 // driver's default server, if one exists.
 func CurrentDefaultDB() *tinysql.DB { return id.CurrentDefaultDB() }
+
+// MBTilesLookup is an optional capability of the physical connection inside
+// sql.Conn.Raw. Do not retain it after the callback returns. It accepts TMS
+// coordinates on immutable paged_index map/images projections. Both methods
+// can return database/sql/driver.ErrSkip to request the ordinary SQL path.
+type MBTilesLookup interface {
+	// PrepareMBTiles builds a shared directory using an additional byte
+	// budget (1 KiB to 64 MiB). Preparation is optional. The first successful
+	// call sets the budget for the lifetime of the shared server.
+	PrepareMBTiles(ctx context.Context, budget int) error
+	// LookupMBTile returns caller-owned bytes, or found=false for a miss.
+	LookupMBTile(ctx context.Context, z, x, tmsY int) (data []byte, found bool, err error)
+}

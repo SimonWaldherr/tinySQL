@@ -127,7 +127,14 @@ type artifactReader struct {
 	info   ArtifactInfo
 }
 
-var _ Reader = (*artifactReader)(nil)
+func (r *artifactReader) PrepareMBTiles(ctx context.Context, budget int) error {
+	if r == nil || r.reader == nil {
+		return errors.New("tiles: reader is closed")
+	}
+	return r.reader.PrepareMBTiles(ctx, budget)
+}
+
+var _ IndexedReader = (*artifactReader)(nil)
 var _ MetadataScanner = (*artifactReader)(nil)
 var _ TileExistenceReader = (*artifactReader)(nil)
 

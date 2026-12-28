@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
+	"github.com/SimonWaldherr/tinySQL/internal/tileindex"
 )
 
 // MBTilesArtifactSchema selects the physical representation used in a
@@ -124,6 +125,8 @@ type TileArtifactSource interface {
 // MBTilesReader is a validated, read-only tile reader. Each reader owns one
 // pager handle; separate readers are safe to use concurrently.
 type MBTilesReader struct {
+	directory     *tileindex.Directory
+	imageRows     storage.SequentialIndexBytesLookup
 	db            *storage.DB
 	manifest      *MBTilesArtifactManifest
 	metadataIndex *storage.PagedIndexLocator

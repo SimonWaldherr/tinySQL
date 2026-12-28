@@ -300,3 +300,34 @@ func createFixture(path string) error {
 	}
 	return nil
 }
+
+func TestIndexedReaderNormalized(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	source, artifact := filepath.Join(dir, "source.mbtiles"), filepath.Join(dir, "tiles.ttiles")
+	if err := createFixture(source); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tiles.ImportMBTiles(ctx, source, artifact, &tiles.ImportOptions{Schema: tiles.SchemaNormalized, MaxMemoryBytes: 16 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := tiles.OpenArtifact(ctx, artifact, tiles.OpenOptions{MaxMemoryBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	indexed := reader.(tiles.IndexedReader)
+	if err := indexed.PrepareMBTiles(ctx, 1024); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		got, ok, err := indexed.Lookup(ctx, tiles.Key{Z: 2, X: 1, Y: 1})
+		if err != nil || !ok || !bytes.Equal(got.Data, []byte{1, 1, 1}) {
+			t.Fatalf("lookup: got=%v found=%v err=%v", got, ok, err)
+		}
+		got.Data[0]++
+	}
+	if _, ok, err := indexed.Lookup(ctx, tiles.Key{Z: 2, X: 0, Y: 2}); err != nil || ok {
+		t.Fatalf("gap: found=%v err=%v", ok, err)
+	}
+}

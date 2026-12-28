@@ -11,14 +11,18 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
+	"github.com/SimonWaldherr/tinySQL/internal/tileindex"
 )
 
 // server coordinates access to the shared storage.DB and manages
 // concurrency primitives plus optional persistence hooks.
 type server struct {
+	tileDirectory atomic.Pointer[tileindex.Directory]
+	tileMu        sync.Mutex
 	// mu excludes readers (RLock) only while a writer is actually mutating
 	// db -- engine.Execute for an autocommit statement, or the
 	// conflict-detection-through-ApplyWALChanges span of a transaction
