@@ -263,12 +263,19 @@ func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *sim
 	key := make([]byte, 0, 64)
 	var whole *simpleAggregateState
 	var dense []*simpleAggregateState
+	var grid denseGroupGrid
 	var firstKey int
 	if len(plan.groupCols) == 0 {
 		whole = groups.state(nil, nil)
 	} else if len(plan.groupCols) == 1 && source.rowIDs == nil && source.where == nil {
 		var err error
 		firstKey, dense, err = groups.denseIntegerSlots(env.ctx, rows, plan.groupCols[0])
+		if err != nil {
+			return nil, true, err
+		}
+	} else if len(plan.groupCols) == 2 && source.rowIDs == nil && source.where == nil {
+		var err error
+		grid, err = integerGroupGrid(env.ctx, rows, plan.groupCols[0], plan.groupCols[1])
 		if err != nil {
 			return nil, true, err
 		}
@@ -322,6 +329,17 @@ func executeAggregateBatches(env ExecEnv, plan *simpleAggregatePlan, source *sim
 					if state == nil {
 						state = groups.newState(raw, plan.groupCols)
 						dense[slot] = state
+					}
+					states[i] = state
+				}
+			} else if grid.slots != nil {
+				x, y := plan.groupCols[0], plan.groupCols[1]
+				for i, raw := range batch {
+					slot := (raw[x].(int)-grid.x0)*grid.stride + (raw[y].(int) - grid.y0)
+					state := grid.slots[slot]
+					if state == nil {
+						state = groups.newState(raw, plan.groupCols)
+						grid.slots[slot] = state
 					}
 					states[i] = state
 				}

@@ -39,7 +39,9 @@ func TestFullOrderedProjectionUsesColumns(t *testing.T) {
 		{"mixed order and ties", projection + ` ORDER BY r.weight DESC NULLS LAST, Label`, true},
 		{"ordinals", projection + ` ORDER BY 2, 1 DESC`, true},
 		{"empty", projection + ` WHERE r.id > 10 ORDER BY r.id, Label`, true},
-		{"paged", projection + ` ORDER BY r.id, Label LIMIT 3`, false},
+		{"paged", projection + ` ORDER BY r.id, Label LIMIT 3`, true},
+		{"paged with ties", projection + ` ORDER BY Label NULLS FIRST, r.id DESC LIMIT 2 OFFSET 2`, true},
+		{"paged alias collision", `SELECT id AS x, label AS X FROM report_items ORDER BY id, label LIMIT 2`, false},
 		{"computed projection", `SELECT r.id + 1 AS x, r.label FROM report_items AS r ORDER BY x, r.label`, false},
 		{"colliding aliases", `SELECT r.id AS x, r.label AS X FROM report_items AS r ORDER BY r.id, r.label`, false},
 	} {

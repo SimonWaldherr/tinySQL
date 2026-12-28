@@ -986,6 +986,12 @@ func executeSimpleSelectRawOrder(env ExecEnv, plan *simpleSelectPlan, sourceRows
 		}
 		rows = make([]orderedRawRow, 0, capacity)
 	}
+	// Validate the full key width even when the leading value alone
+	// can reject a row. A short row must still report the missing column.
+	requiredWidth := 0
+	for _, col := range plan.orderCols {
+		requiredWidth = max(requiredWidth, col+1)
+	}
 	for i := 0; i < rowCount; i++ {
 		rowID := i
 		if plan.rowIDs != nil {
@@ -1020,11 +1026,19 @@ func executeSimpleSelectRawOrder(env ExecEnv, plan *simpleSelectPlan, sourceRows
 			// Every ORDER BY term is a direct column reference: read sort
 			// keys straight out of the raw row instead of the per-term
 			// evalRawExpr map lookups.
-			for k, col := range plan.orderCols {
-				if col >= len(raw) {
-					// Same error evalRawExpr raises for a ragged raw row;
-					// orderCols non-nil guarantees every term is a *VarRef.
-					return nil, true, fmt.Errorf("column %q is out of range", plan.orderExprs[k].(*VarRef).Name)
+			if len(raw) < requiredWidth {
+				for k, col := range plan.orderCols {
+					if col >= len(raw) {
+						return nil, true, fmt.Errorf("column %q is out of range", plan.orderExprs[k].(*VarRef).Name)
+					}
+				}
+			}
+			if useTopN && len(plan.orderCols) > 1 && len(topRows.items) == keepCount {
+				// Skip packing the remaining keys of a strictly worse row.
+				// Ties still need the complete ordering and scan position.
+				first := plan.orderBy[0]
+				if compareOrderedValueNulls(topRows.items[0].keys[0], raw[plan.orderCols[0]], first.Desc, first.Nulls) < 0 {
+					continue
 				}
 			}
 			if len(plan.orderCols) == 1 {

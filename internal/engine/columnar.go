@@ -65,8 +65,8 @@ func SelectForOrderedColumns(s *Select) bool {
 		return false
 	}
 	unpaged := len(s.OrderBy) != 0 && s.Limit == nil && s.Offset == nil
-	singlePage := len(s.OrderBy) == 1 && s.Limit != nil && *s.Limit > 0
-	if !unpaged && !singlePage {
+	page := len(s.OrderBy) != 0 && s.Limit != nil && *s.Limit > 0
+	if !unpaged && !page {
 		return false
 	}
 	for _, projection := range s.Projs {

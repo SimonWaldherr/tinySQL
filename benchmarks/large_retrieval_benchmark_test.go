@@ -188,6 +188,16 @@ func BenchmarkMillionPhrase(b *testing.B) {
 // two occurrences, so their BM25 scores tie above all longer matches.
 // Distribute those winners across the corpus instead of front-loading them.
 func BenchmarkMillionTerm(b *testing.B) {
+	benchmarkFrequentTerms(b, false)
+}
+
+// The two disjoint terms have identical corpus statistics. Winners
+// alternate between their posting lists in physical row order.
+func BenchmarkMillionDisjunction(b *testing.B) {
+	benchmarkFrequentTerms(b, true)
+}
+
+func benchmarkFrequentTerms(b *testing.B, disjunction bool) {
 	terms := []string{"bridge", "forest", "trail", "station", "lake", "museum", "park", "summit"}
 	probes := make([]retrievalQuery, len(terms))
 	texts := make([]string, 4093*len(terms))
@@ -206,6 +216,15 @@ func BenchmarkMillionTerm(b *testing.B) {
 				texts[j] = "route to the " + term
 			default:
 				texts[j] = "follow the signs to the nearest " + term
+			}
+		}
+	}
+	if disjunction {
+		probes = probes[:len(terms)/2]
+		for i := range probes {
+			probes[i] = retrievalQuery{args: []any{terms[i] + " OR " + terms[i+len(probes)]}}
+			for j := range 10 {
+				probes[i].want = append(probes[i].want, j/2*len(texts)+i+j%2*len(probes))
 			}
 		}
 	}

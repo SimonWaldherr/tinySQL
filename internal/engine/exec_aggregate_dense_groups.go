@@ -222,3 +222,46 @@ func denseIntegerGroupsHaveCardinality(ctx context.Context, rows [][]any, col, f
 	}
 	return false, nil
 }
+
+// A small integer grid can address group state directly. Validate both
+// coordinates before accumulating anything so a mixed key, NULL or wide
+// span can still take the ordinary composite-key path.
+type denseGroupGrid struct {
+	x0, y0, stride int
+	slots          []*simpleAggregateState
+}
+
+func integerGroupGrid(ctx context.Context, rows [][]any, xCol, yCol int) (denseGroupGrid, error) {
+	// Limit scratch to 512 KiB on 64-bit hosts and at most one slot
+	// per four rows. Sparse coordinate ranges should use the hash table.
+	limit := uint(min(1<<16, len(rows)/4))
+	if limit == 0 {
+		return denseGroupGrid{}, nil
+	}
+	x0, x1, y0, y1 := math.MaxInt, math.MinInt, math.MaxInt, math.MinInt
+	for i, row := range rows {
+		if i&255 == 0 {
+			if err := checkCtx(ctx); err != nil {
+				return denseGroupGrid{}, err
+			}
+		}
+		if len(row) <= max(xCol, yCol) {
+			return denseGroupGrid{}, nil
+		}
+		x, okX := row[xCol].(int)
+		y, okY := row[yCol].(int)
+		if !okX || !okY {
+			return denseGroupGrid{}, nil
+		}
+		x0, x1 = min(x0, x), max(x1, x)
+		y0, y1 = min(y0, y), max(y1, y)
+		if uint(x1)-uint(x0) >= limit || uint(y1)-uint(y0) >= limit {
+			return denseGroupGrid{}, nil
+		}
+	}
+	width, stride := x1-x0+1, y1-y0+1
+	if width > int(limit)/stride {
+		return denseGroupGrid{}, nil
+	}
+	return denseGroupGrid{x0: x0, y0: y0, stride: stride, slots: make([]*simpleAggregateState, width*stride)}, nil
+}

@@ -264,3 +264,28 @@ func TestTypedMultiOrderKeepsFilterErrorOrder(t *testing.T) {
 		t.Fatalf("errors %v and %v; want the same division error", errTyped, errGeneric)
 	}
 }
+
+func TestBoundedMultiOrderColumns(t *testing.T) {
+	db := typedOrderFixture(t, 4096)
+	for _, order := range []string{"n DESC NULLS FIRST, s, id", "f ASC NULLS LAST, n DESC", "s DESC, k, id DESC"} {
+		query := "SELECT id FROM typed_order ORDER BY " + order
+		full := typedOrderIDs(execSQL(t, db, query))
+		stmt := mustParse(query + " LIMIT 19 OFFSET 7").(*Select)
+		if !SelectForOrderedColumns(stmt) {
+			t.Fatal("direct page declined")
+		}
+		got, err := ExecuteColumnar(t.Context(), db, "default", stmt)
+		if err != nil || got.RowCount != 19 || !reflect.DeepEqual(got.Values[0], full[7:26]) {
+			t.Fatalf("order %s: got %v, err %v, want %v", order, got, err, full[7:26])
+		}
+	}
+	// The second key is missing on a row whose leading key cannot win.
+	plan, ok, err := buildSimpleSelectPlan(ExecEnv{ctx: t.Context(), tenant: "default", db: db}, mustParse("SELECT id FROM typed_order ORDER BY id,n LIMIT 1").(*Select))
+	if !ok || err != nil {
+		t.Fatalf("plan: %v, %v", ok, err)
+	}
+	_, _, err = executeSimpleSelectRawOrder(ExecEnv{ctx: t.Context()}, plan, [][]any{{1, 2}, {2}}, 2, 1, false, nil)
+	if err == nil || !strings.Contains(err.Error(), "out of range") {
+		t.Fatalf("missing second key: %v", err)
+	}
+}

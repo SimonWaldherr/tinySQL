@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"math"
 	"math/rand"
+	"runtime"
 	"testing"
+	"time"
 )
 
 const packedDimensions = 64
@@ -57,15 +59,30 @@ func packedSample(rng *rand.Rand) (v [packedDimensions]float64, norm float64) {
 // BenchmarkMillionCosine uses a column larger than the default 256 MiB
 // decoded cache. Plain SQLite streams BLOBs to a Go top-k scorer.
 func BenchmarkMillionCosine(b *testing.B) {
+	benchmarkMillionCosine(b, false)
+}
+
+// Measure the first IVF lookup separately and compare its pages with
+// exhaustive top tens computed while loading the same million vectors.
+func BenchmarkMillionIVFCosine(b *testing.B) {
+	benchmarkMillionCosine(b, true)
+}
+
+func benchmarkMillionCosine(b *testing.B, ivf bool) {
 	for _, e := range []struct{ name, driver, dsn string }{
 		{"tinySQL", "tinysql", "mem://?tenant=default"},
 		{"SQLite-Go", "sqlite", ":memory:"},
 	} {
+		if ivf && e.driver == "sqlite" {
+			continue
+		}
 		b.Run(e.name, func(b *testing.B) {
 			db := openParity(b, e.driver, e.dsn)
 			mustExec(b, db, "CREATE TABLE items (id INT, embedding BLOB)")
 			rng := rand.New(rand.NewSource(769))
-			var probes [4]cosineProbe
+			// Use the same probe count in both modes. The corpus continues
+			// from this random stream immediately after the last query.
+			var probes [16]cosineProbe
 			for i := range probes {
 				p := &probes[i]
 				p.values, p.norm = packedSample(rng)
@@ -85,6 +102,9 @@ func BenchmarkMillionCosine(b *testing.B) {
 			})
 
 			query := "SELECT id, _vec_distance FROM VEC_SEARCH('items','embedding',?,10,'cosine','flat') ORDER BY _vec_rank"
+			if ivf {
+				query = "SELECT id, _vec_distance FROM VEC_SEARCH('items','embedding',?,10,'cosine','ivf') ORDER BY _vec_rank"
+			}
 			if e.driver == "sqlite" {
 				query = "SELECT id, embedding FROM items ORDER BY rowid"
 			}
@@ -93,7 +113,7 @@ func BenchmarkMillionCosine(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer stmt.Close()
-			run := func(p *cosineProbe) {
+			run := func(p *cosineProbe) cosinePage {
 				var rows *sql.Rows
 				var err error
 				if e.driver == "sqlite" {
@@ -136,17 +156,76 @@ func BenchmarkMillionCosine(b *testing.B) {
 				if err := rows.Err(); err != nil {
 					b.Fatal(err)
 				}
-				if page != p.want {
+				if e.driver == "sqlite" && n != 1_000_000 || e.driver != "sqlite" && n != len(page) {
+					b.Fatalf("unexpected row count %d", n)
+				}
+				return page
+			}
+			check := func(p *cosineProbe) {
+				if page := run(p); page != p.want {
 					b.Fatalf("got %v, want %v", page, p.want)
 				}
 			}
-			run(&probes[0])
+			var allocated uint64
+			var cold time.Duration
+			var recalled int
+			if ivf {
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				start := time.Now()
+				first := run(&probes[0])
+				cold = time.Since(start)
+				runtime.ReadMemStats(&after)
+				allocated = after.TotalAlloc - before.TotalAlloc
+				for i := range probes {
+					p := &probes[i]
+					page := run(p)
+					if i == 0 && page != first {
+						b.Fatal("cold and warm IVF pages differ")
+					}
+					recalled += checkIVFPage(b, page, p.want)
+					// Subsequent warm requests must reproduce the observed page.
+					p.want = page
+				}
+			} else {
+				check(&probes[0])
+			}
 			b.ReportAllocs()
 			i := 0
 			for b.Loop() {
-				run(&probes[i%len(probes)])
+				check(&probes[i%len(probes)])
 				i++
+			}
+			if ivf {
+				b.ReportMetric(float64(allocated), "B/first")
+				b.ReportMetric(cold.Seconds()*1000, "ms/first")
+				b.ReportMetric(float64(recalled)/float64(len(probes)*10), "recall@10")
 			}
 		})
 	}
+}
+
+func checkIVFPage(b *testing.B, page, want cosinePage) int {
+	b.Helper()
+	recalled := 0
+	for j, hit := range page {
+		if hit.id < 0 || hit.id >= 1_000_000 || math.IsNaN(hit.distance) || math.IsInf(hit.distance, 0) || j > 0 && hit.distance < page[j-1].distance {
+			b.Fatalf("invalid IVF hit %v", hit)
+		}
+		for _, prior := range page[:j] {
+			if prior.id == hit.id {
+				b.Fatalf("duplicate IVF hit %v", hit)
+			}
+		}
+		for _, exact := range want {
+			if hit.id == exact.id {
+				if hit.distance != exact.distance {
+					b.Fatalf("wrong distance for IVF hit %d", hit.id)
+				}
+				recalled++
+			}
+		}
+	}
+
+	return recalled
 }

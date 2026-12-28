@@ -712,11 +712,12 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 		return nearestCentroid(metric, vec, norm, idx.centroids, idx.centroidNorms)
 	}
 	assignParallel := func(prune bool) error {
-		return assignIVFCentroidsParallel(ctx, workers, assignments, func(i int) int {
-			vec, norm, _ := resolver.resolve(rows.at(i))
+		return assignIVFCentroidsParallel(ctx, workers, assignments, func(i int, scratch *[]float64) int {
+			vec, norm, _ := resolver.transient(rows.at(i), dims, scratch)
 			return assign(i, vec, norm, prune)
 		})
 	}
+	var serialScratch []float64
 	for iter := 0; iter < vecIVFKMeansIters; iter++ {
 		if err := checkCtx(ctx); err != nil {
 			return nil, err
@@ -746,7 +747,7 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 					return nil, err
 				}
 			}
-			vec, norm, _ := accumulator.resolve(rows.at(i))
+			vec, norm, _ := accumulator.transient(rows.at(i), dims, &serialScratch)
 			if workers == 1 {
 				assignments[i] = uint8(assign(i, vec, norm, prune))
 			}
@@ -804,7 +805,7 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 				}
 			}
 			if workers == 1 {
-				vec, norm, _ := resolver.resolve(rows.at(i))
+				vec, norm, _ := resolver.transient(rows.at(i), dims, &serialScratch)
 				assignments[i] = uint8(assign(i, vec, norm, pruneL2))
 			}
 			counts[assignments[i]]++
@@ -833,17 +834,18 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 	return idx, nil
 }
 
-func assignIVFCentroidsParallel(ctx context.Context, workers int, labels []uint8, assign func(int) int) error {
+func assignIVFCentroidsParallel(ctx context.Context, workers int, labels []uint8, assign func(int, *[]float64) int) error {
 	var group sync.WaitGroup
 	chunk := (len(labels) + workers - 1) / workers
 	for start := 0; start < len(labels); start += chunk {
 		end := min(start+chunk, len(labels))
 		run := func() {
+			var scratch []float64
 			for i := start; i < end; i++ {
 				if (i-start)&1023 == 0 && checkCtx(ctx) != nil {
 					return
 				}
-				labels[i] = uint8(assign(i))
+				labels[i] = uint8(assign(i, &scratch))
 			}
 		}
 		if end == len(labels) {
@@ -911,19 +913,25 @@ func (idx *vecIVFIndex) search(ctx context.Context, query []float64, queryNorm f
 	scorer := newVecRowScorer(idx.metric, query, queryNorm, newVecRowResolver(&cache, metricNeedsNorms(idx.metric)))
 	segmented := len(cache.segments) > 1 && cache.directScanSegments(0, cache.rows)
 	resultHeap := newScoredHeap(k, capHint)
-	for probed := 0; len(centroidHeap) > 0; probed++ {
+	probed := 0
+	if cache.rows >= 65536 && k > 0 && k <= 256 && cache.direct != nil {
+		// The first probes are mandatory. Split only these lists, then
+		// resume the ordinary frontier if too few rows could be scored.
+		probed = min(probes, len(centroidHeap))
+		hits, err := idx.scoreIVFProbes(ctx, &centroidHeap, probed, k, scorer)
+		if err != nil || len(hits) == k {
+			return hits, err
+		}
+		for _, hit := range hits {
+			pushTopK(resultHeap, hit.rowIdx, hit.distance, k)
+		}
+	}
+	for ; len(centroidHeap) > 0; probed++ {
 		// Past the probe budget, keep going only while short of k.
 		if probed >= probes && resultHeap.Len() >= k {
 			break
 		}
-		// Pop locally: passing the slice by pointer to vecMinHeapPop would
-		// make the stack frontier escape through its slice assignment.
-		last := len(centroidHeap) - 1
-		centroidHeap.Swap(0, last)
-		vecMinHeapDown(centroidHeap[:last], 0)
-		c := centroidHeap[last]
-		centroidHeap = centroidHeap[:last]
-		list := idx.lists[c.rowIdx]
+		list := idx.popIVFList(&centroidHeap)
 		if segmented {
 			if err := scoreSegmentedIVFList(ctx, list, &scorer, resultHeap, k); err != nil {
 				return nil, err
@@ -943,6 +951,53 @@ func (idx *vecIVFIndex) search(ctx context.Context, query []float64, queryNorm f
 		}
 	}
 	return topKFromHeap(resultHeap, k), nil
+}
+
+func (idx *vecIVFIndex) popIVFList(frontier *vecMinScoredHeap) []int {
+	h := *frontier
+	last := len(h) - 1
+	h.Swap(0, last)
+	vecMinHeapDown(h[:last], 0)
+	*frontier = h[:last]
+	return idx.lists[h[last].rowIdx]
+}
+
+// Partition the concatenated posting lists by row count without copying
+// their IDs. List sizes can differ substantially on clustered embeddings.
+func (idx *vecIVFIndex) scoreIVFProbes(ctx context.Context, frontier *vecMinScoredHeap, probes, k int, scorer vecRowScorer) ([]vecScoredRow, error) {
+	lists := make([][]int, probes)
+	count := 0
+	for i := range lists {
+		lists[i] = idx.popIVFList(frontier)
+		count += len(lists[i])
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	workers := vecSearchWorkerCount(count, len(scorer.query))
+	return ragParallelVectorScan(count, k, workers, func(start, end int) (vecScoredHeap, error) {
+		local := scorer
+		h := newScoredHeap(k, end-start)
+		for _, list := range lists {
+			for i := start; i < min(end, len(list)); i++ {
+				if (i-start)&1023 == 0 {
+					if err := checkCtx(ctx); err != nil {
+						return nil, err
+					}
+				}
+				row := list[i]
+				if d, ok := local.distance(row); ok {
+					pushTopK(h, row, d, k)
+				}
+			}
+			if end <= len(list) {
+				break
+			}
+			start = max(0, start-len(list))
+			end -= len(list)
+		}
+		return *h, nil
+	})
 }
 
 // IVF lists hold physical row IDs in order. Keep the last segment for the
@@ -1971,17 +2026,17 @@ func newVecRowScorer(metric string, query []float64, queryNorm float64, rows vec
 	return vecRowScorer{rows: rows, kind: vecMetricKind(metric), query: query, queryNorm: queryNorm}
 }
 
-// A scorer belongs to one traversal. Consume the candidate before
-// resolving another, even for graphs with a local-to-physical row map.
-func (s *vecRowScorer) candidate(row, dims int) ([]float64, float64, bool) {
-	if s.rows.cache.direct != nil {
-		return s.rows.cache.resolveDirectInto(row, s.rows.needNorm, dims, &s.scratch)
+// A transient vector is valid only until the next decode into scratch.
+// Scorers and IVF training workers each own a separate buffer.
+func (r *vecRowResolver) transient(row, dims int, scratch *[]float64) ([]float64, float64, bool) {
+	if r.cache.direct != nil {
+		return r.cache.resolveDirectInto(row, r.needNorm, dims, scratch)
 	}
-	return s.rows.resolve(row)
+	return r.resolve(row)
 }
 
 func (s *vecRowScorer) distance(row int) (float64, bool) {
-	vec, norm, ok := s.candidate(row, len(s.query))
+	vec, norm, ok := s.rows.transient(row, len(s.query), &s.scratch)
 	if !ok {
 		return 0, false
 	}
@@ -1990,7 +2045,7 @@ func (s *vecRowScorer) distance(row int) (float64, bool) {
 
 // distanceBetween scores row against another row's already-resolved vector.
 func (s *vecRowScorer) distanceBetween(vec []float64, norm float64, row int) (float64, bool) {
-	other, otherNorm, ok := s.candidate(row, len(vec))
+	other, otherNorm, ok := s.rows.transient(row, len(vec), &s.scratch)
 	if !ok {
 		return 0, false
 	}
@@ -2045,6 +2100,8 @@ func validVectorRows(ctx context.Context, cache vecSearchColumnCacheEntry, dims 
 	packed := cache.directScanSegments(0, cache.rows)
 	// Count first. A sparse column only needs space for matching IDs and
 	// the dense case avoids both the second pass and the allocation.
+	resolver := newVecRowResolver(&cache, false)
+	var scratch []float64
 	collect := func(ids []int) (int, error) {
 		n := 0
 		if packed {
@@ -2069,7 +2126,8 @@ func validVectorRows(ctx context.Context, cache vecSearchColumnCacheEntry, dims 
 					return 0, err
 				}
 			}
-			if validCacheRow(cache, row, dims) {
+			vec, _, valid := resolver.transient(row, dims, &scratch)
+			if valid && len(vec) == dims {
 				if ids != nil {
 					ids[n] = row
 				}

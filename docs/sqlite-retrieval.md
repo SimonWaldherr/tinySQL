@@ -115,17 +115,143 @@ format marker.
 ## Million-row comparison
 
 One million rows in memory, one `database/sql` connection, prepared
-statements and one untimed warm-up per case. The timed loop includes
-parameter binding, scanning and checking the ordered results. Each table
+statements and an untimed warm-up before steady-state measurements.
+The timed loop includes parameter binding, scanning and checking the
+ordered results. Each table
 reports the median of three run averages and their range. Go B/query
 measures allocation volume during the query, excluding retained indexes.
 It does not measure total process memory.
 
 Apple M2 Max, Go 1.27.5, `GOMAXPROCS=4`, SQLite 3.54.1 via
 `modernc.org/sqlite` v1.64.0. Each round ran the same fixtures on the
-tinySQL baseline, the updated engine and SQLite in sequence. Host load
+tinySQL baseline, the updated engine and SQLite in sequence where
+applicable. The final two-term scorer was retested separately after
+matching the general evaluator’s floating-point rounding. Host load
 varied considerably. Compare medians within each set of runs, with the
 same data distribution, index state and drivers.
+
+### Ranking and grouping one million features
+
+The [feature benchmark](../benchmarks/feature_ranking_benchmark_test.go)
+uses one million unindexed rows spread over 128 × 128 tiles. Each query
+returns 32 rows after skipping eight. A separate Go sort checks all three
+values in each result row. The baseline for these and the following FTS
+measurements is `4e94729`. Times are ms/query over eight reads per run.
+
+| Query | tinySQL baseline | tinySQL | SQLite |
+| --- | ---: | ---: | ---: |
+| Priority page | 14.96 (14.73–16.85) | 10.23 (9.69–10.78) | 91.95 (90.90–94.80) |
+| Busiest tiles | 21.47 (20.99–23.36) | 13.52 (13.15–16.43) | 630.43 (630.25–662.85) |
+
+```sql
+SELECT id, x, y FROM items
+ORDER BY priority DESC, id LIMIT 32 OFFSET 8;
+
+SELECT x, y, COUNT(*) AS hits FROM items
+GROUP BY x, y ORDER BY hits DESC, x, y LIMIT 32 OFFSET 8;
+```
+
+A bounded sort can reject a row on the first direct column before copying
+the remaining sort keys. A tie still needs the full comparison. For
+unfiltered batched aggregates over two integer columns, a compact grid
+can replace pair hashing. It uses at most 65,536 pointer slots and at most
+one slot per four input rows. Sparse ranges, mixed types and NULLs keep
+the general grouping path. The priority page allocated 8,868 Go bytes
+per query, down from 18,206. Grouping allocated 2.06 MB, down from
+3.67 MB. An index matching the ordering can change these comparisons.
+
+### FTS5 phrases and two-term queries
+
+The [text fixtures](../benchmarks/large_retrieval_benchmark_test.go)
+check ten ranked IDs per search over 64 queries per run. SQLite uses
+`ORDER BY rank, rowid LIMIT 10` to break ties in insertion order. Both
+engines have warm text indexes. Times are ms/query.
+
+| Search | tinySQL baseline | tinySQL | SQLite FTS5 |
+| --- | ---: | ---: | ---: |
+| Two-word phrase | 0.119 (0.102–0.129) | 0.089 (0.085–0.093) | 10.39 (10.13–10.57) |
+| Two terms joined by OR | 2.87 (2.51–2.93) | 2.29 (2.01–2.30) | 226.51 (223.08–227.24) |
+
+The two-word phrase matches 1,000 documents. The OR fixture uses two
+disjoint terms that each match 125,000 documents. tinySQL merges their
+postings while ranking, reducing Go allocation from 1,009,760 to 2,145
+bytes per query. When both words appear in one document, the engine adds
+the two BM25 contributions before offering that document to the heap.
+Filtered and nested expressions still use the general evaluator.
+
+```sh
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillionFeaturePages$' \
+  -benchtime=8x -benchmem -count=3 -cpu=4 -timeout=15m
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillion(Disjunction|Phrase)$' \
+  -benchtime=64x -benchmem -count=3 -cpu=4 -timeout=15m
+```
+
+### Exact and approximate search on one million embeddings
+
+The [vector benchmark](../benchmarks/packed_vector_benchmark_test.go)
+uses the same 16 queries and one million 64-dimensional little-endian
+float32 BLOBs for all three methods. The decoded column exceeds the
+default 256 MiB budget. Integer-valued components allow an independent
+exhaustive calculation of all ten expected IDs and distances per query.
+The IVF benchmark checks the observed page on every repeat and reports
+the fraction of exact hits recovered across the 16 queries.
+
+| Cosine top ten | ms/query (range) | Go B/query | Recall@10 |
+| --- | ---: | ---: | ---: |
+| tinySQL flat | 14.68 (13.62–15.52) | 9,048 | 100% |
+| tinySQL IVF | 14.19 (13.81–14.36) | 7,675 | 58.75% |
+| SQLite plus Go scan | 317.79 (312.23–322.34) | 280,001,458 | 100% |
+
+Prefer the flat scan for this distribution. Its timing overlaps IVF and
+it returns all exact matches. The IVF index recovers 94 of 160 neighbors
+with the default probe count on these synthetic, unclustered vectors.
+Measure recall on the intended embeddings before choosing an index.
+The SQLite driver streams every BLOB to one Go scorer without a vector
+extension. The difference includes row transfer and parallelism.
+
+A separate comparison against `4e94729` used 32 warm IVF queries per
+run. The first request includes training, index creation and one search.
+Allocation volume for this request uses the change in Go's cumulative
+`TotalAlloc` counter, excluding ingestion. It does not measure peak RAM.
+
+| IVF metric | Baseline | Updated |
+| --- | ---: | ---: |
+| First request, seconds | 2.277 (2.272–2.421) | 1.214 (1.204–1.473) |
+| First request, allocated MB | 4,105.13 | 9.14 |
+| Warm ms/query | 59.50 (49.66–62.15) | 16.07 (14.10–16.88) |
+| Warm Go B/query | 3,458 | 7,724 |
+| Recall@10 | 58.75% | 58.75% |
+
+Training reuses decoding buffers while accumulating centroids in source
+order. Large direct scans divide the mandatory probe lists among workers.
+This adds a small heap and buffer per worker. If too few valid neighbors
+remain, the search continues in centroid order as before.
+
+```sh
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillion(IVF)?Cosine$' \
+  -benchtime=16x -benchmem -count=3 -cpu=4 -timeout=15m
+```
+
+### Scattered map points
+
+With the same million-point layout as the viewport test below, 4,096
+prepared reads per run took **16.83 µs** (14.23–18.19) in tinySQL and
+**86.79 µs** (86.20–87.17) in SQLite R*Tree. Each read checks all 64
+IDs in order. The tinySQL index on `(lat, lon)` took 0.364 seconds to
+build versus 7.219 seconds for the R*Tree. Go allocation volume was
+6,151 and 624 bytes per query, respectively. These measurements cover
+point-in-box queries with exact coordinate checks, not polygon operations.
+
+```sh
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillionScatteredViewport$/(tinySQL|SQLite-RTree)$' \
+  -benchtime=4096x -benchmem -count=3 -cpu=4 -timeout=15m
+```
+
+## Earlier million-row measurements
+
+The following historical comparisons used four distinct vector queries.
+The current benchmark rotates 16 queries and generates a new corpus
+from the same seed after sampling the queries.
 
 ### Ordered map results and frequent search terms
 

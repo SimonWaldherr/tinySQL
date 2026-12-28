@@ -102,7 +102,7 @@ func TestIVFParallelAssignmentCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	labels := make([]uint8, 5001)
-	err := assignIVFCentroidsParallel(ctx, 3, labels, func(i int) int {
+	err := assignIVFCentroidsParallel(ctx, 3, labels, func(i int, _ *[]float64) int {
 		if i == 0 {
 			cancel()
 		}
@@ -179,5 +179,66 @@ func TestIVFConvergenceCancellation(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestIVFPackedTrainingParity(t *testing.T) {
+	table, _ := packedANNCorpus(4096, 17, 0)
+	table.Rows[5][1] = nil
+	table.Rows[8][1] = []byte{1, 2, 3}
+	table.Rows[127][1] = make([]byte, 16*4)
+	direct := directVecColumn(table, 1, len(table.Rows))
+	for _, metric := range []string{"cosine", "l2"} {
+		got, err := buildVecIVFIndex(t.Context(), table, metric, 17, direct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref, err := buildVecIVFIndex(t.Context(), table, metric, 17, buildVecColumnCache(table, 1, metricNeedsNorms(metric)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.centroids, ref.centroids) || !reflect.DeepEqual(got.lists, ref.lists) || !reflect.DeepEqual(got.centroidNorms, ref.centroidNorms) {
+			t.Fatalf("%s training changed when decoding per worker", metric)
+		}
+	}
+}
+
+func TestIVFParallelPackedProbes(t *testing.T) {
+	const rows, dims = 65536, 17
+	table, queries := packedANNCorpus(rows, dims, 1)
+	direct := directVecColumn(table, 1, rows)
+	packed := buildVecColumnCache(table, 1, false)
+	q := queries[0]
+	idx := vecIVFIndex{metric: "l2", dims: dims, centroids: [][]float64{q, q, q, q}, centroidNorms: make([]float64, 4), lists: make([][]int, 4)}
+	// The first two probes include an uneven boundary within a worker.
+	// Larger k must continue past the mandatory probes when they are short.
+	for i := range rows {
+		bucket := 0
+		if i%13 == 0 {
+			bucket = 1
+		}
+		idx.lists[bucket] = append(idx.lists[bucket], i)
+	}
+	for _, sparse := range []bool{false, true} {
+		if sparse {
+			idx.lists[2], idx.lists[3] = idx.lists[0][1:], idx.lists[1]
+			idx.lists[0], idx.lists[1] = idx.lists[0][:1], nil
+		}
+		for _, k := range []int{1, 10, 64, 256} {
+			want, err := idx.search(t.Context(), q, 0, k, packed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := idx.search(t.Context(), q, 0, k, direct)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertVecResultBits(t, got, want)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := idx.search(ctx, q, 0, 10, direct); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled probes: %v", err)
 	}
 }

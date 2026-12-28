@@ -191,3 +191,40 @@ func TestFTSBlockBoundTie(t *testing.T) {
 		t.Fatal("an equal score must prefer the earlier physical row")
 	}
 }
+
+func TestFTS5TermUnionRanking(t *testing.T) {
+	table := storage.NewTable("union_rank", []storage.Column{{Name: "body", Type: storage.TextType}}, false)
+	texts := []string{"forest lake lake", "forest", "lake", "lake forest", "", "forest forest trail", "trail"}
+	for i := range 4301 {
+		table.Rows = append(table.Rows, []any{texts[i%len(texts)]})
+	}
+	cols := []int{0}
+	cache := ftsUnicode.docCache("union", table, "0", cols)
+	t.Cleanup(func() { purgeFTSCachesFor("union", table.Name) })
+	for _, pair := range [][2]string{{"forest", "lake"}, {"lake", "lake"}, {"trail", "absent"}, {"absent", "forest"}, {"absent", "unknown"}} {
+		for _, k := range []int{1, 23, len(table.Rows)} {
+			run := func(suffix string) []ftsScored {
+				t.Helper()
+				expr, err := parseFTS5(pair[0] + suffix + " OR " + pair[1] + suffix)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hits, err := fts5TopK(t.Context(), &cache, cols, expr, k, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return hits
+			}
+			// Each prefix resolves to exactly the same vocabulary as its
+			// literal term, but uses the general expression scorer.
+			if got, want := run(""), run("*"); !slices.Equal(got, want) {
+				for i := range min(len(got), len(want)) {
+					if got[i] != want[i] {
+						t.Fatalf("%v k=%d at %d: got %v, want %v", pair, k, i, got[i], want[i])
+					}
+				}
+				t.Fatalf("%v k=%d: got %d hits, want %d", pair, k, len(got), len(want))
+			}
+		}
+	}
+}

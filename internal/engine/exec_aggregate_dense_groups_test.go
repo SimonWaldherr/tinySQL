@@ -130,3 +130,40 @@ func usedDenseIntegerGroupPage(profile QueryProfile) bool {
 		return stage.Detail == "bounded page over dense integer groups"
 	})
 }
+
+func TestIntegerGroupGrid(t *testing.T) {
+	db := storage.NewDB()
+	defer db.Close()
+	table := storage.NewTable("cells", []storage.Column{
+		{Name: "x", Type: storage.IntType}, {Name: "y", Type: storage.IntType}, {Name: "v", Type: storage.FloatType},
+	}, false)
+	for i := range 8192 {
+		var v any = float64(i % 13)
+		if i%19 == 0 {
+			v = nil
+		}
+		table.Rows = append(table.Rows, []any{i%13 - 6, math.MaxInt - i%17, v})
+	}
+	if err := db.Put("default", table); err != nil {
+		t.Fatal(err)
+	}
+	grid, err := integerGroupGrid(t.Context(), table.Rows, 0, 1)
+	if err != nil || len(grid.slots) != 13*17 {
+		t.Fatalf("grid has %d slots, err %v", len(grid.slots), err)
+	}
+	const base = "SELECT x,y,COUNT(*) AS n, COUNT(v) AS valid, SUM(v) AS total, AVG(v) AS mean, MAX(v) AS high FROM cells "
+	for _, suffix := range []string{"GROUP BY x,y", "GROUP BY y,x ORDER BY n DESC,x,y LIMIT 16 OFFSET 7"} {
+		got := execSQL(t, db, base+suffix)
+		want := execSQL(t, db, base+"WHERE 1=1 "+suffix)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("grid and hash results differ for %s", suffix)
+		}
+	}
+	for _, last := range [][]any{{nil, 1}, {int64(1), math.MaxInt}, {math.MinInt, math.MaxInt}, {0, math.MinInt}, {1}, {100, math.MaxInt - 100}} {
+		table.Rows[len(table.Rows)-1] = last
+		grid, err = integerGroupGrid(t.Context(), table.Rows, 0, 1)
+		if err != nil || grid.slots != nil {
+			t.Fatalf("expected fallback for %v, got %d slots, %v", last, len(grid.slots), err)
+		}
+	}
+}
