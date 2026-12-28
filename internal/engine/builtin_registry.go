@@ -22,6 +22,8 @@ func getBuiltinFunctions() map[string]funcHandler {
 		"NULLIF":            evalNullifFunc,
 		"ISNULL":            evalIsNullFuncWrapper,
 		"JSON_GET":          evalJSONGetFunc,
+		"JSON_EXISTS":       evalJSONCheck,
+		"JSON_VALID":        evalJSONCheck,
 		"JSON_SET":          evalJSONExtendedFunc,
 		"JSON_EXTRACT":      evalJSONExtendedFunc,
 		"COUNT":             evalCountSingle,

@@ -4,7 +4,7 @@ Part of [tinySQL](../../README.md). migrate moves structured files and external
 databases through an in-memory tinySQL workspace, where you can query, join,
 filter, and aggregate data before exporting it.
 
-It supports CSV/TSV, JSON/NDJSON, YAML, XML, GeoJSON/TopoJSON, KML, OSM XML,
+It supports CSV/TSV, JSON/NDJSON, YAML, TOML, XML, GeoJSON/TopoJSON, KML, OSM XML,
 routing graphs, and optional GeoPackage, MBTiles, and Shapefile formats. External
 database support covers MySQL/MariaDB, PostgreSQL, SQLite, and SQL Server.
 
@@ -31,7 +31,7 @@ Run migrate help or migrate <command> -h for the complete current flag list.
 | interactive or repl | Interactive migration shell |
 | import-file | Load a file into tinySQL and optionally query it |
 | import-db | Copy an external table or query into tinySQL |
-| export-file | Write a tinySQL table or query as CSV or JSON |
+| export-file | Write a tinySQL table or query as CSV, JSON, NDJSON, YAML or TOML |
 | export-db | Write a tinySQL table or query to an external database |
 | pipeline | Run a file of load, connect, import, SQL, and export steps |
 
@@ -46,10 +46,25 @@ migrate import-file -file users.csv \
 migrate import-file -file data.csv -table customers \
   -query "SELECT * FROM customers" -output out.json -format json
 
+migrate import-file -file feed.json.gz -table items -record-path data.items \
+  -query "SELECT id FROM items" -format yaml
+
+migrate export-file -files layers.toml -table layers -output layers.yaml
+
 migrate export-file -files users.csv,orders.json \
   -query "SELECT u.name, COUNT(o.id) AS orders FROM users u JOIN orders o ON u.id = o.user_id GROUP BY u.name" \
   -output summary.csv
 ```
+
+Use `-record-path` to import one nested mapping or a list of mappings from
+JSON, YAML or TOML. This selects the standard importer and disables fuzzy
+repair. Paths use case-sensitive keys and zero-based array positions such
+as `groups.1.items`. See [nested documents](../../docs/file-formats.md#nested-documents).
+
+JSON, NDJSON, YAML and TOML exports consume the query stream directly.
+Choose `-format ndjson` for one complete JSON object per line. Queries
+with sorting or grouping may still materialize the result in the engine.
+A late query or encoding error can leave a partial output file.
 
 The table name defaults to the input filename without its extension. CSV and
 JSON import use fuzzy mode by default. It can repair common malformed input but
@@ -60,7 +75,9 @@ may skip up to 100 invalid rows; use -verbose to inspect warnings or
 | --- | --- | --- |
 | CSV | .csv, .tsv, .txt | Delimiter and header detection; fuzzy repair is available |
 | JSON | .json, .jsonl, .ndjson | Objects, arrays, and line-delimited input |
-| YAML / XML | .yaml, .yml, .xml | Structured importer |
+| YAML | .yaml, .yml | Import mappings and sequences or export a sequence of rows |
+| TOML | .toml | Import a table or array of tables and export `[[rows]]` without NULLs |
+| XML | .xml | Structured importer |
 | GIS | .geojson, .topojson, .kml, .osm | GeoJSON, topology, KML, and OSM XML |
 | GeoPackage / MBTiles | .gpkg, .gpkx, .geopackage, .mbtiles | Requires sqliteimport |
 | Shapefile | .shp, .zip | Requires the shapefile build tag |

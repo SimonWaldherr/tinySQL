@@ -34,7 +34,7 @@ the first argument, so they too must precede their flags.
 | Flag | Description | Default |
 |------|-------------|---------|
 | `-tenant` | Tenant/schema name | `default` |
-| `-mode` | Output mode: `column`, `list`, `csv`, `json`, `jsonl`/`ndjson`, `bson`, `table`, `geojson`, `topojson` | `column` |
+| `-mode` | Output mode: `column`, `list`, `csv`, `json`, `jsonl`/`ndjson`, `yaml`, `toml`, `bson`, `table`, `geojson`, `topojson` | `column` |
 | `-header` | Include column headers | `true` |
 | `-echo` | Echo SQL before execution | `false` |
 | `-profile` | Report elapsed statement time and execution stages on stderr | `false` |
@@ -106,7 +106,13 @@ entire stream. From Go, use `exporter.ExportBSON` for a result set or
 
 ## Streaming output
 
-For `SELECT` statements, `-mode list`, `csv`, `json`, `jsonl`, `ndjson`, and `bson`
+The regular build supports `-mode yaml` and `-mode toml` for both streams
+and materialized results. Use `.import feed.json.gz items --record-path data.items`
+to select a nested array in JSON, YAML or TOML. See
+[nested documents](../../docs/file-formats.md#nested-documents) for paths,
+field checks and TOML NULL handling.
+
+For `SELECT` statements, `-mode list`, `csv`, `json`, `jsonl`, `ndjson`, `yaml`, `toml`, and `bson`
 consume the engine stream directly. `jsonl` and `ndjson` emit one complete JSON
 object per line, which is ideal for pipes and long-running exports. `json`
 emits one valid JSON array while rows arrive. `list` writes each row in one
@@ -139,7 +145,7 @@ multiline statement, including triggers and quoted values.
 | `.read FILENAME` | Execute SQL in FILENAME |
 | `.save FILE [--compact]` | Write a GOB snapshot. Compact snapshots support `memory`, `wal`, and `advanced_wal`. |
 | `.dump [TABLE...]` | Dump tables as INSERT statements |
-| `.import FILE [TABLE]` | Import a file into a table (CSV, JSON, GeoJSON, TopoJSON, KML, OSM XML, GeoPackage, MBTiles, ...) |
+| `.import FILE [TABLE] [--record-path PATH]` | Import a file into a table (CSV, JSON, GeoJSON, TopoJSON, KML, OSM XML, GeoPackage, MBTiles, ...) |
 | `.count [TABLE...]` | Show row counts |
 | `.stats` | Database statistics |
 

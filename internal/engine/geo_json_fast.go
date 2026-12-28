@@ -6,7 +6,7 @@
 // typical GIS query; the geometry arithmetic itself is tiny by comparison.
 //
 // The decoders here accept only the plain, compact subset that tinySQL itself
-// writes (see canonicalGeoJSON): ASCII strings without escapes, JSON-grammar
+// writes (see canonicalGeoJSON): UTF-8 strings without escapes, JSON-grammar
 // numbers. Typed geometry headers reject duplicate members; the generic
 // object decoder keeps the last value like encoding/json. These decoders
 // report ok=false for
@@ -20,6 +20,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // fastJSONMaxDepth bounds recursion. encoding/json allows far deeper
@@ -189,9 +190,8 @@ func (s *fastJSON) array(depth int) ([]any, bool) {
 	}
 }
 
-// rawString scans a string literal and returns its bytes, rejecting anything
-// beyond plain ASCII: escapes, control bytes and non-ASCII would need
-// encoding/json's exact handling, so they take the slow path.
+// rawString borrows unescaped UTF-8 text. Leave escapes and invalid UTF-8
+// to encoding/json, which handles surrogate pairs and replacement runes.
 func (s *fastJSON) rawString() (string, bool) {
 	start := s.i + 1
 	for j := start; j < len(s.b); j++ {
@@ -199,8 +199,14 @@ func (s *fastJSON) rawString() (string, bool) {
 		case c == '"':
 			s.i = j + 1
 			return s.b[start:j], true
-		case c == '\\' || c < 0x20 || c >= 0x80:
+		case c == '\\' || c < 0x20:
 			return "", false
+		case c >= utf8.RuneSelf:
+			_, width := utf8.DecodeRuneInString(s.b[j:])
+			if width == 1 {
+				return "", false
+			}
+			j += width - 1
 		}
 	}
 	return "", false

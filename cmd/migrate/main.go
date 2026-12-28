@@ -86,7 +86,7 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, `tinySQL Data Migration Tool
 
 A smart tool for data pipelines and processing. Import and export data
-between CSV/TSV/JSON/YAML/XML files, tinySQL, and external databases (MySQL/MariaDB,
+between CSV/TSV/JSON/YAML/TOML/XML files, tinySQL, and external databases (MySQL/MariaDB,
 PostgreSQL, SQLite, MS SQL Server).
 
 Usage:
@@ -95,9 +95,9 @@ Usage:
 Commands:
   interactive          Start interactive REPL for data migration
   web                  Start web interface for data migration
-  import-file          Import a CSV/TSV/JSON/YAML/XML file into tinySQL
+  import-file          Import a CSV/TSV/JSON/YAML/TOML/XML file into tinySQL
   import-db            Import data from an external database into tinySQL
-  export-file          Export a tinySQL table to CSV/JSON file
+  export-file          Export a tinySQL table to CSV, JSON, YAML or TOML
   export-db            Export a tinySQL table to an external database
   pipeline             Run a multi-step migration pipeline from a script
   help                 Show this help message
@@ -135,11 +135,12 @@ Inter-database Queries (interactive mode):
 
 func runImportFile(args []string) error {
 	fs := flag.NewFlagSet("import-file", flag.ExitOnError)
-	file := fs.String("file", "", "Path to CSV/TSV/JSON/YAML/XML file to import")
+	file := fs.String("file", "", "Path to CSV/TSV/JSON/YAML/TOML/XML file to import")
+	recordPath := fs.String("record-path", "", "Nested JSON, YAML or TOML records, e.g. data.items")
 	table := fs.String("table", "", "Target table name (default: filename without extension)")
 	query := fs.String("query", "", "SQL query to execute after import")
 	output := fs.String("output", "", "Output file for query results (default: stdout)")
-	format := fs.String("format", "table", "Output format: table, json, csv")
+	format := fs.String("format", "table", "Output format: table, json, ndjson, csv, yaml, toml")
 	fuzzy := fs.Bool("fuzzy", true, "Enable fuzzy import for malformed files")
 	verbose := fs.Bool("verbose", false, "Verbose output")
 
@@ -166,7 +167,11 @@ func runImportFile(args []string) error {
 	tenant := "default"
 
 	start := time.Now()
-	if err := importFileToTinySQL(db, ctx, tenant, *file, tableName, *fuzzy, *verbose); err != nil {
+	if *recordPath != "" {
+		if _, err := tinysql.ImportFile(ctx, db, tenant, tableName, *file, &tinysql.ImportOptions{RecordPath: *recordPath}); err != nil {
+			return err
+		}
+	} else if err := importFileToTinySQL(db, ctx, tenant, *file, tableName, *fuzzy, *verbose); err != nil {
 		return err
 	}
 	if *verbose {
@@ -192,7 +197,7 @@ func runImportDB(args []string) error {
 	table := fs.String("table", "", "Target table name in tinySQL")
 	tinyQuery := fs.String("tinyquery", "", "SQL query to execute on tinySQL after import")
 	output := fs.String("output", "", "Output file for query results")
-	format := fs.String("format", "table", "Output format: table, json, csv")
+	format := fs.String("format", "table", "Output format: table, json, ndjson, csv, yaml, toml")
 	verbose := fs.Bool("verbose", false, "Verbose output")
 	dbFile := fs.String("db-file", "", "Path to a tinySQL DB file to load before importing and save after (enables incremental imports across separate runs). If omitted, a fresh in-memory DB is used and nothing is persisted.")
 	mode := fs.String("mode", "full", `Sync mode: "full" (default, always appends rows) or "incremental" (delete-aware upsert using a persisted sync state)`)
@@ -328,7 +333,7 @@ func checkpointAndClose(db *tinysql.DB, path string) error {
 }
 
 // ============================================================================
-// export-file: Export tinySQL table to CSV/JSON file
+// export-file: Export tinySQL table to CSV, JSON, YAML or TOML
 // ============================================================================
 
 func runExportFile(args []string) error {
@@ -337,7 +342,7 @@ func runExportFile(args []string) error {
 	query := fs.String("query", "", "SQL query to select data for export")
 	table := fs.String("table", "", "Table name to export (exports all rows)")
 	output := fs.String("output", "", "Output file path (required)")
-	format := fs.String("format", "", "Output format: csv, json (auto-detected from extension)")
+	format := fs.String("format", "", "Output format: csv, json, ndjson, yaml, toml (auto-detected from extension)")
 	verbose := fs.Bool("verbose", false, "Verbose output")
 
 	if err := fs.Parse(args); err != nil {
@@ -359,8 +364,8 @@ func runExportFile(args []string) error {
 	if *format == "" {
 		ext := strings.ToLower(filepath.Ext(*output))
 		switch ext {
-		case ".json":
-			*format = "json"
+		case ".json", ".jsonl", ".ndjson", ".yaml", ".yml", ".toml":
+			*format = ext[1:]
 		default:
 			*format = "csv"
 		}
@@ -944,8 +949,9 @@ func handleExportFile(db *tinysql.DB, ctx context.Context, tenant, input string)
 	// Determine format from extension
 	format := "csv"
 	ext := strings.ToLower(filepath.Ext(file))
-	if ext == ".json" {
-		format = "json"
+	switch ext {
+	case ".json", ".jsonl", ".ndjson", ".yaml", ".yml", ".toml":
+		format = ext[1:]
 	}
 
 	if err := executeAndOutput(db, ctx, tenant, query, file, format, false); err != nil {
@@ -1467,16 +1473,23 @@ func executeAndOutput(db *tinysql.DB, ctx context.Context, tenant, query, output
 	}
 
 	start := time.Now()
-	result, err := tinysql.Execute(ctx, db, tenant, stmt)
-	duration := time.Since(start)
-
-	if err != nil {
-		return fmt.Errorf("execute error: %v", err)
+	var result *tinysql.ResultSet
+	var stream *tinysql.ResultStream
+	switch format {
+	case "json", "jsonl", "ndjson", "yaml", "yml", "toml":
+		stream, err = tinysql.ExecuteStream(ctx, db, tenant, stmt)
+		if err == nil {
+			defer stream.Close()
+		}
+	default:
+		result, err = tinysql.Execute(ctx, db, tenant, stmt)
 	}
-
-	if result == nil {
+	if err != nil {
+		return fmt.Errorf("execute error: %w", err)
+	}
+	if result == nil && (stream == nil || len(stream.Columns()) == 0) {
 		if verbose {
-			fmt.Fprintf(os.Stderr, "✓ OK (%v)\n", duration)
+			fmt.Fprintf(os.Stderr, "✓ OK (%v)\n", time.Since(start))
 		}
 		return nil
 	}
@@ -1492,16 +1505,31 @@ func executeAndOutput(db *tinysql.DB, ctx context.Context, tenant, query, output
 	}
 
 	switch format {
+	case "yaml", "yml":
+		err = exporter.ExportYAMLStream(out, stream)
+	case "toml":
+		err = exporter.ExportTOMLStream(out, stream)
 	case "json":
-		outputJSON(out, result)
+		err = exporter.ExportJSONStream(out, stream, exporter.Options{PrettyJSON: true})
+	case "jsonl", "ndjson":
+		err = exporter.ExportNDJSONStream(out, stream, exporter.Options{})
 	case "csv":
 		outputCSV(out, result)
 	default:
 		outputTableWriter(out, result)
 	}
+	if err != nil {
+		return err
+	}
 
 	if verbose {
-		fmt.Fprintf(os.Stderr, "(%d rows in %v)\n", len(result.Rows), duration)
+		var rows uint64
+		if stream != nil {
+			rows = stream.Stats().RowsProduced
+		} else {
+			rows = uint64(len(result.Rows))
+		}
+		fmt.Fprintf(os.Stderr, "(%d rows in %v)\n", rows, time.Since(start))
 	}
 
 	return nil
@@ -1692,6 +1720,9 @@ func quoteIdentifier(driver, name string) string {
 }
 
 func tableNameFromFile(filename string) string {
+	if strings.EqualFold(filepath.Ext(filename), ".gz") {
+		return tinysql.ImportTableName(filename)
+	}
 	base := filepath.Base(filename)
 	ext := filepath.Ext(base)
 	name := strings.TrimSuffix(base, ext)

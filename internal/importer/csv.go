@@ -118,6 +118,11 @@ type ImportOptions struct {
 	// When false, falls back to TEXT on type conversion errors.
 	StrictTypes bool
 
+	// RecordPath selects a nested mapping or list of mappings for JSON,
+	// YAML and TOML imports. Dot-separated keys are case-sensitive. Numeric
+	// components select zero-based array elements, as in "groups.0.items".
+	RecordPath string
+
 	// TopoJSONObject selects a single top-level "objects" key when importing
 	// a TopoJSON Topology (ImportTopoJSON). Empty imports every object; if
 	// more than one object key exists in that case, each resulting row gets

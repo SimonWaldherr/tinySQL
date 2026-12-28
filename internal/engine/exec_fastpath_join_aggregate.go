@@ -35,6 +35,9 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select, columns *Columna
 		if len(plan.join.left.Rows) <= hashJoinThreshold {
 			return nil, false, nil
 		}
+		if _, safe := plan.join.rankedFilters(s.Where); !safe {
+			return nil, false, nil
+		}
 		ok, err := nativeSimpleJoinKeys(env, plan.join)
 		if !ok || err != nil {
 			return nil, ok, err
@@ -522,7 +525,7 @@ func rankedJoinAggregateProjections(order []OrderItem, projs []simpleAggregatePr
 
 func simpleJoinAggregateEligibleSelect(s *Select) bool {
 	unpaged := len(s.OrderBy) == 0 && s.Limit == nil && s.Offset == nil && len(s.GroupBy) == 1
-	ranked := len(s.OrderBy) > 0 && (s.Limit == nil || *s.Limit > 0) && s.Where == nil && len(s.GroupBy) > 0
+	ranked := len(s.OrderBy) > 0 && (s.Limit == nil || *s.Limit > 0) && len(s.GroupBy) > 0
 	return !s.Distinct && len(s.DistinctOn) <= 0 && len(s.CTEs) <= 0 &&
 		s.Having == nil && s.Union == nil && (unpaged || ranked) &&
 		s.From.Table != "" && s.From.Subquery == nil && s.From.TableFunc == nil && len(s.Joins) == 1 &&

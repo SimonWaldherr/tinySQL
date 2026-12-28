@@ -4,7 +4,7 @@
 
 Use `tinysql.ImportFile`, `importer.OpenFile`, or `.import` in the `tinysql`
 shell to load data files. The Go `exporter` package writes query results to an
-`io.Writer`. The `tinysql` CLI exposes CSV, JSON, JSONL/NDJSON, BSON, GeoJSON, and
+`io.Writer`. The `tinysql` CLI exposes CSV, JSON, JSONL/NDJSON, YAML, TOML, BSON, GeoJSON, and
 TopoJSON as output modes.
 
 | Format | Read | Write | Details |
@@ -13,14 +13,15 @@ TopoJSON as output modes.
 | JSON (`.json`) | Import | Export | Object or array of objects. `ExportTableJSON` exports a database table directly. |
 | JSON Lines (`.jsonl`, `.ndjson`) | Import | Export | One JSON object per line. |
 | BSON (`.bson`) | Import | Export | Concatenated documents. Direct projections keep BSON types and binary subtypes. See the [CLI guide](../cmd/tinysql/README.md#bson-and-json-imports). |
-| YAML (`.yaml`, `.yml`) | Import | Legacy `cmd/repl` output | A mapping or a sequence of mappings. YAML import requires the regular build. |
+| YAML (`.yaml`, `.yml`) | Import | Export | A mapping, sequence of mappings or stream of YAML documents. |
+| TOML (`.toml`) | Import | Export | A root table or a single top-level array of tables. Export uses `[[rows]]`. |
 | XML (`.xml`) | Import | Export | Row-oriented documents with attributes and child elements. |
 | Excel (`.xlsx`) | Import | Export | Import reads one worksheet, selected by name or defaulting to the first. Export writes one worksheet. |
 | SQL scripts (`.sql`) | Run | Export | Run with `.read`, piped input, or `ExecScript`. `ExportSQL` writes `INSERT` statements. |
 | GOB result sets | — | Export | `ExportGOB` serializes query results. Database snapshots use the APIs below. |
 | Table manifests (JSON) | — | Export | Schema metadata, row count, and a SHA-256 data fingerprint. |
 
-The standard JSON, BSON and XML readers infer columns from the union of
+The standard JSON, YAML, TOML, BSON and XML readers infer columns from the union of
 fields in the first `SampleRecords` records (default 500), ordered by name.
 Missing fields become SQL NULL. Increase the sample to capture fields that
 first appear later. The XML importer parses each child of the root separately
@@ -36,6 +37,135 @@ types registered with `encoding/gob`. Importing the tinySQL exporter registers
 a projected binary value with a custom subtype retains its subtype in GOB.
 CSV, TSV, XML and XLSX represent its bytes using the selected base64 or hex
 encoding. SQL writes a hexadecimal literal. These text formats omit the subtype.
+
+## Nested documents
+
+Use `tinysql.ImportJSON`, `tinysql.ImportYAML` or `tinysql.ImportTOML` for
+readers. `ImportFile` chooses the reader from the file extension. All three
+store nested objects and arrays as JSON text. Query those cells with
+`JSON_GET` or `JSON_EXTRACT`. For example, save this as `layers.toml`.
+
+```toml
+[[layers]]
+id = 1
+meta.tags = ["transport", "roads"]
+
+[[layers]]
+id = 2
+meta.tags = ["water", "rivers"]
+```
+
+In the tinySQL shell, select the second tag from each imported row.
+
+```sql
+.import layers.toml layers
+.mode yaml
+SELECT id, JSON_GET(meta, 'tags[1]') AS tag FROM layers ORDER BY id;
+```
+
+### Select records inside a document
+
+Use `ImportOptions{RecordPath: "data.items"}` when a file contains metadata
+alongside the records. For example, given
+`{"version":2,"data":{"items":[{"id":1},{"id":2}]}}`, import only the two
+objects under `items`.
+
+```text
+.import feed.json.gz items --record-path data.items
+```
+
+The same option works for YAML and TOML. Separate case-sensitive keys with
+dots. A number selects a zero-based array element, so `groups.1.items`
+selects the second group's items. The target must be one mapping or a list
+of mappings. Keys containing dots cannot be addressed with this syntax.
+
+JSON path imports expect one document. The reader streams the selected array
+and checks the rest of the document for malformed data and duplicate path
+keys. For YAML the path applies to each nonempty document. `ImportFile`
+recognizes a trailing `.gz` on JSON, JSONL, NDJSON, YAML and TOML files.
+For these formats, `tinysql.ImportTableName("feed.json.gz")` returns the
+same default name as `tinysql.ImportTableName("feed.json")`, namely `feed`.
+`MaxInputBytes` applies to the decompressed bytes. For line-delimited JSON,
+import each line as a row and use SQL to extract nested fields.
+
+### Check and read fields
+
+For raw configuration text, `YAML_GET` and `TOML_GET` follow the same
+zero-based paths. Missing fields return SQL NULL. YAML scalars now retain
+their decoded types, including numbers and booleans. A simple top-level
+YAML key still accepts an unambiguous case-insensitive match. `YAML_PARSE`
+and `TOML_PARSE` validate a single document and return trimmed source text.
+
+```sql
+SELECT YAML_GET('layers: [{name: roads}]', 'layers[0].name') AS layer;
+SELECT TOML_GET('layers = [{name="roads"}]', 'layers[0].name') AS layer;
+```
+
+Use `JSON_VALID`, `YAML_VALID` or `TOML_VALID` to test document text, and
+`JSON_EXISTS`, `YAML_EXISTS` or `TOML_EXISTS` to check a path. Missing
+paths and malformed documents return false. SQL NULL inputs return NULL.
+A field containing an explicit null exists even though reading it returns
+SQL NULL. The YAML and TOML functions expect one nonempty document.
+
+```sql
+SELECT JSON_EXISTS('{"name":null}', 'name') AS present,
+       JSON_EXISTS('{"name":null}', 'city') AS missing;
+SELECT YAML_VALID('items: [') AS valid, TOML_EXISTS('ids=[1,2]', 'ids[1]') AS present;
+```
+
+The regular build includes both codecs. The `tinysql_minimal` build omits
+them. YAML mapping keys must be strings. To bound input memory for large
+YAML feeds, separate batches with `---`. The decoder holds one YAML
+document at a time. TOML decoding reads the complete file. A single
+top-level array of tables supplies the rows. If sibling keys exist, the
+root table becomes one row so those keys survive. Set `MaxInputBytes`
+to cap input size. A later error can leave earlier batches inserted.
+
+### Stream query results
+
+The Go `exporter` package accepts an open result stream in `ExportJSONStream`,
+`ExportNDJSONStream`, `ExportYAMLStream` and `ExportTOMLStream`. The caller
+closes the stream, including when a write fails.
+
+```go
+stream, err := tinysql.ExecSQLStream(ctx, db, "default", "SELECT id, meta FROM layers")
+if err != nil {
+    return err
+}
+defer stream.Close()
+return exporter.ExportNDJSONStream(w, stream, exporter.Options{})
+```
+
+JSON and NDJSON write one row at a time. YAML and TOML write the first row
+immediately, then use blocks of up to 128 rows. For an existing result set,
+use `exporter.ExportYAML` or `exporter.ExportTOML`. TOML has no NULL
+value, so use `COALESCE` or filter out NULLs before exporting. A write
+error can leave a partial output. Text columns containing serialized JSON
+remain strings on export.
+
+### Field lookup benchmark
+
+`BenchmarkDocumentFields` reads three scalar fields from each of 1,000
+distinct TEXT documents containing `München`, including one array element.
+It checks all results. These are medians of five runs on an Apple M2 Max
+with Go 1.27.5 and one CPU. Allocations are total bytes per query.
+
+| Format | Previous time | Current time | Allocated before → after |
+| --- | ---: | ---: | ---: |
+| JSON | 5.61 ms | 0.61 ms | 3.49 → 0.42 MB |
+| YAML | 31.68 ms | 10.04 ms | 31.39 → 10.69 MB |
+| TOML | 10.95 ms | 3.06 ms | 11.18 → 3.96 MB |
+
+The previous JSON decoder fell back to full decoding on non-ASCII text.
+The field reader now handles unescaped UTF-8 directly. Simple SELECTs that
+read multiple scalar fields from the same YAML or TOML column reuse the
+last decoded document within one execution. Previously each field required
+a separate parse. Escaped JSON and queries returning entire objects can have
+different costs.
+
+```sh
+go test ./internal/engine -run '^$' -bench '^BenchmarkDocumentFields$' -count=5 -benchtime=20x -cpu=1 -benchmem
+```
 
 ## Geospatial files
 

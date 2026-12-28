@@ -21,7 +21,7 @@ func TestJSONLineRecordsOwnDecodedStrings(t *testing.T) {
 		}
 	}
 	result := &ImportResult{}
-	next, err := streamJSONRecords(strings.NewReader(input.String()), result, 0)
+	next, err := streamJSONRecords(strings.NewReader(input.String()), result, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

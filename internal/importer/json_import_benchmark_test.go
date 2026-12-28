@@ -24,7 +24,7 @@ func BenchmarkJSONRecordParsing(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			result := &ImportResult{}
-			next, err := streamJSONRecords(bytes.NewReader(data), result, 0)
+			next, err := streamJSONRecords(bytes.NewReader(data), result, 0, nil)
 			if err != nil {
 				b.Fatal(err)
 			}

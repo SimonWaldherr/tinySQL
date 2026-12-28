@@ -51,6 +51,11 @@ func ImportYAML(ctx context.Context, db *tinysql.DB, tenant, tableName string, s
 	return ii.ImportYAML(ctx, db, tenant, tableName, src, opts)
 }
 
+// ImportTOML reads a root table or a single top-level array of tables.
+func ImportTOML(ctx context.Context, db *tinysql.DB, tenant, tableName string, src io.Reader, opts *ImportOptions) (*ImportResult, error) {
+	return ii.ImportTOML(ctx, db, tenant, tableName, src, opts)
+}
+
 // ImportXML imports row-oriented XML from src.
 func ImportXML(ctx context.Context, db *tinysql.DB, tenant, tableName string, src io.Reader, opts *ImportOptions) (*ImportResult, error) {
 	return ii.ImportXML(ctx, db, tenant, tableName, src, opts)

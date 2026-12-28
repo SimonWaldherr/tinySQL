@@ -60,11 +60,21 @@ func (list *pagedKeyList) projectDocumentField(plan *simpleSelectPlan) {
 // readField validates the whole value, including branches outside the path.
 // A nil path skips a subtree. A non-nil empty path decodes the chosen value.
 func (s *fastJSON) readField(parts []pathPart, depth int) (any, bool) {
+	return s.scanField(parts, depth, nil)
+}
+
+// An existence check validates the selected subtree without materializing it.
+// The presence flag distinguishes a matching null from a missing field.
+func (s *fastJSON) scanField(parts []pathPart, depth int, present *bool) (any, bool) {
 	if depth > fastJSONMaxDepth || s.i >= len(s.b) {
 		return nil, false
 	}
 	if parts != nil && len(parts) == 0 {
-		return s.value(depth)
+		if present == nil {
+			return s.value(depth)
+		}
+		*present = true
+		parts = nil
 	}
 	open := s.b[s.i]
 	if open != '{' && open != '[' {
@@ -113,8 +123,11 @@ func (s *fastJSON) readField(parts []pathPart, depth int) (any, bool) {
 		var child []pathPart
 		if match {
 			child = parts[1:]
+			if present != nil {
+				*present = false // A later duplicate replaces the entire previous subtree.
+			}
 		}
-		v, ok := s.readField(child, depth+1)
+		v, ok := s.scanField(child, depth+1, present)
 		if !ok {
 			return nil, false
 		}

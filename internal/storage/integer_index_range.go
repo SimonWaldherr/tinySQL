@@ -1,0 +1,104 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"slices"
+	"sort"
+)
+
+// IntegerIndexRange covers an exact equality prefix and the final integer
+// column of a secondary index. The engine verifies the column types and
+// excludes residual predicates before using the postings directly.
+type IntegerIndexRange struct {
+	Index    *SecondaryIndex
+	Prefix   []any
+	Min, Max int64
+}
+
+// Visit walks the non-NULL keys in [Min, Max]. Posting slices are borrowed
+// under the DB content lock. Keep table order within a key in either direction.
+func (r IntegerIndexRange) Visit(ctx context.Context, desc bool, fn func(ids []int, sorted bool) bool) error {
+	if r.Index == nil || len(r.Prefix)+1 != len(r.Index.Columns) {
+		return ErrIndexRangeUnsupported
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil || r.Min > r.Max {
+		return err
+	}
+	var loBuf, hiBuf [128]byte
+	prefix := canonicalIndexKeyInto(loBuf[:0], r.Prefix)
+	lo := AppendCanonicalIndexInt(prefix, r.Min)
+	// Appending a byte produces an exclusive upper key even at MaxInt64.
+	hi := AppendCanonicalIndexInt(append(hiBuf[:0], prefix...), r.Max)
+	hi = append(hi, 0)
+	keys := 0
+	var err error
+	visit := func(key []byte, ids []int, sorted bool) bool {
+		if desc && bytes.Compare(key, lo) < 0 || !desc && bytes.Compare(key, hi) >= 0 {
+			return false
+		}
+		keys++
+		if keys&255 == 0 {
+			if err = ctx.Err(); err != nil {
+				return false
+			}
+		}
+		return len(ids) == 0 || fn(ids, sorted)
+	}
+	if desc {
+		r.Index.visitBefore(hi, visit)
+	} else {
+		r.Index.visitRange(lo, visit)
+	}
+	return err
+}
+
+func (idx *SecondaryIndex) visitBefore(end []byte, visit func([]byte, []int, bool) bool) {
+	idx.mu.RLock()
+	if fast := idx.fast; fast != nil {
+		idx.mu.RUnlock()
+		fast.rangeBefore(end, func(key []byte, ids []int) bool { return visit(key, ids, true) })
+		return
+	}
+	defer idx.mu.RUnlock()
+	pos := sort.Search(len(idx.Entries), func(i int) bool { return bytes.Compare(idx.Entries[i].Key, end) >= 0 })
+	for i := pos - 1; i >= 0; i-- {
+		e := &idx.Entries[i]
+		if !visit(e.Key, e.RowIDs, false) {
+			break
+		}
+	}
+}
+
+// Page skips whole postings before copying row IDs. Only a partially
+// skipped, unsorted legacy posting may need a temporary sorted prefix.
+func (r IntegerIndexRange) Page(ctx context.Context, desc bool, offset, limit int) ([]int, error) {
+	if offset < 0 || limit <= 0 {
+		return nil, ErrIndexRangeUnsupported
+	}
+	out := make([]int, 0, min(limit, 64))
+	err := r.Visit(ctx, desc, func(ids []int, sorted bool) bool {
+		if offset >= len(ids) {
+			offset -= len(ids)
+			return true
+		}
+		n := min(len(ids)-offset, limit-len(out))
+		if sorted || len(ids) == 1 || slices.IsSorted(ids) {
+			out = append(out, ids[offset:offset+n]...)
+		} else if offset == 0 {
+			out = appendSmallestRowIDs(out, ids, n)
+		} else {
+			first := appendSmallestRowIDs(nil, ids, offset+n)
+			out = append(out, first[offset:]...)
+		}
+		offset = 0
+		return len(out) < limit
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}

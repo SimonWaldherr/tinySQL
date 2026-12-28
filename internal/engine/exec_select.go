@@ -710,12 +710,13 @@ func selectReferencesCTE(env ExecEnv, s *Select) bool {
 
 type simpleSelectPlan struct {
 	// now belongs to the execution copy, never the cached plan template.
-	now        time.Time
-	table      *storage.Table
-	colIndex   map[string]int
-	projs      []simpleProjection
-	orderBy    []OrderItem
-	orderExprs []Expr
+	now          time.Time
+	table        *storage.Table
+	colIndex     map[string]int
+	projs        []simpleProjection
+	orderBy      []OrderItem
+	orderExprs   []Expr
+	configFields []configProjection
 	// orderCols maps each ORDER BY term to its raw column index when every
 	// term is a direct column reference; nil when any term needs expression
 	// evaluation. With it set, the ordered fast path skips per-row

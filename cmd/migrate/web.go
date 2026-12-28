@@ -868,8 +868,8 @@ header nav button.active { background: var(--accent); color: var(--bg); border-c
     <label for="importTable">Table Name (optional)</label>
     <input type="text" id="importTable" placeholder="Auto-detected from filename">
     <div class="upload-zone" id="uploadZone" onclick="document.getElementById('fileInput').click()">
-      Drop CSV, JSON, YAML, or XML file here, or click to browse
-      <input type="file" id="fileInput" accept=".csv,.json,.jsonl,.tsv,.txt,.ndjson,.yaml,.yml,.xml">
+      Drop CSV, JSON, YAML, TOML, or XML file here, or click to browse
+      <input type="file" id="fileInput" accept=".csv,.json,.jsonl,.tsv,.txt,.ndjson,.yaml,.yml,.toml,.xml">
     </div>
     <div class="actions">
       <button class="btn-cancel" onclick="hideModal('importFileModal')">Cancel</button>
@@ -1085,7 +1085,7 @@ async function uploadFile() {
       statusEl.className = 'status ok';
       // Reset
       fileInput.value = '';
-      uploadZone.textContent = 'Drop CSV, JSON, YAML, or XML file here, or click to browse';
+      uploadZone.textContent = 'Drop CSV, JSON, YAML, TOML, or XML file here, or click to browse';
       document.getElementById('importTable').value = '';
     }
   } catch (err) {

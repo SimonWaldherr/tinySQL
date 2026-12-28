@@ -188,7 +188,7 @@ func TestRankedJoinPageCancelledProbeProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
-	if _, err := executeRankedJoinPage(env, stmt, plan, lookup, nil); !errors.Is(err, context.Canceled) {
+	if _, err := executeRankedJoinPage(env, stmt, plan, joinProbe{rows: plan.left.Rows}, lookup, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ranked probe error = %v, want cancellation", err)
 	}
 	if profile.active != root {

@@ -31,6 +31,7 @@ package engine
 
 import (
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -49,19 +50,26 @@ func secondaryIndexEqualityKey(table *storage.Table, colPos int, value any) any 
 	return value
 }
 
-// numericColumnProfile records, per column, which numeric encodings appear.
-//
-// Both are tracked because the two questions asked of it differ. A point seek
-// needs "does this column hold any float64" (an integer literal is then
-// unambiguous). A range seek needs the stronger "is the column uniformly one
-// kind", since integers and floats carry different type tags and sort as
-// separate blocks, so a mixed column has no order to walk.
+// A column may contain several encodings, including for direct storage
+// writes that bypass SQL coercion. Each published profile is immutable.
+type indexColumnKinds uint8
+
+const (
+	indexInteger indexColumnKinds = 1 << iota
+	indexFloat
+	indexText
+	indexNull
+	indexOther
+)
+
 type numericColumnProfile struct {
-	table    *storage.Table
-	version  int
-	hasFloat []bool
-	hasInt   []bool
-	hasOther []bool
+	table                        *storage.Table
+	version, structVersion, rows int
+	kinds                        []indexColumnKinds
+}
+
+func (p numericColumnProfile) only(pos int, allowed indexColumnKinds) bool {
+	return pos >= 0 && pos < len(p.kinds) && p.kinds[pos]&^allowed == 0
 }
 
 // numericProfileMaxEntries bounds the cache. Each entry pins its *storage.Table,
@@ -82,10 +90,26 @@ func numericColumnProfileFor(table *storage.Table) numericColumnProfile {
 	numericProfileMu.RLock()
 	entry, ok := numericProfileCache[key]
 	numericProfileMu.RUnlock()
-	if ok && entry.table == table && entry.version == table.Version {
+	sameRows := ok && entry.table == table && entry.structVersion == table.StructVersion() &&
+		len(entry.kinds) == len(table.Cols)
+	if sameRows && entry.version == table.Version && entry.rows == len(table.Rows) {
 		return entry
 	}
-	entry = buildNumericColumnProfile(table)
+	// StructVersion advances on edits, removals and schema changes. Only
+	// pure appends can extend an old profile without inspecting its prefix.
+	start := 0
+	var kinds []indexColumnKinds
+	if sameRows && entry.version < table.Version && entry.rows < len(table.Rows) {
+		start = entry.rows
+		kinds = slices.Clone(entry.kinds)
+	} else {
+		kinds = make([]indexColumnKinds, len(table.Cols))
+	}
+	profileIndexRows(kinds, table.Rows[start:])
+	entry = numericColumnProfile{
+		table: table, version: table.Version, structVersion: table.StructVersion(),
+		rows: len(table.Rows), kinds: kinds,
+	}
 	numericProfileMu.Lock()
 	if _, exists := numericProfileCache[key]; !exists {
 		evictOverCap(numericProfileCache, numericProfileMaxEntries)
@@ -98,62 +122,32 @@ func numericColumnProfileFor(table *storage.Table) numericColumnProfile {
 // numericColumnHasFloat reports whether any row stores a float64 in colPos.
 func numericColumnHasFloat(table *storage.Table, colPos int) bool {
 	entry := numericColumnProfileFor(table)
-	if colPos < 0 || colPos >= len(entry.hasFloat) {
-		// Unknown column: report "may hold floats" so the caller takes the exact
-		// per-value path rather than trusting an absent summary.
-		return true
-	}
-	return entry.hasFloat[colPos]
+	return colPos < 0 || colPos >= len(entry.kinds) || entry.kinds[colPos]&indexFloat != 0
 }
 
-// numericColumnIsAllFloat reports whether colPos holds float64 values and no
-// integers, i.e. whether a float-keyed range walk over it is ordered. A column
-// with neither kind (empty, or all NULL/text) is not all-float.
+// A float range requires a float encoding and no integer block.
 func numericColumnIsAllFloat(table *storage.Table, colPos int) bool {
 	entry := numericColumnProfileFor(table)
-	if colPos < 0 || colPos >= len(entry.hasFloat) || colPos >= len(entry.hasInt) {
-		return false
-	}
-	return entry.hasFloat[colPos] && !entry.hasInt[colPos]
+	return colPos >= 0 && colPos < len(entry.kinds) && entry.kinds[colPos]&(indexInteger|indexFloat) == indexFloat
 }
 
-// buildNumericColumnProfile scans the table once, recording which numeric
-// encodings each column holds.
-func buildNumericColumnProfile(table *storage.Table) numericColumnProfile {
-	hasFloat := make([]bool, len(table.Cols))
-	hasInt := make([]bool, len(table.Cols))
-	hasOther := make([]bool, len(table.Cols))
-	settled := 0 // columns where both kinds are known present: nothing left to learn
-	for _, row := range table.Rows {
-		for i := 0; i < len(row) && i < len(hasFloat); i++ {
-			if hasFloat[i] && hasInt[i] {
-				continue
-			}
-			switch row[i].(type) {
-			case float64:
-				if !hasFloat[i] {
-					hasFloat[i] = true
-					if hasInt[i] {
-						settled++
-					}
-				}
-			case nil:
-			default:
-				hasOther[i] = true
+func profileIndexRows(kinds []indexColumnKinds, rows [][]any) {
+	for _, row := range rows {
+		for i, value := range row[:min(len(row), len(kinds))] {
+			switch value.(type) {
 			case int, int64:
-				if !hasInt[i] {
-					hasInt[i] = true
-					if hasFloat[i] {
-						settled++
-					}
-				}
+				kinds[i] |= indexInteger
+			case float64:
+				kinds[i] |= indexFloat
+			case nil:
+				kinds[i] |= indexNull
+			case string:
+				kinds[i] |= indexText
+			default:
+				kinds[i] |= indexOther
 			}
-		}
-		if settled == len(hasFloat) {
-			break
 		}
 	}
-	return numericColumnProfile{table: table, version: table.Version, hasFloat: hasFloat, hasInt: hasInt, hasOther: hasOther}
 }
 
 // purgeNumericProfilesFor drops cached column profiles for one table, called from
@@ -178,7 +172,5 @@ func isIntegerSQLValue(v any) bool {
 // numericColumnIsIntegerOrNull is stricter than absence of floats: a decimal or
 // a nonnumeric value must retain the original evaluator's result/error behavior.
 func numericColumnIsIntegerOrNull(table *storage.Table, colPos int) bool {
-	entry := numericColumnProfileFor(table)
-	return colPos >= 0 && colPos < len(entry.hasFloat) && colPos < len(entry.hasOther) &&
-		!entry.hasFloat[colPos] && !entry.hasOther[colPos]
+	return numericColumnProfileFor(table).only(colPos, indexInteger|indexNull)
 }

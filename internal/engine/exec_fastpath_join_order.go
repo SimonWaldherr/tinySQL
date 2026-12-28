@@ -20,11 +20,41 @@ func canRankSimpleJoin(env ExecEnv, join *simpleJoinPlan) (bool, error) {
 }
 
 func nativeSimpleJoinKeys(env ExecEnv, join *simpleJoinPlan) (bool, error) {
-	ok, err := nativeHashJoinKeys(env, join.left.Rows, join.leftKey)
+	ok, err := nativeJoinColumn(env, join.left, join.leftKey)
 	if !ok || err != nil {
 		return ok, err
 	}
-	return nativeHashJoinKeys(env, join.right.Rows, join.rightKey)
+	return nativeJoinColumn(env, join.right, join.rightKey)
+}
+
+func nativeJoinColumn(env ExecEnv, table *storage.Table, column int) (bool, error) {
+	if err := checkCtx(env.ctx); err != nil {
+		return true, err
+	}
+	if numericColumnProfileFor(table).only(column, indexInteger|indexFloat|indexText|indexNull) {
+		return true, nil
+	}
+	// The profile groups bool with other types. Inspect those keys directly.
+	return nativeHashJoinKeys(env, table.Rows, column)
+}
+
+// A ranked probe can change evaluation order or stop early. Require every
+// term to be safe on just one input, rechecking runtime types after writes.
+func (p *simpleJoinPlan) rankedFilters(where Expr) (Expr, bool) {
+	if where == nil {
+		return nil, true
+	}
+	if p.where != nil {
+		return nil, false
+	}
+	var l, r, residual []Expr
+	collectSimpleJoinFilterTerms(where, p.leftIndex, p.rightIndex, &l, &r, &residual)
+	left, right := joinAndTerms(l), joinAndTerms(r)
+	if len(residual) != 0 || left != nil && !safePagePredicate(p.leftIndex, numericColumnProfileFor(p.left), left) ||
+		right != nil && !safePagePredicate(p.rightIndex, numericColumnProfileFor(p.right), right) {
+		return nil, false
+	}
+	return left, true
 }
 
 func nativeHashJoinKeys(env ExecEnv, rows [][]any, col int) (bool, error) {
@@ -136,8 +166,8 @@ func (h *rankedJoinHeap) Pop() any {
 	return item
 }
 
-func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightByKey *simpleJoinRightIndex, columns *ColumnarResultSet) (*ResultSet, error) {
-	leftRows := plan.left.Rows
+func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, probe joinProbe, rightByKey *simpleJoinRightIndex, columns *ColumnarResultSet) (*ResultSet, error) {
+	leftRows := probe.rows
 	keep := boundedLimitRows(s.Limit, s.Offset, math.MaxInt)
 	// Read sort keys from the stored rows and project only the final page.
 	page := rankedJoinHeap{
@@ -163,6 +193,16 @@ func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightBy
 		}
 		i := first + step*scanned
 		left := leftRows[i]
+		if probe.filter != nil {
+			match, err := probe.matches(left)
+			if err != nil {
+				probePhase.finish(0)
+				return nil, err
+			}
+			if !match {
+				continue
+			}
+		}
 		key := left[plan.leftKey]
 		if key == nil {
 			continue
@@ -193,7 +233,66 @@ func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightBy
 	if s.Offset != nil {
 		start = min(max(*s.Offset, 0), len(page.items))
 	}
-	count := len(page.items) - start
+	if start < len(page.items) {
+		var sortPhase *queryPhase
+		if env.profile != nil {
+			_, sortPhase = startQueryPhase(env, "SORT", "order retained join positions")
+		}
+		slices.SortFunc(page.items, page.compare)
+		sortPhase.finish(int64(len(page.items)))
+	}
+	return projectRankedJoinPage(env, plan, columns, page.sources, page.items[start:])
+}
+
+// An ordered left index supplies the final ordering. Apply OFFSET and LIMIT
+// to matching pairs, including each duplicate on the right, not to probes.
+func executeIndexJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, window integerIndexWindow, columns *ColumnarResultSet) (*ResultSet, error) {
+	lookup, err := plan.rightRowsByKey(env.ctx)
+	if err != nil {
+		return nil, err
+	}
+	var phase *queryPhase
+	if env.profile != nil {
+		_, phase = startQueryPhase(env, "JOIN INDEX PAGE", window.Index.Name)
+	}
+	skip := 0
+	if s.Offset != nil {
+		skip = max(*s.Offset, 0)
+	}
+	items := make([]rankedJoinMatch, 0, min(*s.Limit, 256))
+	var matched int64
+	err = window.visitMatches(env.ctx, plan.left, plan.rankedOrder[0].desc, plan.leftFilter, func(id int) (bool, error) {
+		key := plan.left.Rows[id][plan.leftKey]
+		if key == nil {
+			return true, nil
+		}
+		for pos := lookup.lookup(key); pos != 0; pos = lookup.after(pos) {
+			if matched&255 == 0 {
+				if err := checkCtx(env.ctx); err != nil {
+					return false, err
+				}
+			}
+			matched++
+			if skip > 0 {
+				skip--
+				continue
+			}
+			items = append(items, rankedJoinMatch{uint32(id), uint32(pos - 1)})
+			if len(items) == *s.Limit {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+	phase.finish(matched)
+	if err != nil {
+		return nil, err
+	}
+	return projectRankedJoinPage(env, plan, columns, [2][][]any{plan.left.Rows, lookup.rows}, items)
+}
+
+func projectRankedJoinPage(env ExecEnv, plan *simpleJoinPlan, columns *ColumnarResultSet, sources [2][][]any, items []rankedJoinMatch) (*ResultSet, error) {
+	count := len(items)
 	var result *ResultSet
 	if columns == nil {
 		result = &ResultSet{Cols: plan.outputCols, Rows: make([]Row, 0, count)}
@@ -203,24 +302,18 @@ func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, rightBy
 	if count == 0 {
 		return result, nil
 	}
-	var sortPhase *queryPhase
-	if env.profile != nil {
-		_, sortPhase = startQueryPhase(env, "SORT", "order retained join positions")
-	}
-	slices.SortFunc(page.items, page.compare)
-	sortPhase.finish(int64(len(page.items)))
 	var projectPhase *queryPhase
 	if env.profile != nil {
 		_, projectPhase = startQueryPhase(env, "PROJECT", "materialize ordered join page")
 	}
-	for i, item := range page.items[start:] {
+	for i, item := range items {
 		if i&63 == 0 {
 			if err := checkCtx(env.ctx); err != nil {
 				projectPhase.finish(0)
 				return nil, err
 			}
 		}
-		left, right := leftRows[item[0]], rightByKey.rows[item[1]]
+		left, right := sources[0][item[0]], sources[1][item[1]]
 		if columns != nil {
 			// Ranked plans have direct projections with unique output names.
 			appendDirectJoinColumns(plan.projs, [2][]any{left, right}, columns)

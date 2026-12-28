@@ -48,7 +48,7 @@ func buildSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (
 				return ok, err
 			}
 			*plan = *template
-			bindSimplePlanClock(plan, env)
+			bindSimpleSelectExecution(plan, env)
 			plan.table = metadata
 			if _, ok, err := simpleLimitZeroPlan(env, plan); !ok || err != nil {
 				return ok, err
@@ -77,7 +77,7 @@ func buildSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (
 					return ok, err
 				}
 				*plan = *template
-				bindSimplePlanClock(plan, env)
+				bindSimpleSelectExecution(plan, env)
 				plan.table = metadata
 				resetSimplePlanAccess(plan, len(rows))
 				plan.rows = rows
@@ -136,7 +136,7 @@ func buildLoadedSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Sel
 		return ok, err
 	}
 	*plan = *template
-	bindSimplePlanClock(plan, env)
+	bindSimpleSelectExecution(plan, env)
 	if s.Limit != nil && *s.Limit == 0 {
 		if _, ok, err := simpleLimitZeroPlan(env, plan); !ok || err != nil {
 			return ok, err
@@ -152,8 +152,13 @@ func buildLoadedSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Sel
 		plan.estimatedRows = len(keyRows)
 		return true, nil
 	}
+	if !s.Distinct && len(s.DistinctOn) == 0 && len(plan.orderCols) == 1 && plan.limit != nil && *plan.limit > 0 {
+		if used, err := selectIntegerIndexPage(env.ctx, plan); used || err != nil {
+			return true, err
+		}
+	}
 	if s.Where != nil {
-		if err := selectSimplePlanIndexRows(env.ctx, plan, s.Where, !s.Distinct && len(s.DistinctOn) == 0); err != nil {
+		if err := selectSimplePlanIndexRows(env.ctx, plan, s.Where); err != nil {
 			return true, err
 		}
 	}
@@ -163,7 +168,7 @@ func buildLoadedSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Sel
 // selectSimplePlanIndexRows shares candidate selection between projections
 // and aggregates. Residual predicates are still evaluated against every
 // candidate, and sorted row IDs preserve scan-order accumulation semantics.
-func selectSimplePlanIndexRows(ctx context.Context, plan *simpleSelectPlan, where Expr, allowOrderedPage bool) error {
+func selectSimplePlanIndexRows(ctx context.Context, plan *simpleSelectPlan, where Expr) error {
 	table := plan.table
 	if idx, pos, key := simpleTextPointIndex(table, plan.colIndex, where); idx != nil {
 		column := table.Cols[pos]
@@ -216,27 +221,6 @@ func selectSimplePlanIndexRows(ctx context.Context, plan *simpleSelectPlan, wher
 	if idx != nil {
 		return seekSimplePlanSecondaryIndex(plan, idx, values, residual)
 	} else if haveRange {
-		keep := 0
-		if allowOrderedPage {
-			keep = coveredIntegerRangePage(plan, rangePlan, where)
-		}
-		if keep > 0 {
-			rows, err := table.LookupSecondaryIndexRangePage(rangePlan.index, rangePlan.prefix, rangePlan.lo, rangePlan.hi, keep)
-			if err == nil {
-				plan.rowIDs = rows
-				plan.orderedIndexPage = true
-				plan.scanType = "INDEX RANGE PAGE"
-				plan.indexName = rangePlan.index.Name
-				plan.indexPredicates = rangePlan.predicates
-				plan.filterFullyCovered = true
-				plan.coveringIndex = projectionsCoveredByIndex(plan.projs, rangePlan.index, table)
-				plan.estimatedRows = len(rows)
-				return nil
-			}
-			if !errors.Is(err, storage.ErrIndexRangeUnsupported) {
-				return err
-			}
-		}
 		// Equality prefix plus one range column. The range does not constrain
 		// trailing index columns, so the result is a superset and the residual
 		// WHERE still runs — which is what lets a two-dimensional predicate such
@@ -434,6 +418,7 @@ func loadSimpleTemplateForPredicate(table *storage.Table, s *Select, reusableSch
 		scanType:      "TABLE SCAN",
 		estimatedRows: len(table.Rows),
 	}
+	compileConfigProjections(plan)
 	if cacheable {
 		cache.entry.Store(&simpleSelectPlanCacheEntry{
 			table:    table,

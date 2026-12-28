@@ -94,6 +94,11 @@ type GeoPackageInfo = importer.GeoPackageInfo
 // GeoPackageLayer describes one standards-discovered GeoPackage feature table.
 type GeoPackageLayer = importer.GeoPackageLayer
 
+// ImportTableName returns the table name ImportFile derives from a file path.
+func ImportTableName(filePath string) string {
+	return importer.DefaultTableName(filePath)
+}
+
 // ImportFile imports a structured data file into a table.
 // The format is auto-detected from the file extension or content.
 //
@@ -101,7 +106,7 @@ type GeoPackageLayer = importer.GeoPackageLayer
 //   - CSV (.csv) - Comma-separated values with auto-detected delimiters
 //   - TSV (.tsv, .tab) - Tab-separated values
 //   - JSON (.json), JSON Lines (.jsonl, .ndjson), BSON (.bson)
-//   - YAML (.yaml, .yml) - Sequence of mappings or a single mapping
+//   - YAML (.yaml, .yml), TOML (.toml)
 //   - XML (.xml) - Simple row-based XML (limited support)
 //   - Excel workbooks (.xlsx)
 //   - GeoJSON (.geojson), TopoJSON (.topojson), KML (.kml)
@@ -109,7 +114,7 @@ type GeoPackageLayer = importer.GeoPackageLayer
 //   - OSM XML (.osm, .osm.xml)
 //   - OGC GeoPackage (.gpkg, .gpkx, .geopackage) and MBTiles (.mbtiles), with the sqliteimport build tag
 //   - Routing graph (.rg, .routinggraph)
-//   - Gzip-compressed CSV and TSV (.csv.gz, .tsv.gz, .tab.gz)
+//   - Gzip-compressed CSV, TSV, JSON, JSON Lines, YAML and TOML (.gz)
 //
 // Example:
 //
@@ -189,6 +194,11 @@ func ImportJSON(ctx context.Context, db *DB, tenant, tableName string, src io.Re
 // ImportYAML imports YAML data from a reader into a table.
 func ImportYAML(ctx context.Context, db *DB, tenant, tableName string, src io.Reader, opts *ImportOptions) (*ImportResult, error) {
 	return importer.ImportYAML(ctx, db, tenant, tableName, src, opts)
+}
+
+// ImportTOML reads a root table or a single top-level array of tables.
+func ImportTOML(ctx context.Context, db *DB, tenant, tableName string, src io.Reader, opts *ImportOptions) (*ImportResult, error) {
+	return importer.ImportTOML(ctx, db, tenant, tableName, src, opts)
 }
 
 // ImportXML imports row-oriented XML data from a reader into a table.

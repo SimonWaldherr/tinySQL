@@ -59,6 +59,8 @@ const (
 	ModeList     OutputMode = "list"
 	ModeCSV      OutputMode = "csv"
 	ModeJSON     OutputMode = "json"
+	ModeYAML     OutputMode = "yaml"
+	ModeTOML     OutputMode = "toml"
 	ModeJSONL    OutputMode = "jsonl"
 	ModeBSON     OutputMode = "bson"
 	ModeNDJSON   OutputMode = "ndjson"
@@ -133,7 +135,7 @@ func runCLI(args []string) (runErr error) {
 
 	var (
 		tenant  = fs.String("tenant", "default", "Tenant/schema name")
-		mode    = fs.String("mode", "column", "Output mode: column|list|csv|json|jsonl|ndjson|bson|table|geojson|topojson")
+		mode    = fs.String("mode", "column", "Output mode: column|list|csv|json|jsonl|ndjson|yaml|toml|bson|table|geojson|topojson")
 		headers = fs.Bool("header", true, "Include column headers")
 		echo    = fs.Bool("echo", false, "Echo SQL before execution")
 		cmd     = fs.String("cmd", "", "Run specific SQL and exit")
@@ -278,10 +280,10 @@ func printVersion(out io.Writer) error {
 func parseOutputMode(raw string) (OutputMode, error) {
 	mode := OutputMode(strings.ToLower(strings.TrimSpace(raw)))
 	switch mode {
-	case ModeColumn, ModeList, ModeCSV, ModeJSON, ModeJSONL, ModeNDJSON, ModeBSON, ModeTable, ModeGeoJSON, ModeTopoJSON:
+	case ModeColumn, ModeList, ModeCSV, ModeJSON, ModeJSONL, ModeNDJSON, ModeBSON, ModeYAML, ModeTOML, ModeTable, ModeGeoJSON, ModeTopoJSON:
 		return mode, nil
 	default:
-		return "", fmt.Errorf("unknown output mode %q (valid: column, list, csv, json, jsonl, ndjson, bson, table, geojson, topojson)", raw)
+		return "", fmt.Errorf("unknown output mode %q (valid: column, list, csv, json, jsonl, ndjson, yaml, toml, bson, table, geojson, topojson)", raw)
 	}
 }
 
@@ -664,9 +666,6 @@ func (r *Repl) handleMeta(ctx context.Context, line string) error {
 	case ".dump":
 		return dumpTables(ctx, r.out, r.db, r.cfg.Tenant, args)
 	case ".import":
-		if len(args) < 1 {
-			return errors.New("usage: .import FILE [TABLE]")
-		}
 		return importFileCmd(ctx, r.db, r.cfg.Tenant, args, r.out)
 	case ".count":
 		return countTables(ctx, r.out, r.db, r.cfg.Tenant, args)
@@ -685,8 +684,8 @@ func printHelp(out io.Writer) {
 .exit                  Exit this program
 .headers on|off        Turn display of headers on or off
 .help                  Show this message
-.import FILE [TABLE]   Import a file into a table (CSV, TSV, JSON, BSON, GeoJSON, TopoJSON, KML, OSM XML, ...)
-.mode MODE             Set output mode (column, list, csv, json, jsonl/ndjson, bson, table, geojson, topojson)
+.import FILE [TABLE] [--record-path PATH]   Import a file or a nested record list
+.mode MODE             Set output mode (column, list, csv, json, jsonl/ndjson, yaml, toml, bson, table, geojson, topojson)
 .nullvalue STRING      Use STRING in place of NULL values
 .read FILENAME         Execute SQL in FILENAME
 .save FILE [--compact] Write a snapshot (compact for memory, wal, and advanced_wal)
@@ -767,20 +766,28 @@ func dumpTables(ctx context.Context, out io.Writer, db *tsql.DB, tenant string, 
 // .geojson/.topojson/.kml/.osm/.mbtiles/.shp/... too; delegating fixes both
 // that pre-existing gap and adds .topojson in one change.
 func importFileCmd(ctx context.Context, db *tsql.DB, tenant string, args []string, out io.Writer) error {
+	const usage = "usage: .import FILE [TABLE] [--record-path PATH]"
+	var opts *tsql.ImportOptions
+	if len(args) >= 3 && args[len(args)-2] == "--record-path" && args[len(args)-1] != "" {
+		opts = &tsql.ImportOptions{RecordPath: args[len(args)-1]}
+		args = args[:len(args)-2]
+	}
+	if len(args) == 0 || len(args) > 2 || args[len(args)-1] == "--record-path" {
+		return errors.New(usage)
+	}
 	filePath := args[0]
 	tableName := ""
 	if len(args) > 1 {
 		tableName = args[1]
 	}
 
-	result, err := tsql.ImportFile(ctx, db, tenant, tableName, filePath, nil)
+	result, err := tsql.ImportFile(ctx, db, tenant, tableName, filePath, opts)
 	if err != nil {
 		return err
 	}
 
 	if tableName == "" {
-		base := filepath.Base(filePath)
-		tableName = strings.TrimSuffix(base, filepath.Ext(base))
+		tableName = tsql.ImportTableName(filePath)
 	}
 	fmt.Fprintf(out, "Imported %d rows into %s\n", result.RowsInserted, tableName)
 	return nil
@@ -997,7 +1004,7 @@ func printProfileStages(out io.Writer, stages []tsql.QueryStage) {
 
 func isStreamingOutputMode(mode OutputMode) bool {
 	switch mode {
-	case ModeList, ModeCSV, ModeJSON, ModeJSONL, ModeNDJSON, ModeBSON:
+	case ModeList, ModeCSV, ModeJSON, ModeJSONL, ModeNDJSON, ModeBSON, ModeYAML, ModeTOML:
 		return true
 	default:
 		return false
@@ -1067,9 +1074,13 @@ func printResultStream(out io.Writer, stream *tsql.ResultStream, cfg *Config) er
 	case ModeBSON:
 		return exporter.ExportBSONStream(out, stream)
 	case ModeJSON:
-		return printJSONStream(out, stream, cols, false)
+		return exporter.ExportJSONStream(out, stream, exporter.Options{PrettyJSON: true})
 	case ModeJSONL, ModeNDJSON:
-		return printJSONStream(out, stream, cols, true)
+		return exporter.ExportNDJSONStream(out, stream, exporter.Options{})
+	case ModeYAML:
+		return exporter.ExportYAMLStream(out, stream)
+	case ModeTOML:
+		return exporter.ExportTOMLStream(out, stream)
 	default:
 		return fmt.Errorf("output mode %q cannot stream", cfg.Mode)
 	}
@@ -1118,73 +1129,6 @@ func printCSVStream(out io.Writer, stream *tsql.ResultStream, cols []string, cfg
 		}
 	}
 	return stream.Err()
-}
-
-func printJSONStream(out io.Writer, stream *tsql.ResultStream, cols []string, lines bool) error {
-	values := make(map[string]any, len(cols))
-	if lines {
-		encoder := json.NewEncoder(out)
-		for stream.Next() {
-			row := stream.Row()
-			fillStreamJSONRow(values, row, cols)
-			stream.ReleaseRow(row)
-			if err := encoder.Encode(values); err != nil {
-				return err
-			}
-		}
-		return stream.Err()
-	}
-
-	if _, err := io.WriteString(out, "["); err != nil {
-		return err
-	}
-	written := 0
-	for stream.Next() {
-		row := stream.Row()
-		fillStreamJSONRow(values, row, cols)
-		stream.ReleaseRow(row)
-		encoded, err := json.MarshalIndent(values, "  ", "  ")
-		if err != nil {
-			return err
-		}
-		separator := "\n  "
-		if written > 0 {
-			separator = "," + separator
-		}
-		if _, err := io.WriteString(out, separator); err != nil {
-			return err
-		}
-		if _, err := out.Write(encoded); err != nil {
-			return err
-		}
-		written++
-	}
-	if err := stream.Err(); err != nil {
-		return err
-	}
-	if written > 0 {
-		if _, err := io.WriteString(out, "\n"); err != nil {
-			return err
-		}
-	}
-	_, err := io.WriteString(out, "]\n")
-	return err
-}
-
-// fillStreamJSONRow overwrites every display column before the next encoding.
-// BLOBs use the same self-describing envelope as ExportJSON and ExportNDJSON.
-func fillStreamJSONRow(result map[string]any, row tsql.Row, cols []string) {
-	for _, col := range cols {
-		value, _ := tsql.GetVal(row, col)
-		if blob, ok := value.([]byte); ok {
-			result[col] = map[string]string{
-				"$tinysql": "blob",
-				"base64":   base64.StdEncoding.EncodeToString(blob),
-			}
-			continue
-		}
-		result[col] = value
-	}
 }
 
 func csvScalar(value any) string {
@@ -1240,6 +1184,10 @@ func getPrinter(mode OutputMode) Printer {
 		return &CSVPrinter{}
 	case ModeJSON:
 		return &JSONPrinter{}
+	case ModeYAML:
+		return mappingPrinter(exporter.ExportYAML)
+	case ModeTOML:
+		return mappingPrinter(exporter.ExportTOML)
 	case ModeBSON:
 		return &BSONPrinter{}
 	case ModeJSONL, ModeNDJSON:
@@ -1332,6 +1280,12 @@ type CSVPrinter struct{}
 
 func (cp *CSVPrinter) Print(out io.Writer, rs *tsql.ResultSet, cfg *Config) error {
 	return exporter.ExportCSV(out, rs, exporter.Options{CSVNoHeader: !cfg.Header})
+}
+
+type mappingPrinter func(io.Writer, *tsql.ResultSet) error
+
+func (print mappingPrinter) Print(w io.Writer, rs *tsql.ResultSet, _ *Config) error {
+	return print(w, rs)
 }
 
 type JSONPrinter struct{}

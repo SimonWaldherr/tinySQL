@@ -45,6 +45,36 @@ func ExportJSON(w io.Writer, rs *tinysql.ResultSet, opts Options) error {
 	return ie.ExportJSON(w, rs, opts)
 }
 
+// ExportYAML writes a sequence of mappings in result order.
+func ExportYAML(w io.Writer, rs *tinysql.ResultSet) error {
+	return ie.ExportYAML(w, rs)
+}
+
+// ExportTOML writes [[rows]] tables and rejects SQL NULL.
+func ExportTOML(w io.Writer, rs *tinysql.ResultSet) error {
+	return ie.ExportTOML(w, rs)
+}
+
+// ExportJSONStream writes an array from a result stream. The caller must close the stream.
+func ExportJSONStream(w io.Writer, stream *tinysql.ResultStream, opts Options) error {
+	return ie.ExportJSONStream(w, stream, opts)
+}
+
+// ExportNDJSONStream writes one object per line. The caller must close the stream.
+func ExportNDJSONStream(w io.Writer, stream *tinysql.ResultStream, opts Options) error {
+	return ie.ExportNDJSONStream(w, stream, opts)
+}
+
+// ExportYAMLStream writes a sequence of mappings. The caller must close the stream.
+func ExportYAMLStream(w io.Writer, stream *tinysql.ResultStream) error {
+	return ie.ExportYAMLStream(w, stream)
+}
+
+// ExportTOMLStream writes [[rows]] tables. The caller must close the stream.
+func ExportTOMLStream(w io.Writer, stream *tinysql.ResultStream) error {
+	return ie.ExportTOMLStream(w, stream)
+}
+
 // ExportTableJSON queries one table and writes it as a JSON array. The table
 // identifier is quoted before parsing, so names from application input cannot
 // change the query structure.

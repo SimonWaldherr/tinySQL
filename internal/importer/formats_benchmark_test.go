@@ -70,6 +70,14 @@ func benchmarkYAMLData(n int) []byte {
 	return []byte(b.String())
 }
 
+func benchmarkTOMLData(n int) []byte {
+	var b strings.Builder
+	for _, row := range benchmarkRows(n) {
+		fmt.Fprintf(&b, "[[rows]]\nid=%d\nname=%q\nactive=%t\nscore=%.1f\n", row.ID, row.Name, row.Active, row.Score)
+	}
+	return []byte(b.String())
+}
+
 func benchmarkXMLData(n int) []byte {
 	var b strings.Builder
 	b.WriteString("<root>")
@@ -107,6 +115,13 @@ func BenchmarkImportStructuredFormats(b *testing.B) {
 			data: benchmarkYAMLData(500),
 			importFunc: func(ctx context.Context, db *storage.DB, tenant, table string, src *bytes.Reader, opts *ImportOptions) (*ImportResult, error) {
 				return ImportYAML(ctx, db, tenant, table, src, opts)
+			},
+		},
+		{
+			name: "toml",
+			data: benchmarkTOMLData(500),
+			importFunc: func(ctx context.Context, db *storage.DB, tenant, table string, src *bytes.Reader, opts *ImportOptions) (*ImportResult, error) {
+				return ImportTOML(ctx, db, tenant, table, src, opts)
 			},
 		},
 		{

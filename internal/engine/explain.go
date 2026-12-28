@@ -125,9 +125,15 @@ func explainSelect(env ExecEnv, rows *[]Row, sel *Select, prefix string) {
 			plan, ok, err = buildSimpleSelectPlan(env, sel)
 			if err == nil && !ok {
 				if aggregate, supported, aggErr := buildSimpleAggregatePlan(env, sel); aggErr == nil && supported {
-					plan, err = buildSimpleAggregateSourcePlan(env.ctx, aggregate)
-					ok = err == nil
-					batchAggregate = ok && aggregateBatchEligible(aggregate, plan)
+					if index, found := planIntegerIndexAggregate(aggregate); found {
+						plan = &simpleSelectPlan{scanType: "INDEX RANGE AGGREGATE", estimatedRows: 1, coveringIndex: !index.minimum && !index.maximum}
+						index.describe(plan)
+						ok = true
+					} else {
+						plan, err = buildSimpleAggregateSourcePlan(env.ctx, aggregate)
+						ok = err == nil
+						batchAggregate = ok && aggregateBatchEligible(aggregate, plan)
+					}
 				}
 			}
 		}

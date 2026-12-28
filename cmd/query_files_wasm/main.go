@@ -351,6 +351,8 @@ func importFileRequest(this js.Value, args []js.Value) interface{} {
 		} else {
 			impResult, err = tinysql.FuzzyImportJSON(ctx, db, tenant, tableName, reader, opts)
 		}
+	case ext == ".toml":
+		impResult, err = tinysql.ImportTOML(ctx, db, tenant, tableName, reader, opts.ImportOptions)
 	case ext == ".yaml" || ext == ".yml":
 		impResult, err = tinysql.ImportYAML(ctx, db, tenant, tableName, reader, opts.ImportOptions)
 	case ext == ".geojson":
@@ -374,7 +376,7 @@ func importFileRequest(this js.Value, args []js.Value) interface{} {
 		}
 		impResult, err = tinysql.FuzzyImportJSON(ctx, db, tenant, tableName, bytes.NewReader(jsonBytes), opts)
 	default:
-		return jsErr("Unsupported file format: " + ext + ". Supported: .csv, .tsv, .txt, .json, .jsonl, .ndjson, .yaml, .xml, .geojson, .topojson, .kml, .osm, .rg")
+		return jsErr("Unsupported file format: " + ext + ". Supported: .csv, .tsv, .txt, .json, .jsonl, .ndjson, .yaml, .yml, .toml, .xml, .geojson, .topojson, .kml, .osm, .rg")
 	}
 
 	if err != nil {

@@ -77,7 +77,7 @@ func (list *pagedKeyList) prepare(plan *simpleSelectPlan, env ExecEnv, table *st
 		return ok, err
 	}
 	*plan = *template
-	bindSimplePlanClock(plan, env)
+	bindSimpleSelectExecution(plan, env)
 	plan.table = table
 	resetSimplePlanAccess(plan, len(list.scan.Keys))
 	plan.where = s.Where

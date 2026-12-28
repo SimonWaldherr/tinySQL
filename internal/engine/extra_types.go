@@ -24,73 +24,6 @@ import (
 	"strings"
 )
 
-// ─────────────────────────── YAML helpers ────────────────────────────────────
-
-// yamlParseFunc validates a simple YAML text and returns it unchanged.
-// True YAML parsing is not provided; this validates that the text is not empty
-// and that it has at least superficially well-formed key: value lines.
-func evalYAMLParse(env ExecEnv, ex *FuncCall, row Row) (any, error) {
-	if len(ex.Args) != 1 {
-		return nil, fmt.Errorf("YAML_PARSE expects 1 argument")
-	}
-	v, err := evalExpr(env, ex.Args[0], row)
-	if err != nil {
-		return nil, err
-	}
-	if v == nil {
-		return nil, nil
-	}
-	text := valueText(v)
-	// Very lightweight check: non-empty and no unmatched braces/brackets.
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return nil, fmt.Errorf("YAML_PARSE: empty input")
-	}
-	return text, nil
-}
-
-// evalYAMLGet extracts a value from YAML text using a dot-separated path.
-// It supports only simple "key: value" style YAML (one level per segment).
-func evalYAMLGet(env ExecEnv, ex *FuncCall, row Row) (any, error) {
-	if len(ex.Args) != 2 {
-		return nil, fmt.Errorf("YAML_GET expects 2 arguments: (yaml_text, path)")
-	}
-	yamlVal, err := evalExpr(env, ex.Args[0], row)
-	if err != nil {
-		return nil, err
-	}
-	pathVal, err := evalExpr(env, ex.Args[1], row)
-	if err != nil {
-		return nil, err
-	}
-	if yamlVal == nil || pathVal == nil {
-		return nil, nil
-	}
-	yamlText := valueText(yamlVal)
-	path := valueText(pathVal)
-
-	// Simple line-by-line YAML key lookup for the first path segment.
-	// Handles only top-level scalar keys.
-	segments := strings.SplitN(path, ".", 2)
-	key := strings.TrimSpace(segments[0])
-	for _, line := range strings.Split(yamlText, "\n") {
-		idx := strings.Index(line, ":")
-		if idx < 0 {
-			continue
-		}
-		lineKey := strings.TrimSpace(line[:idx])
-		if strings.EqualFold(lineKey, key) {
-			val := strings.TrimSpace(line[idx+1:])
-			if len(segments) == 1 {
-				return val, nil
-			}
-			// Nested path: not supported in this simple implementation.
-			return nil, fmt.Errorf("YAML_GET: nested path %q not supported in simple YAML", path)
-		}
-	}
-	return nil, nil
-}
-
 // ─────────────────────────── URL helpers ─────────────────────────────────────
 
 // evalURLParse parses a URL and returns a JSON object with scheme/host/path/query.
@@ -1118,8 +1051,14 @@ func evalBlobEqual(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 // getExtraTypeFunctions returns YAML, URL, HTML, hash, bitmap, and BLOB helpers.
 func getExtraTypeFunctions() map[string]funcHandler {
 	return map[string]funcHandler{
-		"YAML_PARSE":       evalYAMLParse,
-		"YAML_GET":         evalYAMLGet,
+		"YAML_PARSE":       evalConfigDocument,
+		"YAML_GET":         evalConfigDocument,
+		"YAML_VALID":       evalConfigDocument,
+		"YAML_EXISTS":      evalConfigDocument,
+		"TOML_PARSE":       evalConfigDocument,
+		"TOML_GET":         evalConfigDocument,
+		"TOML_VALID":       evalConfigDocument,
+		"TOML_EXISTS":      evalConfigDocument,
 		"URL_PARSE":        evalURLParse,
 		"URL_ENCODE":       evalURLEncode,
 		"URL_DECODE":       evalURLDecode,

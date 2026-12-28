@@ -2,6 +2,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"maps"
 	"strconv"
 	"strings"
@@ -127,7 +128,41 @@ func jsonGet(v any, path string) any {
 }
 
 func jsonGetByParts(v any, parts []pathPart) any {
-	cur := v
+	// Imports store composite cells as JSON text. Validate the entire input
+	// while materializing only the selected branch of compact documents.
+	var text string
+	switch raw := v.(type) {
+	case string:
+		text = raw
+	case []byte:
+		text = string(raw)
+	case json.RawMessage:
+		text = string(raw)
+	}
+	if text != "" && len(parts) > 0 {
+		s := fastJSON{b: text}
+		s.skipSpace()
+		if s.i == len(text) || (text[s.i] != '{' && text[s.i] != '[') {
+			return nil
+		}
+		value, ok := s.readField(parts, 0)
+		s.skipSpace()
+		if ok && s.i == len(text) {
+			return value
+		}
+		var decoded any
+		if json.Unmarshal([]byte(text), &decoded) != nil {
+			return nil
+		}
+		v = decoded
+	}
+	value, _ := lookupDocumentPath(v, parts)
+	return value
+}
+
+// lookupDocumentPath distinguishes an explicit null at the final segment
+// from an absent key, an out-of-range index or a scalar intermediate.
+func lookupDocumentPath(cur any, parts []pathPart) (any, bool) {
 	for _, p := range parts {
 		switch c := cur.(type) {
 		case bson.Value:
@@ -135,24 +170,32 @@ func jsonGetByParts(v any, parts []pathPart) any {
 			if c.Type == 4 {
 				idx, ok := arrayIndex(p)
 				if !ok {
-					return nil
+					return nil, false
 				}
 				key = strconv.Itoa(idx)
 			}
-			cur = bson.Lookup(c, key)
+			value, ok := bson.LookupField(c, key)
+			if !ok {
+				return nil, false
+			}
+			cur = value
 		case map[string]any:
-			cur = c[p.key]
+			value, ok := c[p.key]
+			if !ok {
+				return nil, false
+			}
+			cur = value
 		case []any:
 			idx, ok := arrayIndex(p)
 			if !ok || idx >= len(c) {
-				return nil
+				return nil, false
 			}
 			cur = c[idx]
 		default:
-			return nil
+			return nil, false
 		}
 	}
-	return cur
+	return cur, true
 }
 
 // jsonSet updates an owned document in place. SQL uses copyPath so a

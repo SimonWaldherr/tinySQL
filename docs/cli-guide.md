@@ -72,7 +72,7 @@ it outside a trusted environment.
 The [gh-pages playground](https://simonwaldherr.github.io/tinySQL/) is built
 from `cmd/query_files_wasm` and runs tinySQL as WebAssembly with no backend:
 
-- local-first file analytics for CSV, JSON, JSONL/NDJSON, YAML, XML, Excel,
+- local-first file analytics for CSV, JSON, JSONL/NDJSON, YAML, TOML, XML, Excel,
   GeoJSON, KML, OSM XML, and routing graph files;
 - SQL joins, CTEs, window functions, exports, schema inspection, and persisted
   browser snapshots;

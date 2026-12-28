@@ -70,6 +70,25 @@ convert time zones. Equal series/time pairs are allowed. The internal index
 not a separately registered user-created catalog index. There is no automatic
 retention, compaction, downsampling or append-only restriction.
 
+### Recent samples and interval summaries
+
+The built-in index also supports reading the latest samples for one series
+and finding the first and last tick in an interval. Equal ticks keep their
+table order even when the time order is descending.
+
+```sql
+SELECT time, value FROM metrics
+WHERE series = 'cpu' ORDER BY time DESC LIMIT 20;
+
+SELECT COUNT(*) AS samples, MIN(time) AS first_tick, MAX(time) AS last_tick
+FROM metrics WHERE series = 'cpu' AND time BETWEEN 1000 AND 1010;
+```
+
+For a loaded table, `EXPLAIN` shows `INDEX RANGE PAGE` or
+`INDEX RANGE AGGREGATE` when the index covers the entire predicate.
+See [integer index ranges](query-index-performance.md#integer-index-ranges)
+for eligibility, first-read costs and measurements.
+
 ## Keyed reads and replacements
 
 Prepare these statements once and bind the keys, payloads and paths on each
@@ -119,7 +138,7 @@ for them. Ordering by another expression or selecting the full document
 retains ordinary document decoding.
 
 Direct replacement from `excluded.document` uses the already validated
-document. Compact objects and arrays with unescaped ASCII strings use
+document. Compact objects and arrays with unescaped UTF-8 strings use
 the same decoder as GeoJSON. Other inputs fall back to Go's standard
 JSON decoder. Invalid replacements leave the previous document intact.
 

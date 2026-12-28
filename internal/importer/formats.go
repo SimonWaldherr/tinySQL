@@ -3,6 +3,7 @@ package importer
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"encoding/xml"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -23,7 +25,7 @@ import (
 // ============================================================================
 
 // ImportFile detects the file format and imports it into a tinySQL table.
-// Supports: CSV, TSV, JSON, BSON, XML and common map data formats
+// Supports: CSV, TSV, JSON, YAML, TOML, BSON, XML and common map data formats
 // (GeoJSON, KML, Shapefile, OSM XML, GeoPackage, MBTiles, routing graph
 // JSON/CSV/NDJSON).
 //
@@ -49,9 +51,7 @@ func ImportFile(
 
 	// If table name not provided, derive from filename
 	if tableName == "" {
-		base := filepath.Base(filePath)
-		tableName = strings.TrimSuffix(base, filepath.Ext(base))
-		tableName = sanitizeTableName(tableName)
+		tableName = DefaultTableName(filePath)
 	}
 
 	// CSV and TSV readers recognize gzip by its header. Dispatch them using
@@ -65,6 +65,13 @@ func ImportFile(
 		strings.HasSuffix(lowerPath, ".routing-graph.json") ||
 		strings.HasSuffix(lowerPath, ".routing_graph.json")
 
+	if opts != nil && opts.RecordPath != "" {
+		switch ext {
+		case ".json", ".yaml", ".yml", ".toml":
+		default:
+			return nil, fmt.Errorf("record path requires JSON, YAML or TOML input")
+		}
+	}
 	switch ext {
 	case ".shp":
 		// Shapefiles are multi-file sets; pass the path for the reader to open.
@@ -87,6 +94,15 @@ func ImportFile(
 	}
 	defer func() { _ = f.Close() }()
 
+	var src io.Reader = f
+	if documentExtension(ext) && strings.EqualFold(filepath.Ext(filePath), ".gz") {
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return nil, fmt.Errorf("read gzip header: %w", err)
+		}
+		defer func() { _ = gz.Close() }()
+		src = gz
+	}
 	// Import based on format
 	switch ext {
 	case ".geojson":
@@ -102,7 +118,7 @@ func ImportFile(
 		return ImportOSM(ctx, db, tenant, tableName, f, opts)
 
 	case ".rg", ".routinggraph", ".routing-graph", ".routing_graph":
-		return ImportRoutingGraph(ctx, db, tenant, tableName, f, opts)
+		return ImportRoutingGraph(ctx, db, tenant, tableName, src, opts)
 
 	case ".zip":
 		return ImportShapefileZip(ctx, db, tenant, tableName, f, opts)
@@ -129,20 +145,18 @@ func ImportFile(
 	case ".bson":
 		return ImportBSON(ctx, db, tenant, tableName, f, opts)
 	case ".json":
-		if isRoutingGraphJSON {
-			return ImportRoutingGraph(ctx, db, tenant, tableName, f, opts)
+		if isRoutingGraphJSON && (opts == nil || opts.RecordPath == "") {
+			return ImportRoutingGraph(ctx, db, tenant, tableName, src, opts)
 		}
-		return ImportJSON(ctx, db, tenant, tableName, f, opts)
+		return ImportJSON(ctx, db, tenant, tableName, src, opts)
 
 	case ".ndjson", ".jsonl":
-		return ImportJSON(ctx, db, tenant, tableName, f, opts)
+		return ImportJSON(ctx, db, tenant, tableName, src, opts)
 
 	case ".yaml", ".yml":
-		if opts == nil {
-			opts = &ImportOptions{}
-		}
-		// Simple YAML import: convert to records and reuse JSON path
-		return ImportYAML(ctx, db, tenant, tableName, f, opts)
+		return ImportYAML(ctx, db, tenant, tableName, src, opts)
+	case ".toml":
+		return ImportTOML(ctx, db, tenant, tableName, src, opts)
 
 	case ".xml":
 		if strings.HasSuffix(lowerPath, ".osm.xml") {
@@ -180,104 +194,27 @@ func importByContent(
 	return ImportCSV(ctx, db, tenant, tableName, br, opts)
 }
 
-// ImportYAML provides basic YAML -> table import. It supports a YAML list
-// of mappings or a single mapping. This is a convenience helper and does
-// not attempt to support every YAML feature; it converts YAML to Go maps
-// and processes them similarly to JSON imports.
-func ImportYAML(
-	ctx context.Context,
-	db *storage.DB,
-	tenant string,
-	tableName string,
-	src io.Reader,
-	opts *ImportOptions,
-) (*ImportResult, error) {
-	if opts == nil {
-		opts = &ImportOptions{}
+func documentExtension(ext string) bool {
+	switch ext {
+	case ".json", ".jsonl", ".ndjson", ".yaml", ".yml", ".toml":
+		return true
 	}
-	applyDefaults(opts)
-	src = limitInput(ctx, src, opts)
+	return false
+}
 
-	all, err := io.ReadAll(src)
-	if err != nil {
-		return nil, fmt.Errorf("read YAML: %w", err)
-	}
-
-	records, err := decodeYAMLRecords(all)
-	if err != nil {
-		return nil, err
-	}
-
-	if len(records) == 0 {
-		return nil, fmt.Errorf("no records found in YAML")
-	}
-
-	// Extract column names
-	colNames := make([]string, 0, len(records[0]))
-	for k := range records[0] {
-		colNames = append(colNames, k)
-	}
-	sanitizeColumnNames(colNames)
-
-	var sampleData [][]string
-	if opts.TypeInference {
-		sampleData = make([][]string, 0, len(records))
-		for _, rec := range records {
-			row := make([]string, len(colNames))
-			for i, col := range colNames {
-				if v := rec[col]; v != nil {
-					row[i] = scalarImportText(v)
-				}
-			}
-			sampleData = append(sampleData, row)
+// DefaultTableName keeps the same name for a plain document and its gzip copy.
+// Preserve the established naming of CSV and other formats.
+func DefaultTableName(filePath string) string {
+	base := filepath.Base(filePath)
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	if strings.EqualFold(ext, ".gz") {
+		inner := filepath.Ext(stem)
+		if documentExtension(strings.ToLower(inner)) {
+			stem = strings.TrimSuffix(stem, inner)
 		}
 	}
-
-	colTypes := inferOrDefaultColumnTypes(sampleData, len(colNames), opts)
-
-	result := &ImportResult{Encoding: "utf-8", Errors: make([]string, 0), ColumnNames: colNames, ColumnTypes: colTypes}
-
-	if opts.CreateTable {
-		if err := createTable(ctx, db, tenant, tableName, colNames, colTypes); err != nil {
-			return nil, err
-		}
-	}
-	if opts.Truncate {
-		if err := truncateTable(ctx, db, tenant, tableName); err != nil {
-			return nil, err
-		}
-	}
-
-	tbl, err := db.Get(tenant, tableName)
-	if err != nil {
-		return nil, fmt.Errorf("get table: %w", err)
-	}
-
-	nulls := newNullMatcher(opts.NullLiterals)
-	for i, rec := range records {
-		row := make([]any, len(colNames))
-		for j, col := range colNames {
-			if val, ok := rec[col]; ok {
-				var text string
-				if sampleData != nil && val != nil {
-					text = sampleData[i][j]
-				} else {
-					text = scalarImportText(val)
-				}
-				converted, err := convertValue(text, colTypes[j], opts.DateTimeFormats, nulls)
-				if err != nil && opts.StrictTypes {
-					result.Errors = append(result.Errors, fmt.Sprintf("row %d, col %s: %v", i+1, col, err))
-					result.RowsSkipped++
-					continue
-				}
-				row[j] = converted
-			}
-		}
-		tbl.Rows = append(tbl.Rows, row)
-		result.RowsInserted++
-	}
-
-	return result, nil
+	return sanitizeTableName(stem)
 }
 
 // sanitizeTableName converts a filename to a valid table name.
@@ -313,7 +250,7 @@ type documentReader func(dst map[string]any) (map[string]any, error)
 // streamJSONRecords returns a pull-based decoder for JSON arrays, single
 // objects and NDJSON. ImportJSON can therefore retain only its inference
 // sample and current insert batch instead of materializing the whole input.
-func streamJSONRecords(src io.Reader, result *ImportResult, maxRecordBytes int) (documentReader, error) {
+func streamJSONRecords(src io.Reader, result *ImportResult, maxRecordBytes int, parts []string) (documentReader, error) {
 	br := bufio.NewReader(src)
 	// Peek only the first non-whitespace byte so a live stream can yield
 	// its first record without waiting for a full buffer.
@@ -323,6 +260,12 @@ func streamJSONRecords(src io.Reader, result *ImportResult, maxRecordBytes int) 
 		if err != nil {
 			return nil, fmt.Errorf("read JSON input: %w", err)
 		}
+		if b == 0xef {
+			if bom, err := br.Peek(2); err == nil && bom[0] == 0xbb && bom[1] == 0xbf {
+				_, _ = br.Discard(2)
+				continue
+			}
+		}
 		if b != ' ' && b != '\r' && b != '\t' && b != '\n' {
 			first = b
 			if err := br.UnreadByte(); err != nil {
@@ -331,37 +274,14 @@ func streamJSONRecords(src io.Reader, result *ImportResult, maxRecordBytes int) 
 			break
 		}
 	}
-	if first == '[' {
+	if first == '[' || len(parts) > 0 {
 		dec := json.NewDecoder(br)
 		dec.UseNumber()
-		tok, err := dec.Token()
-		if err != nil {
-			return nil, fmt.Errorf("read JSON array token: %w", err)
-		}
-		if delim, ok := tok.(json.Delim); !ok || delim != '[' {
-			return nil, fmt.Errorf("expected JSON array")
-		}
-		closed := false
-		return func(rec map[string]any) (map[string]any, error) {
-			if closed {
-				return nil, io.EOF
-			}
-			if !dec.More() {
-				if _, err := dec.Token(); err != nil {
-					return nil, fmt.Errorf("close JSON array: %w", err)
-				}
-				closed = true
-				return nil, io.EOF
-			}
-			clear(rec)
-			if err := dec.Decode(&rec); err != nil {
-				return nil, fmt.Errorf("decode JSON record: %w", err)
-			}
-			return rec, nil
-		}, nil
+		return seekJSONRecords(dec, parts)
 	}
 	if first == '{' {
 		scanner := bufio.NewScanner(br)
+		scanner.Split(splitJSONRecord)
 		if maxRecordBytes > 0 {
 			scanner.Buffer(nil, maxRecordBytes)
 		}
@@ -385,6 +305,35 @@ func streamJSONRecords(src io.Reader, result *ImportResult, maxRecordBytes int) 
 		}, nil
 	}
 	return nil, fmt.Errorf("unsupported JSON format")
+}
+
+// Keep compact NDJSON on the line path. For a multi-line object the
+// decoder finds the matching brace, including quoted or escaped braces.
+// Invalid lines retain the regular NDJSON error and recovery policy.
+func splitJSONRecord(data []byte, atEOF bool) (int, []byte, error) {
+	n, line, err := bufio.ScanLines(data, atEOF)
+	first := bytes.TrimSpace(line)
+	if err != nil || n == 0 || len(first) == 0 || first[0] != '{' {
+		return n, line, err
+	}
+	if first[len(first)-1] == '}' && (bytes.Count(first, []byte("{")) == 1 || json.Valid(first)) {
+		return n, line, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) && !atEOF {
+			return 0, nil, nil
+		}
+		return n, line, nil
+	}
+	// Consume the remainder of the closing line so trailing junk is checked.
+	last := int(dec.InputOffset()) - 1
+	advance, _, err := bufio.ScanLines(data[last:], atEOF)
+	if advance == 0 {
+		return 0, nil, err
+	}
+	return last + advance, data[:last+advance], nil
 }
 
 // The ordinary unmarshal path avoids a decoder allocation per line. Only
@@ -413,35 +362,40 @@ func decodeJSONLine(line []byte, rec *map[string]any) error {
 }
 
 // buildJSONSampleData converts JSON records to sample data for type inference
-func buildJSONSampleData(records []map[string]any, colNames []string) [][]string {
+func buildJSONSampleData(records []map[string]any, colNames []string) ([][]string, error) {
 	sampleData := make([][]string, 0, len(records))
+	cells := make([]string, len(records)*len(colNames))
 	for _, rec := range records {
-		row := make([]string, len(colNames))
+		row := cells[:len(colNames):len(colNames)]
+		cells = cells[len(colNames):]
 		for i, col := range colNames {
 			if val, ok := rec[col]; ok && val != nil {
-				row[i] = jsonImportValue(val)
+				text, err := jsonImportValue(val)
+				if err != nil {
+					return nil, fmt.Errorf("row %d, col %s: %w", len(sampleData)+1, col, err)
+				}
+				row[i] = text
 			}
 		}
 		sampleData = append(sampleData, row)
 	}
-	return sampleData
+	return sampleData, nil
 }
 
-func jsonImportValue(val any) string {
+func jsonImportValue(val any) (string, error) {
 	switch v := val.(type) {
 	case float64:
 		// Keep integral NDJSON values in decimal notation for INT inference.
 		if v == float64(int64(v)) {
-			return strconv.FormatInt(int64(v), 10)
+			return strconv.FormatInt(int64(v), 10), nil
 		}
-
-	case map[string]any, []any:
+	case time.Time:
+		return v.Format(time.RFC3339Nano), nil
+	case map[string]any, map[any]any, []any:
 		body, err := json.Marshal(val)
-		if err == nil {
-			return string(body)
-		}
+		return string(body), err
 	}
-	return scalarImportText(val)
+	return scalarImportText(val), nil
 }
 
 // scalarImportText preserves fmt's default representation for decoded values
@@ -497,7 +451,11 @@ func ImportJSON(
 		Errors:   make([]string, 0),
 	}
 
-	nextRecord, err := streamJSONRecords(src, result, opts.MaxRecordBytes)
+	parts, err := recordPath(opts.RecordPath)
+	if err != nil {
+		return nil, err
+	}
+	nextRecord, err := streamJSONRecords(src, result, opts.MaxRecordBytes, parts)
 	if err != nil {
 		return nil, err
 	}
@@ -549,7 +507,11 @@ func importDocuments(ctx context.Context, db *storage.DB, tenant, tableName stri
 		colTypes = bsonColumnTypes(sampleRecords, colNames)
 	} else {
 		if opts.TypeInference {
-			sampleData = buildJSONSampleData(sampleRecords, colNames)
+			var err error
+			sampleData, err = buildJSONSampleData(sampleRecords, colNames)
+			if err != nil {
+				return nil, err
+			}
 		}
 		colTypes = inferOrDefaultColumnTypes(sampleData, len(colNames), opts)
 		for i, col := range colNames {
@@ -602,7 +564,10 @@ func importDocuments(ctx context.Context, db *storage.DB, tenant, tableName stri
 				} else {
 					var text string
 					if sampleRow == nil {
-						text = jsonImportValue(val)
+						text, err = jsonImportValue(val)
+						if err != nil {
+							return fmt.Errorf("row %d, col %s: %w", recordNumber, col, err)
+						}
 					} else {
 						text = sampleRow[j]
 					}
@@ -903,9 +868,7 @@ func OpenFile(ctx context.Context, filePath string, opts *ImportOptions) (*stora
 	if opts != nil && opts.TableName != "" {
 		tableName = opts.TableName
 	} else {
-		base := filepath.Base(filePath)
-		tableName = strings.TrimSuffix(base, filepath.Ext(base))
-		tableName = sanitizeTableName(tableName)
+		tableName = DefaultTableName(filePath)
 	}
 
 	_, err := ImportFile(ctx, db, tenant, tableName, filePath, opts)

@@ -580,3 +580,34 @@ func (s *SkipList) Range(startKey []byte, fn func(key []byte, rowIDs []int) bool
 		x = x.forward[0]
 	}
 }
+
+// rangeBefore visits keys strictly below end in descending order. Keep the
+// predecessor at each level on the reader's stack, so a reverse scan needs
+// neither a back pointer per key nor a new seek from head for each result.
+func (s *SkipList) rangeBefore(end []byte, visit func([]byte, []int) bool) {
+	var path [skipListMaxLevel + 1]*skipListNode
+	x := s.head
+	path[s.level] = x
+	for level := s.level - 1; level >= 0; level-- {
+		for x.forward[level] != nil && bytes.Compare(x.forward[level].key, end) < 0 {
+			x = x.forward[level]
+		}
+		path[level] = x
+	}
+	for path[0] != s.head {
+		current := path[0]
+		if !visit(current.key, current.rowIDs) {
+			return
+		}
+		// Only levels in this tower have changed. The next higher level
+		// still points to a predecessor strictly before current.
+		height := len(current.forward)
+		x = path[height]
+		for level := height - 1; level >= 0; level-- {
+			for x.forward[level] != current {
+				x = x.forward[level]
+			}
+			path[level] = x
+		}
+	}
+}

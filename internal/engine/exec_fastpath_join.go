@@ -27,6 +27,16 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 		if !ok || err != nil {
 			return nil, ok, err
 		}
+		leftWhere, safe := plan.rankedFilters(s.Where)
+		if !safe {
+			return nil, false, nil
+		}
+		if key := plan.rankedOrder[0]; len(plan.rankedOrder) == 1 && key.side == 0 {
+			if window, ok := findIntegerIndexWindow(plan.left, plan.leftIndex, leftWhere, key.column, windowPage); ok {
+				result, err := executeIndexJoinPage(env, s, plan, window, columns)
+				return result, true, err
+			}
+		}
 	}
 	probe, err := plan.probeRows(env.ctx, s.Where)
 	if err != nil {
@@ -60,7 +70,7 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 	}
 	lookupPhase.finish(int64(rightByKey.distinct))
 	if len(plan.rankedOrder) != 0 && !orderedRange {
-		result, err := executeRankedJoinPage(env, s, plan, rightByKey, columns)
+		result, err := executeRankedJoinPage(env, s, plan, probe, rightByKey, columns)
 		return result, true, err
 	}
 	var probePhase *queryPhase
@@ -657,7 +667,7 @@ func joinAndTerms(terms []Expr) Expr {
 
 func simpleJoinSelectEligible(s *Select) bool {
 	unpaged := len(s.OrderBy) == 0 && s.Limit == nil && s.Offset == nil
-	ranked := len(s.OrderBy) > 0 && s.Limit != nil && *s.Limit > 0 && s.Where == nil
+	ranked := len(s.OrderBy) > 0 && s.Limit != nil && *s.Limit > 0
 	orderedRange := len(s.OrderBy) == 1 && !s.OrderBy[0].Desc && s.Limit == nil && s.Offset == nil && s.Where != nil
 	if s.Distinct || len(s.DistinctOn) != 0 || len(s.CTEs) != 0 || len(s.GroupBy) != 0 ||
 		s.Having != nil || s.Union != nil || (!unpaged && !ranked && !orderedRange) || len(s.Joins) != 1 {

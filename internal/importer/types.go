@@ -118,7 +118,7 @@ func startsDecimal(c byte) bool {
 
 // Helper: isIntLike returns true if the value parses as an integer.
 func isIntLike(val string) bool {
-	if val == "" || !startsDecimal(val[0]) {
+	if val == "" || !startsDecimal(val[0]) || strings.ContainsAny(val, ".eE") {
 		return false
 	}
 	_, err := strconv.ParseInt(val, 10, 64)

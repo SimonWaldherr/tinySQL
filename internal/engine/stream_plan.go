@@ -79,7 +79,7 @@ func buildStreamingSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *
 		return ok, err
 	}
 	*plan = *template
-	bindSimplePlanClock(plan, env)
+	bindSimpleSelectExecution(plan, env)
 	plan.table = metadata
 	resetSimplePlanAccess(plan, 0)
 

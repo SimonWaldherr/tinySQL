@@ -12,20 +12,28 @@ import (
 // Lookup decodes only the requested field or decimal array index. Scan to
 // the end to validate the payload and match Container's last-key-wins rule.
 func Lookup(v Value, key string) any {
+	value, _ := LookupField(v, key)
+	return value
+}
+
+// LookupField also reports whether the field exists, including BSON null.
+func LookupField(v Value, key string) (any, bool) {
 	if v.Type != 3 && v.Type != 4 {
-		return nil
+		return nil, false
 	}
 	var result any
+	found := false
 	err := walk([]byte(v.Raw), v.Type == 4, 0, func(name []byte, t byte, p []byte) error {
 		if string(name) == key {
 			result = cell(t, p)
+			found = true
 		}
 		return nil
 	})
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	return result
+	return result, found
 }
 
 // Container exposes just one level to SQL JSON path traversal. Embedded

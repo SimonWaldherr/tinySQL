@@ -79,6 +79,7 @@ func TestTableNameFromFile(t *testing.T) {
 	}{
 		{"users.csv", "users"},
 		{"data/sales.json", "sales"},
+		{"data/sales.JSON.GZ", "sales"},
 		{"my-data.csv", "my_data"},
 		{"file with spaces.csv", "file_with_spaces"},
 	}
@@ -589,6 +590,28 @@ func TestImportDBWithDBFileAccumulatesAcrossRuns(t *testing.T) {
 		}
 		if len(result.Rows) != 2 {
 			t.Errorf("table %s: expected 2 rows in persisted db, got %d", tbl, len(result.Rows))
+		}
+	}
+}
+
+func TestImportFileRecordPathAndStream(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "docs.json")
+	if err := os.WriteFile(input, []byte(`{"data":{"items":[{"id":1},{"id":2}]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for format, want := range map[string]string{
+		"yaml":   "- id: 1\n- id: 2\n",
+		"toml":   "[[rows]]\nid = 1\n\n[[rows]]\nid = 2\n",
+		"ndjson": "{\"id\":1}\n{\"id\":2}\n",
+	} {
+		output := filepath.Join(dir, "items."+format)
+		if err := runImportFile([]string{"-file", input, "-record-path", "data.items", "-table", "items", "-query", "SELECT id FROM items", "-format", format, "-output", output}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(output)
+		if err != nil || string(got) != want {
+			t.Errorf("%s: %q, %v", format, got, err)
 		}
 	}
 }

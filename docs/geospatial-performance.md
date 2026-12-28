@@ -183,7 +183,7 @@ holes, boundaries, and spatial-search ordering.
 
 Compact Point, LineString, Polygon and MultiPolygon inputs decode directly to
 geometry values. Other ordinary JSON objects use a small generic decoder.
-Escaped strings, non-ASCII input and unsupported forms retain the original
+Escaped strings, invalid UTF-8 and unsupported forms retain the original
 `encoding/json` path. Number parsing and output formatting preserve float64
 rounding, negative zero and JSON error behavior. Differential tests, randomized
 inputs and `FuzzFastJSONObject` check compatibility with the standard decoder.

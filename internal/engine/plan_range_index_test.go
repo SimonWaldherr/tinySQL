@@ -34,7 +34,7 @@ func TestOrderedIntegerRangePagePreservesTiesAndFilters(t *testing.T) {
 	const page = ` ORDER BY id LIMIT 2 OFFSET 1`
 	stmt := mustParseSelect(t, query+predicate+page)
 	plan, ok, err := buildSimpleSelectPlan(ExecEnv{ctx: t.Context(), tenant: "default", db: db}, stmt)
-	if err != nil || !ok || !plan.orderedIndexPage || len(plan.rowIDs) != 3 {
+	if err != nil || !ok || !plan.orderedIndexPage || len(plan.rowIDs) != 2 || plan.offset != nil {
 		t.Fatalf("ordered range not selected: %v, %t, %v", plan, ok, err)
 	}
 	want := rangeExec(t, db, query+predicate+` AND TRUE`+page)
