@@ -49,7 +49,7 @@ func TestPagedIndexLargeMBTilesProjectionRoundTrip(t *testing.T) {
 
 	for i := 0; i < tiles; i++ {
 		z, x, y := i%9, (i*37)%8_192, (i*73)%8_192
-		tileID := fmt.Sprintf("tile-%05d-%08x", i, i*0x9e3779b1)
+		tileID := fmt.Sprintf("tile-%05d-%08x", i, uint64(i)*0x9e3779b1)
 		mapTable.Rows = append(mapTable.Rows, []any{z, x, y, tileID})
 		imagesTable.Rows = append(imagesTable.Rows, []any{tileID, pagedIndexTilePayload(i)})
 	}
@@ -127,7 +127,7 @@ func TestPagedIndexLargeMBTilesProjectionRoundTrip(t *testing.T) {
 	// cache rather than retaining either table's BLOBs.
 	for i := 0; i < tiles; i++ {
 		z, x, y := i%9, (i*37)%8_192, (i*73)%8_192
-		tileID := fmt.Sprintf("tile-%05d-%08x", i, i*0x9e3779b1)
+		tileID := fmt.Sprintf("tile-%05d-%08x", i, uint64(i)*0x9e3779b1)
 		mapRows, handled, err := reader.LookupIndexRows("default", "map", "map_zxy", []any{z, x, y})
 		if err != nil || !handled || len(mapRows) != 1 {
 			t.Fatalf("map lookup %d: rows=%d handled=%v err=%v", i, len(mapRows), handled, err)

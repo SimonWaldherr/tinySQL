@@ -315,7 +315,9 @@ func mbtilesBenchmarkCoordinates(i int) (z, x, y int) {
 	return i % 9, (i * 37) % 8_192, (i * 73) % 8_192
 }
 
-func mbtilesBenchmarkTileID(i int) string { return fmt.Sprintf("tile-%05d-%08x", i, i*0x9e3779b1) }
+func mbtilesBenchmarkTileID(i int) string {
+	return fmt.Sprintf("tile-%05d-%08x", i, uint64(i)*0x9e3779b1)
+}
 
 func mbtilesBenchmarkPayload(i int) []byte {
 	payload := make([]byte, mbtilesBenchmarkPayloadSize(i))

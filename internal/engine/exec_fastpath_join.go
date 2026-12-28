@@ -27,12 +27,11 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 		if !ok || err != nil {
 			return nil, ok, err
 		}
-		leftWhere, safe := plan.rankedFilters(s.Where)
-		if !safe {
+		if !plan.rankedFiltersSafe() {
 			return nil, false, nil
 		}
 		if key := plan.rankedOrder[0]; len(plan.rankedOrder) == 1 && key.side == 0 {
-			if window, ok := findIntegerIndexWindow(plan.left, plan.leftIndex, leftWhere, key.column, windowPage); ok {
+			if window, ok := findIntegerIndexWindow(plan.left, plan.leftIndex, plan.leftWhere, key.column, windowPage); ok {
 				result, err := executeIndexJoinPage(env, s, plan, window, columns)
 				return result, true, err
 			}
@@ -449,7 +448,7 @@ func buildSimpleJoinPlan(env ExecEnv, s *Select) (*simpleJoinPlan, bool, error) 
 		rankedOrder: rankedOrder,
 		rowMapCap:   simpleProjectionMapCap(projs),
 	}
-	plan.leftFilter, plan.rightFilter, plan.where = buildSimpleJoinFilters(s.Where, leftIndex, rightIndex)
+	plan.buildFilters(s.Where, ranked)
 	if ranked && s.Limit == nil {
 		bounds, ok := bindIntegerBounds(s.Where, leftIndex)
 		if !ok || plan.leftFilter == nil || plan.rightFilter != nil || plan.where != nil ||
@@ -469,19 +468,24 @@ func buildSimpleJoinPlan(env ExecEnv, s *Select) (*simpleJoinPlan, bool, error) 
 	return plan, true, nil
 }
 
-// buildSimpleJoinFilters pushes safe, single-table AND terms below an inner
+// buildFilters pushes safe, single-table AND terms below an inner
 // hash join. Only specialized raw filters are pushed: they have the same
 // "true keeps, false/unknown rejects" behavior as WHERE while avoiding
 // user-defined expression errors on rows that would never join. All other
 // terms remain in plan.where and are evaluated after a key match.
-func buildSimpleJoinFilters(where Expr, leftIndex, rightIndex map[string]int) (func([]any) (bool, error), func([]any) (bool, error), Expr) {
+func (p *simpleJoinPlan) buildFilters(where Expr, ranked bool) {
 	var leftTerms, rightTerms, residualTerms []Expr
-	collectSimpleJoinFilterTerms(where, leftIndex, rightIndex, &leftTerms, &rightTerms, &residualTerms)
-	leftFilter, leftResidual := buildSimpleJoinSideFilter(leftIndex, leftTerms)
-	rightFilter, rightResidual := buildSimpleJoinSideFilter(rightIndex, rightTerms)
+	collectSimpleJoinFilterTerms(where, p.leftIndex, p.rightIndex, &leftTerms, &rightTerms, &residualTerms)
+	var leftResidual, rightResidual []Expr
+	p.leftFilter, leftResidual = buildSimpleJoinSideFilter(p.leftIndex, leftTerms)
+	p.rightFilter, rightResidual = buildSimpleJoinSideFilter(p.rightIndex, rightTerms)
 	residualTerms = append(residualTerms, leftResidual...)
 	residualTerms = append(residualTerms, rightResidual...)
-	return leftFilter, rightFilter, joinAndTerms(residualTerms)
+	p.where = joinAndTerms(residualTerms)
+	if ranked && p.where == nil {
+		p.leftWhere = joinAndTerms(leftTerms)
+		p.rightWhere = joinAndTerms(rightTerms)
+	}
 }
 
 // collectSimpleJoinFilterTerms only splits AND expressions. OR and all other

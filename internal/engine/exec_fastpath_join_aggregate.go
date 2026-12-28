@@ -35,7 +35,7 @@ func executeSimpleJoinAggregateFastPath(env ExecEnv, s *Select, columns *Columna
 		if len(plan.join.left.Rows) <= hashJoinThreshold {
 			return nil, false, nil
 		}
-		if _, safe := plan.join.rankedFilters(s.Where); !safe {
+		if !plan.join.rankedFiltersSafe() {
 			return nil, false, nil
 		}
 		ok, err := nativeSimpleJoinKeys(env, plan.join)
@@ -477,7 +477,7 @@ func buildSimpleJoinAggregatePlan(env ExecEnv, s *Select) (*simpleJoinAggregateP
 	if ranked && len(groupBy) == 1 && groupBy[0].side == 1 && right.Cols[groupBy[0].column].Type == storage.TextType {
 		joinPlan.rightTextGroupColumn = groupBy[0].column + 1
 	}
-	joinPlan.leftFilter, joinPlan.rightFilter, joinPlan.where = buildSimpleJoinFilters(s.Where, leftIndex, rightIndex)
+	joinPlan.buildFilters(s.Where, ranked)
 
 	plan := &simpleJoinAggregatePlan{
 		join:               joinPlan,

@@ -40,21 +40,10 @@ func nativeJoinColumn(env ExecEnv, table *storage.Table, column int) (bool, erro
 
 // A ranked probe can change evaluation order or stop early. Require every
 // term to be safe on just one input, rechecking runtime types after writes.
-func (p *simpleJoinPlan) rankedFilters(where Expr) (Expr, bool) {
-	if where == nil {
-		return nil, true
-	}
-	if p.where != nil {
-		return nil, false
-	}
-	var l, r, residual []Expr
-	collectSimpleJoinFilterTerms(where, p.leftIndex, p.rightIndex, &l, &r, &residual)
-	left, right := joinAndTerms(l), joinAndTerms(r)
-	if len(residual) != 0 || left != nil && !safePagePredicate(p.leftIndex, numericColumnProfileFor(p.left), left) ||
-		right != nil && !safePagePredicate(p.rightIndex, numericColumnProfileFor(p.right), right) {
-		return nil, false
-	}
-	return left, true
+func (p *simpleJoinPlan) rankedFiltersSafe() bool {
+	return p.where == nil &&
+		(p.leftWhere == nil || safePagePredicate(p.leftIndex, numericColumnProfileFor(p.left), p.leftWhere)) &&
+		(p.rightWhere == nil || safePagePredicate(p.rightIndex, numericColumnProfileFor(p.right), p.rightWhere))
 }
 
 func nativeHashJoinKeys(env ExecEnv, rows [][]any, col int) (bool, error) {
@@ -261,7 +250,7 @@ func executeIndexJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, window i
 	}
 	items := make([]rankedJoinMatch, 0, min(*s.Limit, 256))
 	var matched int64
-	err = window.visitMatches(env.ctx, plan.left, plan.rankedOrder[0].desc, plan.leftFilter, func(id int) (bool, error) {
+	err = window.visitMatches(env.ctx, plan.left, plan.rankedOrder[0].desc, func(id int) (bool, error) {
 		key := plan.left.Rows[id][plan.leftKey]
 		if key == nil {
 			return true, nil

@@ -164,13 +164,23 @@ jobs:
       - name: Run engine tests with amd64 SIMD
         run: go test ./internal/engine/search ./internal/engine -count=1 -v
 
+      - name: Test 32-bit x86 SIMD and wide integer keys
+        env:
+          GOARCH: '386'
+          CGO_ENABLED: '0'
+        run: |
+          GO386=sse2 go test ./internal/engine/search -count=1
+          GO386=softfloat go test ./internal/engine/search -count=1
+          GO386=sse2 go test . ./internal/engine -count=1 \
+            -run '^Test(ModeJSONReloadKeepsIntegerColumns|WideIntegerKeys|IntegerArithmeticSemantics|PhysicalIntegerPage|IntegerIndex|FilteredJoin|SmallInFilter|RetrievalPreFilterAllowed|Vec(Dot|L2Squared|L1)LargeVectorKernel)'
+
       - name: Run vector SIMD benchmarks
         if: github.event_name == 'workflow_dispatch'
         run: |
           set -o pipefail
           go test ./internal/engine/search ./internal/engine \
             -run '^$' \
-            -bench 'BenchmarkVector(Dot768|DotUnrolled768|L2Squared768|L2SquaredUnrolled768|L1Distance768|L1DistanceUnrolled768)|BenchmarkVecSearchIndexModesSameTable' \
+            -bench 'BenchmarkVector(Dot768|DotUnrolled768|L2Squared768|L2SquaredUnrolled768|L1Distance768|L1DistanceUnrolled768|CentroidAccumulation)|BenchmarkDecodePackedVector|BenchmarkVecSearchIndexModesSameTable' \
             -benchmem \
             -benchtime=500ms \
             -count=3 | tee vector-amd64-bench.txt

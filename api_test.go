@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1213,9 +1212,6 @@ func TestReadOnlyReadmeExample(t *testing.T) {
 // used to reload their values as float64, changing the type and rounding
 // integers above 2^53.
 func TestModeJSONReloadKeepsIntegerColumns(t *testing.T) {
-	if strconv.IntSize < 64 {
-		t.Skip("requires 64-bit INT")
-	}
 	ctx := context.Background()
 	dir := t.TempDir()
 	open := func() *tsql.DB {
@@ -1250,7 +1246,7 @@ func TestModeJSONReloadKeepsIntegerColumns(t *testing.T) {
 			t.Errorf("%s: before reload %T %v, after %T %v", column, want, want, got, got)
 		}
 	}
-	if after.Rows[0]["big"] != 9007199254740993 {
+	if fmt.Sprint(after.Rows[0]["big"]) != "9007199254740993" {
 		t.Fatalf("big integer lost precision: %v", after.Rows[0]["big"])
 	}
 }

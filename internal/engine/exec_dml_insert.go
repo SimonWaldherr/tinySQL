@@ -129,7 +129,10 @@ func storedScalarLiteral(column *storage.Column, value any) bool {
 		return false
 	}
 	native := column.Affinity == storage.AffinityDefault
-	switch value.(type) {
+	switch v := value.(type) {
+	case int64:
+		// Large integers are already canonical on 32-bit platforms.
+		return int64(int(v)) != v && column.Type == storage.IntType && (native || column.Affinity == storage.AffinityInteger)
 	case int:
 		return column.Type == storage.IntType && (native || column.Affinity == storage.AffinityInteger)
 	case string:

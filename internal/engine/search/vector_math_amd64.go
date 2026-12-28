@@ -63,15 +63,6 @@ func vectorAMD64Backend(useAVX2 bool) string {
 }
 
 //go:noescape
-func vectorDotSSE2(a, b []float64) float64
-
-//go:noescape
-func vectorL2SquaredSSE2(a, b []float64) float64
-
-//go:noescape
-func vectorL1SSE2(a, b []float64) float64
-
-//go:noescape
 func vectorCosineSSE2(a, b []float64) (dot, normA2, normB2 float64)
 
 //go:noescape
@@ -120,11 +111,4 @@ func vectorCosineKernel(a, b []float64) (dot, normA2, normB2 float64) {
 		return vectorCosineAVX2(a, b)
 	}
 	return vectorCosineSSE2(a, b)
-}
-
-// Accumulation is normally an IVF-training operation rather than a per-row
-// query kernel. Keep its portable loop on amd64 until an end-to-end training
-// profile demonstrates that a separate SIMD call amortizes its setup cost.
-func vectorAccumulateKernel(dst, src []float64) {
-	VectorAccumulateUnrolled(dst, src)
 }

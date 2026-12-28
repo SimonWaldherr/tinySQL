@@ -27,8 +27,8 @@ func arithFixture(t *testing.T) (*storage.DB, [][]any) {
 	rows := [][]any{
 		{0, 3, 2, 0.5},
 		{1, -7, 3, -1.25},
-		{2, math.MaxInt64, 1, 2.0},
-		{3, math.MinInt64, -1, nil},
+		{2, intResult(math.MaxInt64), 1, 2.0},
+		{3, intResult(math.MinInt64), -1, nil},
 		{4, int64(9007199254740993), int64(-9007199254740993), 1e300},
 		{5, 0, 7, math.Copysign(0, -1)},
 		{6, nil, 4, 3.5},
@@ -294,9 +294,9 @@ func TestIntegerArithmeticSemantics(t *testing.T) {
 	}{
 		{"1 + 41", 42}, {"7 * 6", 42}, {"50 - 8", 42}, {"-5", -5}, {"+5", 5}, {"-(-5)", 5},
 		{"7 % 3", 1}, {"-7 % 3", -1}, {"84 / 2", 42.0}, {"7 / 2", 3.5},
-		{"9223372036854775807 + 0", math.MaxInt64},
+		{"9223372036854775807 + 0", intResult(math.MaxInt64)},
 		{"9223372036854775807 + 1", 9223372036854775808.0},
-		{"-9223372036854775807 - 1", math.MinInt64},
+		{"-9223372036854775807 - 1", intResult(math.MinInt64)},
 		{"-9223372036854775807 - 2", -9223372036854775809.0},
 		{"-(-9223372036854775807 - 1)", 9223372036854775808.0},
 		{"4611686018427387904 * 2", 9223372036854775808.0},
@@ -325,7 +325,7 @@ func TestIntegerArithmeticSemantics(t *testing.T) {
 	// A computed INT expression used as an index seek key stays exact.
 	execSQL(t, db, "CREATE TABLE k (id INT PRIMARY KEY)")
 	execSQL(t, db, "INSERT INTO k VALUES (9007199254740992), (9007199254740993)")
-	if rs := execSQL(t, db, "SELECT id FROM k WHERE id = 9007199254740992 + 1"); len(rs.Rows) != 1 || rs.Rows[0]["id"] != 9007199254740993 {
+	if rs := execSQL(t, db, "SELECT id FROM k WHERE id = 9007199254740992 + 1"); len(rs.Rows) != 1 || rs.Rows[0]["id"] != intResult(9007199254740993) {
 		t.Fatalf("exact seek: %#v", rs.Rows)
 	}
 }

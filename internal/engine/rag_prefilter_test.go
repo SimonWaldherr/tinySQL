@@ -290,7 +290,7 @@ func TestRetrievalPreFilterAllowedStableIDsAndValidation(t *testing.T) {
 			'{"pre_filter":{"allowed_row_ids":[9007199254740993]}}'
 		)
 	`)
-	if len(precise.Rows) != 1 || precise.Rows[0]["id"] != int(9007199254740993) {
+	if len(precise.Rows) != 1 || precise.Rows[0]["id"] != intResult(9007199254740993) {
 		t.Fatalf("large numeric allowed_row_ids result = %#v, want exact 9007199254740993", precise.Rows)
 	}
 

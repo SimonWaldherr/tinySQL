@@ -1,4 +1,4 @@
-//go:build !arm64 && !amd64
+//go:build !arm64 && !amd64 && !386.sse2
 
 package search
 

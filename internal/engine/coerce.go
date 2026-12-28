@@ -147,15 +147,15 @@ func coerceSQLiteInteger(v any) (any, error) {
 		i, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
 			f, floatErr := strconv.ParseFloat(s, 64)
-			if floatErr != nil || math.Trunc(f) != f || f < math.MinInt64 || f > math.MaxInt64 {
+			if floatErr != nil || math.Trunc(f) != f || f < math.MinInt64 || f >= 1<<63 {
 				return v, nil
 			}
-			return int(f), nil
+			return intResult(int64(f)), nil
 		}
-		return int(i), nil
+		return intResult(i), nil
 	case float64:
-		if math.Trunc(x) == x && x >= math.MinInt64 && x <= math.MaxInt64 {
-			return int(x), nil
+		if math.Trunc(x) == x && x >= math.MinInt64 && x < 1<<63 {
+			return intResult(int64(x)), nil
 		}
 	}
 	return v, nil
@@ -182,11 +182,11 @@ func coerceSQLiteNumeric(v any) (any, error) {
 	case string:
 		s := strings.TrimSpace(x)
 		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
-			return int(i), nil
+			return intResult(i), nil
 		}
 		if f, err := strconv.ParseFloat(s, 64); err == nil {
-			if math.Trunc(f) == f && f >= math.MinInt64 && f <= math.MaxInt64 {
-				return int(f), nil
+			if math.Trunc(f) == f && f >= math.MinInt64 && f < 1<<63 {
+				return intResult(int64(f)), nil
 			}
 			return f, nil
 		}
@@ -245,21 +245,21 @@ func coerceToInt(v any) (any, error) {
 	case int:
 		return v, nil
 	case int64:
-		return int(x), nil
+		return intResult(x), nil
 	case float64:
-		return int(x), nil
+		return intResult(int64(x)), nil
 	case *big.Rat:
 		f, _ := x.Float64()
-		return int(f), nil
+		return intResult(int64(f)), nil
 	case big.Rat:
 		f, _ := x.Float64()
-		return int(f), nil
+		return intResult(int64(f)), nil
 	case string:
-		n, err := strconv.Atoi(strings.TrimSpace(x))
+		n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
 		if err != nil {
 			return nil, fmt.Errorf("cannot convert %q to INT", x)
 		}
-		return n, nil
+		return intResult(n), nil
 	case bool:
 		if x {
 			return 1, nil

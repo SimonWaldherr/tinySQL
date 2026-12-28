@@ -14,7 +14,6 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -835,13 +834,12 @@ func (b *DiskBackend) readTableFile(path, tenant, name string) (*Table, error) {
 			for i, col := range dt.Cols {
 				if i < len(row) {
 					if number, ok := row[i].(json.Number); ok && col.Type == IntType {
-						// INT columns hold Go ints. Decoding them through
-						// float64 changed their type and lost precision above
-						// 2^53. A declared INT/INTEGER column has SQLite
-						// integer affinity, which may also keep a REAL it could
-						// not store losslessly; only that case stays float64.
-						value, err := strconv.Atoi(string(number))
+						// Retain the full signed SQL integer width on 32-bit hosts.
+						// Only non-integral affinity values need a float64.
+						value, err := number.Int64()
 						switch {
+						case err == nil && int64(int(value)) == value:
+							row[i] = int(value)
 						case err == nil:
 							row[i] = value
 						case col.Affinity == AffinityDefault:

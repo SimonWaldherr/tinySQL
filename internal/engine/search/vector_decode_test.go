@@ -3,6 +3,7 @@ package search
 import (
 	"encoding/binary"
 	"math"
+	"strconv"
 	"testing"
 )
 
@@ -51,5 +52,24 @@ func TestDecodePackedVectorNonFinite(t *testing.T) {
 			}
 		}
 		binary.LittleEndian.PutUint32(data[4*i:], 0)
+	}
+}
+
+func BenchmarkDecodePackedVector(b *testing.B) {
+	for _, dims := range []int{16, 96, 385, 768, 1536} {
+		b.Run(strconv.Itoa(dims), func(b *testing.B) {
+			data := make([]byte, dims*4)
+			for i := range dims {
+				binary.LittleEndian.PutUint32(data[i*4:], math.Float32bits(float32(math.Sin(float64(i)))))
+			}
+			dst := make([]float64, dims)
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if !DecodePackedVector(dst, data) {
+					b.Fatal("finite embedding rejected")
+				}
+			}
+		})
 	}
 }

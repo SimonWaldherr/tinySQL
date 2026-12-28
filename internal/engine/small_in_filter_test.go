@@ -11,8 +11,9 @@ import (
 )
 
 func TestSmallInFilterMatchesRawEvaluation(t *testing.T) {
-	probes := []any{nil, 0, int64(1), int64(9007199254740993), int64(math.MaxInt64), 0.0, math.Copysign(0, -1), float64(9007199254740992), math.NaN(), math.Inf(1), "x", "1", true, false, []byte(nil), []byte("x")}
+	probes := []any{nil, -1, 0, 62, 63, 64, 1.5, int64(1), int64(9007199254740993), int64(math.MaxInt64), 0.0, math.Copysign(0, -1), float64(9007199254740992), math.NaN(), math.Inf(1), "x", "1", true, false, []byte(nil), []byte("x")}
 	lists := [][]any{
+		{-1, 0, int64(62)}, {0, 1, 1, 63}, {0, 1, int64(64)},
 		{nil, nil, nil, nil}, {1, 1, 1, nil}, {int64(9007199254740993), float64(9007199254740992), nil, 0},
 		{math.NaN(), math.Inf(1), math.Copysign(0, -1), 1.5}, {true, false, []byte("x"), nil}, {"x", "1", "y", "z"},
 	}

@@ -25,7 +25,7 @@ func TestValueTextMatchesSprintf(t *testing.T) {
 		// strings, including ones that look like other types
 		"", "abc", "123", "true", "NaN", "  padded  ", "ünïcödé", "a\x00b",
 		// int / int64 boundaries
-		0, 1, -1, 42, math.MaxInt64, math.MinInt64,
+		0, 1, -1, 42, math.MaxInt, math.MinInt,
 		int64(0), int64(-1), int64(math.MaxInt64), int64(math.MinInt64),
 		// bool
 		true, false,

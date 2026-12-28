@@ -30,6 +30,8 @@ func TestIntegerIndexWindowMatchesScan(t *testing.T) {
 		"tenant='gamma' AND tick BETWEEN 30 AND 10", "tenant='absent' AND tick<90",
 		"tenant='beta' AND tick>9223372036854775807",
 		"tenant='alpha' AND tick>=10 AND id%3=0",
+		"id>=50 AND tenant='alpha' AND (tick<20 OR id<500) AND tick>=10 AND id<800",
+		"id>50 AND tick>60 AND tenant='beta' AND tick<75 AND id IN (52,53,54)",
 		"tenant='alpha' AND tenant='beta' AND tick<50",
 	} {
 		from := " FROM events WHERE " + predicate
@@ -60,6 +62,7 @@ func TestIntegerIndexWindowRebindAndMutate(t *testing.T) {
 	indexed, scanned := integerIndexFixture(t, 400, true), integerIndexFixture(t, 400, false)
 	for _, sql := range []string{
 		"SELECT id,tick FROM events WHERE tenant='alpha' AND tick>=1 ORDER BY tick DESC LIMIT 4 OFFSET 1",
+		"SELECT id,tick FROM events WHERE tenant='alpha' AND id>=1 ORDER BY tick DESC LIMIT 4 OFFSET 1",
 		"SELECT MIN(tick) AS lo, MAX(tick) AS hi, COUNT(*) AS n FROM events WHERE tenant='alpha' AND tick>=1",
 	} {
 		stmt := mustParse(sql).(*Select)

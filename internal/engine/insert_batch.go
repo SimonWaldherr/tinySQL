@@ -53,10 +53,7 @@ func (b *insertBatch) stage(plan *dmlPlan, cols []string) [][]any {
 			col := &t.Cols[j]
 			switch v := value.(type) {
 			case int64:
-				if int64(int(v)) != v {
-					return nil
-				}
-				value = int(v)
+				value = intResult(v)
 			case []byte:
 				if !isNativeBlobColumn(*col) || v == nil {
 					return nil

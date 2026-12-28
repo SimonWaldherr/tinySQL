@@ -18,7 +18,7 @@ func TestPhysicalIntegerPageAfterMutations(t *testing.T) {
 	}, false)
 	table.Rows = make([][]any, n)
 	for i := range table.Rows {
-		table.Rows[i] = []any{int64(math.MinInt64 + i), "original"}
+		table.Rows[i] = []any{math.MinInt64 + int64(i), "original"}
 	}
 	if err := db.Put("default", table); err != nil {
 		t.Fatal(err)

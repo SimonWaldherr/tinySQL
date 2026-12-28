@@ -944,20 +944,16 @@ func ragCoercePreFilterValue(raw any, column storage.Column) (any, error) {
 		return coerceColumnValue(raw, column)
 	}
 	integer := func() (any, error) {
-		// json.Number.Int64 deliberately rejects JSON spellings such as 1.0
-		// and 1e0 even though they denote the same exact SQL integer. Parse the
-		// decimal rational instead, then require an exact integer and a native
-		// int range before converting. This accepts lossless representations
-		// without rounding a large ACL ID through float64.
+		// Avoid building a rational for ordinary integer IDs. Decimal and
+		// exponent spellings still need an exact integrality check.
+		if value, err := number.Int64(); err == nil {
+			return intResult(value), nil
+		}
 		rational, ok := new(big.Rat).SetString(number.String())
 		if !ok || !rational.IsInt() || !rational.Num().IsInt64() {
 			return nil, fmt.Errorf("cannot convert JSON number %q to integer without loss", number)
 		}
-		value := rational.Num().Int64()
-		if int64(int(value)) != value {
-			return nil, fmt.Errorf("cannot convert JSON number %q to integer: out of range", number)
-		}
-		return int(value), nil
+		return intResult(rational.Num().Int64()), nil
 	}
 	real := func() (any, error) {
 		value, err := number.Float64()

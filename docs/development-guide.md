@@ -58,8 +58,9 @@ act workflow_dispatch -W .github/workflows/local-act.yml
 ```
 
 Separate Actions jobs check Chromium, TinyGo, C/Python/Rust bindings, and
-amd64/arm64 vector correctness. Vector benchmarks run only when the CI workflow
-is dispatched manually; use focused local benchmarks when comparing a change.
+amd64, 386 and arm64 vector correctness. Vector benchmarks run when the CI
+workflow is dispatched manually. See [x86 builds and measurements](#x86-builds-and-measurements)
+for local checks.
 
 | Target | Purpose |
 |---|---|
@@ -217,3 +218,51 @@ artifacts for inspection but does not publish a release.
 - [SQL parser, sorting and small-result performance](./sql-hotpath-performance.md)
 - Run `make bench` for local regression measurements; compare results only with
   the same workload, machine state, and storage configuration.
+
+## x86 builds and measurements
+
+Use `GOARCH=amd64 GOAMD64=v1` for a 64-bit binary that also runs on older
+x86-64 machines. Distance kernels select AVX2/FMA at startup when the CPU
+and operating system support it. The SSE2 baseline also handles conversion
+of packed float32 embeddings and accumulation for centroids and IVF training.
+
+On 32-bit Linux, `GOARCH=386 GO386=sse2` uses the same SSE2 code for dot
+product, squared L2, L1, packed conversion and accumulation. Fused cosine
+uses Go on 386. Set `GO386=softfloat` for the portable path. Large SQL integer
+keys can use int64 even when the native int is 32 bits. The process address
+space still limits the size of in-memory datasets.
+
+Run the following on an x86-64 Linux host with 32-bit execution enabled.
+
+```sh
+CGO_ENABLED=0 GOARCH=386 GO386=sse2 go test ./internal/engine/search
+CGO_ENABLED=0 GOARCH=386 GO386=softfloat go test ./internal/engine/search
+CGO_ENABLED=0 GOARCH=386 go test . ./internal/engine \
+  -run '^Test(ModeJSONReloadKeepsIntegerColumns|WideIntegerKeys|FilteredJoin|IntegerIndex|RetrievalPreFilterAllowed)'
+GOARCH=amd64 GOAMD64=v1 go test ./internal/engine/search ./internal/engine \
+  -run '^$' -bench '^Benchmark(DecodePackedVector|VectorCentroidAccumulation|FilteredJoinSQLite)$' \
+  -cpu=1 -count=5 -benchmem
+```
+
+The following measurements are medians of five interleaved runs per build,
+using Go 1.27.5, `darwin/amd64`, `GOAMD64=v1`, one Go CPU and SSE2 under
+Rosetta on an Apple M2 Max. The baseline uses the engine from `e56bde2`
+with the same benchmark harness. The results describe translated execution.
+Measure on the deployment CPU for native Intel and AMD timings.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Decode 96 float32 coordinates | 94.4 ns | 37.0 ns |
+| Decode 768 float32 coordinates | 739 ns | 294 ns |
+| VEC_CENTROID, 8 × 768 | 3.86 µs | 2.03 µs |
+| VEC_CENTROID, 64 × 768 | 22.64 µs | 9.98 µs |
+| Filtered page, 100k rows | 23.97 µs | 20.51 µs |
+| Filtered JOIN page, 100k rows | 28.11 µs | 22.94 µs |
+| JOIN with two sort keys, 100k rows | 1.95 ms | 1.95 ms |
+| Grouped JOIN, 100k rows | 1.94 ms | 1.91 ms |
+
+The [filtered queries](query-index-performance.md#filtered-joins-with-ordering-and-grouping)
+use warm indexes. Ordered pages check only predicates that the index cannot
+prove. Compiling the remaining single-table filter uses 384 extra bytes per
+query in this fixture. Ranked joins reuse the split predicates from the
+plan and validate their column types again after writes.

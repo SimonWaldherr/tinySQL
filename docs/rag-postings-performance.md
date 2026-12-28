@@ -26,8 +26,8 @@ safe rebuild; no answer cache is introduced.
 | Path | Optimization and contract |
 | --- | --- |
 | Flat vector scan | A single packed immutable segment uses row-offset access; multi-segment columns and UPDATE overrides keep the general resolver. |
-| SIMD dispatch | ARM64 selects NEON from 32 dimensions; Linux/amd64 selects AVX2/FMA only when CPU and OS state support it, otherwise uses SSE2 or portable code. |
-| Scalar vector functions | ARM64 fuses cosine parts and accelerates Manhattan distance and centroid accumulation while preserving scalar tails and NaN/dimension checks. |
+| SIMD dispatch | ARM64 uses NEON where available. On [x86](development-guide.md#x86-builds-and-measurements), amd64 supports SSE2 and optional AVX2/FMA. The 386 build supports SSE2 and a portable softfloat build. |
+| Scalar vector functions | ARM64 and x86 SIMD paths accelerate packed embedding conversion, Manhattan distance and centroid accumulation. Both handle scalar tails and reject non-finite packed coordinates. |
 | RRF fusion | Small candidate windows use a reverse linear probe; larger windows retain the map path. Tie and duplicate behavior stays deterministic. |
 | Context expansion | Hit row IDs flow directly into neighbor expansion, avoiding intermediate wide result rows. Windows saturate at integer limits and bound allocation by source rows. |
 | Context index reuse | A single lookup reuses a compatible warm index only when table, version, columns, tenant, and filter key match; cold/stale calls scan safely. |

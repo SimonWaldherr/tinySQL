@@ -821,6 +821,9 @@ type simpleJoinPlan struct {
 	projs       []simpleProjection
 	outputCols  []string
 	rankedOrder []rankedJoinOrder
+	// Ranked queries retain the split predicates for index binding and
+	// type validation. The values and runtime column types can change.
+	leftWhere, rightWhere Expr
 	// A ranked GROUP BY over a right-side text column can assign each
 	// right row an immutable group slot as part of the lookup build.
 	rightTextGroupColumn int // one-based, or zero when absent

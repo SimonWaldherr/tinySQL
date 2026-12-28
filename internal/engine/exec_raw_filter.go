@@ -1500,12 +1500,15 @@ func buildInFilter(colIdx int, litVals []any, negate bool) func([]any) (bool, er
 		}
 		return buildColLiteralFilter(colIdx, op, litVals[0])
 	}
+	if len(litVals) >= 3 {
+		if filter := buildIntegerMaskFilter(colIdx, litVals, negate); filter != nil {
+			return filter
+		}
+	}
 	if len(litVals) <= 4 {
 		if filter := buildSmallInFilter(colIdx, litVals, negate); filter != nil {
 			return filter
 		}
-	} else if filter := buildIntegerMaskFilter(colIdx, litVals, negate); filter != nil {
-		return filter
 	}
 	hasNull := false
 	// Absent domains need no set; their nil-map lookups simply do not match.

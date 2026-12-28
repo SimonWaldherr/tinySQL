@@ -46,3 +46,32 @@ func TestEmptyIntegerBatchPublishesRowsAndConstraintIndexTogether(t *testing.T) 
 		t.Fatalf("point lookup = %v", got)
 	}
 }
+
+// These three keys have the same low word. Losing the upper bits changes
+// uniqueness, ordered range results and hash join matches on 32-bit hosts.
+func TestWideIntegerKeys(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	execSQL(t, db, "CREATE TABLE wide (id INT PRIMARY KEY, label TEXT)")
+	execSQL(t, db, "INSERT INTO wide VALUES (1,'one'),('4294967297','two'),(9007199254740993,'three')")
+	execSQL(t, db, "CREATE TABLE probes (id INT)")
+	ids := [][]any{{int64(1)}, {int64(4294967297)}, {int64(9007199254740993)}}
+	batch := NewBatchInsert("probes", nil, len(ids), 1, func(i int) []any { return ids[i] })
+	if _, err := Execute(t.Context(), db, "default", batch); err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, "CREATE INDEX wide_ids ON probes(id)")
+	page := execSQL(t, db, "SELECT id FROM probes WHERE id>=4294967297 ORDER BY id DESC LIMIT 2")
+	if len(page.Rows) != 2 || fmt.Sprint(page.Rows[0]["id"]) != "9007199254740993" || fmt.Sprint(page.Rows[1]["id"]) != "4294967297" {
+		t.Fatalf("wide index page = %v", page)
+	}
+	joined := execSQL(t, db, "SELECT w.label AS label FROM wide w JOIN probes p ON p.id=w.id WHERE p.id IN (1,4294967297,9007199254740993)")
+	if len(joined.Rows) != 3 {
+		t.Fatalf("joined wide keys = %v", joined)
+	}
+	for i, want := range []string{"one", "two", "three"} {
+		if joined.Rows[i]["label"] != want {
+			t.Fatalf("joined wide keys = %v", joined)
+		}
+	}
+}

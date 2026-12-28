@@ -12,9 +12,9 @@ import (
 // predicates while visiting candidate rows, before consuming OFFSET.
 type integerIndexWindow struct {
 	storage.IntegerIndexRange
-	column   int
-	bounded  bool
-	residual bool
+	column  int
+	bounded bool
+	filter  func([]any) (bool, error)
 }
 
 type integerWindowMode uint8
@@ -44,53 +44,75 @@ func findIntegerIndexWindow(table *storage.Table, columns map[string]int, where 
 			IntegerIndexRange: storage.IntegerIndexRange{Index: idx, Prefix: make([]any, last), Min: math.MinInt64, Max: math.MaxInt64},
 			column:            pos,
 		}
-		if where != nil && !w.bind(where, columns, table) {
-			if mode != windowPage || !safePagePredicate(columns, numericColumnProfileFor(table), where) {
+		var residual Expr
+		if where != nil {
+			residual = w.bind(where, columns, table)
+		}
+		if residual != nil && mode != windowPage || !w.complete(table, mode == windowNonNullAggregate) {
+			continue
+		}
+		if residual != nil {
+			if !safePagePredicate(columns, numericColumnProfileFor(table), where) {
 				continue
 			}
-			w.residual = true
+			w.filter = buildRawFilter(columns, residual)
+			if w.filter == nil {
+				continue
+			}
 		}
-		if w.complete(table, mode == windowNonNullAggregate) {
-			return w, true
-		}
+		return w, true
 	}
 	return integerIndexWindow{}, false
 }
 
-func (w *integerIndexWindow) bind(expr Expr, columns map[string]int, table *storage.Table) bool {
+// bind returns only the terms the index cannot prove. Preserve whole OR
+// expressions and the order of the remaining predicates. Never edit the
+// original tree, which can belong to a cached prepared statement.
+func (w *integerIndexWindow) bind(expr Expr, columns map[string]int, table *storage.Table) Expr {
 	if b, ok := expr.(*Binary); ok {
 		switch b.Op {
 		case "AND":
-			// Collect bounds from both sides even when one needs a row filter.
 			left := w.bind(b.Left, columns, table)
 			right := w.bind(b.Right, columns, table)
-			return left && right
+			switch {
+			case left == nil:
+				return right
+			case right == nil:
+				return left
+			case left == b.Left && right == b.Right:
+				return b
+			default:
+				return &Binary{Op: "AND", Left: left, Right: right}
+			}
 		case "=":
 			pos, value, found := literalEqualityTerm(b, columns)
 			if !found || value == nil {
-				return false
+				return expr
 			}
 			for i, prev := range w.Prefix {
 				if strings.EqualFold(w.Index.Columns[i], table.Cols[pos].Name) {
 					if prev != nil {
 						cmp, err := compare(prev, value)
-						return err == nil && cmp == 0 && isIntegerSQLValue(prev) == isIntegerSQLValue(value)
+						if err != nil || cmp != 0 || isIntegerSQLValue(prev) != isIntegerSQLValue(value) {
+							return expr
+						}
+						return nil
 					}
 					w.Prefix[i] = value
-					return true
+					return nil
 				}
 			}
-			return false
+			return expr
 		}
 	}
 	bounds, ok := bindIntegerBounds(expr, columns)
 	if !ok || bounds.column != w.column {
-		return false
+		return expr
 	}
 	w.bounded = true
 	w.Min = max(w.Min, bounds.minimum)
 	w.Max = min(w.Max, bounds.maximum)
-	return true
+	return nil
 }
 
 // Physical values can differ from the declared schema. Check the same
@@ -154,9 +176,9 @@ func selectIntegerIndexPage(ctx context.Context, plan *simpleSelectPlan) (bool, 
 	var rows []int
 	var err error
 	limit, desc := *plan.limit, plan.orderBy[0].Desc
-	if window.residual {
+	if window.filter != nil {
 		rows = make([]int, 0, min(limit, 64))
-		err = window.visitMatches(ctx, plan.table, desc, plan.filter, func(id int) (bool, error) {
+		err = window.visitMatches(ctx, plan.table, desc, func(id int) (bool, error) {
 			if offset > 0 {
 				offset--
 				return true, nil
@@ -175,8 +197,8 @@ func selectIntegerIndexPage(ctx context.Context, plan *simpleSelectPlan) (bool, 
 	plan.orderedIndexPage = true
 	plan.rowIDs = rows
 	plan.offset = nil // The index consumed it on this execution's private copy.
-	plan.residualFilter = window.residual
-	plan.coveringIndex = !window.residual && projectionsCoveredByIndex(plan.projs, window.Index, plan.table)
+	plan.residualFilter = window.filter != nil
+	plan.coveringIndex = window.filter == nil && projectionsCoveredByIndex(plan.projs, window.Index, plan.table)
 	plan.estimatedRows = len(rows)
 	return true, nil
 }

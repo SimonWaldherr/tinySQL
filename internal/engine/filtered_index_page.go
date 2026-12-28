@@ -70,7 +70,7 @@ func safePagePredicate(columns map[string]int, profile numericColumnProfile, e E
 
 // Walk rows in key order. Only keys reverse for DESC, never their posting
 // lists. A persisted index may still contain unsorted legacy postings.
-func (w integerIndexWindow) visitMatches(ctx context.Context, table *storage.Table, desc bool, filter func([]any) (bool, error), visit func(int) (bool, error)) error {
+func (w integerIndexWindow) visitMatches(ctx context.Context, table *storage.Table, desc bool, visit func(int) (bool, error)) error {
 	var failure error
 	var scratch []int
 	seen := 0
@@ -91,9 +91,9 @@ func (w integerIndexWindow) visitMatches(ctx context.Context, table *storage.Tab
 				failure = fmt.Errorf("index %q returned invalid row id %d", w.Index.Name, id)
 				return false
 			}
-			if filter != nil {
+			if w.filter != nil {
 				var match bool
-				match, failure = filter(table.Rows[id])
+				match, failure = w.filter(table.Rows[id])
 				if failure != nil {
 					return false
 				}
