@@ -15,6 +15,7 @@
 
 ## Build and change tinySQL
 
+- [Dependencies by build profile](dependencies.md) — offline WASM builds, module versions and purposes.
 - [Development guide](development-guide.md) — tests, Make targets, documentation
   checks, hooks, and releases.
 - [Repository structure](repository-structure.md) — where packages and commands

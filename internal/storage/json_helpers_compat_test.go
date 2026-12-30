@@ -10,8 +10,6 @@ import (
 	"math/big"
 	"reflect"
 	"testing"
-
-	"github.com/google/uuid"
 )
 
 // This reference preserves the eager normalization used by the storage codec
@@ -22,7 +20,7 @@ func eagerJSONNormalize(v any) any {
 		return x.String()
 	case big.Rat:
 		return x.String()
-	case uuid.UUID:
+	case UUID:
 		return x.String()
 	case map[string]any:
 		out := make(map[string]any, len(x))
@@ -42,7 +40,10 @@ func eagerJSONNormalize(v any) any {
 }
 
 func TestJSONNormalizationMatchesEagerEncoding(t *testing.T) {
-	id := uuid.MustParse("12345678-1234-5678-9abc-def012345678")
+	id, err := ParseUUID("12345678-1234-5678-9abc-def012345678")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var nilMap map[string]any
 	var nilSlice []any
 	inputs := []any{

@@ -8,8 +8,6 @@ import (
 	"sort"
 	"testing"
 	"time"
-
-	"github.com/google/uuid"
 )
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -203,7 +201,7 @@ func TestWALSyncConfigPropagationAndValidation(t *testing.T) {
 }
 
 func TestUUIDHelpers(t *testing.T) {
-	want := uuid.MustParse("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+	want := UUID{0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0, 0xc0, 0x4f, 0xd4, 0x30, 0xc8}
 	got, err := ParseUUID(want.String())
 	if err != nil {
 		t.Fatalf("ParseUUID failed: %v", err)
@@ -215,9 +213,9 @@ func TestUUIDHelpers(t *testing.T) {
 		t.Fatal("expected invalid UUID to fail")
 	}
 	b := UUIDToBytes(want)
-	gotFromBytes, err := uuid.FromBytes(b)
-	if err != nil {
-		t.Fatalf("uuid.FromBytes failed: %v", err)
+	var gotFromBytes UUID
+	if err := gotFromBytes.UnmarshalBinary(b); err != nil {
+		t.Fatalf("UnmarshalBinary failed: %v", err)
 	}
 	if len(b) != 16 || gotFromBytes != want {
 		t.Fatalf("UUIDToBytes = %v", b)

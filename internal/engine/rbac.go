@@ -186,26 +186,7 @@ func executeAlterUser(env ExecEnv, s *AlterUser) (*ResultSet, error) {
 		}
 	}
 	if s.NewPassword != nil {
-		// There's no separate "change password" catalog method — reuse
-		// CreateUser's bcrypt hashing by dropping and recreating the
-		// account, preserving its current role memberships and enabled
-		// state exactly as they were.
-		cat := env.db.Catalog()
-		existing, ok := cat.GetUser(s.Name)
-		if !ok {
-			return nil, fmt.Errorf("user %q does not exist", s.Name)
-		}
-		if err := cat.DropUser(s.Name); err != nil {
-			return nil, err
-		}
-		if err := cat.CreateUser(s.Name, *s.NewPassword, existing.Roles); err != nil {
-			return nil, err
-		}
-		if existing.Disabled {
-			if err := cat.SetUserDisabled(s.Name, true); err != nil {
-				return nil, err
-			}
-		}
+		return nil, env.db.Catalog().SetUserPassword(s.Name, *s.NewPassword)
 	}
 	return nil, nil
 }

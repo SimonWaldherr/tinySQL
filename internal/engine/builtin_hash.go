@@ -3,11 +3,12 @@
 package engine
 
 import (
-	crand "crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"strings"
+
+	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
 // soundexMapping is a package-level table so SOUNDEX doesn't allocate and
@@ -128,12 +129,7 @@ func evalUnhex(env ExecEnv, args []Expr, row Row) (any, error) {
 }
 
 func evalUuid(env ExecEnv, args []Expr, row Row) (any, error) {
-	// Generate a simple UUID v4
-	b := make([]byte, 16)
-	crand.Read(b)
-	b[6] = (b[6] & 0x0f) | 0x40 // Version 4
-	b[8] = (b[8] & 0x3f) | 0x80 // Variant
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:]), nil
+	return storage.NewUUIDString(), nil
 }
 
 func evalDigest(env ExecEnv, args []Expr, row Row, algorithm string) (any, error) {

@@ -24,10 +24,12 @@ cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" web/
 cd web && python3 -m http.server 8080
 ```
 
-Build scripts default to `WASM_PROFILE=minimal`, excluding SQL `HTTP()`,
-`HTML_TEMPLATE()`, YAML imports and the HTTP problem writer. `HTML_ESCAPE()`
-and core SQL remain available. Set `WASM_PROFILE=full` to restore optional
-features with the Go compiler. TinyGo retains its target-specific restrictions.
+The default `WASM_PROFILE=minimal` builds without external Go modules.
+It omits SQL `HTTP()`, `HTML_TEMPLATE()`, YAML, TOML, the HTTP problem writer
+and password authentication. Creating users and changing passwords return
+errors. Use `WASM_PROFILE=full` with Go for these features. TinyGo retains
+its target-specific restrictions. See the
+[dependency inventory and offline build](../../docs/dependencies.md).
 Set `WASM_OPTIMIZE=false` to skip Binaryen optimisation. Always distribute
 `wasm_exec.js` from the same build alongside the WASM binary.
 

@@ -317,3 +317,6 @@ type Column struct {
 	ForeignKey   *ForeignKeyRef // Only used if Constraint == ForeignKey
 	PointerTable string         // Target table for POINTER type
 }
+
+// UUIDToBytes returns a copy of the UUID's 16-byte binary representation.
+func UUIDToBytes(u UUID) []byte { return u[:] }

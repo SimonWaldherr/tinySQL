@@ -1,3 +1,5 @@
+//go:build !js || !wasm || !tinysql_minimal
+
 package tinysql
 
 import (

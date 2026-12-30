@@ -264,6 +264,16 @@ async function main() {
   assert.ok(db.query('SELECT 1').error, 'closed database must reject queries');
   success(db.open());
   assert.ok(db.query('SELECT * FROM items').error, 'reopening must reset database and query cache');
+  const generated = success(db.query('SELECT UUID() AS id')).rows[0][0];
+  assert.match(generated, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  const created = db.exec("CREATE USER reader WITH PASSWORD 'test-only'");
+  if (process.argv[4] === 'full') {
+    success(created);
+  } else {
+    assert.match(created.error, /WASM_PROFILE=full/);
+    assert.match(db.exec("ALTER USER reader WITH PASSWORD 'changed'").error, /WASM_PROFILE=full/);
+    assert.deepEqual(success(db.query('SELECT 1')).rows, [[1]]);
+  }
   success(db.close());
   console.log(`WASM integration passed: ${path.basename(process.argv[2])}`);
   process.exit(0);

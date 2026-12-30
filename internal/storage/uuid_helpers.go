@@ -1,15 +1,14 @@
+//go:build !js || !wasm
+
 package storage
 
-import (
-	"github.com/google/uuid"
-)
+import "github.com/google/uuid"
 
-// ParseUUID parses a UUID string into uuid.UUID.
-func ParseUUID(s string) (uuid.UUID, error) {
-	return uuid.Parse(s)
-}
+// UUID preserves the concrete type used by native importers and snapshots.
+type UUID = uuid.UUID
 
-// UUIDToBytes returns the 16-byte representation of a uuid.UUID.
-func UUIDToBytes(u uuid.UUID) []byte {
-	return u[:]
-}
+func init() { safeGobRegister(UUID{}) }
+
+func ParseUUID(s string) (UUID, error) { return uuid.Parse(s) }
+
+func NewUUIDString() string { return uuid.NewString() }

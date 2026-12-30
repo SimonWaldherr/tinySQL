@@ -7,8 +7,6 @@ import (
 	"log"
 	"sync"
 	"time"
-
-	"github.com/google/uuid"
 )
 
 // ==================== Job Scheduler ====================
@@ -88,7 +86,7 @@ func NewScheduler(db *DB, executor JobExecutor) *Scheduler {
 		workDone:    done,
 		executor:    executor,
 		active:      make(map[int64]*jobTask),
-		maxWorkers:  defaultMaxConcurrentJobs, maxQueued: 256, instanceID: uuid.NewString(),
+		maxWorkers:  defaultMaxConcurrentJobs, maxQueued: 256, instanceID: NewUUIDString(),
 	}
 }
 

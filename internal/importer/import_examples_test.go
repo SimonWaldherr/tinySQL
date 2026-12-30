@@ -7,8 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/uuid"
-
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -42,9 +40,9 @@ func TestImportDecimalUUIDMoney_InsertAllRecords(t *testing.T) {
 	}
 
 	// Basic type assertions
-	gotUUID, ok := tbl.Rows[0][0].(uuid.UUID)
+	gotUUID, ok := tbl.Rows[0][0].(storage.UUID)
 	if !ok {
-		t.Fatalf("expected UUID storage representation as uuid.UUID, got %T", tbl.Rows[0][0])
+		t.Fatalf("expected UUID storage representation as storage.UUID, got %T", tbl.Rows[0][0])
 	}
 	if gotUUID.String() != "550e8400-e29b-41d4-a716-446655440000" {
 		t.Fatalf("UUID = %q, want input UUID", gotUUID)

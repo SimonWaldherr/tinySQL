@@ -5,11 +5,10 @@ import (
 	"math/big"
 
 	"github.com/SimonWaldherr/tinySQL/internal/bson"
-	"github.com/google/uuid"
 )
 
 // normalizeForJSON converts known internal types to JSON-friendly values.
-// It intentionally keeps common types as-is and converts *big.Rat and uuid.UUID
+// It intentionally keeps common types as-is and converts *big.Rat and UUID
 // to string representations so json.Marshal yields readable output.
 func normalizeForJSON(v any) any {
 	out, _, safe := normalizeJSONValue(v)
@@ -74,7 +73,7 @@ func normalizeJSONTable(dt diskTable) diskTable {
 		switch column.DefaultValue.(type) {
 		case nil, bool, string, int, int8, int16, int32, int64,
 			uint, uint8, uint16, uint32, uint64, uintptr, float32, float64,
-			json.Number, []byte, *big.Rat, big.Rat, uuid.UUID:
+			json.Number, []byte, *big.Rat, big.Rat, UUID:
 		default:
 			// Do not traverse structured defaults: they may contain cycles,
 			// which the JSON encoder must report instead of this normalizer.
@@ -95,7 +94,7 @@ func normalizeJSONValue(v any) (value any, changed, safe bool) {
 		return x.String(), true, true
 	case big.Rat:
 		return x.String(), true, true
-	case uuid.UUID:
+	case UUID:
 		return x.String(), true, true
 	case nil, bool, string, int, int8, int16, int32, int64,
 		uint, uint8, uint16, uint32, uint64, uintptr, float32, float64, json.Number, []byte:
@@ -168,7 +167,7 @@ func normalizeJSONEager(v any) any {
 		return x.String()
 	case big.Rat:
 		return x.String()
-	case uuid.UUID:
+	case UUID:
 		return x.String()
 	case map[string]any:
 		m := make(map[string]any, len(x))

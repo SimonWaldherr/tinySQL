@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/SimonWaldherr/tinySQL/internal/bson"
-	"github.com/google/uuid"
 )
 
 func init() {
@@ -23,5 +22,4 @@ func init() {
 	safeGobRegister(time.Time{})
 	safeGobRegister(map[string]any{})
 	safeGobRegister(big.Rat{})
-	safeGobRegister(uuid.UUID{})
 }

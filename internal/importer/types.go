@@ -8,8 +8,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/google/uuid"
-
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -274,7 +272,7 @@ func convertValue(val string, colType storage.ColType, dateFormats []string, nul
 		return r, nil
 
 	case storage.UUIDType:
-		u, err := uuid.Parse(val)
+		u, err := storage.ParseUUID(val)
 		if err != nil {
 			return nil, err
 		}
