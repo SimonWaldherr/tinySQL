@@ -16,3 +16,9 @@ func TestImportReportsMissingSQLiteTag(t *testing.T) {
 		t.Fatalf("ImportMBTiles error=%v, want ErrSQLiteImportUnavailable", err)
 	}
 }
+
+func TestOpenMBTilesWithoutSQLite(t *testing.T) {
+	if _, err := tiles.OpenMBTiles(t.Context(), "missing.mbtiles"); !errors.Is(err, tiles.ErrSQLiteImportUnavailable) {
+		t.Fatalf("unexpected error %v", err)
+	}
+}

@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -59,7 +58,7 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 	if err != nil {
 		return nil, fmt.Errorf("stat MBTiles source: %w", err)
 	}
-	src, err := sql.Open("sqlite", "file:"+url.PathEscape(sourcePath)+"?mode=ro&immutable=1")
+	src, err := openSQLiteSource(sourcePath)
 	if err != nil {
 		return nil, fmt.Errorf("open MBTiles source: %w", err)
 	}
@@ -152,6 +151,9 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 	}
 	if err := checkContext(ctx); err != nil {
 		return nil, err
+	}
+	if progress.read != estimate.TileCount {
+		return nil, fmt.Errorf("MBTiles source yielded %d tiles, expected %d", progress.read, estimate.TileCount)
 	}
 	if err := db.Close(); err != nil {
 		return nil, fmt.Errorf("close imported database: %w", err)
@@ -246,6 +248,11 @@ type mbtilesImportPlan struct {
 	pageSize int
 }
 
+// Incremental MBTiles archives can retain obsolete payloads. Keep planning
+// and copying on the same set of reachable IDs. IN avoids multiplying a
+// shared image by the number of coordinates referencing it.
+const reachableImages = " FROM images WHERE tile_id IN (SELECT tile_id FROM map)"
+
 func planMBTilesImport(ctx context.Context, db *sql.DB, schema artifactSourceSchema, sourceBytes int64, diskPath string, opts *MBTilesArtifactOptions) (mbtilesImportPlan, error) {
 	var rows, maxTile, totalTileBytes, minTile int64
 	var query string
@@ -256,7 +263,7 @@ func planMBTilesImport(ctx context.Context, db *sql.DB, schema artifactSourceSch
 	} else if flatten {
 		query = "SELECT COUNT(*), 0, 0, 0 FROM images"
 	} else {
-		query = "SELECT COUNT(*), COALESCE(MAX(length(tile_data)),0), COALESCE(SUM(length(tile_data)),0), 0 FROM images"
+		query = "SELECT COUNT(*), COALESCE(MAX(length(tile_data)),0), COALESCE(SUM(length(tile_data)),0), 0" + reachableImages
 	}
 	if err := db.QueryRowContext(ctx, query).Scan(&rows, &maxTile, &totalTileBytes, &minTile); err != nil {
 		return mbtilesImportPlan{}, fmt.Errorf("estimate MBTiles resources: %w", err)
@@ -580,7 +587,7 @@ func importNormalizedToFlat(ctx context.Context, src *sql.DB, db *storage.DB, p 
 }
 
 func importNormalizedImages(ctx context.Context, src *sql.DB, db *storage.DB, p *artifactProgress) (err error) {
-	rows, err := src.QueryContext(ctx, "SELECT tile_id,tile_data FROM images ORDER BY tile_id")
+	rows, err := src.QueryContext(ctx, "SELECT tile_id,tile_data"+reachableImages+" ORDER BY tile_id")
 	if err != nil {
 		return err
 	}

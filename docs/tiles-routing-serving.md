@@ -16,6 +16,45 @@ or validated country-scale navigation performance claim.
 The OSM routing implementation and its supported scope are documented in
 [OSM routing API](osm-routing.md). It computes fresh answers on every request.
 
+## Read an existing MBTiles file
+
+Native builds with `-tags=sqliteimport` can use the optional pure-Go SQLite
+driver to read a flat `tiles` table, a view, or normalized `map` and `images`
+tables with text or integer IDs. Default builds return
+`tiles.ErrSQLiteImportUnavailable` and omit the driver.
+
+Open a finalized, checkpointed file and keep it unchanged until close. The
+reader rejects a nonempty WAL. Reuse one handle per worker across requests
+to amortize schema checks and statement preparation.
+
+```go
+reader, err := tiles.OpenMBTiles(ctx, path)
+if err != nil {
+    return err
+}
+defer reader.Close()
+format, hasFormat, err := reader.Metadata(ctx, "format")
+if err != nil {
+    return err
+}
+data, found, err := reader.LookupXYZ(ctx, z, x, y)
+```
+
+Use `Lookup` for TMS keys. Only `LookupXYZ` flips the row. A missing tile
+returns false and no error. Invalid coordinates, duplicate matches and
+missing or empty referenced images return errors. The caller owns the bytes.
+Direct lookups check individual matches. For a validated artifact that can
+be served without SQLite, use `tiles.ImportMBTiles`. Normalized imports
+count and copy only images referenced by the map.
+
+To compare every coordinate with the source's standard `tiles` relation and
+benchmark repeated reads of a single tile, run from the module root
+
+```sh
+TINYSQL_MBTILES_FIXTURE=/path/to/region.mbtiles go test -tags=sqliteimport ./tiles \
+  -run '^TestMBTilesArchiveParity$' -bench '^BenchmarkMBTilesReuse$' -benchmem -count=1
+```
+
 ## Run the tile server
 
 `cmd/tinyTiles` is a separate Go module within this workspace. From the tinySQL
