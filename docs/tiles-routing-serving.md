@@ -122,6 +122,23 @@ access checks. Responses are independent copies. A run of distinct, sequential
 image rows never qualifies. Benchmark with `go test ./internal/driver -run
 '^TestMBTileWindows$' -bench '^BenchmarkMBTileDirectoryWindow$' -benchmem`.
 
+### Directory lookup cost
+
+The search keeps overlapping halves for odd widths. The next offset comes
+from the high bit of the unsigned difference between two 61-bit positions.
+This removes a hard-to-predict branch without allocating another index.
+`TestDirectoryLowerBound` checks the result against a linear scan at zoom 30.
+
+On an Apple M2 Max with Go 1.27.5, the median hit in six alternating runs
+fell from 67.6 ns to 40.3 ns compared with `0f6b004`. Requests beyond the
+indexed prefix took about 3.3 ns in both versions. These numbers measure
+only the directory. Disk reads and HTTP handling have separate costs.
+
+```sh
+GOMAXPROCS=4 go test ./internal/tileindex -run TestDirectoryLowerBound \
+  -bench BenchmarkDirectoryFind -benchmem -benchtime=200ms -count=6
+```
+
 ### Streaming a private paged projection
 
 For a custom normalized projection, start with a `tinysql.StorageConfig`

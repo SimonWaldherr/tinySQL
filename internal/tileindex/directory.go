@@ -83,16 +83,20 @@ func (d *Directory) Find(tenant string, z, x, y int) (row int64, found, covered 
 		return 0, false, !d.partial
 	}
 	i, end := int(d.zoomStart[z]), int(d.zoomStart[z+1])
-	for hi := end; i < hi; {
-		mid := (i + hi) / 2
-		if d.spans[mid].last < pos {
-			i = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if i == end {
+	if i == end || pos > d.spans[end-1].last {
 		return 0, false, true
+	}
+	// The first span ending at or after pos is now known to exist.
+	// Keep ceil(width/2) candidates on either side. For odd widths the
+	// halves overlap by one, allowing an arithmetic update of the base
+	// instead of a data-dependent branch for each bit of a random key.
+	for width := end - i; width > 1; {
+		half := width / 2
+		// Both values use at most 61 bits. The high bit of the unsigned
+		// difference is set exactly when the probe ends before pos.
+		before := (d.spans[i+half-1].last - pos) >> 63
+		i += int(before) * half
+		width -= half
 	}
 	span := d.spans[i]
 	start := span.first &^ sequential
