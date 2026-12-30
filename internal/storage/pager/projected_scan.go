@@ -10,11 +10,12 @@ import (
 // RowProjection selects fields from a stable table. A nil mask selects
 // every column. A nil RowIDs slice requests a sequential scan.
 type RowProjection struct {
-	RowLimit  int // hint for bounded physical reads
-	Root      PageID
-	Width     int
-	HasUnique bool
-	Columns   []bool
+	RowLimit      int // hint for bounded physical reads
+	Root          PageID
+	Width         int
+	HasUnique     bool
+	PreserveWidth bool // expose missing trailing fields to source column resolution
+	Columns       []bool
 	// FilterColumns is the subset of Columns needed by Filter. Other
 	// selected cells can wait until the predicate has accepted the row.
 	FilterColumns []bool
@@ -74,6 +75,9 @@ func (pb *PageBackend) ScanProjectedRows(ctx context.Context, scan RowProjection
 			if err := pending.finish(data, row, exact); err != nil {
 				return false, fmt.Errorf("read row %d: %w", id, err)
 			}
+		}
+		if scan.PreserveWidth {
+			return visit(id, row[:min(len(row), int(binary.LittleEndian.Uint16(data)))])
 		}
 		return visit(id, row)
 	}

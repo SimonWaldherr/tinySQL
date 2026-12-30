@@ -2061,14 +2061,14 @@ func (f *VecSearchFilteredTableFunc) Execute(ctx context.Context, args []Expr, e
 	if err := f.ValidateArgs(args); err != nil {
 		return nil, err
 	}
-	table, hits, metric, err := f.searchCandidates(ctx, args, env, row)
+	table, hits, metric, err := f.searchCandidates(ctx, args, env, row, nil)
 	if err != nil {
 		return nil, err
 	}
 	return materializeVecCandidates(table, hits, metric), nil
 }
 
-func (f *VecSearchFilteredTableFunc) searchCandidates(ctx context.Context, args []Expr, env ExecEnv, row Row) (*storage.Table, []vecScoredRow, string, error) {
+func (f *VecSearchFilteredTableFunc) searchCandidates(ctx context.Context, args []Expr, env ExecEnv, row Row, projection *Select) (*storage.Table, []vecScoredRow, string, error) {
 	a, err := vecParseArgs(env, args[:4], row)
 	if err != nil {
 		return nil, nil, "", err
@@ -2095,6 +2095,7 @@ func (f *VecSearchFilteredTableFunc) searchCandidates(ctx context.Context, args 
 	if err := validateVecMaxDistance(a.metric, opts.MaxDistance); err != nil {
 		return nil, nil, "", fmt.Errorf("%s: %w", f.Name(), err)
 	}
+	a.projection = projection
 	if table, hits, err := pagedFilteredVectors(ctx, env, a, opts.PreFilter, opts.MaxDistance); err != nil {
 		return nil, nil, "", fmt.Errorf("%s: %w", f.Name(), err)
 	} else if table != nil {

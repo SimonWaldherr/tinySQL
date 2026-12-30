@@ -64,12 +64,13 @@ func (f *VecSearchTableFunc) ValidateArgs(args []Expr) error {
 
 // vecSearchArgs holds parsed arguments for VEC_SEARCH.
 type vecSearchArgs struct {
-	tableName string
-	colName   string
-	queryVec  []float64
-	k         int
-	metric    string
-	indexMode string
+	tableName  string
+	colName    string
+	queryVec   []float64
+	k          int
+	metric     string
+	indexMode  string
+	projection *Select // explicit source columns needed after paged ranking
 }
 
 // vecParseArgs evaluates and validates all VEC_SEARCH arguments.
@@ -1648,7 +1649,7 @@ func findVecSearchCandidates(ctx context.Context, env ExecEnv, a vecSearchArgs, 
 	}
 	if paged != nil {
 		// Cache physical IDs. Only the private result slice gets renumbered.
-		table, err = readPagedWinners(searchCtx, paged, tenant, table, scoredRowsOrdered)
+		table, err = readPagedWinners(searchCtx, paged, tenant, table, scoredRowsOrdered, a.projection)
 		if err != nil {
 			return nil, nil, err
 		}

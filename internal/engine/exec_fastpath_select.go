@@ -30,15 +30,24 @@ func executeSimpleSelectFastPath(env ExecEnv, s *Select, columns *ColumnarResult
 		return executeSimpleSelectDistinctFastPath(env, plan)
 	}
 	if plan.pagedSource != nil {
-		if page := plan.pagedSource.sequence; page != nil && columns != nil && sequenceProjections(plan.projs) {
+		if columns != nil && sequenceProjections(plan.projs) {
+			page := plan.pagedSource.sequence
 			if env.sequenceCursor != nil {
-				if cursor := page.cursor(env, plan); cursor != nil {
+				var cursor *SequenceCursor
+				if page != nil {
+					cursor = page.cursor(env, plan, nil)
+				} else if cursor, err = selectSequenceCursor(env, plan); err != nil {
+					return nil, true, err
+				}
+				if cursor != nil {
 					*env.sequenceCursor = cursor
 					columns.Cols = slices.Clone(plan.outputCols)
 					return nil, true, cursor.Read(env.ctx, columns)
 				}
 			}
-			return nil, true, page.read(env, plan, columns)
+			if page != nil {
+				return nil, true, page.read(env, plan, columns)
+			}
 		}
 		if err := readPagedSelect(env, plan); err != nil {
 			return nil, true, err

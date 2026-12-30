@@ -45,12 +45,13 @@ func projectedVecCandidates(env ExecEnv, s *Select, fn TableFunction) (*storage.
 	var metric string
 	var err error
 	if filtered, ok := fn.(*VecSearchFilteredTableFunc); ok {
-		table, hits, metric, err = filtered.searchCandidates(env.ctx, s.From.TableFunc.Args, env, nil)
+		table, hits, metric, err = filtered.searchCandidates(env.ctx, s.From.TableFunc.Args, env, nil, s)
 	} else {
 		args, parseErr := vecParseArgs(env, s.From.TableFunc.Args, nil)
 		if parseErr != nil {
 			return nil, nil, "", parseErr
 		}
+		args.projection = s
 		metric = args.metric
 		allowConcurrent := env.vectorReadRoot == s && len(s.CTEs) == 0
 		if allowConcurrent {

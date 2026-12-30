@@ -85,7 +85,7 @@ func pagedFilteredVectors(ctx context.Context, env ExecEnv, a vecSearchArgs, opt
 	// Rejected rows can contain large BLOBs. Apply the cutoff after metric
 	// finalization and before materializing any complete rows.
 	hits = trimVecDistance(hits, maxDistance)
-	table, err := readPagedWinners(ctx, b, tenant, schema, hits)
+	table, err := readPagedWinners(ctx, b, tenant, schema, hits, a.projection)
 	return table, hits, err
 }
 

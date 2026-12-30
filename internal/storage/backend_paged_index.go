@@ -577,6 +577,15 @@ func (b *PagedIndexBackend) VisitProjectedRows(ctx context.Context, tenant, name
 	return b.visitProjectedRows(ctx, tenant, name, pager.RowProjection{RowIDs: ids, Columns: columns}, visit)
 }
 
+// VisitStoredRows is like VisitProjectedRows but preserves the width of
+// older rows so callers can distinguish missing columns from stored NULLs.
+func (b *PagedIndexBackend) VisitStoredRows(ctx context.Context, tenant, name string, ids []int64, columns []bool, visit func(int, []any) (bool, error)) error {
+	if ids == nil {
+		ids = []int64{}
+	}
+	return b.visitProjectedRows(ctx, tenant, name, pager.RowProjection{RowIDs: ids, Columns: columns, PreserveWidth: true}, visit)
+}
+
 func (b *PagedIndexBackend) visitProjectedRows(ctx context.Context, tenant, name string, scan pager.RowProjection, visit func(int, []any) (bool, error)) error {
 	if !b.IsReadOnly() {
 		return fmt.Errorf("projected scan requires read-only storage")

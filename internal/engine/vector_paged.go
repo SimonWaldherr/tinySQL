@@ -72,12 +72,43 @@ func rankPagedVectors(ctx context.Context, b *storage.PagedIndexBackend, tenant 
 	return hits, nil
 }
 
-func readPagedWinners(ctx context.Context, b *storage.PagedIndexBackend, tenant string, schema *storage.Table, hits []vecScoredRow) (*storage.Table, error) {
+func readPagedWinners(ctx context.Context, b *storage.PagedIndexBackend, tenant string, schema *storage.Table, hits []vecScoredRow, projection *Select) (*storage.Table, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
 	ids := make([]int64, len(hits))
 	for i, hit := range hits {
 		ids[i] = int64(hit.rowIdx)
 	}
-	rows, err := b.ReadTableRows(ctx, tenant, schema.Name, ids)
+	var rows [][]any
+	var err error
+	var bound []retrievalSourceColumn
+	if projection != nil {
+		bound = bindRetrievalSourceColumns(schema, projection, nil, vecSourceMetadata, false)
+	}
+	if bound == nil {
+		// A star or unresolved name needs the original rows for the general resolver.
+		rows, err = b.ReadTableRows(ctx, tenant, schema.Name, ids)
+	} else {
+		columns := make([]bool, len(schema.Cols))
+		width := 0
+		for _, col := range bound {
+			if col.index >= 0 {
+				columns[col.index] = true
+				width = max(width, col.index+1)
+			}
+		}
+		rows = make([][]any, len(ids))
+		if width > 0 {
+			i := 0
+			err = b.VisitStoredRows(ctx, tenant, schema.Name, ids, columns, func(_ int, row []any) (bool, error) {
+				// Preserve missing trailing cells without retaining unbound columns.
+				rows[i] = copyPagedProjection(row[:min(width, len(row))], columns)
+				i++
+				return true, nil
+			})
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("VEC_SEARCH: %w", err)
 	}

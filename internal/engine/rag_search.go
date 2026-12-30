@@ -176,6 +176,9 @@ func ragSearchExecute(ctx context.Context, env ExecEnv, fn ragSearchFunction, pr
 		pagedHits      []vecScoredRow
 	)
 	contextExpansion := opts.ExpandBefore > 0 || opts.ExpandAfter > 0
+	if !hybrid && !contextExpansion {
+		searchArgs.projection = projection
+	}
 	if opts.PreFilter != nil && !hybrid && !contextExpansion {
 		var err error
 		preFilterTable, pagedHits, err = pagedFilteredVectors(ctx, env, searchArgs, opts.PreFilter, opts.MaxDistance)

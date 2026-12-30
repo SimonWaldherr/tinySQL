@@ -63,6 +63,9 @@ func TestPagedVectorSearch(t *testing.T) {
 	}
 	defer db.Close()
 	queries := []string{
+		"SELECT _vec_rank, _vec_distance FROM VEC_SEARCH('chunks','embedding','[1,0]',4) ORDER BY _vec_rank DESC",
+		"SELECT v.id FROM VEC_SEARCH('chunks','embedding','[1,0]',4) v ORDER BY v.body",
+		"SELECT payload, embedding FROM VEC_SEARCH('chunks','embedding','[1,0]',2) ORDER BY _vec_rank",
 		"SELECT * FROM VEC_SEARCH('chunks','embedding','[1,0]',2)",
 		"SELECT id FROM VEC_TOP_K('chunks','embedding','[1,0]',2) ORDER BY _vec_rank DESC",
 		"SELECT id, _vec_distance FROM RAG_SEARCH('chunks','embedding','[1,0]',2)",
@@ -105,5 +108,38 @@ func TestPagedVectorSearch(t *testing.T) {
 	}
 	if stats := db.BackendStats(); stats.LoadCount != 0 || stats.PinnedPages != 0 || stats.TransientFrames != 0 {
 		t.Fatalf("unexpected full table load or retained pages: %+v", stats)
+	}
+}
+
+func TestPagedVectorWinnerColumns(t *testing.T) {
+	table := storage.NewTable("docs", []storage.Column{
+		{Name: "id", Type: storage.IntType}, {Name: "embedding", Type: storage.VectorType}, {Name: "body", Type: storage.BlobType}, {Name: "label", Type: storage.TextType},
+	}, false)
+	table.Rows = [][]any{
+		{int64(1), []float64{1, 0}, make([]byte, 150<<10), "first"},
+		{int64(2), []float64{0, 1}},
+	}
+	db := openPagedSpatialFixture(t, table)
+	b := db.Backend().(*storage.PagedIndexBackend)
+	for _, tc := range []struct {
+		fields, order string
+		width, short  int
+	}{
+		{"id, _vec_distance", "_vec_rank", 1, 1},
+		{"id", "label", 4, 2},
+		{"_vec_distance", "_vec_rank", 0, 0},
+	} {
+		stmt := mustParseSelect(t, "SELECT "+tc.fields+" FROM VEC_SEARCH('docs','embedding','[1,0]',2) ORDER BY "+tc.order)
+		hits := []vecScoredRow{{rowIdx: 1}, {rowIdx: 0}}
+		got, err := readPagedWinners(t.Context(), b, "default", table, hits, stmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Rows[0]) != tc.short || len(got.Rows[1]) != tc.width || hits[0].rowIdx != 0 || hits[1].rowIdx != 1 {
+			t.Fatalf("%s: wrong widths or hit order", tc.fields)
+		}
+		if tc.width == 4 && (got.Rows[1][1] != nil || got.Rows[1][2] != nil || got.Rows[1][3] != "first") {
+			t.Fatal("unexpected winner columns")
+		}
 	}
 }

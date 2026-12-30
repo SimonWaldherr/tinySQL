@@ -210,6 +210,17 @@ batches hold up to 1,024 rows, with a target of 2,048 cells. Short scalar
 results that fit one batch can still be returned in full. Readers release
 page pins and reader slots between batches.
 
+A secondary index can also supply matches for a different sort key.
+For example, a viewport query can filter on an index over `(x, y)` and
+return `ORDER BY id` when a unique index proves that IDs are consecutive
+in physical order. For an unbounded result the driver rechecks the
+predicate and keeps matching row positions. It switches from a sparse
+list to one bit per table row once the list would cost as much as the
+bitmap. One million rows need about 122 KiB for the bitmap. The first
+result still waits for the index scan to finish. A query returning only
+the verified key needs no second fetch. Other columns are read in batches
+in the requested order. Queries with `LIMIT` retain the bounded top-N path.
+
 For variable-width columns the driver reads up to 128 rows at a time.
 It stops after the row that brings text, BLOB and vector payloads to
 128 KiB. A single row can exceed that target. Decoded documents, pager
@@ -243,10 +254,15 @@ ORDER BY _vec_rank;
 ```
 
 Each uncached flat search scans encoded rows in B+Tree order and ranks
-vectors as it goes. Only the winners are fetched as full rows. Packed
-float32 BLOBs, native vectors and legacy text vectors use the existing
-distance metrics. The ranking heap grows with the requested neighbor
-count. A cache hit reuses row IDs and reads just the winning rows.
+vectors as it goes. Packed float32 BLOBs, native vectors and legacy text
+vectors use the existing distance metrics. The ranking heap grows with
+the requested neighbor count. A cache hit reuses physical row IDs.
+
+For direct column lists the winner lookup retains just the fields needed
+by the projection and ordering. The example above can discard document
+bodies and embeddings after ranking. A query for rank and distance alone
+can skip the winner lookup entirely. A star or an unresolved column name
+still uses the full rows.
 
 This path also serves `VEC_TOP_K`, `VEC_SEARCH_FILTERED` and vector-only
 `RAG_SEARCH`. To restrict the candidate set before ranking, use
@@ -527,6 +543,65 @@ GOMAXPROCS=3 GOMEMLIMIT=64MiB TINYSQL_BENCH_MILLION=1 \
   "$benchdir/read.test" -test.run '^$' \
   -test.bench '^BenchmarkPagedResultMemory$' -test.benchtime=2x \
   -test.count=3 -test.cpu=2 -test.benchmem
+```
+
+### Peak process memory for GIS and retrieval queries
+
+`BenchmarkPagedRSS` uses separate files with one million points on a
+1,000 × 1,000 grid and one million 64-dimensional float32 embeddings
+with a 1 KiB BLOB per document. The build runs in a separate process.
+The benchmark measures the first prepared query through the last row,
+including result validation. Peak RSS covers the entire query process,
+including startup, the runtime and database caches. The OS can cache
+files across runs. Go's soft memory limit does not bound process RSS.
+
+* GIS returns ordered IDs for a 16 × 16 or 500 × 500 window. tinySQL has
+  unique indexes on `(x, y)` and the consecutive `id`. SQLite uses
+  `rtree_i32` with identical lower and upper coordinates for each point.
+  The check compares every ID in order.
+* Retrieval returns the exact cosine top 10 or top 8,192. SQLite streams
+  packed BLOBs through `database/sql` to a bounded Go heap using the
+  same distance kernel as tinySQL. Neither path uses an approximate
+  index. A separate scalar implementation computes the reference IDs
+  and distances during the build.
+
+The table shows medians of six fresh processes per case on an Apple
+M2 Max with Go 1.27.5 (darwin/arm64). A warm-up round preceded the
+measurements. The order of the three builds rotated across rounds.
+Both engines used 8 KiB pages and a 4 MiB cache setting. tinySQL used
+the default I/O profile and SQLite (modernc.org/sqlite v1.64.0) had
+memory mapping disabled. The baseline uses the engine and storage
+code from `752e5b1` with the same benchmark.
+
+| Result | Previous RSS (MiB) | Current RSS (MiB) | SQLite RSS (MiB) | Previous ms | Current ms | SQLite ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 point IDs | 18.76 | 18.60 | 19.08 | 0.540 | 0.507 | 0.329 |
+| 250,000 point IDs | 108.15 | 25.07 | 35.78 | 95.20 | 48.88 | 90.10 |
+| Cosine top 10 | 18.81 | 18.82 | 28.66 | 189.56 | 189.48 | 485.98 |
+| Cosine top 8,192 | 34.14 | 23.34 | 28.58 | 226.82 | 221.55 | 491.36 |
+
+The largest reduction comes from dropping the sort buffer for broad
+windows. SQLite's R*Tree was faster for the small window. For top 10
+the scan dominates and the two tinySQL builds were effectively tied.
+These results cover reads with a warm file cache. They do not measure
+index construction or disk latency on a cold system.
+
+To reproduce, use a fresh directory with about 3 GiB free. Each invocation
+runs one case because peak RSS is a process lifetime measurement.
+
+```sh
+benchdir=$(mktemp -d)
+go test -c -o "$benchdir/read.test" ./benchmarks
+export TINYSQL_RSS_DIR="$benchdir/fixture"
+"$benchdir/read.test" -test.run '^TestPreparePagedRSS$'
+for work in gis-256 gis-250k rag-10 rag-8192; do
+  for driver in tinysql sqlite; do
+    GOMAXPROCS=3 GOMEMLIMIT=64MiB "$benchdir/read.test" -test.run '^$' \
+      -test.bench "^BenchmarkPagedRSS$/^${work}$/^${driver}$" \
+      -test.cpu=2 -test.benchtime=1x -test.benchmem
+  done
+done
+unset TINYSQL_RSS_DIR
 ```
 
 ### Filtered vector scans

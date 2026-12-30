@@ -24,10 +24,11 @@ func planSequencePage(env ExecEnv, plan *simpleSelectPlan) *sequencePage {
 	if !ok || bounds.column != plan.orderCols[0] {
 		return nil
 	}
-	locator := sequenceLocator(env, plan, bounds.column)
+	locator, name := sequenceLocator(env, plan, bounds.column)
 	if locator == nil {
 		return nil
 	}
+	plan.indexName = name
 	base, n := locator.IntegerSequence()
 	if n > math.MaxInt {
 		return nil
@@ -50,7 +51,10 @@ func planSequencePage(env ExecEnv, plan *simpleSelectPlan) *sequencePage {
 	return page
 }
 
-func sequenceLocator(env ExecEnv, plan *simpleSelectPlan, column int) *storage.PagedIndexLocator {
+func sequenceLocator(env ExecEnv, plan *simpleSelectPlan, column int) (*storage.PagedIndexLocator, string) {
+	if column < 0 || column >= len(plan.table.Cols) {
+		return nil, ""
+	}
 	for _, idx := range plan.table.Indexes {
 		if idx == nil || !idx.Unique || len(idx.Columns) != 1 || !strings.EqualFold(idx.Columns[0], plan.table.Cols[column].Name) {
 			continue
@@ -63,10 +67,9 @@ func sequenceLocator(env ExecEnv, plan *simpleSelectPlan, column int) *storage.P
 		if n == 0 {
 			continue
 		}
-		plan.indexName = idx.Name
-		return locator
+		return locator, idx.Name
 	}
-	return nil
+	return nil, ""
 }
 
 func (page *sequencePage) read(env ExecEnv, plan *simpleSelectPlan, out *ColumnarResultSet) error {

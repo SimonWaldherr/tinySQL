@@ -8,7 +8,7 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-// SequenceCursor owns only the physical bounds and column positions. The
+// SequenceCursor owns the selected positions and output column mapping. The
 // driver can release its prepared statement before the first call to Next.
 // No page pins, borrowed cells or locks survive a Read.
 type SequenceCursor struct {
@@ -19,6 +19,7 @@ type SequenceCursor struct {
 	positions     []int
 	limit         int
 	reverseIDs    []int64
+	selection     *sequenceSelection
 }
 
 // A star also binds qualified names for row maps. Here each column is
@@ -32,9 +33,9 @@ func sequenceProjections(projs []simpleProjection) bool {
 	return distinctProjectionsSafe(projs)
 }
 
-func (page *sequencePage) cursor(env ExecEnv, plan *simpleSelectPlan) *SequenceCursor {
+func (page *sequencePage) cursor(env ExecEnv, plan *simpleSelectPlan, selection *sequenceSelection) *SequenceCursor {
 	width := len(plan.projs)
-	if width == 0 || page.count == 0 {
+	if width == 0 || (page.count == 0 && selection == nil) {
 		return nil
 	}
 	limit := min(1024, max(1, 2048/width))
@@ -48,7 +49,7 @@ func (page *sequencePage) cursor(env ExecEnv, plan *simpleSelectPlan) *SequenceC
 	}
 	if wide {
 		limit = min(limit, 128)
-	} else if page.count <= limit {
+	} else if page.count <= limit && selection == nil {
 		return nil
 	}
 	backend, ok := env.db.Backend().(*storage.PagedIndexBackend)
@@ -57,6 +58,7 @@ func (page *sequencePage) cursor(env ExecEnv, plan *simpleSelectPlan) *SequenceC
 	}
 	c := &SequenceCursor{
 		backend:   backend,
+		selection: selection,
 		tenant:    plan.pagedSource.tenant,
 		table:     plan.pagedSource.table,
 		page:      *page,
@@ -109,6 +111,9 @@ func (c *SequenceCursor) fill(ctx context.Context, out *ColumnarResultSet, n int
 	if c.Done() {
 		return nil
 	}
+	if c.selection != nil {
+		return c.readSelection(ctx, out, n)
+	}
 	start, step := c.page.first, 1
 	if c.page.reverse {
 		start += c.page.count - n
@@ -117,31 +122,14 @@ func (c *SequenceCursor) fill(ctx context.Context, out *ColumnarResultSet, n int
 			step = -1
 		}
 	}
-	// The row limit bounds scalar cells. Stop after the row that crosses
-	// the payload target, so even an oversized first value makes progress.
-	const payloadTarget = 128 << 10
 	used := 0
 	var err error
 	visit := func(id int, raw []any) (bool, error) {
 		if want := start + step*out.RowCount; id != want {
 			return false, fmt.Errorf("missing physical row %d in integer sequence", want)
 		}
-		for i, col := range c.positions {
-			value := raw[col]
-			switch v := value.(type) {
-			case []byte:
-				used += len(v)
-				value = slices.Clone(v)
-			case string:
-				used += len(v)
-			case []float64:
-				// The projected decoder allocates an owned vector.
-				used += len(v) * 8
-			}
-			out.Values[i] = append(out.Values[i], value)
-		}
-		out.RowCount++
-		return out.RowCount < n && used < payloadTarget, nil
+		used += c.appendRow(out, raw)
+		return out.RowCount < n && used < sequencePayloadTarget, nil
 	}
 	if step < 0 {
 		ids := c.reverseIDs[:n]
@@ -156,7 +144,7 @@ func (c *SequenceCursor) fill(ctx context.Context, out *ColumnarResultSet, n int
 		return err
 	}
 	if out.RowCount < n {
-		if used < payloadTarget {
+		if used < sequencePayloadTarget {
 			return fmt.Errorf("integer sequence expected %d rows, found %d", n, out.RowCount)
 		}
 		// A partial forward batch does not contain the high end of a
@@ -176,4 +164,28 @@ func (c *SequenceCursor) fill(ctx context.Context, out *ColumnarResultSet, n int
 	}
 	c.page.count -= out.RowCount
 	return nil
+}
+
+// Stop after the row that crosses the payload target, so even an oversized
+// first value makes progress.
+const sequencePayloadTarget = 128 << 10
+
+func (c *SequenceCursor) appendRow(out *ColumnarResultSet, raw []any) int {
+	used := 0
+	for i, col := range c.positions {
+		value := raw[col]
+		switch v := value.(type) {
+		case []byte:
+			used += len(v)
+			value = slices.Clone(v)
+		case string:
+			used += len(v)
+		case []float64:
+			// The projected decoder allocates an owned vector.
+			used += len(v) * 8
+		}
+		out.Values[i] = append(out.Values[i], value)
+	}
+	out.RowCount++
+	return used
 }
