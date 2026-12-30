@@ -53,6 +53,8 @@ type PagedIndexBackend struct {
 
 type pagedIndexTableMetadata struct {
 	tableRoot pager.PageID
+	rowCount  int64
+	width     int
 	hasUnique bool
 	locators  map[string]*PagedIndexLocator
 	schema    sync.Once
@@ -284,17 +286,9 @@ func (b *PagedIndexBackend) SaveTable(tenant string, t *Table) error {
 	return nil
 }
 
-// AppendRows adds newRows (and their unique-index keys) to an existing
-// table's on-disk B+Trees without reading or rewriting rows already there --
-// see pager.PageBackend.AppendRows. Memory and I/O cost are proportional to
-// len(newRows), not to how much of the table already exists, which is what
-// makes building a tileset larger than memory possible: SaveTable cannot do
-// this, since it always frees and rebuilds the whole tree from a complete row
-// set. ImportMBTiles (internal/importer) uses this for a PagedIndexBackend
-// destination.
-//
-// The table must already exist (created once via SaveTable/CreateTable) and
-// declare its unique index; AppendRows only appends.
+// AppendRows adds rows and index keys to an existing table's B+Trees.
+// Working memory includes the new batch and, for non-unique indexes, the
+// largest posting list being extended. Existing table rows stay on disk.
 func (b *PagedIndexBackend) AppendRows(tenant, name string, newRows [][]any, newIndexKeys map[string][][]byte) (int64, error) {
 	if b.IsReadOnly() {
 		return 0, ErrReadOnlyStorage
@@ -441,6 +435,11 @@ func (b *PagedIndexBackend) IndexMetadata(tenant, name string) (*Table, error) {
 			_ = json.Unmarshal(entry.VectorIndexes, &t.VectorIndexes)
 		}
 		for _, index := range entry.Indexes {
+			if b.IsReadOnly() && !index.Unique && index.IndexedRows != entry.RowCount {
+				// An older fast append may have left this index incomplete.
+				// Keep the physical scan eligible without risking false misses.
+				continue
+			}
 			t.Indexes[strings.ToLower(index.Name)] = &SecondaryIndex{
 				Name:    index.Name,
 				Columns: index.Columns,
@@ -467,6 +466,8 @@ func (b *PagedIndexBackend) indexCatalog(tenant, name string) (*pagedIndexTableM
 	}
 	metadata := &pagedIndexTableMetadata{
 		tableRoot: entry.RootPageID,
+		rowCount:  entry.RowCount,
+		width:     len(entry.Columns),
 		locators:  make(map[string]*PagedIndexLocator, len(entry.Indexes)),
 		entry:     entry,
 	}
@@ -486,6 +487,61 @@ func (b *PagedIndexBackend) indexCatalog(tenant, name string) (*pagedIndexTableM
 	b.metadata[key] = metadata
 	b.metadataMu.Unlock()
 	return metadata, nil
+}
+
+// TableRowCount reports the row count recorded in the catalog of an immutable
+// artifact. It does not open the table tree or materialize the schema.
+func (b *PagedIndexBackend) TableRowCount(tenant, name string) (int64, error) {
+	if !b.IsReadOnly() {
+		return 0, fmt.Errorf("catalog row count requires read-only storage")
+	}
+	meta, err := b.indexCatalog(tenant, name)
+	if err != nil {
+		return 0, err
+	}
+	if meta == nil {
+		return 0, fmt.Errorf("count rows: no such table %s/%s", tenant, name)
+	}
+	return meta.rowCount, nil
+}
+
+// ScanProjectedRows visits physical rows in order. A nil mask selects all
+// columns. Unselected columns and absent trailing fields are nil. The visitor
+// may stop by returning false and must not reenter the pager. To retain data
+// beyond the callback, clone the row and any []byte or []float64 cells.
+func (b *PagedIndexBackend) ScanProjectedRows(ctx context.Context, tenant, name string, columns []bool, visit func(int, []any) (bool, error)) error {
+	return b.ScanProjectedRowsFrom(ctx, tenant, name, 0, columns, visit)
+}
+
+// ScanProjectedRowsFrom seeks to the first physical ID at or above firstID.
+// A stream can resume at the previous ID plus one without decoding it again.
+func (b *PagedIndexBackend) ScanProjectedRowsFrom(ctx context.Context, tenant, name string, firstID int, columns []bool, visit func(int, []any) (bool, error)) error {
+	return b.visitProjectedRows(ctx, tenant, name, pager.RowProjection{FirstID: firstID, Columns: columns}, visit)
+}
+
+// VisitProjectedRows follows physical IDs in caller order, including repeated
+// IDs. An empty list selects no rows. Values have the same lifetime as in
+// ScanProjectedRows.
+func (b *PagedIndexBackend) VisitProjectedRows(ctx context.Context, tenant, name string, ids []int64, columns []bool, visit func(int, []any) (bool, error)) error {
+	if ids == nil {
+		ids = []int64{}
+	}
+	return b.visitProjectedRows(ctx, tenant, name, pager.RowProjection{RowIDs: ids, Columns: columns}, visit)
+}
+
+func (b *PagedIndexBackend) visitProjectedRows(ctx context.Context, tenant, name string, scan pager.RowProjection, visit func(int, []any) (bool, error)) error {
+	if !b.IsReadOnly() {
+		return fmt.Errorf("projected scan requires read-only storage")
+	}
+	meta, err := b.indexCatalog(tenant, name)
+	if err != nil {
+		return err
+	}
+	if meta == nil {
+		return fmt.Errorf("scan rows: no such table %s/%s", tenant, name)
+	}
+	scan.Root, scan.Width, scan.HasUnique = meta.tableRoot, meta.width, meta.hasUnique
+	return b.page.ScanProjectedRows(ctx, scan, visit)
 }
 
 type VectorScanFilter = pager.VectorScanFilter

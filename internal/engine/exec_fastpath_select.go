@@ -29,6 +29,11 @@ func executeSimpleSelectFastPath(env ExecEnv, s *Select, columns *ColumnarResult
 		}
 		return executeSimpleSelectDistinctFastPath(env, plan)
 	}
+	if plan.pagedSource != nil {
+		if err := readPagedSelect(env, plan); err != nil {
+			return nil, true, err
+		}
+	}
 	if plan.limit != nil && *plan.limit == 0 {
 		return &ResultSet{Cols: plan.outputCols, Rows: []Row{}}, true, nil
 	}
@@ -199,12 +204,6 @@ func executeSimpleSelectDistinctFastPath(env ExecEnv, plan *simpleSelectPlan) (*
 		_, scanPhase = startQueryPhase(env, "SCAN/FILTER/PROJECT/DISTINCT", "raw distinct scan")
 		defer scanPhase.finish(-1)
 	}
-	rows := simplePlanRows(plan)
-	rowCount := len(rows)
-	if plan.rowIDs != nil {
-		rowCount = len(plan.rowIDs)
-	}
-
 	offset := 0
 	if plan.offset != nil && *plan.offset > 0 {
 		offset = *plan.offset
@@ -222,21 +221,7 @@ func executeSimpleSelectDistinctFastPath(env ExecEnv, plan *simpleSelectPlan) (*
 	var outRows []Row
 	distinctCount := 0
 
-	for i := 0; i < rowCount; i++ {
-		rowID := i
-		if plan.rowIDs != nil {
-			rowID = plan.rowIDs[i]
-		}
-		if rowID < 0 || rowID >= len(rows) {
-			return nil, true, fmt.Errorf("index %q returned invalid row id %d", plan.indexName, rowID)
-		}
-		if i&63 == 0 {
-			if err := checkCtx(env.ctx); err != nil {
-				return nil, true, err
-			}
-		}
-		raw := rows[rowID]
-
+	visit := func(_ int, raw []any) (bool, error) {
 		match := plan.filterFullyCovered
 		if !match {
 			var err error
@@ -246,15 +231,15 @@ func executeSimpleSelectDistinctFastPath(env ExecEnv, plan *simpleSelectPlan) (*
 				match, err = evalRawWhere(plan, raw)
 			}
 			if err != nil {
-				return nil, true, err
+				return false, err
 			}
 		}
 		if !match {
-			continue
+			return true, nil
 		}
 
 		if err := projectRawValues(plan, raw, vals); err != nil {
-			return nil, true, err
+			return false, err
 		}
 		var scalar any
 		var scalarOK, isText, isFloat bool
@@ -267,7 +252,7 @@ func executeSimpleSelectDistinctFastPath(env ExecEnv, plan *simpleSelectPlan) (*
 		}
 		if isText {
 			if _, dup := seenText[text]; dup {
-				continue
+				return true, nil
 			}
 			if seenText == nil {
 				seenText = make(map[string]struct{})
@@ -276,7 +261,7 @@ func executeSimpleSelectDistinctFastPath(env ExecEnv, plan *simpleSelectPlan) (*
 		} else if isFloat {
 			key := distinctFloatKey(real)
 			if _, dup := seenFloat[key]; dup {
-				continue
+				return true, nil
 			}
 			if seenFloat == nil {
 				seenFloat = make(map[uint64]struct{})
@@ -284,7 +269,7 @@ func executeSimpleSelectDistinctFastPath(env ExecEnv, plan *simpleSelectPlan) (*
 			seenFloat[key] = struct{}{}
 		} else if scalarOK {
 			if _, dup := seenScalar[scalar]; dup {
-				continue
+				return true, nil
 			}
 			if seenScalar == nil {
 				seenScalar = make(map[any]struct{})
@@ -293,21 +278,61 @@ func executeSimpleSelectDistinctFastPath(env ExecEnv, plan *simpleSelectPlan) (*
 		} else {
 			key = appendDistinctKey(key[:0], vals)
 			if _, dup := seen[string(key)]; dup {
-				continue
+				return true, nil
 			}
 			seen[string(key)] = struct{}{}
 		}
 
 		distinctCount++
 		if len(plan.orderBy) == 0 && distinctCount <= offset {
-			continue
+			return true, nil
+		}
+		if plan.pagedSource != nil {
+			for i, value := range vals {
+				vals[i] = clonePagedValue(value)
+			}
 		}
 		outRows = append(outRows, rowFromProjectedValues(plan, vals))
-		if plan.limit != nil && len(plan.orderBy) == 0 && len(outRows) >= *plan.limit {
-			break
-		}
+		return plan.limit == nil || len(plan.orderBy) != 0 || len(outRows) < *plan.limit, nil
 	}
 
+	if source := plan.pagedSource; source != nil {
+		columns, _ := pagedSelectColumns(plan, true)
+		backend := env.db.Backend().(*storage.PagedIndexBackend)
+		if err := backend.ScanProjectedRows(env.ctx, source.tenant, source.table, columns, visit); err != nil {
+			return nil, true, err
+		}
+	} else {
+		rows := simplePlanRows(plan)
+		rowCount := len(rows)
+		if plan.rowIDs != nil {
+			rowCount = len(plan.rowIDs)
+		}
+
+		for i := 0; i < rowCount; i++ {
+			rowID := i
+			if plan.rowIDs != nil {
+				rowID = plan.rowIDs[i]
+			}
+			if rowID < 0 || rowID >= len(rows) {
+				return nil, true, fmt.Errorf("index %q returned invalid row id %d", plan.indexName, rowID)
+			}
+			if i&63 == 0 {
+				if err := checkCtx(env.ctx); err != nil {
+					return nil, true, err
+				}
+			}
+			raw := rows[rowID]
+
+			more, err := visit(rowID, raw)
+			if err != nil {
+				return nil, true, err
+			}
+			if !more {
+				break
+			}
+		}
+	}
 	scanPhase.finish(int64(len(outRows)))
 	if len(plan.orderBy) > 0 {
 		var sortPhase *queryPhase
@@ -1324,17 +1349,22 @@ func (h *orderedRawRowHeap) pushBounded(item orderedRawRow, keepCount int) []any
 	if keepCount <= 0 {
 		return item.keys
 	}
+	if len(h.items) == keepCount && compareOrderedRawRows(h.plan, &h.items[0], &item) <= 0 {
+		return item.keys
+	}
+	return h.pushAccepted(item, keepCount)
+}
+
+// pushAccepted inserts a candidate already compared with the worst entry.
+func (h *orderedRawRowHeap) pushAccepted(item orderedRawRow, keepCount int) []any {
 	if len(h.items) < keepCount {
 		orderedRawRowHeapPush(h, item)
 		return nil
 	}
-	if compareOrderedRawRows(h.plan, &h.items[0], &item) > 0 {
-		reusable := h.items[0].keys
-		h.items[0] = item
-		orderedRawRowHeapDown(*h, 0)
-		return reusable
-	}
-	return item.keys
+	reusable := h.items[0].keys
+	h.items[0] = item
+	orderedRawRowHeapDown(*h, 0)
+	return reusable
 }
 
 func compareOrderedRawRows(plan *simpleSelectPlan, a, b *orderedRawRow) int {

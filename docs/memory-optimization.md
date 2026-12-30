@@ -111,6 +111,38 @@ The cache budget covers pager frames and the table pool. Leave space for
 catalog metadata, active queries, large individual rows and returned results.
 The operating system may cache file contents separately.
 
+For a single table that has not been loaded into the table pool, the
+read-only planner can evaluate filters, projections and simple aggregates
+on the stored rows. Use `EXPLAIN` to check for `PAGED TABLE SCAN`,
+`PAGED INDEX POINT SEEK`, `PAGED INDEX RANGE SCAN` or `PAGED CATALOG COUNT`.
+The scan decodes only the columns needed by the query. It still checks
+page checksums, field boundaries and document validity. Selecting an ID
+can therefore avoid assembling a large BLOB even when the storage layout
+requires reading all of its pages.
+
+| Query shape | What stays in memory during the scan |
+| --- | --- |
+| Unfiltered `COUNT(*)` | Catalog metadata, with no row scan |
+| Simple unordered `SELECT` via `ResultStream` | A batch of up to 32 projected source rows plus the configured output buffer |
+| `ORDER BY … LIMIT` | Up to `LIMIT + OFFSET` sort keys and row IDs, then the requested output rows |
+| Scalar `SUM`, `AVG`, `COUNT(column)`, `MIN`, `MAX` | Running totals or winning values |
+| `GROUP BY` | Normally one aggregate state per distinct group |
+| `SELECT DISTINCT` and `COUNT(DISTINCT …)` | A set of the distinct values encountered, per group for the aggregate |
+
+Stream batches stop after about 256 KiB of decoded values or 32 rows,
+whichever comes first. One large row can exceed that target. The reader
+releases page locks before waiting for the consumer. Close the stream
+when stopping early. Materializing a result still costs memory proportional
+to its size. Large offsets, unbounded sorts, long index posting lists,
+high-cardinality groups and joins can also exceed the cache budget.
+
+For data written in group-key order, a simple query such as
+`SELECT tile, COUNT(*) FROM points GROUP BY tile ORDER BY tile LIMIT 10`
+can retain the current group plus the best ten completed groups. This
+works with a single monotone numeric or text key and simple aggregate
+arguments. A change of direction restarts the scan with the general group
+map. Filters and `HAVING` also use the general grouping path.
+
 For numeric map coordinates, build a composite index on `(kind, x, y)`
 before publishing the artifact. Use a constant prefix and a bounded range.
 
@@ -120,13 +152,19 @@ WHERE kind = 'poi' AND x BETWEEN 25 AND 74 AND y BETWEEN 40 AND 42
 ORDER BY id DESC LIMIT 10;
 ```
 
-Simple queries projecting source columns can scan eligible numeric index
-ranges, fetch candidate rows in batches and recheck the SQL predicate.
+Simple queries can scan eligible numeric index ranges, fetch candidate
+rows in batches and recheck the SQL predicate.
 For each X coordinate, the cursor seeks past excluded Y ranges before
 reading their row IDs. Ambiguous key types still go through the SQL filter.
-An optional single ordering column and a limit keep only the best
-`LIMIT + OFFSET` matches. Without a limit the result can still be large.
-Physical row order breaks ties.
+With a limit, the reader ranks candidates before fetching output columns.
+Multiple sort keys and supported expressions are allowed. Physical row
+order breaks ties.
+
+Batch imports maintain both unique and non-unique secondary indexes.
+For repeated keys each batch rewrites the affected posting lists. Larger
+batches reduce this work. Older artifacts lack a coverage count for
+non-unique indexes. Read-only SQL plans skip these indexes until they
+are rebuilt, since older fast appends could omit rows from them.
 
 For exact vector search over the same storage mode, keep the requested
 number of neighbors small.
@@ -145,7 +183,8 @@ count. A cache hit reuses row IDs and reads just the winning rows.
 
 This path also serves `VEC_TOP_K`, `VEC_SEARCH_FILTERED` and vector-only
 `RAG_SEARCH`. To restrict the candidate set before ranking, use
-`pre_filter.equals`, `pre_filter.allowed_row_ids` or both.
+`pre_filter.equals`, `pre_filter.allowed_row_ids`, `pre_filter.spatial`
+or a combination of them.
 
 ```sql
 SELECT id, _vec_distance
@@ -161,8 +200,13 @@ Every candidate must satisfy all restrictions, including after an index
 lookup. An empty ID array returns no hits. Memory for the ID list and
 its lookup structures grows with the number of supplied IDs.
 
-Writable databases, resident tables, spatial prefilters, context expansion,
-hybrid retrieval and IVF/HNSW use the regular paths. These can still require
+Spatial filters evaluate a bounding box against the geometry extent, or
+a radius or polygon against the geometry center. No in-memory spatial
+grid is needed. Coordinates outside WGS84 can require an extra geometry
+scan and a second ranking pass to match the grid's boundary behavior.
+
+Writable databases, resident tables, context expansion, hybrid retrieval
+and IVF/HNSW use the regular paths. These can still require
 memory for the entire table and its derived indexes.
 
 ### Read-only benchmark
@@ -205,6 +249,40 @@ TINYSQL_BENCH_MILLION=1 GOMAXPROCS=2 GOMEMLIMIT=96MiB go test ./benchmarks \
   -run '^$' -bench '^BenchmarkPagedVectorSearch$' -benchtime=5x -benchmem
 GOMAXPROCS=2 go test ./internal/engine \
   -run '^$' -bench '^BenchmarkPagedNumericRangeOrdered$' -benchtime=1x -benchmem
+```
+
+### Wide rows under a small memory budget
+
+`BenchmarkPagedWideRows` writes 1 KiB of binary payload per row in
+1,024-row batches. Each query validates the returned values and row count.
+The comparison with `0787b22` used 131,072 rows, two Go CPUs, a 2 MiB
+database cache and `GOMEMLIMIT=64MiB`. Values are medians of three fresh
+processes per build and query. Each process ran its first query on the
+reopened artifact. Peak RSS includes setup. CPU time excludes setup and
+helps compare the runs under varying host load.
+
+| Query | Peak RSS before → after | CPU before → after | Allocated bytes before → after |
+| --- | ---: | ---: | ---: |
+| Filter and rank by two keys, top 10 after skipping 4 | 169.3 → 34.2 MiB | 298 → 38 ms | 153,594,392 → 3,348,216 |
+| Count rows in 16 interleaved groups | 169.4 → 33.3 MiB | 322 → 29 ms | 153,646,256 → 1,207,264 |
+| Top 10 groups with monotone keys | 169.8 → 33.4 MiB | 294 → 40 ms | 153,971,472 → 1,271,184 |
+| Unfiltered count | 169.4 → 33.2 MiB | 282 → 0.44 ms | 153,641,824 → 68,664 |
+
+With one million rows (976.6 MiB of payload alone), peak process RSS
+was 34.9, 36.5, 36.2 and 38.1 MiB respectively. Each case used a separate
+process and three queries, averaging 302, 258, 242 and 0.081 ms of CPU
+time per query. The Go memory limit is soft. The OS could cache the files.
+These runs measure the application's working set on a machine with more
+physical RAM than the test data.
+
+```sh
+benchdir=$(mktemp -d)
+go test -c -o "$benchdir/wide.test" ./benchmarks
+for query in top groups page count; do
+  GOMAXPROCS=2 GOMEMLIMIT=64MiB TINYSQL_BENCH_MILLION=1 \
+    "$benchdir/wide.test" -test.run '^$' -test.bench "^BenchmarkPagedWideRows$/^$query$" \
+    -test.benchtime=3x -test.benchmem
+done
 ```
 
 ### Filtered vector scans

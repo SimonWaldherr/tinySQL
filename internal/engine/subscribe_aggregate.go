@@ -44,7 +44,7 @@ func (s *querySubscriptionState) tryInitializeAggregate(ctx context.Context) err
 	}
 	env := ExecEnv{ctx: ctx, db: s.db, tenant: s.tenant}
 	plan, ok, err := buildSimpleAggregatePlan(env, q)
-	if err != nil || !ok || plan.resultEvals != nil || len(plan.groupExprs) != 0 {
+	if err != nil || !ok || plan.paged != nil || plan.resultEvals != nil || len(plan.groupExprs) != 0 {
 		return nil
 	}
 	table, err := s.db.Get(s.tenant, q.From.Table)

@@ -64,7 +64,33 @@ func buildSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (
 			}
 			return true, list.load(env, plan)
 		}
-		if idx, values, residual := selectSecondaryIndex(metadata, colIndex, s.Where); idx != nil && len(values) == len(idx.Columns) {
+		idx, values, residual := selectSecondaryIndex(metadata, colIndex, s.Where)
+		point := idx != nil && len(values) == len(idx.Columns)
+		if env.db.IsReadOnly() && (s.Limit == nil || *s.Limit > 0) && (!point || !idx.Unique) {
+			template, ok, err := loadSimpleSelectPlanTemplate(metadata, s, true)
+			if !ok || err != nil {
+				return ok, err
+			}
+			*plan = *template
+			bindSimpleSelectExecution(plan, env)
+			plan.table = metadata
+			resetSimplePlanAccess(plan, 0)
+			source := &pagedSimpleSelectSource{tenant: env.tenant, table: s.From.Table}
+			if s.Distinct {
+				// Unordered DISTINCT keeps the first physical occurrence.
+				plan.scanType = "PAGED TABLE SCAN"
+			} else if point {
+				source.setPoint(plan, idx, values, residual)
+			} else if r, found := selectRangeIndexWithBounds(metadata, colIndex, s.Where, pagedSQLRangeBounds); found {
+				source.setRange(plan, r)
+			} else {
+				plan.scanType = "PAGED TABLE SCAN"
+			}
+			// Defer row access until execution. EXPLAIN needs only the source.
+			plan.pagedSource = source
+			return true, nil
+		}
+		if point {
 			rows, exists, seekErr := env.db.PagedIndexRows(env.tenant, s.From.Table, idx.Name, values)
 			if seekErr != nil {
 				return true, seekErr
@@ -89,11 +115,6 @@ func buildSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (
 				plan.coveringIndex = projectionsCoveredByIndex(plan.projs, idx, metadata)
 				plan.estimatedRows = len(rows)
 				return true, nil
-			}
-		}
-		if env.db.IsReadOnly() && s.Where != nil {
-			if ok, err := planPagedNumericRange(plan, env, metadata, s, colIndex); ok || err != nil {
-				return ok, err
 			}
 		}
 	}

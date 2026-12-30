@@ -1,6 +1,9 @@
 package engine
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // boundedLimitRows caps LIMIT+OFFSET before adding, avoiding integer overflow
 // and keeping sorting buffers bounded by the number of available candidates.
@@ -44,28 +47,63 @@ func simpleLimitZeroPlan(env ExecEnv, plan *simpleSelectPlan) (*simpleSelectPlan
 
 // Only called for expressions already accepted by the raw SELECT planner.
 func validateRawColumnRefs(cols map[string]int, e Expr) error {
+	return markRawColumnRefs(cols, e, nil)
+}
+
+// pagedReadColumns returns a physical-column mask for expressions accepted
+// by the raw evaluator. A nil mask asks the decoder for the entire row.
+func pagedReadColumns(cols map[string]int, width int, exprs ...Expr) []bool {
+	used := make([]bool, width)
+	for _, e := range exprs {
+		if err := markRawColumnRefs(cols, e, used); err != nil {
+			// Preserve the evaluator's error timing, including lazy branches.
+			return nil
+		}
+	}
+	return used
+}
+
+// Any bytes or coordinates retained beyond the projected scan callback
+// must be independent of the pager's current leaf and decoding buffers.
+func clonePagedValue(value any) any {
+	switch v := value.(type) {
+	case []byte:
+		return slices.Clone(v)
+	case []float64:
+		return slices.Clone(v)
+	}
+	return value
+}
+
+func markRawColumnRefs(cols map[string]int, e Expr, used []bool) error {
 	var children []Expr
 	switch ex := e.(type) {
+	case nil, *Literal:
+		return nil
 	case *CaseExpr:
-		if err := validateRawColumnRefs(cols, ex.Operand); err != nil {
+		if err := markRawColumnRefs(cols, ex.Operand, used); err != nil {
 			return err
 		}
 		for _, branch := range ex.Whens {
-			if err := validateRawColumnRefs(cols, branch.When); err != nil {
+			if err := markRawColumnRefs(cols, branch.When, used); err != nil {
 				return err
 			}
-			if err := validateRawColumnRefs(cols, branch.Then); err != nil {
+			if err := markRawColumnRefs(cols, branch.Then, used); err != nil {
 				return err
 			}
 		}
-		return validateRawColumnRefs(cols, ex.Else)
+		return markRawColumnRefs(cols, ex.Else, used)
 	case *VarRef:
 		key := ex.Lower
 		if key == "" {
 			key = strings.ToLower(ex.Name)
 		}
-		if _, ok := cols[key]; !ok {
+		pos, ok := cols[key]
+		if !ok || (used != nil && (pos < 0 || pos >= len(used))) {
 			return unknownColumnErr(ex.Name, columnSuggestion(ex.Name, cols))
+		}
+		if used != nil {
+			used[pos] = true
 		}
 	case *Unary:
 		children = []Expr{ex.Expr}
@@ -80,18 +118,28 @@ func validateRawColumnRefs(cols map[string]int, e Expr) error {
 	case *BetweenExpr:
 		children = []Expr{ex.Expr, ex.Lo, ex.Hi}
 	case *InExpr:
-		if err := validateRawColumnRefs(cols, ex.Expr); err != nil {
+		if err := markRawColumnRefs(cols, ex.Expr, used); err != nil {
 			return err
 		}
 		children = ex.Values
 	case *FuncCall:
-		if err := validateRawColumnRefs(cols, ex.Filter); err != nil {
+		if ex.Name == "ROW_TO_TEXT" {
+			for i := range used {
+				used[i] = true
+			}
+		}
+		if err := markRawColumnRefs(cols, ex.Filter, used); err != nil {
 			return err
 		}
 		children = ex.Args
+	default:
+		// Unknown expressions may read columns implicitly.
+		for i := range used {
+			used[i] = true
+		}
 	}
 	for _, child := range children {
-		if err := validateRawColumnRefs(cols, child); err != nil {
+		if err := markRawColumnRefs(cols, child, used); err != nil {
 			return err
 		}
 	}

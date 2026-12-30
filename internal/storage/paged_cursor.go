@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage/pager"
@@ -27,6 +28,7 @@ type PagedRowCursor struct {
 	rowIDs     []int64
 	decodeJSON func(string) (any, bool)
 
+	firstID    int // next physical row for projected table batches
 	resumeKey  []byte
 	resumeSkip int
 	done       bool
@@ -204,8 +206,85 @@ func (c *PagedRowCursor) NextBatch(limit int) ([][]any, error) {
 	return rows, nil
 }
 
-// Done reports whether the cursor has reached EOF. It is valid after a
-// successful NextBatch call.
+// Done reports whether the cursor has reached EOF, including any pending
+// row IDs from the last index batch.
 func (c *PagedRowCursor) Done() bool {
-	return c == nil || c.done
+	return c == nil || (c.done && len(c.rowIDs) == 0)
+}
+
+// NextProjectedBatch is the read-only stream variant of NextBatch. Each
+// cursor uses one iteration method throughout its lifetime. Release all
+// pager locks and detach BLOBs before a slow consumer can block the stream.
+func (c *PagedRowCursor) NextProjectedBatch(ctx context.Context, columns []bool, limit int) ([][]any, error) {
+	if c.Done() {
+		return nil, nil
+	}
+	if limit <= 0 {
+		return nil, fmt.Errorf("scan batch limit must be positive")
+	}
+	if c.locator != nil || !c.backend.IsReadOnly() {
+		// Key-list cursors supply their own document decoder.
+		return c.NextBatch(limit)
+	}
+	tenant, table := c.tenant, c.table
+	indexed := c.interval.IndexName != ""
+	if indexed {
+		tenant, table = c.interval.Tenant, c.interval.Table
+		if len(c.rowIDs) == 0 {
+			ids, err := c.NextRowIDs(make([]int64, limit))
+			if err != nil || len(ids) == 0 {
+				return nil, err
+			}
+			c.rowIDs = ids
+		}
+	}
+	meta, err := c.backend.indexCatalog(tenant, table)
+	if err != nil {
+		return nil, err
+	}
+	if meta == nil {
+		return nil, fmt.Errorf("scan rows: no such table %s/%s", tenant, table)
+	}
+	// Match NextBatch's integer decoding, including legacy stream values.
+	scan := pager.RowProjection{
+		Root: meta.tableRoot, Width: meta.width, Columns: columns,
+		FirstID: c.firstID, RowIDs: c.rowIDs, ShortScan: true,
+	}
+	rows := make([][]any, 0, limit)
+	// A single row may exceed the target. Leave any unconsumed index
+	// positions on the cursor, even when the index itself reached EOF.
+	const target = 256 << 10
+	size := 0
+	full := false
+	err = c.backend.page.ScanProjectedRows(ctx, scan, func(id int, raw []any) (bool, error) {
+		row := slices.Clone(raw)
+		for i, value := range row {
+			switch v := value.(type) {
+			case []byte:
+				row[i] = slices.Clone(v)
+			case []float64:
+				row[i] = slices.Clone(v)
+			}
+		}
+		rows = append(rows, row)
+		size += estimateRowBytes(row) + 16*len(row)
+		full = len(rows) == limit || size >= target
+		if !indexed {
+			if id == math.MaxInt {
+				full = false
+				return false, nil
+			}
+			c.firstID = id + 1
+		}
+		return !full, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if indexed {
+		c.rowIDs = c.rowIDs[len(rows):]
+	} else {
+		c.done = !full
+	}
+	return rows, nil
 }

@@ -13,8 +13,8 @@ import (
 
 // A nil table asks the caller to use its regular filtered path. Filtered
 // rankings never use the unfiltered query cache, whose keys omit the ACL.
-func pagedFilteredVectors(ctx context.Context, env ExecEnv, a vecSearchArgs, opts *ragPreFilterOptions) (*storage.Table, []vecScoredRow, error) {
-	if a.indexMode != vecIndexFlat || opts.Spatial != nil {
+func pagedFilteredVectors(ctx context.Context, env ExecEnv, a vecSearchArgs, opts *ragPreFilterOptions, maxDistance *float64) (*storage.Table, []vecScoredRow, error) {
+	if a.indexMode != vecIndexFlat {
 		return nil, nil, nil
 	}
 	b, ok := env.db.Backend().(*storage.PagedIndexBackend)
@@ -36,6 +36,21 @@ func pagedFilteredVectors(ctx context.Context, env ExecEnv, a vecSearchArgs, opt
 	if err != nil {
 		return nil, nil, err
 	}
+	var spatial *pagedSpatialPredicate
+	if opts.Spatial != nil {
+		p, err := compileRAGSpatialPredicate(schema, opts.Spatial)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, nil, context.Cause(ctx)
+		}
+		spatial = &pagedSpatialPredicate{ragSpatialPredicate: p}
+		filter.Predicates = append(filter.Predicates, storage.VectorPredicate{Column: p.column, Match: spatial.matchCell})
+	}
+	sort.SliceStable(filter.Predicates, func(i, j int) bool {
+		return filter.Predicates[i].Column < filter.Predicates[j].Column
+	})
 	if filter.RowIDs != nil && len(filter.RowIDs) == 0 {
 		return schema, nil, nil
 	}
@@ -55,9 +70,21 @@ func pagedFilteredVectors(ctx context.Context, env ExecEnv, a vecSearchArgs, opt
 	if err != nil {
 		return nil, nil, err
 	}
+	if spatial != nil && spatial.needsGrid {
+		if err := spatial.prepareBounds(ctx, b, tenant, schema, opts.Spatial); err != nil {
+			return nil, nil, err
+		}
+		hits, err = rankPagedVectors(ctx, b, tenant, col, a, norm, filter)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	if !started.IsZero() {
 		recordVecQuery(VectorQueryEvent{At: time.Now(), Table: schema.Name, Column: a.colName, Metric: a.metric, Index: vecIndexFlat, K: a.k, Duration: time.Since(started)})
 	}
+	// Rejected rows can contain large BLOBs. Apply the cutoff after metric
+	// finalization and before materializing any complete rows.
+	hits = trimVecDistance(hits, maxDistance)
 	table, err := readPagedWinners(ctx, b, tenant, schema, hits)
 	return table, hits, err
 }
@@ -105,9 +132,6 @@ func pagedVectorFilter(ctx context.Context, b *storage.PagedIndexBackend, tenant
 		}
 		filter.Predicates = append(filter.Predicates, p)
 	}
-	sort.SliceStable(filter.Predicates, func(i, j int) bool {
-		return filter.Predicates[i].Column < filter.Predicates[j].Column
-	})
 	return filter, nil
 }
 

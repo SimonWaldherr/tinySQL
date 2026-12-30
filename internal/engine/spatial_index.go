@@ -338,6 +338,33 @@ func geoGridGeometry(value any) (geoEditBBox, geoPoint, bool) {
 	return geoEditBBox{}, geoPoint{}, false
 }
 
+func geoGridDimensions(union geoEditBBox, validCount int) (float64, float64, float64) {
+	targetCells := validCount / geoGridTargetRowsPerCell
+	if targetCells < 1 {
+		targetCells = 1
+	}
+	cellsPerAxis := math.Ceil(math.Sqrt(float64(targetCells)))
+	cellSizeLon := (union.MaxX - union.MinX) / cellsPerAxis
+	cellSizeLat := (union.MaxY - union.MinY) / cellsPerAxis
+	if !(cellSizeLon > geoGridMinCellSizeDegrees) {
+		cellSizeLon = geoGridMinCellSizeDegrees
+	}
+	if !(cellSizeLat > geoGridMinCellSizeDegrees) {
+		cellSizeLat = geoGridMinCellSizeDegrees
+	}
+	return cellSizeLon, cellSizeLat, cellsPerAxis
+}
+
+func (idx *geoGridIndex) cellRange(b geoEditBBox) (x0, x1, y0, y1 int32) {
+	return int32(math.Floor(b.MinX / idx.cellSizeLon)), int32(math.Floor(b.MaxX / idx.cellSizeLon)),
+		int32(math.Floor(b.MinY / idx.cellSizeLat)), int32(math.Floor(b.MaxY / idx.cellSizeLat))
+}
+
+func geoGridOverflow(x0, x1, y0, y1 int32) bool {
+	count := int64(x1-x0+1) * int64(y1-y0+1)
+	return count <= 0 || count > geoGridMaxCellsPerGeometry
+}
+
 // buildGeoGridIndex computes each row's bounds and centroid in one pass,
 // then picks a cell size from the row count and union bbox. A second pass
 // buckets each row into every cell its own bbox touches.
@@ -359,19 +386,7 @@ func buildGeoGridIndex(ctx context.Context, table *storage.Table, colIdx int) (*
 		return idx, nil
 	}
 
-	targetCells := validCount / geoGridTargetRowsPerCell
-	if targetCells < 1 {
-		targetCells = 1
-	}
-	cellsPerAxis := math.Ceil(math.Sqrt(float64(targetCells)))
-	cellSizeLon := (union.MaxX - union.MinX) / cellsPerAxis
-	cellSizeLat := (union.MaxY - union.MinY) / cellsPerAxis
-	if !(cellSizeLon > geoGridMinCellSizeDegrees) {
-		cellSizeLon = geoGridMinCellSizeDegrees
-	}
-	if !(cellSizeLat > geoGridMinCellSizeDegrees) {
-		cellSizeLat = geoGridMinCellSizeDegrees
-	}
+	cellSizeLon, cellSizeLat, cellsPerAxis := geoGridDimensions(union, validCount)
 	idx.cellSizeLon, idx.cellSizeLat = cellSizeLon, cellSizeLat
 
 	if ok, err := idx.buildPointGrid(ctx, cellsPerAxis); err != nil {
@@ -395,16 +410,12 @@ func buildGeoGridIndex(ctx context.Context, table *storage.Table, colIdx int) (*
 		if (p.Lon < bbox.MinX || p.Lon > bbox.MaxX || p.Lat < bbox.MinY || p.Lat > bbox.MaxY) && geoSearchFinite(p.Lon, p.Lat) {
 			idx.centroidOutliers = append(idx.centroidOutliers, int32(i))
 		}
-		minCX := int32(math.Floor(bbox.MinX / cellSizeLon))
-		maxCX := int32(math.Floor(bbox.MaxX / cellSizeLon))
-		minCY := int32(math.Floor(bbox.MinY / cellSizeLat))
-		maxCY := int32(math.Floor(bbox.MaxY / cellSizeLat))
-		cellCount := int64(maxCX-minCX+1) * int64(maxCY-minCY+1)
-		if cellCount <= 0 || cellCount > geoGridMaxCellsPerGeometry {
+		minCX, maxCX, minCY, maxCY := idx.cellRange(bbox)
+		if geoGridOverflow(minCX, maxCX, minCY, maxCY) {
 			idx.overflow = append(idx.overflow, int32(i))
 			continue
 		}
-		if cellCount > 1 {
+		if minCX != maxCX || minCY != maxCY {
 			idx.uniqueCells = false
 		}
 		for cx := minCX; cx <= maxCX; cx++ {
@@ -572,10 +583,9 @@ func (idx *geoGridIndex) candidatesBBox(minLon, minLat, maxLon, maxLat float64) 
 	if idx.points != nil {
 		return idx.points.candidates(minLon/idx.cellSizeLon, minLat/idx.cellSizeLat, maxLon/idx.cellSizeLon, maxLat/idx.cellSizeLat)
 	}
-	minCX := int32(math.Floor(minLon / idx.cellSizeLon))
-	maxCX := int32(math.Floor(maxLon / idx.cellSizeLon))
-	minCY := int32(math.Floor(minLat / idx.cellSizeLat))
-	maxCY := int32(math.Floor(maxLat / idx.cellSizeLat))
+	minCX, maxCX, minCY, maxCY := idx.cellRange(geoEditBBox{
+		MinX: minLon, MaxX: maxLon, MinY: minLat, MaxY: maxLat,
+	})
 
 	// Point layers have no duplicates. Dense polygon queries use a compact
 	// bitmap; selective queries keep a sparse set so a tiny viewport does not
@@ -709,43 +719,56 @@ func (idx *geoGridIndex) candidatesCentroidBBox(minLon, minLat, maxLon, maxLat f
 	return geoMergeCandidateRows(rows, outliers)
 }
 
-// candidatesRadius bounds a spherical cap using the same Earth radius as
+// geoRadiusWindows bounds a spherical cap using the same Earth radius as
 // haversineMeters. A linear meters-per-degree approximation can under-include
 // boundary points, and any cap touching a pole must cover all longitudes.
-func (idx *geoGridIndex) candidatesRadius(centerLon, centerLat, radiusMeters float64) []int32 {
+func geoRadiusWindows(centerLon, centerLat, radiusMeters float64) [2]geoEditBBox {
+	box := func(west, south, east, north float64) geoEditBBox {
+		return geoEditBBox{MinX: west, MinY: south, MaxX: east, MaxY: north, Set: true}
+	}
 	// GEO_SEARCH historically accepts any finite center. Outside WGS84, keep
 	// the candidate pass conservative and let the existing distance test decide.
 	if centerLon < -180 || centerLon > 180 || centerLat < -90 || centerLat > 90 {
-		return idx.candidatesCentroidBBox(-math.MaxFloat64, -math.MaxFloat64, math.MaxFloat64, math.MaxFloat64)
+		return [2]geoEditBBox{box(-math.MaxFloat64, -math.MaxFloat64, math.MaxFloat64, math.MaxFloat64)}
 	}
 	// Round the bounds outward so floating-point error cannot exclude a point
 	// accepted by the residual haversine comparison at the circle boundary.
 	angle := radiusMeters/geoEarthRadiusMeters + 1e-12
 	if angle >= math.Pi {
-		return idx.candidatesCentroidBBox(-180, -90, 180, 90)
+		return [2]geoEditBBox{box(-180, -90, 180, 90)}
 	}
 	padLat := angle * 180 / math.Pi
 	minLat := math.Max(-90, centerLat-padLat)
 	maxLat := math.Min(90, centerLat+padLat)
 	if minLat <= -90 || maxLat >= 90 {
-		return idx.candidatesCentroidBBox(-180, minLat, 180, maxLat)
+		return [2]geoEditBBox{box(-180, minLat, 180, maxLat)}
 	}
 	padLon := math.Asin(math.Min(1, math.Sin(angle)/math.Cos(centerLat*math.Pi/180))) * 180 / math.Pi
 	minLon, maxLon := centerLon-padLon, centerLon+padLon
 
 	if minLon < -180 {
-		return geoMergeCandidateRows(
-			idx.candidatesCentroidBBox(-180, minLat, maxLon, maxLat),
-			idx.candidatesCentroidBBox(minLon+360, minLat, 180, maxLat),
-		)
+		return [2]geoEditBBox{
+			box(-180, minLat, maxLon, maxLat),
+			box(minLon+360, minLat, 180, maxLat),
+		}
 	}
 	if maxLon > 180 {
-		return geoMergeCandidateRows(
-			idx.candidatesCentroidBBox(minLon, minLat, 180, maxLat),
-			idx.candidatesCentroidBBox(-180, minLat, maxLon-360, maxLat),
-		)
+		return [2]geoEditBBox{
+			box(minLon, minLat, 180, maxLat),
+			box(-180, minLat, maxLon-360, maxLat),
+		}
 	}
-	return idx.candidatesCentroidBBox(minLon, minLat, maxLon, maxLat)
+	return [2]geoEditBBox{box(minLon, minLat, maxLon, maxLat)}
+}
+
+func (idx *geoGridIndex) candidatesRadius(centerLon, centerLat, radiusMeters float64) []int32 {
+	windows := geoRadiusWindows(centerLon, centerLat, radiusMeters)
+	first, second := windows[0], windows[1]
+	rows := idx.candidatesCentroidBBox(first.MinX, first.MinY, first.MaxX, first.MaxY)
+	if !second.Set {
+		return rows
+	}
+	return geoMergeCandidateRows(rows, idx.candidatesCentroidBBox(second.MinX, second.MinY, second.MaxX, second.MaxY))
 }
 
 // geoMergeCandidateRows returns a private, deduplicated union. Candidate order

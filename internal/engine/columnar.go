@@ -200,6 +200,11 @@ func executeSimpleColumnarSelect(env ExecEnv, s *Select, out *ColumnarResultSet)
 		*out = newColumnarResult(plan.outputCols, 0)
 		return true, nil
 	}
+	if plan.pagedSource != nil {
+		if err := readPagedSelect(env, plan); err != nil {
+			return true, err
+		}
+	}
 	if _, err := narrowIntegerRange(env, plan, true); err != nil {
 		return true, err
 	}

@@ -109,7 +109,7 @@ func TestPagedVectorPreFilter(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(t.Context())
 	stop := errors.New("stop probing")
 	cancel(stop)
-	_, _, err = pagedFilteredVectors(ctx, ExecEnv{db: db}, vecSearchArgs{tableName: "docs", indexMode: vecIndexFlat}, &ragPreFilterOptions{AllowedRowIDs: []any{3}})
+	_, _, err = pagedFilteredVectors(ctx, ExecEnv{db: db}, vecSearchArgs{tableName: "docs", indexMode: vecIndexFlat}, &ragPreFilterOptions{AllowedRowIDs: []any{3}}, nil)
 	if !errors.Is(err, stop) {
 		t.Fatalf("cancelled ID lookup: %v", err)
 	}

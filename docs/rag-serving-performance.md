@@ -40,7 +40,11 @@ is canceled. This does not cancel another request's build or its waiters.
 ### Authorization filters and filtered FTS plans
 
 For flat vector search on a read-only `paged_index` artifact, the engine
-checks the requested ID and equality predicates before computing a score.
+checks ID, equality and spatial predicates before computing a score.
+The [paged scan](memory-optimization.md#queries-larger-than-memory) can
+combine an ID list with a bounding box, polygon or radius without building
+a spatial grid. Filtered searches apply `max_distance` before fetching
+full result rows.
 It compares stored integer IDs exactly, even above 2^53. These requests
 bypass the unfiltered query cache. A physical row position is valid only
 for the immutable artifact that supplied it.

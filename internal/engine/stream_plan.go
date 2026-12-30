@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"fmt"
 	"sync"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -85,21 +86,7 @@ func buildStreamingSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *
 
 	// A complete equality predicate on a unique index maps to one physical key.
 	if idx, values, residual := selectSecondaryIndex(metadata, plan.colIndex, s.Where); idx != nil && len(values) == len(idx.Columns) {
-		start := storage.CanonicalIndexKey(values)
-		source.indexName = idx.Name
-		source.startKey = start
-		source.endKey = start // The cursor's bounds are inclusive.
-		if !idx.Unique {
-			// Include extensions of a non-unique key up to the next component.
-			source.endKey = append(append([]byte(nil), start...), 0xff)
-		}
-		plan.scanType = "PAGED INDEX POINT SEEK"
-		plan.pagedSingleRow = idx.Unique
-		plan.indexName = idx.Name
-		plan.indexPredicates = idx.Columns[:len(values)]
-		plan.indexPredicatesAreColumns = true
-		plan.residualFilter = residual
-		plan.coveringIndex = projectionsCoveredByIndex(plan.projs, idx, metadata)
+		source.setPoint(plan, idx, values, residual)
 	} else if rangePlan, haveRange := selectRangeIndexWithBounds(metadata, plan.colIndex, s.Where, pagedStreamRangeBounds); haveRange {
 		source.setRange(plan, rangePlan)
 	} else {
@@ -107,6 +94,38 @@ func buildStreamingSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *
 	}
 	plan.pagedSource = source
 	return true, nil
+}
+
+func (source *pagedSimpleSelectSource) openCursor(db *storage.DB) (*storage.PagedRowCursor, error) {
+	cursor, ok, err := db.OpenPagedIndexRangeCursor(source.tenant, source.table, source.indexName, source.startKey, source.endKey)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("paged index %q is unavailable", source.indexName)
+	}
+	if source.next != nil {
+		cursor.FilterNextComponent(source.prefixBytes, *source.next)
+	}
+	return cursor, nil
+}
+
+func (source *pagedSimpleSelectSource) setPoint(plan *simpleSelectPlan, idx *storage.SecondaryIndex, values []any, residual bool) {
+	start := storage.CanonicalIndexKey(values)
+	source.indexName = idx.Name
+	source.startKey = start
+	source.endKey = start // The cursor's bounds are inclusive.
+	if !idx.Unique {
+		// Include extensions of a non-unique key up to the next component.
+		source.endKey = append(append([]byte(nil), start...), 0xff)
+	}
+	plan.scanType = "PAGED INDEX POINT SEEK"
+	plan.pagedSingleRow = idx.Unique
+	plan.indexName = idx.Name
+	plan.indexPredicates = idx.Columns[:len(values)]
+	plan.indexPredicatesAreColumns = true
+	plan.residualFilter = residual
+	plan.coveringIndex = projectionsCoveredByIndex(plan.projs, idx, plan.table)
 }
 
 // Bounds deliberately include exclusive endpoints. Recheck the full WHERE

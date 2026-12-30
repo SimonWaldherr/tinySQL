@@ -73,10 +73,22 @@ func (pb *PageBackend) ScanVectorColumn(ctx context.Context, root PageID, column
 		return true
 	}
 
+	scratch := pb.pager.rowScanScratch(ctx, filter.RowIDs == nil)
+	defer scratch.releaseWindow()
+	scratch.keepColumn = func(i int) bool {
+		if i == column {
+			return true
+		}
+		for _, pred := range filter.Predicates {
+			if i == pred.Column {
+				return true
+			}
+		}
+		return false
+	}
 	if filter.RowIDs != nil {
 		lookup := btreeLeafLookup{tree: *tree}
 		defer lookup.close()
-		var scratch overflowReadScratch
 		for _, id := range filter.RowIDs {
 			_, err := lookup.visitIndexedRow(id, "vector scan", &scratch, func(row []byte, owned bool) error {
 				visitRow(RowKey(id), row, owned)
@@ -89,7 +101,6 @@ func (pb *PageBackend) ScanVectorColumn(ctx context.Context, root PageID, column
 		return nil
 	}
 
-	scratch := pb.pager.auditOverflowScratch()
 	err := tree.scanRangeWithScratch(RowKey(0), nil, nil, &scratch, visitRow)
 	if scanErr != nil {
 		return scanErr

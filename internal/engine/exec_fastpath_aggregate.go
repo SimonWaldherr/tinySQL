@@ -29,6 +29,7 @@ import (
 
 type simpleAggregatePlan struct {
 	table        *storage.Table
+	paged        *storage.PagedIndexBackend // table contains only the schema
 	colIndex     map[string]int
 	groupCols    []int
 	groupExprs   []Expr
@@ -110,6 +111,9 @@ func executeSimpleAggregateFastPath(env ExecEnv, s *Select) (*ResultSet, bool, e
 func executeSimpleAggregatePlan(env ExecEnv, plan *simpleAggregatePlan) (*ResultSet, bool, error) {
 	if rs, used, err := executeUnfilteredCount(env, plan); used || err != nil {
 		return rs, used, err
+	}
+	if plan.paged != nil {
+		return executePagedAggregate(env, plan)
 	}
 	if rs, used, err := executeConstraintMaximum(env, plan); used || err != nil {
 		return rs, used, err
@@ -220,27 +224,41 @@ func executeOrderedIntegerAggregate(env ExecEnv, plan *simpleAggregatePlan, sour
 	return rs, true, err
 }
 
-// A physical table's rows already contain exactly the visible records. COUNT(*)
-// and COUNT(literal) can use that cardinality directly. COUNT(NULL) is zero.
-// Read the current slice length on every execution so prepared queries also
-// observe inserts and deletes. The normal finalizer retains HAVING and paging.
-func executeUnfilteredCount(env ExecEnv, plan *simpleAggregatePlan) (*ResultSet, bool, error) {
+// COUNT(*) and COUNT(literal) use the table cardinality. COUNT(NULL) is zero.
+func tableCountEligible(plan *simpleAggregatePlan) bool {
 	if plan.where != nil || len(plan.groupCols) != 0 {
-		return nil, false, nil
-	}
-	if len(plan.projs) == 1 && plan.projs[0].kind == aggCountDistinct {
-		return executeDenseIntegerDistinctCount(env, plan)
+		return false
 	}
 	for _, proj := range plan.projs {
 		if proj.kind != aggCount || proj.filter != nil {
-			return nil, false, nil
+			return false
 		}
 		if _, literal := proj.arg.(*Literal); proj.arg != nil && !literal {
-			return nil, false, nil
+			return false
 		}
+	}
+	return true
+}
+
+// Read the current cardinality on every execution. The normal finalizer
+// retains HAVING and paging even when no data pages are needed.
+func executeUnfilteredCount(env ExecEnv, plan *simpleAggregatePlan) (*ResultSet, bool, error) {
+	if plan.paged == nil && plan.where == nil && len(plan.groupCols) == 0 && len(plan.projs) == 1 && plan.projs[0].kind == aggCountDistinct {
+		return executeDenseIntegerDistinctCount(env, plan)
+	}
+	if !tableCountEligible(plan) {
+		return nil, false, nil
 	}
 	if err := checkCtx(env.ctx); err != nil {
 		return nil, true, err
+	}
+	count := len(plan.table.Rows)
+	if plan.paged != nil {
+		var err error
+		count, err = plan.pagedRowCount(env.tenant)
+		if err != nil {
+			return nil, true, err
+		}
 	}
 	var phase *queryPhase
 	if env.profile != nil {
@@ -249,7 +267,7 @@ func executeUnfilteredCount(env ExecEnv, plan *simpleAggregatePlan) (*ResultSet,
 	state := newSimpleAggregateState(nil, plan.projs)
 	for i, proj := range plan.projs {
 		if arg, ok := proj.arg.(*Literal); !ok || !isNull(arg.Val) {
-			*state.countAt(i) = len(plan.table.Rows)
+			*state.countAt(i) = count
 		}
 	}
 	phase.finish(1)
@@ -549,18 +567,20 @@ func (state *simpleAggregateState) addMinMax(projection int, kind aggKind, v any
 	updateMinMax(state.minMaxAt(projection), kind, v)
 }
 
-func updateMinMax(best *any, kind aggKind, v any) {
+func updateMinMax(best *any, kind aggKind, v any) bool {
 	if v == nil {
-		return
+		return false
 	}
 	if *best == nil {
 		*best = v
-		return
+		return true
 	}
 	cmp, err := compare(v, *best)
 	if err == nil && ((kind == aggMin && cmp < 0) || (kind == aggMax && cmp > 0)) {
 		*best = v
+		return true
 	}
+	return false
 }
 
 // addSum accumulates one non-NULL SUM/AVG input for projection i. Integers
@@ -674,7 +694,10 @@ func accumulateSimpleAggregateState(env ExecEnv, rawPlan *simpleSelectPlan, raw 
 			if err != nil {
 				return err
 			}
-			state.addMinMax(i, proj.kind, v)
+			best := state.minMaxAt(i)
+			if updateMinMax(best, proj.kind, v) && rawPlan.pagedSource != nil {
+				*best = clonePagedValue(v)
+			}
 		}
 	}
 	return nil
@@ -1068,7 +1091,20 @@ func buildSimpleAggregatePlan(env ExecEnv, s *Select) (*simpleAggregatePlan, boo
 		return nil, false, nil
 	}
 
-	table, err := env.db.Get(env.tenant, s.From.Table)
+	var table *storage.Table
+	var paged *storage.PagedIndexBackend
+	var err error
+	if env.db.IsReadOnly() {
+		if schema, ok, err := env.db.PagedIndexMetadata(env.tenant, s.From.Table); err != nil {
+			return nil, true, err
+		} else if ok {
+			table = schema
+			paged = env.db.Backend().(*storage.PagedIndexBackend)
+		}
+	}
+	if table == nil {
+		table, err = env.db.Get(env.tenant, s.From.Table)
+	}
 	if err != nil {
 		schema, name := splitObjectName(s.From.Table)
 		if mv, ok := env.db.Catalog().GetMaterializedView(schema, name); ok {
@@ -1174,6 +1210,7 @@ func buildSimpleAggregatePlan(env ExecEnv, s *Select) (*simpleAggregatePlan, boo
 	}
 	plan := &simpleAggregatePlan{
 		table:       table,
+		paged:       paged,
 		colIndex:    colIndex,
 		groupCols:   groupCols,
 		resultEvals: resultEvals,

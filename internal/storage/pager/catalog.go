@@ -38,11 +38,14 @@ type CatalogEntry struct {
 // supplied only while building a table; root and schema are persisted in the
 // catalog and are sufficient for immutable seeks after reopening the file.
 type IndexInfo struct {
-	Name       string       `json:"name"`
-	Columns    []string     `json:"columns"`
-	Unique     bool         `json:"unique"`
-	RootPageID PageID       `json:"root_page_id"`
-	Entries    []IndexEntry `json:"-"`
+	Name       string   `json:"name"`
+	Columns    []string `json:"columns"`
+	Unique     bool     `json:"unique"`
+	RootPageID PageID   `json:"root_page_id"`
+	// Older batch writers maintained only unique indexes. For other
+	// indexes the reader needs proof that postings cover every row.
+	IndexedRows int64        `json:"indexed_rows,omitempty"`
+	Entries     []IndexEntry `json:"-"`
 }
 
 // IndexEntry maps one canonical key to row IDs in table order.

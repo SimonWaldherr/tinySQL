@@ -566,7 +566,17 @@ func (detached ragDetachedFilters) purge() {
 	}
 }
 
-func ragRowsForSpatialFilter(ctx context.Context, tenant string, table *storage.Table, opts *ragSpatialFilterOptions, selected []int, restricted bool) ([]int, error) {
+// The grid and paged scans must use the same validated selector and
+// exact geometry test. The grid only supplies a candidate set.
+type ragSpatialPredicate struct {
+	column              int
+	polygon             *geoPolygonEntry
+	radiusMode          bool
+	crossesAntimeridian bool
+	matches             func(geoEditBBox, geoGridCentroid) bool
+}
+
+func compileRAGSpatialPredicate(table *storage.Table, opts *ragSpatialFilterOptions) (*ragSpatialPredicate, error) {
 	column := strings.TrimSpace(opts.GeometryColumn)
 	if column == "" {
 		return nil, fmt.Errorf("pre_filter.spatial.geometry_column must be a non-empty string")
@@ -584,7 +594,6 @@ func ragRowsForSpatialFilter(ctx context.Context, tenant string, table *storage.
 	}
 	var polygon *geoPolygonEntry
 	var matches func(geoEditBBox, geoGridCentroid) bool
-	var west, south, east, north, lon, lat float64
 	crossesAntimeridian := false
 	switch {
 	case polygonMode:
@@ -600,7 +609,7 @@ func ragRowsForSpatialFilter(ctx context.Context, tenant string, table *storage.
 		if len(opts.BBox) != 4 || !geoSearchFinite(opts.BBox...) {
 			return nil, fmt.Errorf("pre_filter.spatial.bbox must contain four finite numbers [west,south,east,north]")
 		}
-		west, south, east, north = opts.BBox[0], opts.BBox[1], opts.BBox[2], opts.BBox[3]
+		west, south, east, north := opts.BBox[0], opts.BBox[1], opts.BBox[2], opts.BBox[3]
 		if west < -180 || west > 180 || east < -180 || east > 180 || south < -90 || north > 90 || south > north {
 			return nil, fmt.Errorf("pre_filter.spatial.bbox requires -180 <= west/east <= 180 and -90 <= south <= north <= 90")
 		}
@@ -621,7 +630,7 @@ func ragRowsForSpatialFilter(ctx context.Context, tenant string, table *storage.
 		if opts.RadiusMeters <= 0 || math.IsNaN(opts.RadiusMeters) || math.IsInf(opts.RadiusMeters, 0) {
 			return nil, fmt.Errorf("pre_filter.spatial.radius_meters must be a finite positive number")
 		}
-		lon, lat = opts.Center[0], opts.Center[1]
+		lon, lat := opts.Center[0], opts.Center[1]
 		if lon < -180 || lon > 180 || lat < -90 || lat > 90 {
 			return nil, fmt.Errorf("pre_filter.spatial.center requires longitude in -180..180 and latitude in -90..90")
 		}
@@ -629,6 +638,26 @@ func ragRowsForSpatialFilter(ctx context.Context, tenant string, table *storage.
 		matches = func(_ geoEditBBox, center geoGridCentroid) bool {
 			return center.distanceFrom(lat, cosLat, lon) <= opts.RadiusMeters
 		}
+	}
+	return &ragSpatialPredicate{
+		column: colIdx, polygon: polygon, radiusMode: radiusMode,
+		crossesAntimeridian: crossesAntimeridian, matches: matches,
+	}, nil
+}
+
+func ragRowsForSpatialFilter(ctx context.Context, tenant string, table *storage.Table, opts *ragSpatialFilterOptions, selected []int, restricted bool) ([]int, error) {
+	p, err := compileRAGSpatialPredicate(table, opts)
+	if err != nil {
+		return nil, err
+	}
+	colIdx, polygon, matches := p.column, p.polygon, p.matches
+	crossesAntimeridian, radiusMode := p.crossesAntimeridian, p.radiusMode
+	bboxMode, polygonMode := opts.BBox != nil, polygon != nil
+	var west, south, east, north, lon, lat float64
+	if bboxMode {
+		west, south, east, north = opts.BBox[0], opts.BBox[1], opts.BBox[2], opts.BBox[3]
+	} else if radiusMode {
+		lon, lat = opts.Center[0], opts.Center[1]
 	}
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
@@ -2066,10 +2095,10 @@ func (f *VecSearchFilteredTableFunc) searchCandidates(ctx context.Context, args 
 	if err := validateVecMaxDistance(a.metric, opts.MaxDistance); err != nil {
 		return nil, nil, "", fmt.Errorf("%s: %w", f.Name(), err)
 	}
-	if table, hits, err := pagedFilteredVectors(ctx, env, a, opts.PreFilter); err != nil {
+	if table, hits, err := pagedFilteredVectors(ctx, env, a, opts.PreFilter, opts.MaxDistance); err != nil {
 		return nil, nil, "", fmt.Errorf("%s: %w", f.Name(), err)
 	} else if table != nil {
-		return table, trimVecDistance(hits, opts.MaxDistance), a.metric, nil
+		return table, hits, a.metric, nil
 	}
 	table, tenant, err := ragGetSourceTable(env, a.tableName)
 	if err != nil {

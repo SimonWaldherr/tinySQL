@@ -970,7 +970,8 @@ func streamPagedSimpleSelectPlan(stream *ResultStream, plan *simpleSelectPlan, d
 	} else if source.indexName == "" {
 		cursor, ok, err = db.OpenPagedTableCursor(source.tenant, source.table)
 	} else {
-		cursor, ok, err = db.OpenPagedIndexRangeCursor(source.tenant, source.table, source.indexName, source.startKey, source.endKey)
+		cursor, err = source.openCursor(db)
+		ok = cursor != nil
 	}
 	if err != nil {
 		return err
@@ -978,10 +979,7 @@ func streamPagedSimpleSelectPlan(stream *ResultStream, plan *simpleSelectPlan, d
 	if !ok || cursor == nil {
 		return fmt.Errorf("paged stream source is unavailable")
 	}
-	if source.next != nil {
-		cursor.FilterNextComponent(source.prefixBytes, *source.next)
-	}
-
+	columns, _ := pagedSelectColumns(plan, true)
 	offset := 0
 	if plan.offset != nil && *plan.offset > 0 {
 		offset = *plan.offset
@@ -1005,7 +1003,7 @@ func streamPagedSimpleSelectPlan(stream *ResultStream, plan *simpleSelectPlan, d
 		if err := checkCtx(stream.ctx); err != nil {
 			return context.Cause(stream.ctx)
 		}
-		batch, err := cursor.NextBatch(pagedResultStreamBatchRows)
+		batch, err := cursor.NextProjectedBatch(stream.ctx, columns, pagedResultStreamBatchRows)
 		if err != nil {
 			return err
 		}

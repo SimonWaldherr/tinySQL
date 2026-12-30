@@ -2,6 +2,7 @@ package pager
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -892,18 +893,10 @@ func (bt *BTree) scanRangeWithScratch(startKey, endKey []byte, selectKey func([]
 	if scratch != nil && scratch.readAhead != nil && selectKey == nil {
 		// The callback can read overflow pages while borrowing the current
 		// leaf. Keep the two windows independent for that lifetime.
-		leafWindow, _ = scanLeafWindows.Get().(*pageReadWindow)
-		if leafWindow == nil {
-			leafWindow = new(pageReadWindow)
-		}
+		leafWindow = acquireScanWindow()
 		leafWindow.highest = leafID
 		leafWindow.batchCRC = true
-		defer func() {
-			// No leaf view outlives the callback. Reset both the range and
-			// its high-water mark before reuse, including on early return.
-			*leafWindow = pageReadWindow{pages: leafWindow.pages[:0]}
-			scanLeafWindows.Put(leafWindow)
-		}()
+		defer leafWindow.release()
 	}
 
 	slot := WrapBTreePage(buf).searchLeaf(startKey)
@@ -1065,27 +1058,59 @@ const (
 )
 
 type overflowReadScratch struct {
-	value     []byte
-	pages     []byte
-	readAhead *pageReadWindow
+	value      []byte
+	pages      []byte
+	readAhead  *pageReadWindow
+	ctx        context.Context
+	keepColumn func(int) bool // optional projection for borrowed row scans
 }
 
 func (s *overflowReadScratch) reusesValue(size uint32) bool {
-	return s != nil && size <= overflowScratchMaxValue
+	return s != nil && (size <= overflowScratchMaxValue || s.keepColumn != nil)
 }
 
 func (p *Pager) auditOverflowScratch() overflowReadScratch {
-	// Avoid reserving a read window for a small archive whose overflow pages
-	// are already inexpensive to retain for the rest of the audit.
-	if p.readOnly && p.Superblock().PageCount >= uint64(auditReadAheadMinSize/p.pageSize) {
+	if p.useReadAhead() {
 		return overflowReadScratch{readAhead: new(pageReadWindow)}
 	}
 	return overflowReadScratch{}
 }
 
-// A scan owns at most one read-ahead window for its leaves. The runtime
-// can discard idle buffers under memory pressure.
-var scanLeafWindows sync.Pool
+// Small archives already fit in a few frames. A sequential row scan can
+// borrow a separate overflow window without invalidating the current leaf.
+func (p *Pager) useReadAhead() bool {
+	return p.readOnly && p.Superblock().PageCount >= uint64(auditReadAheadMinSize/p.pageSize)
+}
+
+func (p *Pager) rowScanScratch(ctx context.Context, sequential bool) overflowReadScratch {
+	s := overflowReadScratch{ctx: ctx}
+	if sequential && p.useReadAhead() {
+		s.readAhead = acquireScanWindow()
+	}
+	return s
+}
+
+func (s *overflowReadScratch) releaseWindow() {
+	if s.readAhead != nil {
+		s.readAhead.release()
+		s.readAhead = nil
+	}
+}
+
+var scanPageWindows sync.Pool
+
+func acquireScanWindow() *pageReadWindow {
+	if w, _ := scanPageWindows.Get().(*pageReadWindow); w != nil {
+		return w
+	}
+	return new(pageReadWindow)
+}
+
+func (w *pageReadWindow) release() {
+	// Reset the verified range and high-water mark even on early return.
+	*w = pageReadWindow{pages: w.pages[:0]}
+	scanPageWindows.Put(w)
+}
 
 // pageReadWindow is private to one read-only scan. Nearby forward reads
 // can share one physical read while unrelated pages stay on the normal pager
@@ -1162,8 +1187,24 @@ func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scra
 		pages = scratch.pages
 		readAhead = scratch.readAhead
 	}
-	// Avoid retaining a large one-off BLOB for the rest of the scan.
-	if scratch.reusesValue(totalSize) {
+	// A projected scan can validate a large chain without staging the
+	// payloads of unrequested fields. Retain at most the ordinary scratch
+	// budget between rows.
+	var projection overflowProjection
+	project := scratch != nil && scratch.keepColumn != nil && totalSize > overflowScratchMaxValue
+	if project {
+		projection = overflowProjection{keep: scratch.keepColumn, offset: 2}
+		result = scratch.value[:0]
+		if readAhead == nil && bt.pager.readOnly {
+			readAhead = acquireScanWindow()
+			scratch.readAhead = readAhead
+		}
+		if readAhead != nil {
+			// A projected chain spans many pages. Validate neighboring
+			// pages together when they share the read window.
+			readAhead.batchCRC = true
+		}
+	} else if scratch.reusesValue(totalSize) {
 		if size := int(totalSize); size > cap(scratch.value) {
 			capacity := max(size, min(2*cap(scratch.value), overflowScratchMaxValue))
 			scratch.value = make([]byte, 0, capacity)
@@ -1185,7 +1226,11 @@ func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scra
 			defer run.release()
 		}
 	}
+	bodyRead := 0
 	for pid != InvalidPageID {
+		if scratch != nil && scratch.ctx != nil && scratch.ctx.Err() != nil {
+			return nil, context.Cause(scratch.ctx)
+		}
 		var buf []byte
 		var err error
 		if readAhead != nil {
@@ -1208,10 +1253,15 @@ func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scra
 		}
 		data, next, pageErr := overflowPageContents(pid, buf)
 		if pageErr == nil {
-			if len(data) > targetSize-len(result) {
+			if len(data) > targetSize-bodyRead {
 				pageErr = fmt.Errorf("overflow chain %d exceeds declared body size %d", headID, targetSize)
 			} else {
-				result = append(result, data...)
+				bodyRead += len(data)
+				if project {
+					result = projection.appendPage(result, data, int(totalSize)-bodyRead)
+				} else {
+					result = append(result, data...)
+				}
 			}
 		}
 		if pinned {
@@ -1220,9 +1270,15 @@ func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scra
 		if pageErr != nil {
 			return nil, pageErr
 		}
-		if len(result) == targetSize {
+		if bodyRead == targetSize {
 			if next != InvalidPageID {
 				return nil, fmt.Errorf("overflow chain %d exceeds declared body size %d", headID, targetSize)
+			}
+			if project {
+				tail = tail[projection.skip:]
+				if cap(result) <= overflowScratchMaxValue {
+					scratch.value = result[:0]
+				}
 			}
 			return append(result, tail...), nil
 		}
@@ -1233,6 +1289,7 @@ func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scra
 		// path. A non-contiguous chain cleanly falls back to one-page reads.
 		if coalesceColdTail && next == pid+1 {
 			pid, err = bt.readContiguousOverflowTail(next, targetSize, &result, &pages)
+			bodyRead = len(result)
 			if scratch != nil {
 				scratch.pages = pages
 			} else {
@@ -1248,8 +1305,8 @@ func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scra
 		}
 		pid = next
 	}
-	if len(result) != targetSize {
-		return nil, fmt.Errorf("overflow chain %d has %d bytes, want %d", headID, len(result), targetSize)
+	if bodyRead != targetSize {
+		return nil, fmt.Errorf("overflow chain %d has %d bytes, want %d", headID, bodyRead, targetSize)
 	}
 	return append(result, tail...), nil
 }

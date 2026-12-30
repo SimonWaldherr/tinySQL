@@ -178,7 +178,7 @@ func ragSearchExecute(ctx context.Context, env ExecEnv, fn ragSearchFunction, pr
 	contextExpansion := opts.ExpandBefore > 0 || opts.ExpandAfter > 0
 	if opts.PreFilter != nil && !hybrid && !contextExpansion {
 		var err error
-		preFilterTable, pagedHits, err = pagedFilteredVectors(ctx, env, searchArgs, opts.PreFilter)
+		preFilterTable, pagedHits, err = pagedFilteredVectors(ctx, env, searchArgs, opts.PreFilter, opts.MaxDistance)
 		if err != nil {
 			return nil, fmt.Errorf("RAG_SEARCH: %w", err)
 		}

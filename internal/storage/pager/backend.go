@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -386,6 +387,14 @@ func (pb *PageBackend) SaveTable(tenant string, td *TableData) error {
 			return fmt.Errorf("rebuild index %s: %w", index.Name, err)
 		}
 		index.RootPageID = indexRoot
+		if !index.Unique {
+			index.IndexedRows = 0
+			for _, entry := range index.Entries {
+				if len(entry.Key) != 0 {
+					index.IndexedRows += int64(len(entry.RowIDs))
+				}
+			}
+		}
 		index.Entries = nil
 		indexes = append(indexes, index)
 	}
@@ -582,7 +591,18 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 		idxTree := NewBTree(pb.pager, idx.RootPageID)
 		idxTree.appendLeaf = appendLeaves[idxPos]
 		idxTree.packRightEdge = idxTree.appendLeaf != InvalidPageID
-		if err := pb.appendIndexRows(idxTree, txID, firstRowID, keys[:min(len(keys), len(newRows))]); err != nil {
+		keys = keys[:min(len(keys), len(newRows))]
+		if idx.Unique {
+			err = pb.appendIndexRows(idxTree, txID, firstRowID, keys)
+		} else {
+			err = pb.appendPostingLists(idxTree, txID, firstRowID, keys)
+			for _, key := range keys {
+				if len(key) != 0 {
+					idx.IndexedRows++
+				}
+			}
+		}
+		if err != nil {
 			_ = pb.pager.AbortTx(txID)
 			return 0, fmt.Errorf("append index %s: %w", idx.Name, err)
 		}
@@ -659,6 +679,84 @@ func (pb *PageBackend) appendTableRows(tree *BTree, txID TxID, firstRowID int64,
 		if err != nil {
 			return fmt.Errorf("append row %d: %w", i, err)
 		}
+	}
+	if builder != nil {
+		return builder.finish()
+	}
+	return nil
+}
+
+// appendPostingLists updates each distinct key once per batch. Physical
+// positions break ties so the appended locators stay in table order.
+func (pb *PageBackend) appendPostingLists(tree *BTree, txID TxID, firstRowID int64, keys [][]byte) error {
+	order := make([]int, 0, len(keys))
+	for i, key := range keys {
+		if len(key) != 0 {
+			order = append(order, i)
+		}
+	}
+	if len(order) == 0 {
+		return nil
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if d := bytes.Compare(keys[a], keys[b]); d != 0 {
+			return d
+		}
+		return a - b
+	})
+	var builder *orderedTreeBuilder
+	if pb.config.ArtifactBuild {
+		var err error
+		builder, err = resumeOrderedTreeBuilder(tree, txID, InvalidPageID, keys[order[0]])
+		if err != nil {
+			return err
+		}
+		if builder != nil {
+			defer builder.releaseLeaf()
+		}
+	}
+	var scratch overflowReadScratch
+	var locator []byte
+	for len(order) > 0 {
+		key := keys[order[0]]
+		n := 1
+		for n < len(order) && bytes.Equal(key, keys[order[n]]) {
+			n++
+		}
+		// Copy the existing big-endian IDs while the old leaf is pinned.
+		// A right-edge builder has already proved every key is new.
+		locator = binary.BigEndian.AppendUint32(locator[:0], 0)
+		if builder == nil {
+			_, err := tree.getValueWithScratch(key, &scratch, func(value []byte, _ bool) error {
+				payload, err := rowLocatorPayload(value)
+				if err != nil {
+					return err
+				}
+				locator = append(locator, payload...)
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		}
+		if uint64(len(locator))+8*uint64(n) > min(uint64(math.MaxUint32), uint64(math.MaxInt)) {
+			return fmt.Errorf("row locator exceeds the maximum record size")
+		}
+		locator = slices.Grow(locator, 8*n)
+		for _, pos := range order[:n] {
+			locator = binary.BigEndian.AppendUint64(locator, uint64(firstRowID+int64(pos)))
+		}
+		binary.BigEndian.PutUint32(locator, uint32((len(locator)-4)/8))
+		var err error
+		if builder != nil {
+			err = builder.append(key, locator)
+		} else {
+			err = tree.Insert(txID, key, locator)
+		}
+		if err != nil {
+			return err
+		}
+		order = order[n:]
 	}
 	if builder != nil {
 		return builder.finish()

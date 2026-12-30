@@ -693,7 +693,7 @@ func (db *DB) ScanPagedIndexRange(tenant, table, indexName string, startValues, 
 }
 
 // AppendRowsFast appends newRows to tenant/tableName, maintaining every
-// declared unique secondary index, without materializing rows already on
+// declared secondary index, without materializing rows already on
 // disk -- when the attached backend is ModePagedIndex (see
 // PagedIndexBackend.AppendRows). ok is false when there is no such backend
 // attached, or the table has no catalog entry yet (it must already exist,
@@ -723,9 +723,6 @@ func (db *DB) AppendRowsFast(tenant, tableName string, newRows [][]any) (ok bool
 	}
 	newIndexKeys := make(map[string][][]byte, len(meta.Indexes))
 	for _, idx := range meta.Indexes {
-		if !idx.Unique {
-			continue
-		}
 		// Record offsets while the buffer grows, then expose keys backed by
 		// the final allocation. The pager consumes them synchronously.
 		ends := make([]int, len(newRows))
