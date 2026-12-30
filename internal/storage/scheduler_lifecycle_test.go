@@ -98,16 +98,19 @@ func TestSchedulerShutdownBoundsCronCallbackDrain(t *testing.T) {
 		started, release := make(chan struct{}), make(chan struct{})
 		releaseCallback := sync.OnceFunc(func() { close(release) })
 		defer releaseCallback()
-		entry, err := s.cron.AddFunc("@every 1m", func() {
-			close(started)
-			<-release
-		})
-		if err != nil {
+		if err := s.UpsertJob(&CatalogJob{Name: "blocked", SQLText: "SELECT 1", ScheduleType: "CRON", CronExpr: "@every 1m", Enabled: true}); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.Start(); err != nil {
 			t.Fatal(err)
 		}
+		s.mu.Lock()
+		s.cronEntries["blocked"].run = func() {
+			close(started)
+			<-release
+		}
+		done := s.workDone
+		s.mu.Unlock()
 		<-started
 
 		const timeout = time.Second
@@ -129,8 +132,7 @@ func TestSchedulerShutdownBoundsCronCallbackDrain(t *testing.T) {
 			t.Fatal("restart accepted a live cron callback from the preceding generation")
 		}
 		releaseCallback()
-		<-s.cronDone
-		s.cron.Remove(entry)
+		<-done
 		if err := s.Start(); err != nil {
 			t.Fatal(err)
 		}

@@ -38,6 +38,20 @@ limit preserves work already admitted and rejects later work when necessary.
 covers queued and running instances; `RemoveJob` and `Stop` cancel both.
 Rejected scheduled work is recorded, and a due one-time job stays eligible when
 admission fails.
+
+For `ScheduleType: "CRON"`, use six fields in `CronExpr` (second, minute,
+hour, day of month, month, day of week). For example, `0 */15 9-17 * * MON-FRI`
+runs every quarter hour from 09:00 through 17:45 on weekdays. Sunday is 0.
+When both day fields are restricted, either can match. Shortcuts include
+`@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly` and `@every 30s`.
+Durations use whole seconds with a minimum of one second.
+
+Calendar schedules use the job's `Timezone` (default UTC). A leading
+`TZ=Europe/Berlin` or `CRON_TZ=Europe/Berlin` overrides that setting.
+Skipped local times never fire. A repeated local time can fire twice.
+Each active cron schedule uses one Go timer. Replacing, disabling or
+removing a job cancels its pending timer.
+
 The scheduler shares one 30-second shutdown window between cron callbacks
 and admitted jobs. A stopped scheduler instance can restart once both groups
 have finished. Replacing the executor applies to new runs. A running job

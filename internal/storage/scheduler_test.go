@@ -46,7 +46,7 @@ func (e *schedulerTestExecutor) callCount() int {
 func TestSchedulerScheduleJobVariants(t *testing.T) {
 	db := NewDB()
 	s := NewScheduler(db, nil)
-	defer s.cron.Stop()
+	defer s.Stop()
 
 	interval := &CatalogJob{Name: "interval", ScheduleType: "INTERVAL", IntervalMs: int64(time.Minute / time.Millisecond), Enabled: true}
 	if err := s.scheduleJob(interval); err != nil {

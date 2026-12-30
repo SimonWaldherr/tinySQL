@@ -53,7 +53,7 @@ func TestSchedulerCronUsesConfiguredTimezone(t *testing.T) {
 			if err := s.scheduleCronJob(job); err != nil {
 				t.Fatal(err)
 			}
-			registered := s.cron.Entry(s.cronEntries[job.Name]).Schedule
+			registered := s.cronEntries[job.Name].schedule
 			if got := registered.Next(tc.now); !got.Equal(tc.want) {
 				t.Fatalf("registered next = %v, want %v", got, tc.want)
 			}

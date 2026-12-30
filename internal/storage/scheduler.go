@@ -5,12 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/robfig/cron/v3"
 )
 
 // ==================== Job Scheduler ====================
@@ -21,20 +19,18 @@ type Scheduler struct {
 	totalQueueWait, lastStartDelay, maxStartDelay time.Duration
 	db                                            *DB
 	catalog                                       *CatalogManager
-	cron                                          *cron.Cron
 	mu                                            sync.RWMutex
 	running                                       map[string]*jobExecution // Track currently running jobs
-	cronEntries                                   map[string]cron.EntryID
+	cronEntries                                   map[string]*cronEntry
 	stopCh                                        chan struct{}
 	started                                       bool
-	// workDone is closed when the interval loop and every admitted run finish.
+	// workDone is closed when the interval loop, cron callbacks and admitted runs finish.
 	// It permits bounded shutdown without spawning a goroutine stuck in Wait.
 	workDone chan struct{}
 	pending  int
 	executor JobExecutor // protected by mu
 
 	lifeMu                         sync.Mutex
-	cronDone                       <-chan struct{} // last stopped cron generation, protected by lifeMu
 	active                         map[int64]*jobTask
 	queue                          []*jobTask
 	workers, maxWorkers, maxQueued int
@@ -86,9 +82,8 @@ func NewScheduler(db *DB, executor JobExecutor) *Scheduler {
 	return &Scheduler{
 		db:          db,
 		catalog:     db.Catalog(),
-		cron:        cron.New(cron.WithLocation(time.UTC), cron.WithSeconds()),
 		running:     make(map[string]*jobExecution),
-		cronEntries: make(map[string]cron.EntryID),
+		cronEntries: make(map[string]*cronEntry),
 		stopCh:      make(chan struct{}),
 		workDone:    done,
 		executor:    executor,
@@ -107,20 +102,14 @@ func (s *Scheduler) Start() error {
 	if s.started {
 		return nil
 	}
-	if s.stopped {
-		select {
-		case <-s.cronDone:
-			s.cronDone = nil
-		default:
-		}
-		if s.pending > 0 || s.cronDone != nil {
-			return errors.New("scheduler is still stopping")
-		}
+	if s.stopped && s.pending > 0 {
+		return errors.New("scheduler is still stopping")
 	}
 	if s.stopCh == nil {
 		s.stopCh = make(chan struct{})
 	}
 	s.stopped = false
+	s.started = true
 
 	// Register all enabled jobs
 	jobs := s.catalog.ListEnabledJobs()
@@ -130,9 +119,6 @@ func (s *Scheduler) Start() error {
 		}
 	}
 
-	// Start cron scheduler
-	s.cron.Start()
-
 	// Capture the stop channel under the lock so the goroutine never reads
 	// s.stopCh directly; Stop() may write s.stopCh = nil concurrently.
 	stopCh := s.stopCh
@@ -141,7 +127,6 @@ func (s *Scheduler) Start() error {
 		defer s.finishWork()
 		s.runIntervalScheduler(stopCh)
 	}()
-	s.started = true
 
 	log.Printf("Job scheduler started with %d jobs", len(jobs))
 	return nil
@@ -166,22 +151,26 @@ func (s *Scheduler) stopWithTimeout(timeout time.Duration) {
 		close(s.stopCh)
 		s.stopCh = nil
 	}
+	for name := range s.cronEntries {
+		s.unscheduleJobLocked(name)
+	}
 	for _, task := range s.active {
 		task.exec.cancelFn()
 	}
 	// Retain queued jobs for workers to record cancellation without executing SQL.
 	done := s.workDone
 	s.mu.Unlock()
-	s.cronDone = s.cron.Stop().Done()
+	select {
+	case <-done:
+		return
+	default:
+	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	for _, drained := range []<-chan struct{}{s.cronDone, done} {
-		select {
-		case <-drained:
-		case <-timer.C:
-			log.Print("job scheduler shutdown timed out")
-			return
-		}
+	select {
+	case <-done:
+	case <-timer.C:
+		log.Print("job scheduler shutdown timed out")
 	}
 }
 
@@ -246,38 +235,44 @@ func (s *Scheduler) scheduleCronJob(job *CatalogJob) error {
 	nextRun := schedule.Next(time.Now())
 	job.NextRunAt = &nextRun
 	s.catalog.setJobNextRun(job.Name, job.NextRunAt)
-	// Register the already parsed schedule, including its timezone. AddFunc
-	// would parse again using the scheduler's default location (UTC).
-	s.cronEntries[job.Name] = s.cron.Schedule(schedule, cron.FuncJob(func() {
-		s.executeJob(job)
-	}))
+	entry := &cronEntry{schedule: schedule, run: func() { s.executeJob(job) }}
+	s.cronEntries[job.Name] = entry
+	if s.started && !nextRun.IsZero() {
+		s.armCronLocked(job.Name, entry, nextRun)
+	}
 	return nil
 }
 
-func parseJobCronSchedule(job *CatalogJob) (cron.Schedule, error) {
-	parser := cron.NewParser(cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
-	expr := strings.TrimSpace(job.CronExpr)
-	schedule, err := parser.Parse(expr)
-	if err != nil {
-		return nil, fmt.Errorf("invalid CRON expression %q: %w", job.CronExpr, err)
-	}
-	if spec, ok := schedule.(*cron.SpecSchedule); ok && !strings.HasPrefix(expr, "TZ=") && !strings.HasPrefix(expr, "CRON_TZ=") {
-		loc := time.UTC
-		if job.Timezone != "" {
-			loc, err = time.LoadLocation(job.Timezone)
-			if err != nil {
-				log.Printf("Invalid timezone %q for job %q, using UTC", job.Timezone, job.Name)
-				loc = time.UTC
-			}
+// One runtime timer per active schedule. A replaced or stopped timer can
+// already be waiting for mu, so check the registration before admitting it.
+type cronEntry struct {
+	schedule cronSchedule
+	timer    *time.Timer
+	run      func()
+}
+
+func (s *Scheduler) armCronLocked(name string, entry *cronEntry, next time.Time) {
+	entry.timer = time.AfterFunc(time.Until(next), func() {
+		s.mu.Lock()
+		if s.cronEntries[name] != entry || !s.started {
+			s.mu.Unlock()
+			return
 		}
-		spec.Location = loc
-	}
-	return schedule, nil
+		s.addWorkLocked()
+		if deadline := entry.schedule.Next(time.Now()); !deadline.IsZero() {
+			entry.timer.Reset(time.Until(deadline))
+		}
+		s.mu.Unlock()
+		defer s.finishWork()
+		entry.run()
+	})
 }
 
 func (s *Scheduler) unscheduleJobLocked(name string) {
-	if id, ok := s.cronEntries[name]; ok {
-		s.cron.Remove(id)
+	if entry := s.cronEntries[name]; entry != nil {
+		if entry.timer != nil {
+			entry.timer.Stop()
+		}
 		delete(s.cronEntries, name)
 	}
 }
