@@ -125,8 +125,11 @@ setting. In the CLI shell, use `.stats`.
 | Platform | Information used at open |
 | --- | --- |
 | Linux | Network filesystem type, block device, partition parent, rotational flag and NVMe transport in sysfs. Stacked devices require agreement among visible members. |
-| macOS | Network mount type or local disk metadata from `/usr/sbin/diskutil info -plist`. A probe receives only the device name and has a 400 ms timeout. Concurrent opens share results for up to five minutes, or 15 seconds for an inconclusive probe. |
+| macOS | The open file descriptor supplies the filesystem type via `fstatfs`. NFS, SMB, AFP and WebDAV use `network`. Local and unknown filesystems use `default`. |
 | Windows | Remote protocol on the file handle, or the backing volume's storage bus and seek penalty. |
+
+Opening a database never launches an external storage utility. On macOS,
+select an explicit local device profile if you know the backing medium.
 
 Unknown media, unavailable metadata and unsupported platforms use the fixed
 `default` profile. A VM can report virtual device characteristics that

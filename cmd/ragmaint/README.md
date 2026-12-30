@@ -58,9 +58,10 @@ these measurements, so `-rsscap 11` leaves a margin of about two. One million
 768-dimensional rows would need more than 22 GB before any transient copy: use `-dim 16`
 for scale checks and always pass `-rsscap`. Run one process at a time and keep the
 machine otherwise idle; the first searches after a mutation are sensitive to memory
-pressure and to other load. The `RSS` values (MiB) in the output come from Windows
-PowerShell and read `rss n/a` on other platforms; the `-rsscap` watchdog works
-everywhere. The heap figures are decimal MB.
+pressure and to other load. On Windows, `GetProcessMemoryInfo` reads the current
+and peak working set in MiB without starting a subprocess. Other platforms
+report `rss n/a`. The `-rsscap` watchdog works everywhere. The heap figures
+are decimal MB.
 
 ## Reading the results
 

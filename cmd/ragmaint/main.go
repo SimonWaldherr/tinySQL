@@ -13,7 +13,6 @@ import (
 	"math"
 	"math/rand"
 	"os"
-	osexec "os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -403,19 +402,6 @@ func heapMB() float64 {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 	return float64(m.HeapInuse) / 1e6
-}
-
-func rssMB() string {
-	out, err := osexec.Command("powershell", "-NoProfile", "-Command",
-		fmt.Sprintf("$p=Get-Process -Id %d; '{0:F0} {1:F0}' -f ($p.WorkingSet64/1MB),($p.PeakWorkingSet64/1MB)", os.Getpid())).Output()
-	if err != nil {
-		return "rss n/a"
-	}
-	f := strings.Fields(string(out))
-	if len(f) == 2 {
-		return fmt.Sprintf("RSS %s MiB (peak %s MiB)", f[0], f[1])
-	}
-	return "rss n/a"
 }
 
 func memLine(label string) {
