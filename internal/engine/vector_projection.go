@@ -61,7 +61,7 @@ func projectedVecCandidates(env ExecEnv, s *Select, fn TableFunction) (*storage.
 				}
 			}
 		}
-		table, hits, err = findVecSearchCandidates(env.ctx, env, args, allowConcurrent)
+		table, hits, err = findVecSearchCandidates(env.ctx, env, args, vecCandidateOptions{compact: true, allowConcurrent: allowConcurrent})
 	}
 	return table, hits, metric, err
 }

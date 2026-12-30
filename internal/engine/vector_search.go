@@ -1551,7 +1551,7 @@ func (f *VecSearchTableFunc) Execute(ctx context.Context, args []Expr, env ExecE
 	if err != nil {
 		return nil, err
 	}
-	table, scoredRowsOrdered, err := vecSearchCandidates(ctx, env, a)
+	table, scoredRowsOrdered, err := findVecSearchCandidates(ctx, env, a, vecCandidateOptions{compact: true})
 	if err != nil {
 		return nil, err
 	}
@@ -1562,7 +1562,7 @@ func (f *VecSearchTableFunc) Execute(ctx context.Context, args []Expr, env ExecE
 // distances compact lets RAG_SEARCH fuse candidate sets before copying any
 // source columns; the public VEC_SEARCH function materializes them afterward.
 func vecSearchCandidates(ctx context.Context, env ExecEnv, a vecSearchArgs) (*storage.Table, []vecScoredRow, error) {
-	return findVecSearchCandidates(ctx, env, a, false)
+	return findVecSearchCandidates(ctx, env, a, vecCandidateOptions{})
 }
 
 func vecSearchSource(db *storage.DB, tenant string, a vecSearchArgs) (*storage.Table, int, error) {
@@ -1577,12 +1577,19 @@ func vecSearchSource(db *storage.DB, tenant string, a vecSearchArgs) (*storage.T
 	return table, col, nil
 }
 
-func findVecSearchCandidates(ctx context.Context, env ExecEnv, a vecSearchArgs, allowConcurrent bool) (*storage.Table, []vecScoredRow, error) {
+type vecCandidateOptions struct {
+	// Only callers that do not join candidates back to the source by
+	// physical position can use a table containing just the winners.
+	compact         bool
+	allowConcurrent bool
+}
+
+func findVecSearchCandidates(ctx context.Context, env ExecEnv, a vecSearchArgs, opts vecCandidateOptions) (*storage.Table, []vecScoredRow, error) {
 	tenant := env.tenant
 	if tenant == "" {
 		tenant = "default"
 	}
-	table, vecColIdx, err := vecSearchSource(env.db, tenant, a)
+	table, vecColIdx, paged, err := resolveVecSource(env.db, tenant, a, opts.compact)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1620,18 +1627,29 @@ func findVecSearchCandidates(ctx context.Context, env ExecEnv, a vecSearchArgs, 
 		scoredRowsOrdered, cacheHit = getVecQueryCache(key)
 	}
 	if !cacheHit {
-		cache := vecColumnForSearch(tenant, table, vecColIdx, len(a.queryVec), a.metric == "cosine")
-		if allowConcurrent && !cacheEnabled && a.indexMode == vecIndexFlat &&
-			largeVecScan(cache.rows, len(a.queryVec)) && storage.ResidentTable(env.db, tenant, a.tableName) == table {
-			table, scoredRowsOrdered, err = rankVecSearchAlongsideWrites(searchCtx, env, tenant, a, queryNorm, table, vecColIdx, cache)
+		if paged != nil {
+			scoredRowsOrdered, err = rankPagedVectors(searchCtx, paged, tenant, vecColIdx, a, queryNorm)
 		} else {
-			scoredRowsOrdered, err = vecSearchTopKWithIndex(searchCtx, tenant, table, vecColIdx, a, queryNorm, cache)
+			cache := vecColumnForSearch(tenant, table, vecColIdx, len(a.queryVec), a.metric == "cosine")
+			if opts.allowConcurrent && !cacheEnabled && a.indexMode == vecIndexFlat &&
+				largeVecScan(cache.rows, len(a.queryVec)) && storage.ResidentTable(env.db, tenant, a.tableName) == table {
+				table, scoredRowsOrdered, err = rankVecSearchAlongsideWrites(searchCtx, env, tenant, a, queryNorm, table, vecColIdx, cache)
+			} else {
+				scoredRowsOrdered, err = vecSearchTopKWithIndex(searchCtx, tenant, table, vecColIdx, a, queryNorm, cache)
+			}
 		}
 		if err != nil {
 			return nil, nil, err
 		}
 		if cacheEnabled {
 			putVecQueryCache(key, scoredRowsOrdered)
+		}
+	}
+	if paged != nil {
+		// Cache physical IDs. Only the private result slice gets renumbered.
+		table, err = readPagedWinners(searchCtx, paged, tenant, table, scoredRowsOrdered)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 	if analyticsOn {

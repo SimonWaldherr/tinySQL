@@ -199,7 +199,7 @@ func ragSearchExecute(ctx context.Context, env ExecEnv, fn ragSearchFunction, pr
 			err        error
 		)
 		if rowFilter == nil {
-			table, candidates, err = vecSearchCandidates(ctx, env, searchArgs)
+			table, candidates, err = findVecSearchCandidates(ctx, env, searchArgs, vecCandidateOptions{compact: !contextExpansion})
 		} else {
 			table = preFilterTable
 			candidates, err = ragVecSearchCandidatesFiltered(ctx, env, searchArgs, table, rowFilter)

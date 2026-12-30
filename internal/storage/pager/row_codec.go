@@ -421,46 +421,54 @@ func rowColumnPayload(data []byte, column int, shortTag, longTag byte) ([]byte, 
 		if want && tag != shortTag && tag != longTag {
 			return nil, fmt.Errorf("row column %d has unexpected tag 0x%02x", column, tag)
 		}
-		switch tag {
-		case tagNil:
-		case tagBool:
-			if off+1 > len(data) {
-				return nil, fmt.Errorf("truncated bool at column %d", i)
-			}
-			off++
-		case tagInt64, tagFloat64:
-			if off+8 > len(data) {
-				return nil, fmt.Errorf("truncated number at column %d", i)
-			}
-			off += 8
-		case tagCompactInt:
-			_, size := readRowInteger(data[off:], tag)
-			if size <= 0 {
-				return nil, rowIntegerError(tag, i)
-			}
-			off += size
-		case tagString, tagBytes, tagLongString, tagLongBytes, tagJSON, tagBSON:
-			wide := tag == tagLongString || tag == tagLongBytes || tag == tagJSON || tag == tagBSON
-			payload, next, err := readRowPayload(data, off, i, wide)
-			if err != nil || want {
-				return payload, err
-			}
-			off = next
-		case tagVecF64:
-			if off+4 > len(data) {
-				return nil, fmt.Errorf("truncated vector len at column %d", i)
-			}
-			length := int(binary.LittleEndian.Uint32(data[off : off+4]))
-			off += 4
-			if length < 0 || length > (len(data)-off)/8 {
-				return nil, fmt.Errorf("truncated vector data at column %d", i)
-			}
-			off += length * 8
-		default:
-			return nil, fmt.Errorf("unknown tag 0x%02x at column %d", tag, i)
+		payload, next, err := rowFieldPayload(data, off, i, tag)
+		if err != nil || want {
+			return payload, err
 		}
+		off = next
 	}
 	return nil, fmt.Errorf("row column %d was not decoded", column)
+}
+
+// rowFieldPayload skips one tag's body, borrowing variable-length payloads
+// without decoding scalars or allocating a row. off points just past the tag.
+func rowFieldPayload(data []byte, off, i int, tag byte) ([]byte, int, error) {
+	switch tag {
+	case tagNil:
+	case tagBool:
+		if off+1 > len(data) {
+			return nil, 0, fmt.Errorf("truncated bool at column %d", i)
+		}
+		off++
+	case tagInt64, tagFloat64:
+		if off+8 > len(data) {
+			return nil, 0, fmt.Errorf("truncated number at column %d", i)
+		}
+		off += 8
+	case tagCompactInt:
+		_, size := readRowInteger(data[off:], tag)
+		if size <= 0 {
+			return nil, 0, rowIntegerError(tag, i)
+		}
+		off += size
+	case tagString, tagBytes, tagLongString, tagLongBytes, tagJSON, tagBSON:
+		wide := tag == tagLongString || tag == tagLongBytes || tag == tagJSON || tag == tagBSON
+		return readRowPayload(data, off, i, wide)
+	case tagVecF64:
+		if off+4 > len(data) {
+			return nil, 0, fmt.Errorf("truncated vector len at column %d", i)
+		}
+		length := int(binary.LittleEndian.Uint32(data[off : off+4]))
+		off += 4
+		if length < 0 || length > (len(data)-off)/8 {
+			return nil, 0, fmt.Errorf("truncated vector data at column %d", i)
+		}
+		end := off + length*8
+		return data[off:end:end], end, nil
+	default:
+		return nil, 0, fmt.Errorf("unknown tag 0x%02x at column %d", tag, i)
+	}
+	return nil, off, nil
 }
 
 func readRowPayload(data []byte, off, column int, wide bool) ([]byte, int, error) {

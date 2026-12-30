@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,10 +51,12 @@ type PagedIndexBackend struct {
 }
 
 type pagedIndexTableMetadata struct {
-	locators map[string]*PagedIndexLocator
-	schema   sync.Once
-	entry    *pager.CatalogEntry // owned by schema.Do until converted to table
-	table    *Table
+	tableRoot pager.PageID
+	hasUnique bool
+	locators  map[string]*PagedIndexLocator
+	schema    sync.Once
+	entry     *pager.CatalogEntry // owned by schema.Do until converted to table
+	table     *Table
 }
 
 const pagedIndexFilename = "tinysql.pages"
@@ -462,10 +465,12 @@ func (b *PagedIndexBackend) indexCatalog(tenant, name string) (*pagedIndexTableM
 		return nil, err
 	}
 	metadata := &pagedIndexTableMetadata{
-		locators: make(map[string]*PagedIndexLocator, len(entry.Indexes)),
-		entry:    entry,
+		tableRoot: entry.RootPageID,
+		locators:  make(map[string]*PagedIndexLocator, len(entry.Indexes)),
+		entry:     entry,
 	}
 	for _, index := range entry.Indexes {
+		metadata.hasUnique = metadata.hasUnique || index.Unique
 		if index.RootPageID != pager.InvalidPageID {
 			metadata.locators[strings.ToLower(index.Name)] = &PagedIndexLocator{
 				page: b.page, tableRoot: entry.RootPageID, indexRoot: index.RootPageID, indexName: index.Name,
@@ -480,6 +485,32 @@ func (b *PagedIndexBackend) indexCatalog(tenant, name string) (*pagedIndexTableM
 	b.metadata[key] = metadata
 	b.metadataMu.Unlock()
 	return metadata, nil
+}
+
+// ScanVectorColumn borrows the vector, packed bytes or legacy text for each
+// matching row. Callers must consume the data before their callback returns.
+func (b *PagedIndexBackend) ScanVectorColumn(ctx context.Context, tenant, name string, column, dims int, visit func(int, []float64, []byte, string)) error {
+	meta, err := b.indexCatalog(tenant, name)
+	if err != nil {
+		return err
+	}
+	if meta == nil {
+		return fmt.Errorf("scan vectors: no such table %s/%s", tenant, name)
+	}
+	return b.page.ScanVectorColumn(ctx, meta.tableRoot, column, dims, visit)
+}
+
+// ReadTableRows fetches physical row IDs from a stable table in caller order.
+// The resulting rows have the same integer semantics as LoadTable.
+func (b *PagedIndexBackend) ReadTableRows(ctx context.Context, tenant, name string, ids []int64) ([][]any, error) {
+	meta, err := b.indexCatalog(tenant, name)
+	if err != nil {
+		return nil, err
+	}
+	if meta == nil {
+		return nil, fmt.Errorf("read rows: no such table %s/%s", tenant, name)
+	}
+	return b.page.ReadTableRows(ctx, meta.tableRoot, name, ids, meta.hasUnique)
 }
 
 // LookupIndexRows resolves a complete canonical composite key through the

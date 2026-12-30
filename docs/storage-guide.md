@@ -105,7 +105,7 @@ access, commit flushes, checkpoint cadence, and compression through the
 | A dataset that fits in RAM and needs crash recovery | `advanced_wal` replays committed row operations. Use `wal` to reopen databases written in that format. |
 | Cold tables loaded on demand | `disk` stores one GOB file per table. `json` uses inspectable JSON files. |
 | Keep a working set of tables in a bounded cache | Use `index` or `hybrid`. A cache miss can still decode a whole table. See [cache residency](#bounded-modeindexhybrid-residency). |
-| Publish a read-mostly artifact larger than RAM | `paged_index` uses a page cache. Indexed point reads load the B+Tree pages they touch. |
+| Publish a read-mostly artifact larger than RAM | `paged_index` uses a page cache. See [indexed ranges and exact vector scans](memory-optimization.md#queries-larger-than-memory). |
 | Open the data from SQLite tools | `sqlite` produces a SQLite database and requires the `sqliteimport` build tag. |
 
 ### Pager crash recovery
@@ -246,7 +246,7 @@ go test ./internal/storage -run '^TestCompactSnapshotSizeAndRoundTrip$' -v
 | `ModeJSON` | `json` | Tables loaded on demand | One durable JSON file per table | Inspectable table files | Larger files and string serialization for some types |
 | `ModeIndex` | `index` | Schema and bounded table cache | One durable file per table | Many tables with a small hot subset | A cold access can decode an entire table |
 | `ModeHybrid` | `hybrid` | Bounded (`max_memory_bytes`) | One durable file per table | Mixed/unpredictable workloads bigger than you want fully resident | LRU eviction — a working set that thrashes the budget re-decodes often |
-| `ModePagedIndex` | `paged_index` | Bounded page cache | Durable paged files | Read-mostly data far larger than RAM, including tile artifacts | Indexed equality seeks avoid a full decode |
+| `ModePagedIndex` | `paged_index` | Bounded page cache | Durable paged files | Read-mostly data far larger than RAM, including tile artifacts | Indexed seeks, eligible numeric ranges and flat vector scans avoid loading the full table |
 | `ModeSQLite` | `sqlite` | Tables loaded on demand | Durable `.sqlite` file | Interop with other SQLite tooling | Requires the `sqliteimport` build tag and stores some types as JSON text |
 
 See [storage-mode benchmarks](./cpu-storage-mode-performance.md#snapshot-reopen-and-cache-admission)
@@ -284,10 +284,12 @@ knobs, not alternative backends:
   always persisted. Files stay readable by older versions.
 - **`RowBlockFiles`** (DSN `row_block_files`) — a table file becomes a header
   (schema, secondary indexes, FTS/ANN images, statistics) followed by
-  independent blocks of about 32 MB of rows, each framed with its length and a
+  independent blocks targeting 2 MiB of rows, each framed with its length and a
   CRC-32C and, with `compress_files`, gzipped on its own. Blocks are encoded on
   up to `GOMAXPROCS` workers (the bytes do not depend on the worker count) and
-  decoded in parallel. The classic layout is one GOB message per table, built
+  decoded in parallel. A row larger than the target gets its own block.
+  Readers also accept older files with larger blocks.
+  The classic layout is one GOB message per table, built
   completely in memory before the first byte is written, single-threaded, and
   `encoding/gob` refuses messages of 8 GiB or more, so a table of that size can
   neither be saved nor loaded; row blocks have no such limit and save with
@@ -587,8 +589,10 @@ whole table the way the `ModeIndex`/`ModeHybrid` GOB codec does:
 tinysqld -data /srv/tiles -storage paged_index -tiles
 ```
 
-Size the page budget for the hot zoom levels. Read-only handles reuse a bounded
-reserve of default-size buffers and share in-flight page loads. A miss can still
+Size the page budget for the hot zoom levels. Read-only handles share in-flight
+page loads and refill unpinned cache frames on a miss. Repeated reads promote
+pages into a protected segment of up to half the cache. Long sequences of misses
+gradually release these slots when the working set changes. A miss can still
 require I/O. Large BLOBs also need space to assemble the row and to return the
 caller's copy when scanning into `[]byte`. See the
 [paged point read measurements](driver-engine-performance.md#read-only-paged-point-reads).

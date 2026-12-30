@@ -23,8 +23,9 @@ import (
 // PageFrame is an in-memory cached page.
 type PageFrame struct {
 	id     PageID
-	buf    []byte
 	dirty  bool
+	hot    bool // in the read-only LRU's protected prefix
+	buf    []byte
 	lsn    LSN // LSN of last modification
 	pinned int // pin count (>0 = cannot evict)
 	prev   *PageFrame
@@ -59,13 +60,19 @@ type PageBufferPool struct {
 	// Transient read-only frames serve callers until their last unpin when
 	// the bounded cache cannot admit them. One frame owns each PageID.
 	transient map[PageID]*PageFrame
-	// LRU doubly-linked list: head = most recent, tail = least recent.
+	// A read-only hit promotes a page into a protected prefix, capped at
+	// half the cache. First reads enter just after it, so a long scan
+	// recycles its own pages instead of displacing a hot lookup path.
+	hotTail  *PageFrame
+	hotCount int
+	coldRun  uint64
+	// LRU doubly-linked list, most recent first in each segment.
 	head *PageFrame
 	tail *PageFrame
 }
 
-// pageLoad is published under PageBufferPool.mu. Only a second reader needs
-// a notification channel, so uncontended misses leave done nil.
+// The first reader reserves a nil map entry under PageBufferPool.mu.
+// Only a second reader allocates a pageLoad and notification channel.
 // Waiters reserve a pin on the result before the leader publishes it. They
 // can then take the same buffer even if the leader unpins before they wake.
 type pageLoad struct {
@@ -150,12 +157,37 @@ func (bp *PageBufferPool) put(f *PageFrame) {
 // cached frames are pinned, track the new frame separately until its pins
 // are released. Waiting here could deadlock on a pinned BLOB's overflow.
 func (bp *PageBufferPool) putReadOnly(f *PageFrame) {
-	if len(bp.pages) >= bp.maxPages && bp.evictOne() == nil {
-		bp.transient[f.id] = f
-		return
+	if len(bp.pages) >= bp.maxPages {
+		victim := bp.evictOne()
+		if victim == nil {
+			bp.transient[f.id] = f
+			return
+		}
+		recycleReadOnlyPageBuffer(victim.buf)
+	}
+	// If the working set changes to a cycle larger than the probationary
+	// segment, none of its pages may survive to a second access. After
+	// eight cache volumes of misses, let each admission reclaim one
+	// protected slot until reads start hitting again.
+	if bp.hotTail != nil {
+		if bp.coldRun/8 >= uint64(bp.maxPages) {
+			bp.demoteOldest()
+		} else {
+			bp.coldRun++
+		}
 	}
 	bp.pages[f.id] = f
-	bp.pushFront(f)
+	if last := bp.hotTail; last != nil {
+		f.prev, f.next = last, last.next
+		if f.next != nil {
+			f.next.prev = f
+		} else {
+			bp.tail = f
+		}
+		last.next = f
+	} else {
+		bp.pushFront(f)
+	}
 	if f.pinned == 0 {
 		bp.noEvictable = false
 	}
@@ -170,7 +202,11 @@ func (bp *PageBufferPool) unpin(id PageID) {
 		}
 		return
 	}
-	if f, ok := bp.get(id); ok && f.pinned > 0 {
+	// Releasing a read-only pin is not a second access.
+	if f := bp.pages[id]; f != nil && f.pinned > 0 {
+		if !bp.readOnly {
+			bp.moveToFront(f)
+		}
 		f.pinned--
 		if f.pinned == 0 {
 			if bp.closed {
@@ -187,12 +223,17 @@ func (bp *PageBufferPool) remove(id PageID) {
 	if !ok {
 		return
 	}
-	bp.unlink(f)
-	delete(bp.pages, id)
-	delete(bp.dirty, id)
+	bp.detach(f)
 	if bp.readOnly && f.pinned == 0 {
 		recycleReadOnlyPageBuffer(f.buf)
 	}
+}
+
+// detach transfers ownership of the frame and buffer to the caller.
+func (bp *PageBufferPool) detach(f *PageFrame) {
+	bp.unlink(f)
+	delete(bp.pages, f.id)
+	delete(bp.dirty, f.id)
 }
 
 // markDirty flags f as dirty and records it in the incremental dirty set.
@@ -223,7 +264,7 @@ func (bp *PageBufferPool) evictOne() *PageFrame {
 	}
 	for f := bp.tail; f != nil; f = f.prev {
 		if f.pinned == 0 && !f.dirty {
-			bp.remove(f.id)
+			bp.detach(f)
 			return f
 		}
 	}
@@ -244,6 +285,13 @@ func (bp *PageBufferPool) pushFront(f *PageFrame) {
 }
 
 func (bp *PageBufferPool) unlink(f *PageFrame) {
+	if f.hot {
+		if bp.hotTail == f {
+			bp.hotTail = f.prev
+		}
+		bp.hotCount--
+		f.hot = false
+	}
 	if f.prev != nil {
 		f.prev.next = f.next
 	} else {
@@ -259,8 +307,30 @@ func (bp *PageBufferPool) unlink(f *PageFrame) {
 }
 
 func (bp *PageBufferPool) moveToFront(f *PageFrame) {
+	bp.coldRun = 0
+	if bp.head == f && (!bp.readOnly || f.hot) {
+		return
+	}
 	bp.unlink(f)
 	bp.pushFront(f)
+	if bp.readOnly && bp.maxPages > 1 {
+		f.hot = true
+		bp.hotCount++
+		if bp.hotTail == nil {
+			bp.hotTail = f
+		}
+		if bp.hotCount > bp.maxPages/2 {
+			bp.demoteOldest()
+		}
+	}
+}
+
+// Demotion only shifts the boundary. The former protected tail is
+// already the first node of the probationary segment.
+func (bp *PageBufferPool) demoteOldest() {
+	bp.hotTail.hot = false
+	bp.hotTail = bp.hotTail.prev
+	bp.hotCount--
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -634,42 +704,54 @@ func (p *Pager) readPageCachedRun(id PageID, run *overflowRunRead) ([]byte, erro
 		p.cacheHits.Add(1)
 		return f.buf, nil
 	}
-	if loading := p.pool.loads[id]; loading != nil {
-		if loading.done == nil {
-			loading.done = make(chan struct{})
+	if loading, busy := p.pool.loads[id]; busy {
+		if loading == nil {
+			loading = &pageLoad{done: make(chan struct{})}
+			p.pool.loads[id] = loading
 		}
 		loading.waiters++
-		done := loading.done
 		p.pool.mu.Unlock()
-		<-done
+		<-loading.done
 		if loading.err != nil {
 			return nil, loading.err
 		}
 		p.cacheHits.Add(1)
 		return loading.buf, nil
 	}
-	loading := &pageLoad{}
-	p.pool.loads[id] = loading
+	p.pool.loads[id] = nil
+	// Refill a clean, unpinned frame directly, including non-default
+	// page sizes. It stays detached from the cache throughout ReadAt.
+	var f *PageFrame
+	if p.readOnly && len(p.pool.pages) >= p.pool.maxPages {
+		f = p.pool.evictOne()
+	}
 	p.pool.mu.Unlock()
 
 	// Cache miss — read from file.
 	p.cacheMisses.Add(1)
 	p.pageReads.Add(1)
-	var buf []byte
-	if p.readOnly {
-		buf = takeReadOnlyPageBuffer(p.pageSize)
-	} else {
-		buf = make([]byte, p.pageSize)
+	if f == nil {
+		f = &PageFrame{}
+		if p.readOnly {
+			f.buf = takeReadOnlyPageBuffer(p.pageSize)
+		} else {
+			f.buf = make([]byte, p.pageSize)
+		}
 	}
+	buf := f.buf
 	if err := run.readHead(p, id, buf); err != nil {
 		if p.readOnly {
 			recycleReadOnlyPageBuffer(buf)
 		}
-		p.finishPageLoad(id, loading, nil, err)
+		p.finishPageLoad(id, nil, err)
 		return nil, err
 	}
 	p.pool.mu.Lock()
-	f := &PageFrame{id: id, buf: buf, pinned: 1 + loading.waiters}
+	loading := p.pool.loads[id]
+	f.id, f.pinned = id, 1
+	if loading != nil {
+		f.pinned += loading.waiters
+	}
 	if p.readOnly {
 		p.pool.putReadOnly(f)
 		p.finishPageLoadLocked(id, loading, buf, nil)
@@ -693,19 +775,19 @@ func (p *Pager) readPageCachedRun(id PageID, run *overflowRunRead) ([]byte, erro
 
 // finishPageLoad publishes the result of a cold read. It is split from the
 // locked helper for the error path, where no buffer-pool mutation is pending.
-func (p *Pager) finishPageLoad(id PageID, loading *pageLoad, buf []byte, err error) {
+func (p *Pager) finishPageLoad(id PageID, buf []byte, err error) {
 	p.pool.mu.Lock()
-	p.finishPageLoadLocked(id, loading, buf, err)
+	p.finishPageLoadLocked(id, p.pool.loads[id], buf, err)
 	p.pool.mu.Unlock()
 }
 
 // finishPageLoadLocked must be called with p.pool.mu held. Channel close is
 // the happens-before edge for all pageLoad fields observed by waiters.
 func (p *Pager) finishPageLoadLocked(id PageID, loading *pageLoad, buf []byte, err error) {
-	loading.buf = buf
-	loading.err = err
 	delete(p.pool.loads, id)
-	if loading.done != nil {
+	if loading != nil {
+		loading.buf = buf
+		loading.err = err
 		close(loading.done)
 	}
 }

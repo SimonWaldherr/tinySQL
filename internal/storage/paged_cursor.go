@@ -126,6 +126,24 @@ func (c *PagedRowCursor) FilterNextComponent(prefixBytes int, bounds IndexNextBo
 	}
 }
 
+// NextRowIDs advances an index range into caller-owned scratch space.
+// As with NextBatch, filtered ranges can return no IDs before EOF.
+func (c *PagedRowCursor) NextRowIDs(dst []int64) ([]int64, error) {
+	if c == nil || c.done {
+		return nil, nil
+	}
+	if c.indexName == "" {
+		return nil, fmt.Errorf("row IDs require an index range cursor")
+	}
+	ids, nextKey, nextSkip, done, err := c.backend.page.ScanFilteredIndexRowIDsBatch(
+		c.tenant, c.table, c.indexName, c.startKey, c.endKey, c.resumeKey, c.resumeSkip, dst, c.includeKey)
+	if err != nil {
+		return nil, err
+	}
+	c.resumeKey, c.resumeSkip, c.done = nextKey, nextSkip, done
+	return ids, nil
+}
+
 // NextBatch returns up to limit decoded rows and advances the cursor. A
 // filtered batch can be empty before EOF. Use Done to detect completion.
 func (c *PagedRowCursor) NextBatch(limit int) ([][]any, error) {

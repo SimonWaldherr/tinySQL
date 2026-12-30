@@ -91,6 +91,11 @@ func buildSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (
 				return true, nil
 			}
 		}
+		if env.db.IsReadOnly() && s.Where != nil {
+			if ok, err := planPagedNumericRange(plan, env, metadata, s, colIndex); ok || err != nil {
+				return ok, err
+			}
+		}
 	}
 	return buildLoadedSimpleSelectPlanInto(plan, env, s)
 }

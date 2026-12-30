@@ -126,3 +126,37 @@ func TestFilteredIndexBatchResumesWithinPosting(t *testing.T) {
 		t.Fatalf("got %d rows, want %d", seen, count)
 	}
 }
+
+func TestFilteredIndexBatchIDsAcrossPostings(t *testing.T) {
+	const count = 1100
+	reader := indexedPostingFixture(t, count, 1)
+	var dst [1024]int64
+	var resume []byte
+	var skip, seen int
+	for {
+		ids, next, nextSkip, done, err := reader.ScanFilteredIndexRowIDsBatch(
+			"default", "events", "by_group", nil, nil, resume, skip, dst[:], nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ids) != min(len(dst), count+1-seen) || (len(ids) > 0 && &ids[0] != &dst[0]) {
+			t.Fatalf("expected a batch in caller storage, got %d IDs at %d", len(ids), seen)
+		}
+		for _, id := range ids {
+			if id != int64(seen) {
+				t.Fatalf("ID %d: got %d", seen, id)
+			}
+			seen++
+		}
+		if stats := reader.Pager().CacheStats(); stats.PinnedPages != 0 || stats.TransientFrames != 0 {
+			t.Fatalf("batch retained pages: %+v", stats)
+		}
+		if done {
+			break
+		}
+		resume, skip = next, nextSkip
+	}
+	if seen != count+1 {
+		t.Fatalf("got %d IDs, want %d", seen, count+1)
+	}
+}

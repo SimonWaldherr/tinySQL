@@ -1180,21 +1180,61 @@ func (pb *PageBackend) ScanIndexRowsRangeBatch(tenant, table, indexName string, 
 // following row locators. The predicate runs under the pager lock and must
 // neither retain the key nor call back into the pager.
 func (pb *PageBackend) ScanFilteredIndexRowsRangeBatch(tenant, table, indexName string, startKey, endKey, resumeKey []byte, skipAtResumeKey, limit int, include func([]byte) bool) (rows [][]any, nextKey []byte, nextSkip int, done bool, err error) {
+	nextKey, nextSkip, done, err = pb.scanFilteredIndexBatch(tenant, table, indexName, startKey, endKey, resumeKey, skipAtResumeKey, limit, include, func(lookup *btreeLeafLookup, rowKey []byte) error {
+		var row []any
+		found, err := lookup.visitValue(rowKey, nil, func(encoded []byte, owned bool) error {
+			var err error
+			row, err = pb.decodeRow(encoded, !owned)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("index %s refers to missing row %d", indexName, int64(binary.BigEndian.Uint64(rowKey)))
+		}
+		if rows == nil {
+			rows = make([][]any, 0, limit)
+		}
+		rows = append(rows, row)
+		return nil
+	})
+	if err != nil {
+		return nil, nil, 0, false, err
+	}
+	return rows, nextKey, nextSkip, done, nil
+}
+
+// ScanFilteredIndexRowIDsBatch fills dst with physical row IDs without
+// reading table pages. It has the same resume semantics as the row cursor.
+func (pb *PageBackend) ScanFilteredIndexRowIDsBatch(tenant, table, indexName string, startKey, endKey, resumeKey []byte, skipAtResumeKey int, dst []int64, include func([]byte) bool) (ids []int64, nextKey []byte, nextSkip int, done bool, err error) {
+	ids = dst[:0]
+	nextKey, nextSkip, done, err = pb.scanFilteredIndexBatch(tenant, table, indexName, startKey, endKey, resumeKey, skipAtResumeKey, len(dst), include, func(_ *btreeLeafLookup, rowKey []byte) error {
+		ids = append(ids, int64(binary.BigEndian.Uint64(rowKey)))
+		return nil
+	})
+	if err != nil {
+		return nil, nil, 0, false, err
+	}
+	return ids, nextKey, nextSkip, done, nil
+}
+
+func (pb *PageBackend) scanFilteredIndexBatch(tenant, table, indexName string, startKey, endKey, resumeKey []byte, skipAtResumeKey, limit int, include func([]byte) bool, visit func(*btreeLeafLookup, []byte) error) (nextKey []byte, nextSkip int, done bool, err error) {
 	if limit <= 0 {
-		return nil, nil, 0, false, fmt.Errorf("scan index batch limit must be positive")
+		return nil, 0, false, fmt.Errorf("scan index batch limit must be positive")
 	}
 	if skipAtResumeKey < 0 {
-		return nil, nil, 0, false, fmt.Errorf("scan index batch resume skip must not be negative")
+		return nil, 0, false, fmt.Errorf("scan index batch resume skip must not be negative")
 	}
 	pb.mu.RLock()
 	defer pb.mu.RUnlock()
 
 	entry, err := pb.catalog.GetEntry(tenant, table)
 	if err != nil {
-		return nil, nil, 0, false, err
+		return nil, 0, false, err
 	}
 	if entry == nil {
-		return nil, nil, 0, false, fmt.Errorf("scan index rows: no such table %s/%s", tenant, table)
+		return nil, 0, false, fmt.Errorf("scan index rows: no such table %s/%s", tenant, table)
 	}
 	var index *IndexInfo
 	for i := range entry.Indexes {
@@ -1204,7 +1244,7 @@ func (pb *PageBackend) ScanFilteredIndexRowsRangeBatch(tenant, table, indexName 
 		}
 	}
 	if index == nil || index.RootPageID == InvalidPageID {
-		return nil, nil, 0, false, fmt.Errorf("range index %s is missing", indexName)
+		return nil, 0, false, fmt.Errorf("range index %s is missing", indexName)
 	}
 
 	start := startKey
@@ -1212,13 +1252,13 @@ func (pb *PageBackend) ScanFilteredIndexRowsRangeBatch(tenant, table, indexName 
 	if resuming {
 		start = resumeKey
 	}
-	rows = make([][]any, 0, limit)
 	indexTree := NewBTree(pb.pager, index.RootPageID)
 	lookup := btreeLeafLookup{tree: *NewBTree(pb.pager, entry.RootPageID)}
 	defer lookup.close()
 	var scanErr error
 	full := false
 	visited := 0
+	emitted := 0
 	err = indexTree.ScanRange(start, endKey, func(key, value []byte) bool {
 		if include != nil {
 			// A sparse window may reject millions of keys. Yield to the
@@ -1247,22 +1287,11 @@ func (pb *PageBackend) ScanFilteredIndexRowsRangeBatch(tenant, table, indexName 
 		// position. Unselected locators need no decoded slice.
 		for rowPos := rowStart; rowPos < len(ids)/8; rowPos++ {
 			rowKey := ids[rowPos*8 : rowPos*8+8]
-			var row []any
-			found, getErr := lookup.visitValue(rowKey, nil, func(encoded []byte, owned bool) error {
-				var err error
-				row, err = pb.decodeRow(encoded, !owned)
-				return err
-			})
-			if getErr != nil {
-				scanErr = getErr
+			if scanErr = visit(&lookup, rowKey); scanErr != nil {
 				return false
 			}
-			if !found {
-				scanErr = fmt.Errorf("index %s refers to missing row %d", indexName, int64(binary.BigEndian.Uint64(rowKey)))
-				return false
-			}
-			rows = append(rows, row)
-			if len(rows) == limit {
+			emitted++
+			if emitted == limit {
 				nextKey = append(nextKey[:0], key...)
 				nextSkip = rowPos + 1
 				full = true
@@ -1272,12 +1301,12 @@ func (pb *PageBackend) ScanFilteredIndexRowsRangeBatch(tenant, table, indexName 
 		return true
 	})
 	if scanErr != nil {
-		return nil, nil, 0, false, scanErr
+		return nil, 0, false, scanErr
 	}
 	if err != nil {
-		return nil, nil, 0, false, err
+		return nil, 0, false, err
 	}
-	return rows, nextKey, nextSkip, !full, nil
+	return nextKey, nextSkip, !full, nil
 }
 
 func (pb *PageBackend) lookupIndexRowsLocked(tableRoot, indexRoot PageID, indexName string, key []byte) ([][]any, bool, error) {

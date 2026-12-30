@@ -128,10 +128,11 @@ writes the copies with no engine lock held. The other table-file modes (paged in
 SQLite) still write the live table and need the caller to keep writers out. Two
 opt-in options address the remaining costs: `SkipSearchIndexPersistence` keeps the
 search-index images out of the table files, and `RowBlockFiles` writes the rows as
-independent, checksummed blocks of about 32 MB, which removes the 8 GiB limit for
+independent, checksummed blocks targeting 2 MiB each, which removes the 8 GiB limit for
 the rows (disk, hybrid and index modes only).
 
-Ordinary frames up to 64 MiB are read into one exact-sized buffer. In hybrid
+Readers reuse buffers for frames up to 64 MiB, rounding larger allocations
+within this range up to the next 8 KiB boundary. In hybrid
 mode, publishing a saved snapshot charges only growth in the resident table's
 estimated size. The snapshot path never invokes an eviction callback to save
 a second live image of the table.
@@ -308,7 +309,7 @@ packed vector column), so about 22 GB at a million rows before any transient cop
 the vectors alone are 6.1 GB in the row cells and another 6.1 GB in the packed
 column at that size. A `Sync` needs memory in addition to the table itself: the
 encoded table (in the classic layout one message of the uncompressed encoding's size;
-with row blocks at most 2 x `GOMAXPROCS` blocks of about 32 MB, but the header with
+with row blocks up to two blocks per worker targeting 2 MiB each, but the header with
 the images is still one message), a deep copy of the search-index images unless
 `SkipSearchIndexPersistence` is set, and 24 bytes of row header per row. A cold
 rebuild of the flat cache adds the packed column again while searches still hold the

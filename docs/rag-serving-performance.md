@@ -10,6 +10,11 @@ several embedded databases and when SQL qualifies the final hit rows. They also
 fix document identity and authorization edge cases. SQL signatures, result
 columns, ranking algorithms, and persisted index formats are unchanged.
 
+For exact search over a corpus that exceeds RAM, see the
+[read-only paged vector scan](memory-optimization.md#queries-larger-than-memory).
+Each uncached query reads the corpus sequentially. Budget for page reads and
+the largest stored row when sizing a deployment.
+
 ## Cache identity across databases
 
 Vector-column, IVF, HNSW, context-index, and optional result-cache keys include

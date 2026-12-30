@@ -70,7 +70,10 @@ const maxReusableFrameBytes = 64 << 20
 // rowBlockWorkers the number of encode/decode workers. Variables so that tests
 // can force many tiny blocks and fixed worker counts.
 var (
-	rowBlockTargetBytes = 32 << 20
+	// Leave room for GOB's per-cell type descriptors. Large GOB messages
+	// require a growing decode buffer in addition to the verified frame
+	// and decoded rows. Each worker may also retain a second frame.
+	rowBlockTargetBytes = 2 << 20
 	// rowBlockMaxRows caps the rows of one block whatever their estimated size,
 	// so that a table of rows the estimate undervalues cannot put its whole
 	// content into one message.
@@ -80,11 +83,12 @@ var (
 	}
 )
 
-// A writer can have two target-sized frames per worker in flight, plus
-// gob scratch and the source rows. Budget a quarter of the soft limit for
-// the frame window. Individual wide rows can exceed the target.
+// Older files commonly have 32 MiB blocks. Keep the concurrency budget
+// independent of the current writer's target so loading such a file still
+// reserves headroom for GOB scratch, concurrent frames and the table.
 func rowBlockWorkerCount(cpus int, limit int64) int {
-	return int(max(1, min(int64(cpus), limit/8/int64(rowBlockTargetBytes))))
+	const bytesPerWorker = 256 << 20
+	return int(max(1, min(int64(cpus), limit/bytesPerWorker)))
 }
 
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
@@ -161,7 +165,14 @@ func splitRowBlocksBounded(rows [][]any, target, maxRows int) []rowSpan {
 	var spans []rowSpan
 	start, acc := 0, 0
 	for i, r := range rows {
-		acc += estimateRowBytes(r)
+		// Start a new block before a wide row would spill past the
+		// target. An oversized row then occupies a block of its own.
+		size := estimateRowBytes(r)
+		if i > start && size > target-acc {
+			spans = append(spans, rowSpan{start, i})
+			start, acc = i, 0
+		}
+		acc += size
 		if acc >= target || i+1-start >= maxRows {
 			spans = append(spans, rowSpan{start, i + 1})
 			start, acc = i+1, 0
@@ -427,7 +438,15 @@ func readFrameInto(r io.Reader, binding, reuse []byte) ([]byte, uint32, error) {
 		if n <= uint64(cap(reuse)) {
 			payload = reuse[:int(n)]
 		} else {
-			payload = make([]byte, int(n))
+			// Small differences in GOB integer widths or compression
+			// should not force another multi-megabyte allocation.
+			size := int(n)
+			capacity := size
+			if size >= 64<<10 {
+				const unit = 8 << 10
+				capacity = (size + unit - 1) &^ (unit - 1)
+			}
+			payload = make([]byte, size, capacity)
 		}
 		if read, err := io.ReadFull(r, payload); err != nil {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {

@@ -413,8 +413,7 @@ func TestPagerConcurrentColdReadError(t *testing.T) {
 		const id PageID = 9
 		p := &Pager{pool: newPageBufferPool(1, true)}
 		// Hold the leader at the I/O boundary until both readers are waiting.
-		load := &pageLoad{}
-		p.pool.loads[id] = load
+		p.pool.loads[id] = nil
 		errs := make(chan error, 2)
 		for range 2 {
 			go func() {
@@ -423,10 +422,14 @@ func TestPagerConcurrentColdReadError(t *testing.T) {
 			}()
 		}
 		synctest.Wait()
+		load := p.pool.loads[id]
+		if load == nil {
+			t.Fatal("no readers joined the pending load")
+		}
 		if load.waiters != 2 || load.done == nil {
 			t.Fatalf("expected two waiting readers, got %d", load.waiters)
 		}
-		p.finishPageLoad(id, load, nil, os.ErrClosed)
+		p.finishPageLoad(id, nil, os.ErrClosed)
 		for range 2 {
 			if err := <-errs; !errors.Is(err, os.ErrClosed) {
 				t.Fatalf("waiter got %v, want closed error", err)

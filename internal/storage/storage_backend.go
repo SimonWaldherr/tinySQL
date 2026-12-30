@@ -291,7 +291,7 @@ type StorageConfig struct {
 
 	// RowBlockFiles writes table files in the row-block layout instead of one
 	// GOB message per table: a header (schema, indexes, statistics) followed by
-	// independent, CRC-checked blocks of rows of about 32 MB each, encoded on
+	// independent, CRC-checked blocks targeting 2 MiB of rows each, encoded on
 	// several cores and decoded in parallel on load. It removes the 8 GiB limit
 	// encoding/gob puts on a single message (a table file of that size could
 	// neither be written nor read) and the whole-table buffer the single message

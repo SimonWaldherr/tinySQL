@@ -101,35 +101,38 @@ func buildStreamingSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *
 		plan.residualFilter = residual
 		plan.coveringIndex = projectionsCoveredByIndex(plan.projs, idx, metadata)
 	} else if rangePlan, haveRange := selectRangeIndexWithBounds(metadata, plan.colIndex, s.Where, pagedStreamRangeBounds); haveRange {
-		prefix := append([]any(nil), rangePlan.prefix...)
-		prefixKey := storage.CanonicalIndexKey(prefix)
-		if rangePlan.lo.Absent {
-			source.startKey = prefixKey
-		} else {
-			source.startKey = storage.CanonicalIndexKey(append(prefix, rangePlan.lo.Value))
-		}
-		if rangePlan.hi.Absent {
-			source.endKey = append(append([]byte(nil), prefixKey...), 0xff)
-		} else {
-			end := storage.CanonicalIndexKey(append(prefix, rangePlan.hi.Value))
-			source.endKey = append(end, 0xff)
-		}
-		source.indexName = rangePlan.index.Name
-		source.prefixBytes = len(prefixKey)
-		source.next = rangePlan.next
-		plan.scanType = "PAGED INDEX RANGE SCAN"
-		plan.indexName = rangePlan.index.Name
-		plan.indexPredicates = rangePlan.predicates
-		// Bounds deliberately include exclusive endpoints; raw WHERE evaluation
-		// removes them and preserves SQL semantics without fragile byte-key
-		// successor arithmetic.
-		plan.residualFilter = true
-		plan.coveringIndex = projectionsCoveredByIndex(plan.projs, rangePlan.index, metadata)
+		source.setRange(plan, rangePlan)
 	} else {
 		plan.scanType = "PAGED TABLE SCAN"
 	}
 	plan.pagedSource = source
 	return true, nil
+}
+
+// Bounds deliberately include exclusive endpoints. Recheck the full WHERE
+// after decoding each candidate, before counting it toward OFFSET or LIMIT.
+func (source *pagedSimpleSelectSource) setRange(plan *simpleSelectPlan, r *rangeIndexPlan) {
+	prefix := append([]any(nil), r.prefix...)
+	prefixKey := storage.CanonicalIndexKey(prefix)
+	if r.lo.Absent {
+		source.startKey = prefixKey
+	} else {
+		source.startKey = storage.CanonicalIndexKey(append(prefix, r.lo.Value))
+	}
+	if r.hi.Absent {
+		source.endKey = append(append([]byte(nil), prefixKey...), 0xff)
+	} else {
+		end := storage.CanonicalIndexKey(append(prefix, r.hi.Value))
+		source.endKey = append(end, 0xff)
+	}
+	source.indexName = r.index.Name
+	source.prefixBytes = len(prefixKey)
+	source.next = r.next
+	plan.scanType = "PAGED INDEX RANGE SCAN"
+	plan.indexName = r.index.Name
+	plan.indexPredicates = r.predicates
+	plan.residualFilter = true
+	plan.coveringIndex = projectionsCoveredByIndex(plan.projs, r.index, plan.table)
 }
 
 // Read-only paged tables expose no rows for profiling. Only use numeric

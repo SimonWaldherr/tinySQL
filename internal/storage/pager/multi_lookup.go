@@ -34,14 +34,29 @@ func (pb *PageBackend) ResolveUniqueKeys(ctx context.Context, indexRoot PageID, 
 // ReadIndexRows follows a batch of physical locators in caller order. Inline
 // BLOBs are detached before the lookup releases its current leaf.
 func (pb *PageBackend) ReadIndexRows(tableRoot PageID, name string, ids []int64, decodeJSON func(string) (any, bool)) ([][]any, error) {
+	return pb.readRows(context.Background(), tableRoot, name, ids, pb.config.CompactIntegerRows, decodeJSON)
+}
+
+// ReadTableRows resolves IDs from a table scan, preserving unique integer keys.
+func (pb *PageBackend) ReadTableRows(ctx context.Context, tableRoot PageID, name string, ids []int64, hasUnique bool) ([][]any, error) {
+	return pb.readRows(ctx, tableRoot, name, ids, pb.config.CompactIntegerRows || hasUnique, nil)
+}
+
+func (pb *PageBackend) readRows(ctx context.Context, tableRoot PageID, name string, ids []int64, exactIntegers bool, decodeJSON func(string) (any, bool)) ([][]any, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
 	pb.mu.RLock()
 	defer pb.mu.RUnlock()
 	lookup := btreeLeafLookup{tree: *NewBTree(pb.pager, tableRoot)}
 	defer lookup.close()
 	rows := make([][]any, len(ids))
 	for i, id := range ids {
+		if i != 0 && i%64 == 0 && ctx != nil && ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
 		_, err := lookup.visitIndexedRow(id, name, nil, func(encoded []byte, owned bool) error {
-			row, err := unmarshalRowWithJSON(encoded, !owned, nil, pb.config.CompactIntegerRows, decodeJSON)
+			row, err := unmarshalRowWithJSON(encoded, !owned, nil, exactIntegers, decodeJSON)
 			rows[i] = row
 			return err
 		})

@@ -50,11 +50,13 @@ in decimal bytes to override a budget. Zero disables retention for that
 cache. These are estimates for retained data. Tables, active builds,
 queries and the optional result cache can use additional memory.
 
-For [row-block files](storage-guide.md) with the default 32 MiB block
-target, reads and writes use at most
-one worker per 256 MiB of soft limit, with a minimum of one. A single
-reader reuses one payload buffer. Block boundaries and checksums remain
-independent of worker count. A large row can still exceed the target.
+New [row-block files](storage-guide.md) target 2 MiB of estimated row data
+per block. A larger row gets a block of its own. Readers still accept older
+32 MiB blocks, so reads and writes use at most one worker per 256 MiB of
+soft limit, with a minimum of one. A single reader reuses one payload
+buffer. Block boundaries and checksums remain independent of worker count.
+These blocks reduce temporary memory during serialization. Loading a table
+in `disk`, `index` or `hybrid` mode still needs space for its decoded rows.
 
 ### Measuring the trade-off
 
@@ -100,6 +102,93 @@ with one Go CPU and `GOMEMLIMIT=192MiB`. Times measure process CPU usage
 (user plus system) to limit the effect of scheduling delays. Compare them
 within this table. The Go benchmarks above report elapsed time. Allocation
 figures come from three alternating runs of ten operations each.
+
+## Queries larger than memory
+
+Open an existing artifact with
+`file:./corpus?mode=paged_index&read_only=1&max_memory_bytes=2MiB`.
+The cache budget covers pager frames and the table pool. Leave space for
+catalog metadata, active queries, large individual rows and returned results.
+The operating system may cache file contents separately.
+
+For numeric map coordinates, build a composite index on `(kind, x, y)`
+before publishing the artifact. Use a constant prefix and a bounded range.
+
+```sql
+SELECT id FROM points
+WHERE kind = 'poi' AND x BETWEEN 25 AND 74 AND y BETWEEN 40 AND 42
+ORDER BY id DESC LIMIT 10;
+```
+
+Simple queries projecting source columns can scan eligible numeric index
+ranges, fetch candidate rows in batches and recheck the SQL predicate.
+An optional single ordering column and a limit keep only the best
+`LIMIT + OFFSET` matches. Without a limit the result can still be large.
+Physical row order breaks ties.
+
+For exact vector search over the same storage mode, keep the requested
+number of neighbors small.
+
+```sql
+SELECT id, _vec_distance
+FROM VEC_SEARCH('chunks', 'embedding', '[1,0,0]', 10, 'cosine')
+ORDER BY _vec_rank;
+```
+
+Each uncached flat search scans encoded rows in B+Tree order and ranks
+vectors as it goes. Only the winners are fetched as full rows. Packed
+float32 BLOBs, native vectors and legacy text vectors use the existing
+distance metrics. The ranking heap grows with the requested neighbor
+count. A cache hit reuses row IDs and reads just the winning rows.
+
+This path also serves `VEC_TOP_K` and vector-only `RAG_SEARCH` without
+prefilters or context expansion. Writable databases, resident tables,
+hybrid retrieval and IVF/HNSW use the regular paths. These can still
+require memory for the entire table and its derived indexes.
+
+### Read-only benchmark
+
+The following measurements used an Apple M2 Max, Go 1.27.5, two Go CPUs
+and a 2 MiB database cache. The test fixtures were written locally before
+reopening for reads. The OS file cache was warm. Timings are indicative
+because host load varied.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| 1 million packed vectors, peak process RSS | 659.3 MiB | 33.1 MiB |
+| Top 10 by cosine, allocated bytes per query | 642,835,456 | 296,045 |
+| Top 10 by cosine, elapsed time per query | 2.04 s | 407 ms |
+| Map window, allocated bytes on first query | 30,250,064 | 1,445,088 |
+| Map window, full table loads | 1 | 0 |
+
+The vector comparison used `08afbf0` and the same benchmark in separate
+processes with `GOMEMLIMIT=96MiB`. Each ran three different queries over
+64-dimensional float32 vectors with 256 bytes of text per row. Peak RSS
+includes building the fixture in batches. The Go soft limit can be exceeded
+when live data remains reachable. The map query above selected 10 out of
+150 matches among 100,000 points. Its control used the earlier planner
+with the same pager.
+
+```sh
+TINYSQL_BENCH_MILLION=1 GOMAXPROCS=2 GOMEMLIMIT=96MiB go test ./benchmarks \
+  -run '^$' -bench '^BenchmarkPagedVectorSearch$' -benchtime=3x -benchmem
+GOMAXPROCS=2 go test ./internal/engine \
+  -run '^$' -bench '^BenchmarkPagedNumericRangeOrdered$' -benchtime=1x -benchmem
+```
+
+### Row-block working memory
+
+With 16,384 IDs and 1 KiB BLOBs, the smaller blocks reduced peak process
+RSS from 115.2 to 62.4 MiB. Read allocations fell from 79.7 to 40.4 MB
+per operation and write allocations from 119.9 to 88.4 MB. Writing more
+blocks took longer in this test, from 62.9 to 80.7 ms. These are medians
+of five alternating process runs per revision with a warm file cache.
+Use a fresh process for each peak RSS measurement.
+
+```sh
+GOMAXPROCS=2 GOMEMLIMIT=96MiB go test ./internal/storage \
+  -run '^$' -bench '^BenchmarkRowBlockWorkingSet$' -benchtime=10x -benchmem
+```
 
 ## Measure allocation and retention separately
 

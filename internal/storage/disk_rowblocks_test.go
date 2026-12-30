@@ -127,6 +127,28 @@ func BenchmarkRowBlockReadFrame(b *testing.B) {
 	}
 }
 
+func TestRowBlockReaderReusesSlightlyLargerFrame(t *testing.T) {
+	var frames bytes.Buffer
+	const size = 1<<16 + 1
+	for i := range 3 {
+		p := bytes.Repeat([]byte{byte(i + 1)}, size+i*19)
+		if _, err := writeFrame(&frames, blockBinding(42, i), p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf []byte
+	for i := range 3 {
+		p, _, err := readFrameInto(&frames, blockBinding(42, i), buf)
+		if err != nil || len(p) != size+i*19 || p[len(p)-1] != byte(i+1) {
+			t.Fatalf("frame %d: size=%d err=%v", i, len(p), err)
+		}
+		if i > 0 && &p[0] != &buf[:1][0] {
+			t.Fatal("allocated another frame for a small increase in width")
+		}
+		buf = reusableFramePayload(p)
+	}
+}
+
 func BenchmarkRowBlockLargeTable(b *testing.B) {
 	const rowCount, blobBytes = 1 << 16, 2 << 10
 	// About 16 payload blocks per read or write. Two workers keep the
@@ -782,6 +804,18 @@ func TestRowBlockSplitHonoursNestedCellsAndRowCap(t *testing.T) {
 	}
 	if covered != 50 || spans[0].start != 0 || spans[len(spans)-1].end != 50 {
 		t.Fatalf("blocks %v do not cover the rows", spans)
+	}
+}
+
+func TestRowBlockSplitBeforeWideRow(t *testing.T) {
+	const target = 100
+	var rows [][]any
+	for _, estimated := range []int{40, 60, 55, 60, 200, 30, 70} {
+		rows = append(rows, []any{make([]byte, estimated-10)})
+	}
+	want := []rowSpan{{0, 2}, {2, 3}, {3, 4}, {4, 5}, {5, 7}}
+	if got := splitRowBlocks(rows, target); !reflect.DeepEqual(got, want) {
+		t.Fatalf("block spans %v, want %v", got, want)
 	}
 }
 
