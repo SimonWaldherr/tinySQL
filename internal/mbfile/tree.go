@@ -24,7 +24,7 @@ func (f *file) node(ctx context.Context, id uint32, index bool) (node, error) {
 	}
 	tag := h[0]
 	if (index && tag != 2 && tag != 10) || (!index && tag != 5 && tag != 13) {
-		return node{}, corrupt
+		return node{}, errCorrupt
 	}
 	t := node{page: p, count: int(be.Uint16(h[3:])), index: index, interior: tag < 8}
 	start := 8
@@ -32,11 +32,11 @@ func (f *file) node(ctx context.Context, id uint32, index bool) (node, error) {
 		start = 12
 		t.right = be.Uint32(h[8:])
 		if t.right == 0 {
-			return node{}, corrupt
+			return node{}, errCorrupt
 		}
 	}
 	if start+2*t.count > len(h) {
-		return node{}, corrupt
+		return node{}, errCorrupt
 	}
 	t.pointers = h[start : start+2*t.count]
 	t.firstCell = len(p) - len(h) + start + 2*t.count
@@ -46,14 +46,14 @@ func (f *file) node(ctx context.Context, id uint32, index bool) (node, error) {
 func (t node) cell(i int) (uint32, []byte, error) {
 	off := int(be.Uint16(t.pointers[2*i:]))
 	if off < t.firstCell || off >= len(t.page) {
-		return 0, nil, corrupt
+		return 0, nil, errCorrupt
 	}
 	b := t.page[off:]
 	if !t.interior {
 		return 0, b, nil
 	}
 	if len(b) < 5 || be.Uint32(b) == 0 {
-		return 0, nil, corrupt
+		return 0, nil, errCorrupt
 	}
 	return be.Uint32(b), b[4:], nil
 }
@@ -112,7 +112,7 @@ func (f *file) find(ctx context.Context, id uint32, index bool, cols int, key ..
 				}
 				for j, k := range key {
 					if k.kind != r[j].kind {
-						return record{}, false, corrupt
+						return record{}, false, errCorrupt
 					}
 					if k.kind == 'i' {
 						order = cmp.Compare(r[j].i, k.i)
@@ -156,7 +156,7 @@ func (f *file) find(ctx context.Context, id uint32, index bool, cols int, key ..
 		}
 		id = next
 	}
-	return record{}, false, corrupt
+	return record{}, false, errCorrupt
 }
 
 // Only the schema and the small metadata table are scanned.
@@ -165,7 +165,7 @@ func (f *file) scan(ctx context.Context, root uint32, visit func(record) error) 
 	var walk func(uint32, int) error
 	walk = func(id uint32, depth int) error {
 		if depth >= 32 || seen[id] || len(seen) >= 4096 {
-			return corrupt
+			return errCorrupt
 		}
 		seen[id] = true
 		t, err := f.node(ctx, id, false)

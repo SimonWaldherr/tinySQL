@@ -8,7 +8,7 @@ import (
 	"sync"
 )
 
-var unsupported = errors.New("mbtiles: unsupported layout, use sqliteimport for other schemas")
+var errUnsupported = errors.New("mbtiles: unsupported layout, use sqliteimport for other schemas")
 
 type Reader struct {
 	mu                        sync.Mutex
@@ -30,7 +30,7 @@ func Open(ctx context.Context, path string) (*Reader, error) {
 	}
 	r := &Reader{f: f, metadata: make(map[string]string)}
 	if err = r.schema(ctx); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	return r, nil
@@ -47,7 +47,7 @@ func (r *Reader) schema(ctx context.Context) error {
 			return nil
 		}
 		if row[3].kind != 'i' || row[3].i < 0 || row[3].i > int64(r.f.pages) {
-			return corrupt
+			return errCorrupt
 		}
 		root := uint32(row[3].i)
 		sql := strings.Join(strings.Fields(strings.ToLower(string(row[4].b))), " ")
@@ -66,12 +66,12 @@ func (r *Reader) schema(ctx context.Context) error {
 		switch name {
 		case "metadata":
 			if sql != "create table metadata(name text,value text)" && sql != "create table metadata(name text primary key,value text)" {
-				return unsupported
+				return errUnsupported
 			}
 			meta = root
 		case "map", "tiles":
 			if r.rows != 0 || direct {
-				return unsupported
+				return errUnsupported
 			}
 			switch sql {
 			case "create table map(" + xyz + "tile_id integer,primary key" + keys + ") without rowid":
@@ -83,7 +83,7 @@ func (r *Reader) schema(ctx context.Context) error {
 				r.flat = true
 				r.rows = root
 			default:
-				return unsupported
+				return errUnsupported
 			}
 		case "images":
 			switch sql {
@@ -91,7 +91,7 @@ func (r *Reader) schema(ctx context.Context) error {
 				ipk = true
 			case "create table images(tile_data blob,tile_id text)":
 			default:
-				return unsupported
+				return errUnsupported
 			}
 			r.images = root
 		}
@@ -101,7 +101,7 @@ func (r *Reader) schema(ctx context.Context) error {
 		return err
 	}
 	if r.coords == 0 || (!direct && r.rows == 0) || (!r.flat && (r.images == 0 || ipk != direct || (!ipk && r.ids == 0))) {
-		return unsupported
+		return errUnsupported
 	}
 	if meta == 0 {
 		return nil
@@ -110,11 +110,11 @@ func (r *Reader) schema(ctx context.Context) error {
 	return r.f.scan(ctx, meta, func(row record) error {
 		budget -= len(row[0].b) + len(row[1].b) + 64
 		if budget < 0 || row[0].kind != 't' || row[1].kind != 't' {
-			return corrupt
+			return errCorrupt
 		}
 		k := string(row[0].b)
 		if _, ok := r.metadata[k]; ok {
-			return corrupt
+			return errCorrupt
 		}
 		r.metadata[k] = string(row[1].b)
 		return nil
@@ -158,14 +158,14 @@ func (r *Reader) LookupTile(ctx context.Context, z, x, y int) ([]byte, bool, err
 	}
 	if r.rows != 0 {
 		if row[3].kind != 'i' {
-			return nil, false, corrupt
+			return nil, false, errCorrupt
 		}
 		row, ok, err = r.f.find(ctx, r.rows, false, 4, row[3])
 		if err != nil {
 			return nil, false, err
 		}
 		if !ok || row[0].kind != 'i' || row[1].kind != 'i' || row[2].kind != 'i' || row[0].i != a.i || row[1].i != b.i || row[2].i != c.i {
-			return nil, false, corrupt
+			return nil, false, errCorrupt
 		}
 	}
 	data := row[3]
@@ -173,31 +173,31 @@ func (r *Reader) LookupTile(ctx context.Context, z, x, y int) ([]byte, bool, err
 		id := row[3]
 		if r.rows != 0 {
 			if id.kind != 't' {
-				return nil, false, corrupt
+				return nil, false, errCorrupt
 			}
 			idx, found, e := r.f.find(ctx, r.ids, true, 2, id)
 			if e != nil {
 				return nil, false, e
 			}
 			if !found {
-				return nil, false, corrupt
+				return nil, false, errCorrupt
 			}
 			id = idx[1]
 		}
 		if id.kind != 'i' {
-			return nil, false, corrupt
+			return nil, false, errCorrupt
 		}
 		image, found, e := r.f.find(ctx, r.images, false, 2, id)
 		if e != nil {
 			return nil, false, e
 		}
 		if !found || r.rows != 0 && (image[1].kind != 't' || string(image[1].b) != string(row[3].b)) {
-			return nil, false, corrupt
+			return nil, false, errCorrupt
 		}
 		data = image[0]
 	}
 	if data.kind != 'b' || len(data.b) == 0 {
-		return nil, false, corrupt
+		return nil, false, errCorrupt
 	}
 	if data.owned {
 		return data.b[:len(data.b):len(data.b)], true, nil

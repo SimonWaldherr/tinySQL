@@ -13,7 +13,7 @@ func TestBrokenPages(t *testing.T) {
 		be.PutUint32(p[8:], 2)
 		be.PutUint16(p[12:], 511)
 		f := file{size: 512, pages: 2, cache: []page{{id: 2, data: p}}}
-		if _, _, err := f.find(t.Context(), 2, tag == 2 || tag == 10, 2, integer(1)); !errors.Is(err, corrupt) {
+		if _, _, err := f.find(t.Context(), 2, tag == 2 || tag == 10, 2, integer(1)); !errors.Is(err, errCorrupt) {
 			t.Fatalf("tag=%d: %v", tag, err)
 		}
 	}
@@ -25,7 +25,7 @@ func TestOverflowCycle(t *testing.T) {
 	f := file{size: 512, pages: 2, cache: []page{{id: 2, data: b}}}
 	local := make([]byte, 43)
 	be.PutUint32(local[39:], 2)
-	if _, err := f.payload(t.Context(), local, 1010, false); !errors.Is(err, corrupt) {
+	if _, err := f.payload(t.Context(), local, 1010, false); !errors.Is(err, errCorrupt) {
 		t.Fatal(err)
 	}
 }

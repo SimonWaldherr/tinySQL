@@ -9,7 +9,7 @@ import (
 	"os"
 )
 
-var corrupt = errors.New("mbtiles: invalid database page or record")
+var errCorrupt = errors.New("mbtiles: invalid database page or record")
 var be = binary.BigEndian
 
 type page struct {
@@ -39,7 +39,7 @@ func openFile(path string) (*file, error) {
 		return nil, err
 	}
 	if !st.Mode().IsRegular() {
-		return nil, corrupt
+		return nil, errCorrupt
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -47,7 +47,7 @@ func openFile(path string) (*file, error) {
 	}
 	var h [100]byte
 	if _, err = f.ReadAt(h[:], 0); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	size := int(be.Uint16(h[16:]))
@@ -58,13 +58,13 @@ func openFile(path string) (*file, error) {
 	if string(h[:16]) != "SQLite format 3\x00" || size < 512 || size&(size-1) != 0 ||
 		h[19] < 1 || h[19] > 2 || string(h[20:24]) != "\x00\x40\x20\x20" || be.Uint32(h[56:]) != 1 ||
 		st.Size()%int64(size) != 0 || st.Size()/int64(size) > 0xfffffffe {
-		f.Close()
-		return nil, corrupt
+		_ = f.Close()
+		return nil, errCorrupt
 	}
 	count := uint32(st.Size() / int64(size))
 	if be.Uint32(h[24:]) == be.Uint32(h[92:]) && be.Uint32(h[28:]) != 0 && be.Uint32(h[28:]) != count {
-		f.Close()
-		return nil, corrupt
+		_ = f.Close()
+		return nil, errCorrupt
 	}
 	return &file{File: f, size: size, pages: count, cache: make([]page, (4<<20)/size)}, nil
 }
@@ -74,7 +74,7 @@ func (f *file) get(ctx context.Context, id uint32) ([]byte, error) {
 		return nil, err
 	}
 	if id == 0 || id > f.pages {
-		return nil, corrupt
+		return nil, errCorrupt
 	}
 	slot := &f.cache[id%uint32(len(f.cache))]
 	if slot.id != id {
@@ -99,13 +99,13 @@ func number(b []byte) (uint64, []byte, error) {
 			return v, b[i+1:], nil
 		}
 	}
-	return 0, nil, corrupt
+	return 0, nil, errCorrupt
 }
 
 // Table leaves and index cells have different local payload limits.
 func (f *file) payload(ctx context.Context, b []byte, n uint64, index bool) ([]byte, error) {
 	if n == 0 || n > 32<<20 || n > uint64(f.pages)*uint64(f.size) {
-		return nil, corrupt
+		return nil, errCorrupt
 	}
 	limit := f.size - 35
 	if index {
@@ -113,7 +113,7 @@ func (f *file) payload(ctx context.Context, b []byte, n uint64, index bool) ([]b
 	}
 	if int(n) <= limit {
 		if int(n) > len(b) {
-			return nil, corrupt
+			return nil, errCorrupt
 		}
 		return b[:n], nil
 	}
@@ -123,14 +123,14 @@ func (f *file) payload(ctx context.Context, b []byte, n uint64, index bool) ([]b
 		local = minLocal
 	}
 	if len(b) < local+4 {
-		return nil, corrupt
+		return nil, errCorrupt
 	}
 	id := be.Uint32(b[local:])
 	data := make([]byte, n)
 	pos := copy(data, b[:local])
 	for pos < len(data) {
 		if id < 2 {
-			return nil, corrupt
+			return nil, errCorrupt
 		}
 		p, err := f.get(ctx, id)
 		if err != nil {
@@ -140,7 +140,7 @@ func (f *file) payload(ctx context.Context, b []byte, n uint64, index bool) ([]b
 		pos += copy(data[pos:], p[4:])
 	}
 	if id != 0 {
-		return nil, corrupt
+		return nil, errCorrupt
 	}
 	return data, nil
 }
@@ -157,7 +157,7 @@ func decode(b []byte, cols int) (record, error) {
 	var r record
 	n, h, err := number(b)
 	if err != nil || n > uint64(len(b)) || int(n) < len(b)-len(h) {
-		return r, corrupt
+		return r, errCorrupt
 	}
 	h = h[:int(n)-(len(b)-len(h))]
 	b = b[n:]
@@ -172,7 +172,7 @@ func decode(b []byte, cols int) (record, error) {
 		case t <= 6:
 			size := [7]int{0, 1, 2, 3, 4, 6, 8}[t]
 			if len(b) < size {
-				return r, corrupt
+				return r, errCorrupt
 			}
 			x := int64(int8(b[0]))
 			for _, c := range b[1:size] {
@@ -185,16 +185,16 @@ func decode(b []byte, cols int) (record, error) {
 		case t >= 12:
 			size := (t - 12) / 2
 			if size > uint64(len(b)) {
-				return r, corrupt
+				return r, errCorrupt
 			}
 			r[i] = value{kind: "bt"[t%2], b: b[:size]}
 			b = b[size:]
 		default:
-			return r, corrupt
+			return r, errCorrupt
 		}
 	}
 	if len(h) != 0 || len(b) != 0 {
-		return r, corrupt
+		return r, errCorrupt
 	}
 	return r, nil
 }
