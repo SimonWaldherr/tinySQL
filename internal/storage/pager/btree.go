@@ -897,6 +897,7 @@ func (bt *BTree) scanRangeWithScratch(startKey, endKey []byte, selectKey func([]
 			leafWindow = new(pageReadWindow)
 		}
 		leafWindow.highest = leafID
+		leafWindow.batchCRC = true
 		defer func() {
 			// No leaf view outlives the callback. Reset both the range and
 			// its high-water mark before reuse, including on early return.
@@ -1090,9 +1091,25 @@ var scanLeafWindows sync.Pool
 // can share one physical read while unrelated pages stay on the normal pager
 // path. Verify the CRC of each page the caller consumes.
 type pageReadWindow struct {
-	pages   []byte
-	first   PageID
-	highest PageID
+	pages    []byte
+	first    PageID
+	highest  PageID
+	batchCRC bool
+	verified int // length of the checksum-verified prefix of pages
+}
+
+func (w *pageReadWindow) checkedPage(offset, pageSize int) ([]byte, error) {
+	page := w.pages[offset : offset+pageSize]
+	if offset < w.verified {
+		return page, nil
+	}
+	// A mismatched or unsupported group is checked page by page. A scan
+	// must only report corruption in pages it actually consumes.
+	if w.batchCRC && offset == w.verified && verifyPageGroup(w.pages[offset:], pageSize) {
+		w.verified += 4 * pageSize
+		return page, nil
+	}
+	return page, VerifyPageCRC(page)
 }
 
 func (w *pageReadWindow) page(p *Pager, id PageID) ([]byte, error) {
@@ -1100,8 +1117,7 @@ func (w *pageReadWindow) page(p *Pager, id PageID) ([]byte, error) {
 	w.highest = max(previous, id)
 	if id >= w.first && uint64(id-w.first) < uint64(len(w.pages)/p.pageSize) {
 		offset := int(id-w.first) * p.pageSize
-		page := w.pages[offset : offset+p.pageSize]
-		return page, VerifyPageCRC(page)
+		return w.checkedPage(offset, p.pageSize)
 	}
 	windowPages := auditReadAheadBytes / p.pageSize
 	// Revisits beyond the window use the cache. In normalized archives,
@@ -1121,9 +1137,8 @@ func (w *pageReadWindow) page(p *Pager, id PageID) ([]byte, error) {
 		// ordinary pager decide whether that individual read can succeed.
 		return nil, nil
 	}
-	w.first, w.pages = id, pages
-	page := pages[:p.pageSize]
-	return page, VerifyPageCRC(page)
+	w.first, w.pages, w.verified = id, pages, 0
+	return w.checkedPage(0, p.pageSize)
 }
 
 func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scratch *overflowReadScratch) ([]byte, error) {

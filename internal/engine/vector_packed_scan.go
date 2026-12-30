@@ -12,7 +12,8 @@ import (
 // omitted cells and mixed representations cannot shift a result's ID.
 type vecPackedSelection struct {
 	allowed  []int
-	labels   []uint8
+	labels   ivfLabels
+	valid    []uint64
 	selected *[ivfMaxCells]uint8
 }
 
@@ -46,11 +47,7 @@ func (s vecPackedSelection) scan(ctx context.Context, rows [][]any, col, start, 
 		case s.labels != nil:
 			// Probe membership is unpredictable on scattered embeddings.
 			// Advance the write position by the cell's zero-or-one flag.
-			pos := 0
-			for j, label := range s.labels[base : base+count] {
-				ids[pos] = base + j
-				pos += int(s.selected[label])
-			}
+			pos := s.labels.selectRows(ids[:], base, base+count, s.valid, s.selected)
 			input, count = ids[:pos], pos
 		case s.allowed != nil:
 			input = s.allowed[base : base+count]

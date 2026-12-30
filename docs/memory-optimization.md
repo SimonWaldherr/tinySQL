@@ -188,9 +188,21 @@ when live data remains reachable. The map query above selected 10 out of
 150 matches among 100,000 points. Its control used the earlier planner
 with the same pager.
 
+On arm64 with CRC32C support, read-only range scans can check four
+adjacent leaf pages together in the existing read-ahead buffer. If a
+group fails verification, the scan checks individual pages as it consumes
+them. A query that stops early can still return before an unrelated
+damaged page. Other CPUs and `purego` builds verify pages individually.
+
+In a follow-up against `e5a79ab`, the unfiltered million-row benchmark
+above used five queries per run and three separate processes per build.
+Median elapsed time fell from 179.9 to 119.9 ms per query and process CPU
+time from 162.6 to 118.6 ms. Peak RSS was 33.0 and 33.2 MiB respectively.
+These runs used the same 2 MiB pager cache and warm OS file cache.
+
 ```sh
 TINYSQL_BENCH_MILLION=1 GOMAXPROCS=2 GOMEMLIMIT=96MiB go test ./benchmarks \
-  -run '^$' -bench '^BenchmarkPagedVectorSearch$' -benchtime=3x -benchmem
+  -run '^$' -bench '^BenchmarkPagedVectorSearch$' -benchtime=5x -benchmem
 GOMAXPROCS=2 go test ./internal/engine \
   -run '^$' -bench '^BenchmarkPagedNumericRangeOrdered$' -benchtime=1x -benchmem
 ```

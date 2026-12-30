@@ -187,6 +187,7 @@ func followVecHNSWIndex(ctx context.Context, idx *vecHNSWIndex, table *storage.T
 // (rows that were inserted) went away, and false when the graph turned out to be
 // inconsistent.
 func vecHNSWApplyRemovals(idx *vecHNSWIndex, cache vecSearchColumnCacheEntry, dead []int) (removedNodes int, ok bool) {
+	idx.ownTopology()
 	built := len(idx.levels)
 	step := func(n int) {
 		if vecHNSWFollowHook != nil {

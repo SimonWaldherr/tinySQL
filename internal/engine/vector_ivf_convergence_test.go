@@ -101,12 +101,10 @@ func TestIVFParallelAssignmentPreservesTrainingResults(t *testing.T) {
 func TestIVFParallelAssignmentCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	labels := make([]uint8, 5001)
-	err := assignIVFCentroidsParallel(ctx, 3, labels, func(i int, _ *[]float64) int {
+	err := assignIVFCentroidsParallel(ctx, 3, 5001, func(i int, _ *[]float64) {
 		if i == 0 {
 			cancel()
 		}
-		return 1
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("parallel assignment returned %v, want context cancellation", err)

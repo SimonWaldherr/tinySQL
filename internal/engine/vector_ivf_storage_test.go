@@ -34,7 +34,7 @@ func TestIVFCentroidStoragePreservesValuesAndBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 		lists := chooseIVFListCount(rows.count)
-		got := seedIVFCentroids(rows, lists, cache)
+		got := seedIVFCentroids(rows, lists, dims, cache)
 		reference := legacyIVFValidRows(cache, dims)
 		want := legacyIVFSeedCentroids(reference, lists, cache)
 		for c := range got {

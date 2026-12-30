@@ -10,8 +10,9 @@ import (
 // A direct column borrows cells under the table read lock or a stream pin.
 // Compact HNSW graphs map local node IDs through their own copy of the filter.
 type vecDirectColumn struct {
-	col int
-	ids []int
+	build *hnswPackedBuild
+	col   int
+	ids   []int
 }
 
 // HNSW construction revisits earlier nodes many times. Give the builder a
@@ -19,6 +20,17 @@ type vecDirectColumn struct {
 // order. Neither the published graph nor an incremental append needs it.
 func (c vecSearchColumnCacheEntry) forGraphBuild(metric string) vecSearchColumnCacheEntry {
 	if c.direct == nil {
+		return c
+	}
+	if c.table.Cols[c.direct.col].Type == storage.BlobType {
+		// Copy the descriptor so the query and any published filtered
+		// index never retain the builder's mutable scratch.
+		d := *c.direct
+		d.build = &hnswPackedBuild{blobs: make([][]byte, c.rows)}
+		if metricNeedsNorms(metric) {
+			d.build.norms = make([]float64, c.rows)
+		}
+		c.direct = &d
 		return c
 	}
 	segment := vecColumnSegment{vectors: make([][]float64, c.rows), valid: make([]bool, c.rows)}
@@ -35,6 +47,16 @@ func (c vecSearchColumnCacheEntry) forGraphBuild(metric string) vecSearchColumnC
 func (c *vecSearchColumnCacheEntry) loadGraphRow(source *vecSearchColumnCacheEntry, row, dims int) bool {
 	if source.direct == nil {
 		return validCacheRow(*source, row, dims)
+	}
+	if c.direct != nil {
+		if data, ok := source.directCell(row).([]byte); ok {
+			if len(data)/4 != dims || !search.ValidPackedVector(data) {
+				return false
+			}
+			c.direct.build.blobs[row] = data
+			return true
+		}
+		return source.validDirectRow(row, dims)
 	}
 	vec, norm, ok := source.resolveDirect(row, c.normsReady)
 	if !ok || len(vec) != dims {

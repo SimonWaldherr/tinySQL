@@ -131,21 +131,24 @@ For scalar operations use an explicit conversion such as
 `VEC_DIM(VEC_FROM_BYTES(embedding))`.
 
 A decoded column can exceed the default 256 MiB vector column cache.
-For a direct cosine scan on amd64 or arm64 with NEON, workers can group
-up to 64 BLOBs and compute the dot products and squared norms from the
-stored coordinates. The worker borrows each BLOB only for the duration
-of the scan. Metadata filters restrict the rows read by the workers.
-Widths that are not multiples of 16 and extreme query norms use the
-single-row scorer. See the [million-row comparison](sqlite-retrieval.md#packed-vectors-and-coordinate-windows)
-for query costs and allocation volume with 64-dimensional embeddings.
+For unfiltered cosine and dot product searches on amd64 or arm64 with
+NEON, workers group up to 64 BLOBs and widen the coordinates in registers.
+On these platforms, L2 ranking subtracts in float64 before squaring to
+preserve small differences between neighbors.
+These kernels handle widths divisible by 16. The worker borrows each BLOB
+only during the scan. A mixed batch resumes ordinary scoring at the first
+row of that batch, preserving earlier hits. Other widths and extreme
+cosine norms use the single-row scorer. See the [direct scan measurements](sqlite-retrieval.md#direct-scans-and-index-memory)
+for one million embeddings.
 
 ### Indexed search above the vector cache budget
 
-Dense IVF indexes can group candidates from the selected cells in
-physical row order for the same batch calculation. For individual
-candidates, HNSW and IVF use a single-row scorer with reusable scratch
-space. Graph construction still owns any vectors it must retain together.
-The ranking metric and probe settings are unchanged.
+Dense IVF indexes group candidates from the selected cells in physical
+row order. HNSW can score the unvisited neighbors of a node together.
+Individual candidates use a single-row scorer with reusable scratch
+space. The [memory guide for large vector columns](rag-serving-performance.md#vector-columns-larger-than-the-cache)
+describes the temporary buffers, packed IVF assignments and HNSW snapshot
+sharing. The ranking metric and probe settings are unchanged.
 
 The [oversized ANN benchmark](../internal/engine/vector_oversized_benchmark_test.go)
 uses a 1 MiB column budget with 8,192 packed 96-dimensional embeddings
@@ -162,6 +165,12 @@ from `f6a64af`. Host load varied during these runs.
 | IVF baseline | 1,463.3 (1,170.1–2,063.2) | 852,674 | 1,112 |
 | IVF | 367.7 (138.1–385.9) | 960 | 3 |
 
+A later comparison with `e5a79ab` used the same clustered fixture and
+two Go workers. Three alternating runs of 8,192 warm HNSW lookups each
+took 20.30 µs (19.89–20.56) before and 15.32 µs (15.02–16.02) after
+batching neighbor scores and sharing the snapshot. Both builds made two
+allocations per query, with median volume rising from 192 to 208 bytes.
+
 These are engine timings for approximate retrieval. They exclude index
 construction, SQL result transfer and model inference. See the
 [SQLite comparison](sqlite-retrieval.md#million-row-comparison) for
@@ -170,6 +179,8 @@ end-to-end SQL queries, including an exact vector scan.
 ```sh
 go test ./internal/engine -run '^$' -bench '^BenchmarkVecOversizedPackedANN$' \
   -benchtime=2048x -benchmem -count=3 -cpu=4
+go test ./internal/engine -run '^$' -bench '^BenchmarkVecOversizedPackedANN$/^hnsw$' \
+  -benchtime=8192x -benchmem -count=3 -cpu=2
 ```
 
 ### Conversion and scoring

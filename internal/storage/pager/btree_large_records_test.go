@@ -487,6 +487,16 @@ func TestBTreeAuditReadAheadChecksEachLeaf(t *testing.T) {
 	}
 	defer broken.Close()
 	tree = NewBTree(broken, root)
+	// A damaged page in the same read-ahead group must not prevent a
+	// caller from stopping on the previous, intact leaf.
+	reachedSecond := false
+	err = tree.scanRangeWithScratch(nil, nil, nil, &scratch, func(key, _ []byte, _ bool) bool {
+		reachedSecond = bytes.Equal(key, secondKey)
+		return !reachedSecond
+	})
+	if err != nil || !reachedSecond {
+		t.Fatalf("scan stopping before corrupt leaf %d reached second leaf=%v, err=%v", third, reachedSecond, err)
+	}
 	err = tree.scanRangeWithScratch(nil, nil, nil, &scratch, func([]byte, []byte, bool) bool { return true })
 	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("CRC mismatch on page %d:", third)) {
 		t.Fatalf("audit of corrupt leaf %d returned %v", third, err)

@@ -25,11 +25,49 @@ func vecPersistentHNSWKey(colIdx int, metric string) string {
 	return fmt.Sprintf("hnsw:%d:%s", colIdx, metric)
 }
 
-// loadPersistentVecHNSWIndex returns an independent runtime graph when a
-// persisted graph is compatible with the table's present schema/content.  The
-// deep copy is important: append extension mutates the runtime graph while the
-// persisted structure must stay immutable until the new version is fully built
-// and published.
+// Small graphs stay mutable to keep the first append inexpensive. For
+// larger graphs, share the compact topology and detach nodes on demand.
+const vecHNSWShareMinRows = 4096
+
+// ownNode runs under the graph write lock after an append has detached
+// the outer slices. Reserve space for the pending reverse link. A full
+// list is pruned in place and needs no extra slot.
+func (idx *vecHNSWIndex) ownNode(row, layer int) {
+	word := &idx.privateNodes[row/64]
+	mask := uint64(1) << (row & 63)
+	if *word&mask != 0 {
+		return
+	}
+	layers := make([][]int, len(idx.neighbors[row]))
+	for i, links := range idx.neighbors[row] {
+		capacity := len(links)
+		if i == layer && capacity < hnswMaxNeighbors(i) {
+			capacity++
+		}
+		if capacity == 0 {
+			continue
+		}
+		layers[i] = make([]int, len(links), capacity)
+		copy(layers[i], links)
+	}
+	idx.neighbors[row] = layers
+	// Other nodes can still pin the entire packed snapshot.
+	idx.topologyBytes += vecHNSWNodeBytes(layers)
+	*word |= mask
+}
+
+// A deletion renumbers edges throughout the graph, so detach all remaining
+// shared nodes in one pass. The caller holds idx.mu for writing.
+func (idx *vecHNSWIndex) ownTopology() {
+	if idx.sharedRows == 0 {
+		return
+	}
+	var layers, links int
+	idx.levels, idx.neighbors, layers, links = storage.CloneVectorTopologyWithCounts(idx.levels, idx.neighbors)
+	idx.topologyBytes = uint64(layers)*vecHNSWLayerBytes + uint64(links)*vecHNSWLinkBytes
+	idx.sharedRows, idx.privateNodes = 0, nil
+}
+
 func loadPersistentVecHNSWIndex(table *storage.Table, colIdx int, metric string, dims int, cache vecSearchColumnCacheEntry) *vecHNSWIndex {
 	if table == nil {
 		return nil
@@ -41,7 +79,17 @@ func loadPersistentVecHNSWIndex(table *storage.Table, colIdx int, metric string,
 		table.DerivedUnlock()
 		return nil
 	}
-	clone, topologyBytes := clonePersistentVecIndex(stored)
+	var sharedRows int
+	clone := stored
+	var topologyBytes uint64
+	if len(stored.Levels) >= vecHNSWShareMinRows {
+		sharedRows = len(stored.Levels)
+		for _, layers := range stored.Neighbors {
+			topologyBytes += vecHNSWNodeBytes(layers)
+		}
+	} else {
+		clone, topologyBytes = clonePersistentVecIndex(stored)
+	}
 	table.DerivedUnlock()
 	if vecPersistentHNSWHydrateHook != nil {
 		vecPersistentHNSWHydrateHook()
@@ -60,6 +108,7 @@ func loadPersistentVecHNSWIndex(table *storage.Table, colIdx int, metric string,
 		topologyBytes:  topologyBytes,
 		trackTopology:  true,
 		packedTopology: true,
+		sharedRows:     sharedRows,
 	}
 }
 
@@ -82,6 +131,13 @@ func usablePersistentVecHNSW(index *storage.VectorIndex, table *storage.Table, c
 		return index.Entry == -1 && index.MaxLevel == -1
 	}
 	rows := newVecRowResolver(&cache, false)
+	validRow := func(row int) bool {
+		if cache.direct != nil {
+			return cache.validDirectRow(row, dims)
+		}
+		vector, _, valid := rows.resolve(row)
+		return valid && len(vector) == dims
+	}
 	// A table can have physical rows but no valid vectors (nil or mixed
 	// malformed cells). buildVecHNSWIndex represents that correctly as an
 	// empty graph over a non-empty row range; retain it across reopen too.
@@ -90,8 +146,7 @@ func usablePersistentVecHNSW(index *storage.VectorIndex, table *storage.Table, c
 			return false
 		}
 		for row := 0; row < cache.rowCount(); row++ {
-			vector, _, valid := rows.resolve(row)
-			if valid && len(vector) == dims {
+			if validRow(row) {
 				return false
 			}
 		}
@@ -103,8 +158,7 @@ func usablePersistentVecHNSW(index *storage.VectorIndex, table *storage.Table, c
 	for row, layers := range index.Neighbors {
 		valid := false
 		if row < cache.rowCount() {
-			vector, _, found := rows.resolve(row)
-			valid = found && len(vector) == dims
+			valid = validRow(row)
 		}
 		if valid {
 			// Every valid vector is inserted by buildVecHNSWIndex and therefore
@@ -197,9 +251,9 @@ func vecPersistentAppendLimit(rows int) int {
 // persistVecHNSWIndex publishes a deep, validated snapshot of idx to the
 // table.  A storage Sync/Close will subsequently flush the table even if its
 // SQL rows did not change, via Table.VectorIndexesPersistenceState.
-func persistVecHNSWIndex(table *storage.Table, colIdx int, metric string, idx *vecHNSWIndex) {
+func persistVecHNSWIndex(table *storage.Table, colIdx int, metric string, idx *vecHNSWIndex) *storage.VectorIndex {
 	if table == nil || idx == nil {
-		return
+		return nil
 	}
 	idx.mu.RLock()
 	persisted := &storage.VectorIndex{
@@ -225,4 +279,5 @@ func persistVecHNSWIndex(table *storage.Table, colIdx int, metric string, idx *v
 	table.VectorIndexes[vecPersistentHNSWKey(colIdx, metric)] = persisted
 	table.MarkVectorIndexesChanged()
 	table.DerivedUnlock()
+	return persisted
 }

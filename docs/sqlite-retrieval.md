@@ -130,6 +130,74 @@ matching the general evaluator’s floating-point rounding. Host load
 varied considerably. Compare medians within each set of runs, with the
 same data distribution, index state and drivers.
 
+### Direct scans and index memory
+
+The [packed vector benchmark](../benchmarks/packed_vector_benchmark_test.go)
+generates 1,000,000 unclustered BLOBs with 64 float32 components each.
+Sixteen probes have independently computed top tens. The exact queries
+check each ID and distance. Each cell below shows the median of three
+processes, with 64 warm SQL requests per process and alternating build
+order. The baseline uses the same benchmark with the engine at `e5a79ab`.
+
+| Unfiltered top ten | Elapsed ms before → after | CPU ms before → after |
+| --- | ---: | ---: |
+| Exact cosine | 8.38 → 7.78 | 32.14 → 28.82 |
+| Exact dot product | 12.10 → 8.19 | 45.57 → 30.57 |
+| Exact Euclidean distance | 11.78 → 8.11 | 44.92 → 30.48 |
+| IVF cosine | 6.19 → 6.01 | 23.52 → 22.67 |
+
+Dot product and L2 improved in every pair. Cosine and IVF times overlapped
+between builds and varied with host load. A separate SQLite run streamed
+every BLOB to a Go cosine scorer through `database/sql` in 331.72 ms per
+query over 16 queries. That measurement includes row transfer and uses
+no SQLite vector extension.
+
+The first IVF request took 1.08 → 1.13 s including training. Allocation
+volume fell from 1,139,656 to 850,600 bytes. The live Go heap added by
+that request fell from 0.947 to 0.702 MiB. Both builds recovered 149 of
+160 exact neighbors. The smaller labels saved about a quarter of a MiB
+against a process peak above 500 MiB including the input table.
+
+For HNSW the same probes recovered only **13 of 160 neighbors** in
+both builds at the default search width of 40. Use flat search when
+exact neighbors matter. HNSW performance depends on the distribution
+of the embeddings and the required recall.
+
+| HNSW cosine, 1,000,000 rows | `e5a79ab` | Batched neighbors and shared topology |
+| --- | ---: | ---: |
+| Additional live Go heap after the first query | 576.8 MiB | 268.5 MiB |
+| Peak process RSS | 1,545 MiB | 1,101 MiB |
+| Allocated during the first query | 1,189 MB | 790 MB |
+| First query including build, elapsed | 535.0 s | 238.4 s |
+| First query including build, CPU | 466.6 s | 237.1 s |
+| Warm top ten, elapsed per query | 318 µs | 76.7 µs |
+
+Each HNSW process built one graph with a 512 MiB cache budget. The
+baseline cycled through the same 16 probes for 256 warm requests and
+the updated build for 2,048 requests. Other work overlapped the builds
+on this host. Treat the single-run timings as indicative. The graph
+was unchanged during the probes. [Inserts and deletes](rag-serving-performance.md#vector-columns-larger-than-the-cache)
+can require private copies of shared data.
+
+The benchmark runs a garbage collection immediately before and after
+the first ANN request, outside the timer. `retained-MiB` is the change
+in live Go heap. `B/first` counts cumulative allocations during that
+request. `peak-MiB` measures peak process RSS including ingestion on
+macOS and Linux. Run each index in a fresh process for comparable peaks.
+For [read-only paged scans](memory-optimization.md#read-only-benchmark)
+the fixture is written to disk in batches and queried with a 2 MiB cache.
+
+```sh
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillion(Cosine|Dot|L2)$/^tinySQL$' \
+  -benchtime=64x -benchmem -cpu=4
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillionIVFCosine$/^tinySQL$' \
+  -benchtime=64x -benchmem -cpu=4
+TINYSQL_RAG_CACHE_HNSW_BYTES=536870912 go test ./benchmarks -run '^$' \
+  -bench '^BenchmarkMillionHNSWCosine$/^tinySQL$' -benchtime=2048x -benchmem -cpu=4 -timeout=60m
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillionCosine$/^SQLite-Go$' \
+  -benchtime=16x -benchmem -cpu=4
+```
+
 ### Packed vectors and coordinate windows
 
 The [vector fixture](../benchmarks/packed_vector_benchmark_test.go) uses
@@ -247,7 +315,7 @@ go test ./benchmarks -run '^$' -bench '^BenchmarkMillion(Disjunction|Phrase)$' \
 ### Exact and approximate search on one million embeddings
 
 This earlier comparison predates batched direct scoring. See the
-[updated flat and IVF results](#packed-vectors-and-coordinate-windows)
+[updated flat, IVF and HNSW results](#direct-scans-and-index-memory)
 for the same corpus with separate CPU and elapsed times.
 
 The [vector benchmark](../benchmarks/packed_vector_benchmark_test.go)
@@ -273,9 +341,10 @@ target embeddings before choosing an approximate index.
 
 For tables with at least 65,536 rows, IVF now probes at least half the
 centroids. On this corpus that raises the initial probe count from 8 to
-32 of 64. Dense columns retain the final training labels, one byte per
-row, and the population of each cell. Workers read selected vectors in
-physical row order. Sparse columns keep explicit lists of eligible rows.
+32 of 64. In this earlier build, dense columns retained one byte per
+row for the final training labels and the population of each cell.
+Workers read selected vectors in physical row order. Sparse columns
+kept explicit lists of eligible rows.
 The first request includes training, index creation and one query.
 Allocation volume uses Go's cumulative `TotalAlloc` change, excluding
 ingestion. Peak memory can differ substantially.

@@ -23,6 +23,20 @@ func ivfSeedQueries(dims int) [][]float64 {
 	return queries
 }
 
+func BenchmarkIVFSeedPacked(b *testing.B) {
+	const count, dims = 256, 768
+	table, _ := packedANNCorpus(count, dims, 0)
+	cache := directVecColumn(table, 1, count)
+	rows, err := validVectorRows(b.Context(), cache, dims)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		runtime.KeepAlive(seedIVFCentroids(rows, ivfMaxCells, dims, cache))
+	}
+}
+
 func BenchmarkIVFSeedOrder(b *testing.B) {
 	for _, order := range []string{"periodic", "sorted", "shuffled"} {
 		for _, metric := range []string{"l2", "cosine"} {

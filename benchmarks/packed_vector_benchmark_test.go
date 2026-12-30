@@ -62,13 +62,13 @@ func packedSample(rng *rand.Rand) (v [packedDimensions]float64, norm float64) {
 // BenchmarkMillionCosine uses a column larger than the default 256 MiB
 // decoded cache. Plain SQLite streams BLOBs to a Go top-k scorer.
 func BenchmarkMillionCosine(b *testing.B) {
-	benchmarkMillionCosine(b, "flat")
+	benchmarkMillionVector(b, "flat", "cosine")
 }
 
 // Measure the first IVF lookup separately and compare its pages with
 // exhaustive top tens computed while loading the same million vectors.
 func BenchmarkMillionIVFCosine(b *testing.B) {
-	benchmarkMillionCosine(b, "ivf")
+	benchmarkMillionVector(b, "ivf", "cosine")
 }
 
 // Retain the graph across all probes. An undersized cache can force a
@@ -78,16 +78,24 @@ func BenchmarkMillionHNSWCosine(b *testing.B) {
 	if err != nil || budget < 512<<20 {
 		b.Skip("set TINYSQL_RAG_CACHE_HNSW_BYTES=536870912 for the million-node graph")
 	}
-	benchmarkMillionCosine(b, "hnsw")
+	benchmarkMillionVector(b, "hnsw", "cosine")
 }
 
-func benchmarkMillionCosine(b *testing.B, mode string) {
+func BenchmarkMillionDot(b *testing.B) {
+	benchmarkMillionVector(b, "flat", "dot")
+}
+
+func BenchmarkMillionL2(b *testing.B) {
+	benchmarkMillionVector(b, "flat", "l2")
+}
+
+func benchmarkMillionVector(b *testing.B, mode, metric string) {
 	approximate := mode != "flat"
 	for _, e := range []struct{ name, driver, dsn string }{
 		{"tinySQL", "tinysql", "mem://?tenant=default"},
 		{"SQLite-Go", "sqlite", ":memory:"},
 	} {
-		if approximate && e.driver == "sqlite" {
+		if (approximate || metric != "cosine") && e.driver == "sqlite" {
 			continue
 		}
 		b.Run(e.name, func(b *testing.B) {
@@ -106,16 +114,29 @@ func benchmarkMillionCosine(b *testing.B, mode string) {
 				v, norm := packedSample(rng)
 				for i := range probes {
 					p := &probes[i]
-					var dot float64
-					for j, x := range v {
-						dot += x * p.values[j]
+					var distance float64
+					if metric == "l2" {
+						for j, x := range v {
+							delta := x - p.values[j]
+							distance += delta * delta
+						}
+						distance = math.Sqrt(distance)
+					} else {
+						var dot float64
+						for j, x := range v {
+							dot += x * p.values[j]
+						}
+						distance = -dot
+						if metric == "cosine" {
+							distance = 1 - dot/(norm*p.norm)
+						}
 					}
-					p.want.offer(id, 1-dot/(norm*p.norm))
+					p.want.offer(id, distance)
 				}
 				return append(args, id, vectorBlob(v[:]))
 			})
 
-			query := fmt.Sprintf("SELECT id, _vec_distance FROM VEC_SEARCH('items','embedding',?,10,'cosine','%s') ORDER BY _vec_rank", mode)
+			query := fmt.Sprintf("SELECT id, _vec_distance FROM VEC_SEARCH('items','embedding',?,10,'%s','%s') ORDER BY _vec_rank", metric, mode)
 			if e.driver == "sqlite" {
 				query = "SELECT id, embedding FROM items ORDER BY rowid"
 			}
@@ -178,11 +199,15 @@ func benchmarkMillionCosine(b *testing.B, mode string) {
 				}
 			}
 			var allocated uint64
+			var retained int64
 			var cold time.Duration
 			var coldCPU int64
 			var recalled int
 			if approximate {
+				// Compare live heap before and after the first request separately
+				// from cumulative allocations. Both collections are outside timing.
 				var before, after runtime.MemStats
+				runtime.GC()
 				runtime.ReadMemStats(&before)
 				cpu := benchmarkCPUTime()
 				start := time.Now()
@@ -194,6 +219,9 @@ func benchmarkMillionCosine(b *testing.B, mode string) {
 				b.Logf("%s first query: %v", mode, cold)
 				runtime.ReadMemStats(&after)
 				allocated = after.TotalAlloc - before.TotalAlloc
+				runtime.GC()
+				runtime.ReadMemStats(&after)
+				retained = int64(after.HeapAlloc) - int64(before.HeapAlloc)
 				for i := range probes {
 					p := &probes[i]
 					page := run(p)
@@ -215,7 +243,11 @@ func benchmarkMillionCosine(b *testing.B, mode string) {
 				i++
 			}
 			reportRetrievalCPU(b, cpu)
+			if rss := benchmarkPeakRSSBytes(); rss > 0 {
+				b.ReportMetric(float64(rss)/(1<<20), "peak-MiB")
+			}
 			if approximate {
+				b.ReportMetric(float64(retained)/(1<<20), "retained-MiB")
 				if coldCPU > 0 {
 					b.ReportMetric(float64(coldCPU)/1e6, "cpu-ms/first")
 				}

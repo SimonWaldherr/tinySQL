@@ -24,8 +24,8 @@ func TestIVFSeedsStratificationAndOwnership(t *testing.T) {
 			t.Fatalf("dense training rows = %v, err = %v", rows, err)
 		}
 		lists := chooseIVFListCount(count)
-		centroids := seedIVFCentroids(rows, lists, cache)
-		if !reflect.DeepEqual(centroids, seedIVFCentroids(rows, lists, cache)) {
+		centroids := seedIVFCentroids(rows, lists, 2, cache)
+		if !reflect.DeepEqual(centroids, seedIVFCentroids(rows, lists, 2, cache)) {
 			t.Fatal("seeding is not repeatable")
 		}
 		start := 0

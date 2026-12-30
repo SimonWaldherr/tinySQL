@@ -84,7 +84,8 @@ type vecIVFIndex struct {
 	centroidNorms []float64
 	lists         [][]int
 	cellCounts    []int
-	labels        []uint8 // dense columns retain training assignments instead of row ID lists
+	labels        ivfLabels // physical slots for large, mostly dense columns
+	valid         []uint64  // absent for fully populated columns
 	cacheBytes    uint64
 }
 
@@ -133,6 +134,8 @@ type vecHNSWIndex struct {
 	topologyBytes  uint64
 	trackTopology  bool
 	packedTopology bool
+	sharedRows     int // immutable snapshot prefix, except nodes marked in privateNodes
+	privateNodes   []uint64
 	// mu guards every field above against extendVecHNSWIndex mutating an
 	// already-published graph (see getVecHNSWIndex) while a concurrent
 	// search() call is reading it. A freshly built graph (buildVecHNSWIndex)
@@ -652,7 +655,8 @@ func vecIVFIndexBytes(key vecIndexCacheKey, idx *vecIVFIndex) uint64 {
 		bytes += uint64(unsafe.Sizeof(vecColumnShapeCache{}))
 	}
 	bytes += uint64(cap(idx.centroids))*uint64(unsafe.Sizeof([]float64(nil))) + uint64(cap(idx.centroidNorms))*8
-	bytes += uint64(cap(idx.labels)) + uint64(cap(idx.cellCounts))*uint64(unsafe.Sizeof(int(0)))
+	bytes += uint64(cap(idx.labels))*uint64(unsafe.Sizeof(idx.labels[0])) + uint64(cap(idx.valid))*8
+	bytes += uint64(cap(idx.cellCounts)) * uint64(unsafe.Sizeof(int(0)))
 	bytes += uint64(cap(idx.lists)) * uint64(unsafe.Sizeof([]int(nil)))
 	for _, centroid := range idx.centroids {
 		bytes += uint64(cap(centroid)) * 8
@@ -674,14 +678,18 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 		return idx, nil
 	}
 
-	idx.centroids = seedIVFCentroids(rows, nlist, cache)
+	idx.centroids = seedIVFCentroids(rows, nlist, dims, cache)
 	// Reuse the accumulation buffers across k-means iterations instead of
 	// reallocating nlist*dims floats per pass.
 	sums := make([]float64, nlist*dims)
 	counts := make([]int, nlist)
-	// Keep each pass's labels in the byte buffer needed for the final lists.
-	// If every centroid stays bit-identical, these labels are already exact.
-	assignments := make([]uint8, rows.count)
+	// Work in physical order when holes fit in a validity mask. For
+	// sparse columns each training slot maps to an explicit physical ID.
+	slots := rows.count
+	if rows.valid != nil {
+		slots = cache.rows
+	}
+	assignments := newIVFLabels(slots)
 	converged := false
 	// Resolve the metric and cache layout once for every training pass and
 	// final assignment. Contiguous caches can index vectors directly.
@@ -692,7 +700,7 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 	boundedCentroids := false
 	assign := func(i int, vec []float64, norm float64, prune bool) int {
 		if prune {
-			return nearestCentroidL2Pruned(vec, idx.centroids, int(assignments[i]))
+			return nearestCentroidL2Pruned(vec, idx.centroids, int(assignments.at(i)))
 		}
 		if boundedCentroids && boundedCosineNorm(norm) {
 			return nearestBoundedCosineCentroid(vec, norm, idx.centroids, idx.centroidNorms)
@@ -700,9 +708,11 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 		return nearestCentroid(metric, vec, norm, idx.centroids, idx.centroidNorms)
 	}
 	assignParallel := func(prune bool) error {
-		return assignIVFCentroidsParallel(ctx, workers, assignments, func(i int, scratch *[]float64) int {
-			vec, norm, _ := resolver.transient(rows.at(i), dims, scratch)
-			return assign(i, vec, norm, prune)
+		return assignIVFCentroidsParallel(ctx, workers, slots, func(i int, scratch *[]float64) {
+			if ivfRowPresent(rows.valid, i) {
+				vec, norm, _ := resolver.transient(rows.physical(i), dims, scratch)
+				assignments.set(i, assign(i, vec, norm, prune))
+			}
 		})
 	}
 	var serialScratch []float64
@@ -730,17 +740,20 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 		accumulator.needNorm = needNorm && workers == 1
 		// Accumulate in physical row order regardless of the worker count.
 		// Combining partial sums would change centroid rounding and training.
-		for i := range rows.count {
+		for i := range slots {
 			if i&1023 == 0 {
 				if err := checkCtx(ctx); err != nil {
 					return nil, err
 				}
 			}
-			vec, norm, _ := accumulator.transient(rows.at(i), dims, &serialScratch)
-			if workers == 1 {
-				assignments[i] = uint8(assign(i, vec, norm, prune))
+			if !ivfRowPresent(rows.valid, i) {
+				continue
 			}
-			c := int(assignments[i])
+			vec, norm, _ := accumulator.transient(rows.physical(i), dims, &serialScratch)
+			if workers == 1 {
+				assignments.set(i, assign(i, vec, norm, prune))
+			}
+			c := int(assignments.at(i))
 			counts[c]++
 			base := c * dims
 			search.VectorAccumulate(sums[base:base+dims], vec)
@@ -776,9 +789,6 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 	// A moving final centroid invalidates its pass's labels; reassign unless
 	// the centroids stayed bit-identical. Convergence retains that pass's
 	// counts too, so the packed-list sizes always match the captured labels.
-	// There are at most 64 centroids. Keep their final assignments in bytes,
-	// then scatter rows stably into one exactly sized arena instead of growing
-	// every inverted list separately.
 	if !converged {
 		boundedCentroids = needNorm && boundedIVFNorms(idx.centroidNorms)
 		clear(counts)
@@ -787,23 +797,27 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 				return nil, err
 			}
 		}
-		for i := range rows.count {
+		for i := range slots {
 			if i&1023 == 0 {
 				if err := checkCtx(ctx); err != nil {
 					return nil, err
 				}
 			}
-			if workers == 1 {
-				vec, norm, _ := resolver.transient(rows.at(i), dims, &serialScratch)
-				assignments[i] = uint8(assign(i, vec, norm, pruneL2))
+			if !ivfRowPresent(rows.valid, i) {
+				continue
 			}
-			counts[assignments[i]]++
+			if workers == 1 {
+				vec, norm, _ := resolver.transient(rows.physical(i), dims, &serialScratch)
+				assignments.set(i, assign(i, vec, norm, pruneL2))
+			}
+			counts[assignments.at(i)]++
 		}
 	}
 	// With one assignment per physical row the training labels already
 	// encode the entire index. Sparse columns still need explicit row IDs.
-	if rows.ids == nil && rows.count >= ivfLargeRows {
+	if rows.ids == nil && cache.rows >= ivfLargeRows {
 		idx.labels = assignments
+		idx.valid = rows.valid
 		idx.cellCounts = counts
 		return idx, nil
 	}
@@ -824,28 +838,29 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 				return nil, err
 			}
 		}
-		c := assignments[i]
+		c := assignments.at(i)
 		idx.lists[c][counts[c]] = rows.at(i)
 		counts[c]++
 	}
 	return idx, nil
 }
 
-func assignIVFCentroidsParallel(ctx context.Context, workers int, labels []uint8, assign func(int, *[]float64) int) error {
+func assignIVFCentroidsParallel(ctx context.Context, workers, slots int, assign func(int, *[]float64)) error {
 	var group sync.WaitGroup
-	chunk := (len(labels) + workers - 1) / workers
-	for start := 0; start < len(labels); start += chunk {
-		end := min(start+chunk, len(labels))
+	// Adjacent assignments share bytes. Split only between groups.
+	chunk := ((slots+workers-1)/workers + 3) &^ 3
+	for start := 0; start < slots; start += chunk {
+		end := min(start+chunk, slots)
 		run := func() {
 			var scratch []float64
 			for i := start; i < end; i++ {
 				if (i-start)&1023 == 0 && checkCtx(ctx) != nil {
 					return
 				}
-				labels[i] = uint8(assign(i, &scratch))
+				assign(i, &scratch)
 			}
 		}
-		if end == len(labels) {
+		if end == slots {
 			run()
 		} else {
 			group.Go(run)
@@ -959,7 +974,7 @@ func (idx *vecIVFIndex) search(ctx context.Context, query []float64, queryNorm f
 
 const (
 	ivfLargeRows = 1 << 16
-	ivfMaxCells  = 64
+	ivfMaxCells  = 1 << 6 // one six-bit assignment in ivfLabels
 )
 
 // Read selected cells in row order, even when many clusters overlap.
@@ -976,11 +991,12 @@ func (idx *vecIVFIndex) searchLabels(ctx context.Context, frontier vecMinScoredH
 		candidates += idx.cellCounts[cell]
 		probes--
 	}
-	workers := vecSearchWorkerCount(len(idx.labels), len(scorer.query))
-	hits, err := ragParallelVectorScan(len(idx.labels), k, workers, func(start, end int) (vecScoredHeap, error) {
+	rowCount := scorer.rows.cache.rows
+	workers := vecSearchWorkerCount(rowCount, len(scorer.query))
+	hits, err := ragParallelVectorScan(rowCount, k, workers, func(start, end int) (vecScoredHeap, error) {
 		cache := scorer.rows.cache
 		if d := cache.direct; scorer.kind == vecMetricCosine && d != nil && d.ids == nil {
-			selection := vecPackedSelection{labels: idx.labels, selected: &selected}
+			selection := vecPackedSelection{labels: idx.labels, valid: idx.valid, selected: &selected}
 			if h, handled, err := selection.scan(ctx, cache.table.Rows, d.col, start, end, k, scorer.query, scorer.queryNorm); handled {
 				return h, err
 			}
@@ -993,7 +1009,7 @@ func (idx *vecIVFIndex) searchLabels(ctx context.Context, frontier vecMinScoredH
 					return nil, err
 				}
 			}
-			if selected[idx.labels[row]] != 0 {
+			if ivfRowPresent(idx.valid, row) && selected[idx.labels.at(row)] != 0 {
 				if d, ok := local.distance(row); ok {
 					pushAscendingVecTopK(h, row, d, k)
 				}
@@ -1007,19 +1023,19 @@ func (idx *vecIVFIndex) searchLabels(ctx context.Context, frontier vecMinScoredH
 
 	// A short page must extend one centroid at a time, just like list
 	// probing. Keep the existing hits eligible for replacement.
-	h := newScoredHeap(k, len(idx.labels))
+	h := newScoredHeap(k, rowCount)
 	for _, hit := range hits {
 		pushTopK(h, hit.rowIdx, hit.distance, k)
 	}
 	for len(frontier) > 0 && h.Len() < k {
 		next := vecMinHeapPop(&frontier).rowIdx
-		for row, label := range idx.labels {
+		for row := range rowCount {
 			if row&1023 == 0 {
 				if err := checkCtx(ctx); err != nil {
 					return nil, err
 				}
 			}
-			if int(label) == next {
+			if ivfRowPresent(idx.valid, row) && int(idx.labels.at(row)) == next {
 				if d, ok := scorer.distance(row); ok {
 					pushTopK(h, row, d, k)
 				}
@@ -1150,7 +1166,7 @@ func getVecHNSWIndex(ctx context.Context, tenant string, table *storage.Table, c
 func loadOrBuildVecHNSWIndex(ctx context.Context, key vecIndexCacheKey, call *vecHNSWBuildCall, idx *vecHNSWIndex, dims int, cache vecSearchColumnCacheEntry) (*vecHNSWIndex, error) {
 	table := key.source
 	wasCached := idx != nil && idx.table == table
-	// Validate and copy the persisted topology outside the global lock. One
+	// Validate the persisted topology outside the global lock. One
 	// call handles hydration and any append replay needed to reach this version.
 	if !wasCached {
 		idx = loadPersistentVecHNSWIndex(table, key.colIdx, key.metric, dims, cache)
@@ -1202,8 +1218,14 @@ func loadOrBuildVecHNSWIndex(ctx context.Context, key vecIndexCacheKey, call *ve
 		finishVecHNSWBuild(key, call, nil, 0, false, false)
 		return nil, err
 	}
+	snapshot := persistVecHNSWIndex(table, key.colIdx, key.metric, newIdx)
+	if len(newIdx.levels) >= vecHNSWShareMinRows {
+		// Still unpublished. Drop the mutable build arenas in favor of
+		// the compact snapshot, whose adjacency lists have no spare slots.
+		newIdx.levels, newIdx.neighbors = snapshot.Levels, snapshot.Neighbors
+		newIdx.sharedRows, newIdx.packedTopology = len(snapshot.Levels), true
+	}
 	newIdx.initTopologyCharge()
-	persistVecHNSWIndex(table, key.colIdx, key.metric, newIdx)
 	finishVecHNSWBuild(key, call, newIdx, vecHNSWIndexBytes(key, newIdx), false, true)
 	return newIdx, nil
 }
@@ -1329,7 +1351,7 @@ func vecHNSWIndexBytes(key vecIndexCacheKey, idx *vecHNSWIndex) uint64 {
 	bytes += uint64(cap(idx.levels))*vecHNSWLinkBytes + uint64(cap(idx.neighbors))*uint64(unsafe.Sizeof([][]int(nil)))
 	// Use the delta slice's capacity to include slack in the related map.
 	bytes += uint64(cap(idx.deltaRows)) * (vecHNSWLinkBytes + 32)
-	return bytes + idx.topologyBytes
+	return bytes + idx.topologyBytes + uint64(cap(idx.privateNodes))*8
 }
 
 // versionMatches reports whether idx.version equals v, under idx.mu.
@@ -1465,7 +1487,9 @@ func buildVecHNSWIndex(ctx context.Context, table *storage.Table, metric string,
 	scratch := acquireHNSWScratch()
 	defer releaseHNSWScratch(scratch)
 	build := cache.forGraphBuild(metric)
-	var arena hnswBuildArena
+	// A large build publishes only its compact snapshot. Its temporary
+	// layer headers can share arenas without pinning them after deletes.
+	arena := hnswBuildArena{batchLayers: cache.rowCount() >= vecHNSWShareMinRows}
 	for rowIdx := 0; rowIdx < cache.rowCount(); rowIdx++ {
 		if rowIdx&1023 == 0 {
 			if err := checkCtx(ctx); err != nil {
@@ -1511,6 +1535,13 @@ func extendVecHNSWIndex(ctx context.Context, idx *vecHNSWIndex, cache vecSearchC
 	newRows := cache.rowCount()
 	if newRows <= oldRows {
 		return nil
+	}
+	if idx.sharedRows == oldRows && oldRows != 0 && idx.privateNodes == nil {
+		// Force fresh outer arrays even if the snapshot has spare capacity.
+		// Only the reverse links touched below need private storage.
+		idx.levels = idx.levels[:oldRows:oldRows]
+		idx.neighbors = idx.neighbors[:oldRows:oldRows]
+		idx.privateNodes = make([]uint64, (oldRows+63)/64)
 	}
 	idx.levels = append(idx.levels, make([]int, newRows-oldRows)...)
 	idx.neighbors = append(idx.neighbors, make([][][]int, newRows-oldRows)...)
@@ -1566,8 +1597,8 @@ const (
 )
 
 // hnswBuildArena is local to one unpublished graph. It keeps one released
-// link buffer of each forward capacity for the next node. Filter-local graphs
-// can also batch layer headers because they never remove individual nodes.
+// link buffer of each forward capacity for the next node. Batch layer headers
+// only for temporary builds or graphs that never remove individual nodes.
 type hnswBuildArena struct {
 	batchLayers bool
 	layers      [][]int
@@ -1610,7 +1641,7 @@ func (idx *vecHNSWIndex) insertHNSWNodeWithArena(rowIdx int, cache vecSearchColu
 		idx.topologyBytes += uint64(cap(idx.neighbors[rowIdx])) * vecHNSWLayerBytes
 	}
 	rows := newVecRowResolver(&cache, metricNeedsNorms(idx.metric))
-	query, queryNorm, ok := rows.resolve(rowIdx)
+	query, queryNorm, ok := rows.graphRow(rowIdx, vecHNSWM0)
 	if !ok || (rows.needNorm && queryNorm == 0) {
 		// A zero vector has no cosine distance to anything. Linking it would
 		// only add dead edges, and making it the entry point would leave
@@ -1623,6 +1654,10 @@ func (idx *vecHNSWIndex) insertHNSWNodeWithArena(rowIdx int, cache vecSearchColu
 		return
 	}
 	scorer := newVecRowScorer(idx.metric, query, queryNorm, rows)
+	if d := cache.direct; d != nil && d.build != nil {
+		scorer.scratch = d.build.scratch
+		defer func() { d.build.scratch = scorer.scratch }()
+	}
 	current := idx.entry
 	currentDist, ok := scorer.distance(current)
 	if !ok {
@@ -1678,6 +1713,9 @@ func (idx *vecHNSWIndex) addHNSWReverseLink(s *vecRowScorer, from, to int, dist 
 	if from == to || !idx.hasLayer(from, layer) {
 		return
 	}
+	if from < idx.sharedRows {
+		idx.ownNode(from, layer)
+	}
 	nbs := idx.neighbors[from][layer]
 	maxNeighbors := hnswMaxNeighbors(layer)
 	if len(nbs) < maxNeighbors {
@@ -1704,7 +1742,7 @@ func (idx *vecHNSWIndex) addHNSWReverseLink(s *vecRowScorer, from, to int, dist 
 		}
 		return
 	}
-	fromVec, fromNorm, ok := s.rows.resolve(from)
+	fromVec, fromNorm, ok := s.rows.graphRow(from, 0)
 	if !ok {
 		return
 	}
@@ -1760,7 +1798,7 @@ func selectHNSWNeighbors(s *vecRowScorer, candidates []vecScoredRow, limit int, 
 		if len(selected) >= limit {
 			break
 		}
-		vec, norm, ok := s.rows.resolve(c.rowIdx)
+		vec, norm, ok := s.rows.graphRow(c.rowIdx, len(selected))
 		if !ok {
 			continue
 		}
@@ -1922,6 +1960,8 @@ func (idx *vecHNSWIndex) searchLayer(s *vecRowScorer, entry int, entryDist float
 	start := vecScoredRow{rowIdx: entry, distance: entryDist}
 	vecMinHeapPush(&candidates, start)
 	vecScoredHeapPush(&results, start)
+	var batch hnswPackedNeighbors
+	packed := s.kind == vecMetricCosine && s.rows.cache.direct != nil && len(s.query)%16 == 0 && boundedCosineNorm(s.queryNorm)
 	for len(candidates) > 0 {
 		nearest := vecMinHeapPop(&candidates)
 		// Stop once the closest unexpanded candidate is farther than the
@@ -1931,19 +1971,30 @@ func (idx *vecHNSWIndex) searchLayer(s *vecRowScorer, entry int, entryDist float
 		if len(results) >= ef && vecScoredRowLess(results[0], nearest) {
 			break
 		}
-		for _, nb := range idx.neighborLayer(nearest.rowIdx, layer) {
-			var fresh bool
-			if visited.marks != nil {
-				fresh = visited.visitDense(nb)
+		links := idx.neighborLayer(nearest.rowIdx, layer)
+		batched := packed && len(links) >= 8 && len(links) <= len(batch.ids)
+		if batched {
+			links = batch.score(s, links, visited)
+		}
+		for i, nb := range links {
+			var d float64
+			if batched {
+				d = batch.distances[i]
 			} else {
-				fresh = visited.visitBitmap(nb)
-			}
-			if !fresh {
-				continue
-			}
-			d, ok := s.distance(nb)
-			if !ok {
-				continue
+				var fresh bool
+				if visited.marks != nil {
+					fresh = visited.visitDense(nb)
+				} else {
+					fresh = visited.visitBitmap(nb)
+				}
+				if !fresh {
+					continue
+				}
+				var ok bool
+				d, ok = s.distance(nb)
+				if !ok {
+					continue
+				}
 			}
 			cand := vecScoredRow{rowIdx: nb, distance: d}
 			if len(results) < ef {
@@ -2112,6 +2163,18 @@ func (s *vecRowScorer) distance(row int) (float64, bool) {
 
 // distanceBetween scores row against another row's already-resolved vector.
 func (s *vecRowScorer) distanceBetween(vec []float64, norm float64, row int) (float64, bool) {
+	if d := s.rows.cache.direct; d != nil && d.build != nil {
+		if data := d.build.blobs[row]; data != nil {
+			if s.kind == vecMetricCosine {
+				return search.PackedCosineDistance(data, vec, norm, &s.scratch)
+			}
+			if len(s.scratch) != len(vec) {
+				s.scratch = make([]float64, len(vec))
+			}
+			search.WidenPackedVector(s.scratch, data)
+			return vecRankingDistanceKind(s.kind, s.scratch, vec, 0, 0)
+		}
+	}
 	if s.kind == vecMetricCosine && s.rows.cache.direct != nil && s.rows.needNorm {
 		cell := s.rows.cache.directCell(row)
 		if data, ok := cell.([]byte); ok {
@@ -2157,14 +2220,22 @@ func vecRankingDistanceKind(kind int, a, b []float64, normA, normB float64) (flo
 	return d, true
 }
 
-// A dense column already has training IDs 0..count-1. Materialize physical
-// row IDs only when a missing or differently sized embedding creates gaps.
+// Dense columns need no ID storage. For large columns with a few missing
+// or differently sized embeddings use a validity bit per physical row.
 type ivfTrainingRows struct {
 	count int
 	ids   []int
+	valid []uint64
 }
 
 func (rows ivfTrainingRows) at(i int) int {
+	if rows.valid != nil {
+		return ivfRowByRank(rows.valid, i)
+	}
+	return rows.physical(i)
+}
+
+func (rows ivfTrainingRows) physical(i int) int {
 	if rows.ids == nil {
 		return i
 	}
@@ -2179,7 +2250,7 @@ func validVectorRows(ctx context.Context, cache vecSearchColumnCacheEntry, dims 
 	// Count first. A sparse column only needs space for matching IDs and
 	// the dense case avoids both the second pass and the allocation.
 	resolver := newVecRowResolver(&cache, false)
-	collect := func(ids []int) (int, error) {
+	collect := func(ids []int, mask []uint64) (int, error) {
 		n := 0
 		if packed {
 			for _, segment := range cache.segments {
@@ -2190,6 +2261,9 @@ func validVectorRows(ctx context.Context, cache vecSearchColumnCacheEntry, dims 
 					if valid && len(segment.vectors[row]) == dims {
 						if ids != nil {
 							ids[n] = segment.start + row
+						} else if mask != nil {
+							p := segment.start + row
+							mask[p/64] |= 1 << (p & 63)
 						}
 						n++
 					}
@@ -2213,21 +2287,29 @@ func validVectorRows(ctx context.Context, cache vecSearchColumnCacheEntry, dims 
 			if valid {
 				if ids != nil {
 					ids[n] = row
+				} else if mask != nil {
+					mask[row/64] |= 1 << (row & 63)
 				}
 				n++
 			}
 		}
 		return n, nil
 	}
-	count, err := collect(nil)
+	count, err := collect(nil, nil)
 	if err != nil || count == 0 || count == cache.rows {
 		return ivfTrainingRows{count: count}, err
 	}
-	ids := make([]int, count)
-	if _, err := collect(ids); err != nil {
+	rows := ivfTrainingRows{count: count}
+	// Very sparse columns should not walk all the empty slots per probe.
+	if cache.rows >= ivfLargeRows && count >= cache.rows/2 {
+		rows.valid = make([]uint64, (cache.rows+63)/64)
+	} else {
+		rows.ids = make([]int, count)
+	}
+	if _, err := collect(rows.ids, rows.valid); err != nil {
 		return ivfTrainingRows{}, err
 	}
-	return ivfTrainingRows{count: count, ids: ids}, nil
+	return rows, nil
 }
 
 func validCacheRow(cache vecSearchColumnCacheEntry, rowIdx int, dims int) bool {

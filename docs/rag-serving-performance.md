@@ -168,15 +168,24 @@ total memory used by a query.
 - A warm HNSW or IVF index reads just the vectors needed for scoring.
   `VEC_WARM` can still build the index and report dimensions. It scans
   the direct column for statistics and leaves no packed copy behind.
-- A fresh HNSW build borrows vector slices and computes cosine norms once
-  per admitted row. Its temporary headers, validity flags and optional
-  norms cost 25 or 33 bytes per row on 64-bit systems. The graph and any
-  persisted topology have separate memory costs.
-- IVF uses physical positions directly when all rows have the requested
-  dimension. For sparse or mixed columns it allocates an ID list sized to
-  the matching rows. During this step the engine checks the exponents in
-  packed float32 data without constructing a float64 vector. The final
-  inverted lists still store physical IDs.
+- While constructing HNSW on a direct BLOB column, the builder borrows
+  slice headers and stores a norm per node for cosine. These arrays cost
+  24 or 32 bytes per row on 64-bit systems. A bounded set of float64
+  buffers holds the insertion query, selected neighbors and a scoring
+  scratch vector. Native vector columns use 25 or 33 bytes per row
+  including validity flags. These figures exclude graph edges and nodes.
+- At 4,096 physical rows and above, a newly built or reopened global HNSW
+  graph shares its compact topology with the table snapshot. The runtime
+  cache charges the full topology against its budget. The first append
+  copies the outer arrays and records which nodes have private adjacency
+  lists in a bitmap. Only nodes receiving reverse links need private
+  lists. Deletion remaps edges throughout the graph and can require a
+  complete copy. Saving a later snapshot can also increase peak memory.
+- IVF validates packed coordinates before training. From 65,536 physical
+  rows, columns with at least half the rows eligible use six bits per
+  physical row for up to 64 cells. A column with gaps adds one validity
+  bit per row. Training reuses the same assignment buffer. More sparsely
+  populated columns keep explicit lists of eligible physical IDs.
 
 For direct cosine searches, amd64 and NEON-capable arm64 can widen packed
 coordinates in registers and accumulate both the dot product and squared
@@ -188,9 +197,10 @@ queries use the existing per-worker buffer and numeric fallback. Invalid
 rows and zero vectors are excluded from cosine results. See the
 [measurements under a 192 MiB soft limit](memory-optimization.md#direct-scoring-of-packed-embeddings).
 
-On large scans each worker borrows up to 64 packed rows per call. The
-worker keeps their physical IDs alongside the scores, so ties with native
-vectors still favor the earlier row. The arm64 implementation prefetches
+On large scans each worker borrows up to 64 packed rows per call. Dense
+unfiltered batches derive physical IDs from the starting offset. Mixed
+or filtered batches keep explicit IDs so ties with native vectors still
+favor the earlier row. The arm64 implementation prefetches
 later BLOBs in the batch. Dense IVF searches collect the selected row IDs
 from their cell labels before reading the embeddings. During IVF training,
 when all centroid norms and the training row norm are within safe bounds,
@@ -480,19 +490,21 @@ refer to the original search. The SQL driver receives the same page in
 columnar form. Other sort keys, expressions and outer filters use the
 general projection path. See the [sorting benchmarks](vector-pruning-selection.md#sorting-benchmarks).
 
-Flat cosine scans with cached, bounded norms can compare the dot product
+Flat cosine scans with bounded norms can compare the dot product
 against a conservative cutoff before dividing. An outward rounding step
 accounts for the subtraction used to form distance. Candidates near the
 cutoff receive the original calculation, so distance bits and row-ID ties
 follow the same ordering as before.
 
 IVF builds use up to eight workers for centroid assignment from 2,048 valid
-vectors onward. The build reuses one byte per row for labels and accumulates
-centroid sums in physical row order. The worker count therefore leaves the
-centroid values and inverted lists identical to the serial build. Fresh HNSW
+vectors onward. Each worker writes whole groups of four six-bit labels.
+The build accumulates centroid sums in physical row order, preserving
+the centroid values and inverted lists of the serial build. Fresh HNSW
 graphs reserve fewer initial neighbor slots for nodes with short lists and
-reuse released link buffers during construction. Neighbor selection and
-traversal use the same graph as before.
+reuse released link buffers during construction. For direct cosine
+searches, a beam expansion can gather the unvisited neighbors into one
+batch. The heaps receive the scores in adjacency order, preserving tie
+handling and the order in which the graph is explored.
 
 The following are medians of five runs per version on an Apple M2 Max with
 Go 1.27.4. The IVF build used `GOMAXPROCS=4`. The other measurements used
