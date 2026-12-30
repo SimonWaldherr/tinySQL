@@ -26,7 +26,7 @@ func TestMBTilesArchiveParity(t *testing.T) {
 		t.Skip("set TINYSQL_MBTILES_FIXTURE to a finalized MBTiles archive")
 	}
 	ctx := t.Context()
-	direct, err := tiles.OpenMBTiles(ctx, path)
+	direct, err := tiles.OpenNativeMBTiles(ctx, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +205,7 @@ func TestMBTilesBrokenReference(t *testing.T) {
 	}
 }
 
-// Both paths look up the same XYZ coordinate in an existing archive.
+// All paths look up the same XYZ coordinate in an existing archive.
 func BenchmarkMBTilesReuse(b *testing.B) {
 	path := os.Getenv("TINYSQL_MBTILES_FIXTURE")
 	if path == "" {
@@ -241,4 +241,78 @@ func BenchmarkMBTilesReuse(b *testing.B) {
 			}
 		}
 	})
+	b.Run("native", func(b *testing.B) {
+		r, err := tiles.OpenNativeMBTiles(ctx, path)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer r.Close()
+		for b.Loop() {
+			if _, ok, err := r.LookupXYZ(ctx, z, x, y); err != nil || !ok {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func TestNativeLayouts(t *testing.T) {
+	for _, tc := range []struct{ name, ddl, insert string }{
+		{"flat", "CREATE TABLE tiles(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_data BLOB);CREATE UNIQUE INDEX xyz ON tiles(zoom_level,tile_column,tile_row);", "INSERT INTO tiles VALUES(3,2,1,?)"},
+		{"normalized", "CREATE TABLE map (\n zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_id TEXT); CREATE UNIQUE INDEX xyz ON map(zoom_level,tile_column,tile_row);CREATE TABLE images(tile_data BLOB,tile_id TEXT); CREATE UNIQUE INDEX ids ON images(tile_id);INSERT INTO map VALUES(3,2,1,'key');", "INSERT INTO images VALUES(?,'key')"},
+		{"integer", "CREATE TABLE map(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_id INTEGER, PRIMARY KEY(zoom_level,tile_column,tile_row)) WITHOUT ROWID;CREATE TABLE images(tile_data BLOB,tile_id INTEGER PRIMARY KEY);INSERT INTO map VALUES(3,2,1,65536);", "INSERT INTO images VALUES(?,65536)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "test.mbtiles")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err = db.Exec("PRAGMA page_size=512; CREATE TABLE metadata(name TEXT,value TEXT); INSERT INTO metadata VALUES('format','pbf');" + tc.ddl); err != nil {
+				t.Fatal(err)
+			}
+			want := bytes.Repeat([]byte("payload"), 1200)
+			if _, err = db.Exec(tc.insert, want); err != nil {
+				t.Fatal(err)
+			}
+			if err = db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			r, err := tiles.OpenNativeMBTiles(ctx, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if v, ok, e := r.Metadata(ctx, "format"); e != nil || !ok || v != "pbf" {
+				t.Fatal(v, ok, e)
+			}
+			data, ok, err := r.LookupXYZ(ctx, 3, 2, 6)
+			if err != nil || !ok || !bytes.Equal(data, want) {
+				t.Fatal(ok, err)
+			}
+			data[0]++
+			tile, ok, err := r.Lookup(ctx, tiles.Key{Z: 3, X: 2, Y: 1})
+			if err != nil || !ok || !bytes.Equal(tile.Data, want) {
+				t.Fatal(ok, err)
+			}
+			if _, ok, e := r.LookupXYZ(ctx, 3, 2, 1); e != nil || ok {
+				t.Fatal(ok, e)
+			}
+			if _, _, e := r.LookupXYZ(ctx, 3, 2, 8); e == nil {
+				t.Fatal("invalid coordinate")
+			}
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			if _, _, e := r.LookupXYZ(canceled, 3, 2, 6); !errors.Is(e, context.Canceled) {
+				t.Fatal(e)
+			}
+			if err = r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, e := r.LookupXYZ(ctx, 3, 2, 6); !errors.Is(e, os.ErrClosed) {
+				t.Fatal(e)
+			}
+		})
+	}
 }

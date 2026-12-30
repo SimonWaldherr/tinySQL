@@ -18,14 +18,28 @@ The OSM routing implementation and its supported scope are documented in
 
 ## Read an existing MBTiles file
 
-Native builds with `-tags=sqliteimport` can use the optional pure-Go SQLite
-driver to read a flat `tiles` table, a view, or normalized `map` and `images`
-tables with text or integer IDs. Default builds return
-`tiles.ErrSQLiteImportUnavailable` and omit the driver.
+Default native builds read MBTiles directly in Go without a SQLite driver.
+`tiles.OpenMBTiles` follows the on-disk B-trees with a lazy 4 MiB page cache
+per reader. It accepts these UTF-8 layouts with standard page headers,
+ascending binary keys and the listed column order:
+
+- Flat `tiles(zoom_level, tile_column, tile_row, tile_data)` with a separate
+  unique XYZ-column index (stored rows are TMS).
+- `map(zoom_level, tile_column, tile_row, tile_id)` and
+  `images(tile_data, tile_id)` with separate unique coordinate and text ID
+  indexes, or a `WITHOUT ROWID` coordinate primary key and integer image
+  primary key. The reader accesses these tables directly, ignoring views.
+
+The reader recognizes specific DDL spellings, requires nonempty blob tiles,
+limits records to 32 MiB and preloads up to 4 MiB of metadata. It assumes
+intact unique indexes and does not audit the entire database. Other layouts
+can use `-tags=sqliteimport`, which selects the optional SQLite driver for
+`OpenMBTiles` and enables artifact import. `OpenNativeMBTiles` always selects
+the driver-free reader on native platforms, including comparison builds.
 
 Open a finalized, checkpointed file and keep it unchanged until close. The
 reader rejects a nonempty WAL. Reuse one handle per worker across requests
-to amortize schema checks and statement preparation.
+to reuse schema checks and cached pages.
 
 ```go
 reader, err := tiles.OpenMBTiles(ctx, path)
@@ -41,7 +55,7 @@ data, found, err := reader.LookupXYZ(ctx, z, x, y)
 ```
 
 Use `Lookup` for TMS keys. Only `LookupXYZ` flips the row. A missing tile
-returns false and no error. Invalid coordinates, duplicate matches and
+returns false and no error. Invalid coordinates and
 missing or empty referenced images return errors. The caller owns the bytes.
 Direct lookups check individual matches. For a validated artifact that can
 be served without SQLite, use `tiles.ImportMBTiles`. Normalized imports

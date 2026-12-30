@@ -1,8 +1,8 @@
-//go:build !sqliteimport || js || wasm || baremetal
+//go:build js || wasm || baremetal
 
 package tiles
 
 import "context"
 
-// OpenMBTiles requires the optional sqliteimport build tag on native systems.
+// OpenMBTiles is unavailable on these targets.
 func OpenMBTiles(context.Context, string) (MBTiles, error) { return nil, ErrSQLiteImportUnavailable }
