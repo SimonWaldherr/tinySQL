@@ -195,9 +195,31 @@ ORDER BY id DESC LIMIT 32 OFFSET 128;
 
 For read-only files larger than the page cache, the pager can retain
 compact copies of regularly spaced branch keys and child page numbers.
-These use at most a quarter of the table cache budget, capped at 2 MiB.
-Irregular branches use ordinary page lookups. Range seeks can read nearby
-leaves together and still check each consumed page's checksum.
+A small pointer table is created at open. Each group of four branches
+is allocated on demand. The full directory stays within a quarter of the
+table cache budget, capped at 2 MiB. `MemoryUsedBytes` counts the pointer
+table and allocated groups. Irregular branches use ordinary page lookups.
+Range seeks can read nearby leaves together and still check each consumed
+page's checksum.
+
+With `database/sql`, consume ordered ranges with `Rows.Next` and check
+`Rows.Err` after the loop. Close the rows when stopping early. For a verified
+sequence and a direct projection (including `SELECT *`), large results use
+a reusable batch. The first batch contains at most 128 rows. Later scalar
+batches hold up to 1,024 rows, with a target of 2,048 cells. Short scalar
+results that fit one batch can still be returned in full. Readers release
+page pins and reader slots between batches.
+
+For variable-width columns the driver reads up to 128 rows at a time.
+It stops after the row that brings text, BLOB and vector payloads to
+128 KiB. A single row can exceed that target. Decoded documents, pager
+scratch and values retained by the application also need memory. The
+driver can switch to descending row IDs when the high end of a page
+would fall outside the payload budget.
+
+The cursor requires an immutable paged file. Queries with auditing or
+role-based access control enabled keep their original execution path.
+The public `ExecuteColumnar` API still returns all values to its caller.
 
 In a filtered table scan with `ORDER BY`, the reader can defer decoding
 sort keys until the row passes `WHERE`. It still checks field boundaries
@@ -479,6 +501,32 @@ GOMAXPROCS=3 GOMEMLIMIT=64MiB TINYSQL_BENCH_MILLION=1 \
   "$benchdir/read.test" -test.v -test.run '^$' \
   -test.bench '^BenchmarkPagedAutoSQLite$/(^points$|^range$|^page$|^desc$)/(^tinySQL-auto$|^SQLite$)' \
   -test.benchtime=100x -test.count=5 -test.cpu=2 -test.benchmem
+```
+
+### Memory while consuming ordered results
+
+`BenchmarkPagedResultMemory` uses the million-row fixture above, a 4 MiB
+database cache and the fixed `default` I/O profile. It samples Go's
+`HeapAlloc` after garbage collection just before the prepared query and
+again after the first successful `Rows.Next`. The difference estimates
+the additional live Go heap while the result is open. Process RSS,
+peak usage and the OS file cache are separate measurements.
+
+The last two columns measure cumulative Go allocations during a complete
+traversal. All values are medians of three runs of two traversals each,
+in MiB. The baseline uses the query and pager code from `26f6837`.
+
+| Ordered result | First row before | First row now | Full read before | Full read now |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000,000 IDs and scores | 46.74 | 0.16 | 170.79 | 17.14 |
+| 32,768 IDs and 1 KiB BLOBs, ascending | 34.17 | 0.26 | 70.92 | 34.39 |
+| 32,768 IDs and 1 KiB BLOBs, descending | 34.17 | 0.26 | 70.93 | 34.26 |
+
+```sh
+GOMAXPROCS=3 GOMEMLIMIT=64MiB TINYSQL_BENCH_MILLION=1 \
+  "$benchdir/read.test" -test.run '^$' \
+  -test.bench '^BenchmarkPagedResultMemory$' -test.benchtime=2x \
+  -test.count=3 -test.cpu=2 -test.benchmem
 ```
 
 ### Filtered vector scans

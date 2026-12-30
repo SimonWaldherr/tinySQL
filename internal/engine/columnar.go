@@ -71,7 +71,9 @@ func SelectForOrderedColumns(s *Select) bool {
 	}
 	for _, projection := range s.Projs {
 		if projection.Star {
-			return false
+			// A single-table star expands to positional columns. The
+			// executor still checks the expanded names for collisions.
+			return len(s.Projs) == 1 && projection.Alias == ""
 		}
 		if _, ok := projection.Expr.(*VarRef); ok {
 			continue

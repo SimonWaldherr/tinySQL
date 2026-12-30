@@ -31,6 +31,7 @@ type PagedIndexBackend struct {
 	path             string
 	memoryLimitBytes int64
 	readOnly         atomic.Bool
+	immutable        bool // opened with a physically read-only pager
 
 	// metadata caches index roots and the catalog schema. Only SQL callers
 	// that request a schema need to construct a Table.
@@ -133,7 +134,7 @@ func newPagedIndexBackend(cfg StorageConfig, artifactPageSize int) (*PagedIndexB
 	}
 	// A larger on-disk page may raise the minimum for the pager's one frame.
 	maxMemoryBytes = max(maxMemoryBytes, int64(pb.Pager().PageSize())+poolBudget)
-	poolBudget -= pb.Stats().RowRouteBytes
+	poolBudget -= pb.RowRouteBudget()
 	pool := NewBufferPool(&MemoryPolicy{
 		MaxMemoryBytes:      poolBudget,
 		Strategy:            StrategyLRU,
@@ -144,6 +145,7 @@ func newPagedIndexBackend(cfg StorageConfig, artifactPageSize int) (*PagedIndexB
 	})
 	b := &PagedIndexBackend{
 		page:             pb,
+		immutable:        readOnly,
 		path:             path,
 		memoryLimitBytes: maxMemoryBytes,
 		metadata:         make(map[tableKey]*pagedIndexTableMetadata),
@@ -504,7 +506,7 @@ func (b *PagedIndexBackend) indexCatalog(tenant, name string) (*pagedIndexTableM
 			locator := &PagedIndexLocator{
 				page: b.page, tableRoot: entry.RootPageID, indexRoot: index.RootPageID, indexName: index.Name,
 			}
-			if b.IsReadOnly() && index.Unique && len(index.Columns) == 1 && index.SequenceStart != nil &&
+			if b.immutable && index.Unique && len(index.Columns) == 1 && index.SequenceStart != nil &&
 				entry.RowCount > 0 && entry.RowCount == index.IndexedRows && *index.SequenceStart <= math.MaxInt64-(entry.RowCount-1) {
 				locator.firstKey, locator.sequenceLength = *index.SequenceStart, entry.RowCount
 			}

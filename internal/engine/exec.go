@@ -181,6 +181,8 @@ func (c *cteRowCache) store(key cteRowCacheKey, rows []Row) []Row {
 }
 
 type ExecEnv struct {
+	// Only the SQL driver opts into consuming immutable ordered ranges in batches.
+	sequenceCursor **SequenceCursor
 	// Per-SELECT metadata from already executed table functions. Empty star
 	// projections must preserve their schema without executing the source twice.
 	tableFuncColumns map[*TableFuncCall][]string

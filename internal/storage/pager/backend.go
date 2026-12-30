@@ -73,9 +73,8 @@ func NewPageBackend(cfg PageBackendConfig) (*PageBackend, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open page backend: %w", err)
 	}
-	// Reserve at most the directory budget. A rowBranch fits in 128 bytes.
-	if cfg.ReadOnly && cfg.RowRouteBytes >= 4*rowRouteEntryBytes && pager.Superblock().PageCount > uint64(pager.pool.maxPages) {
-		pager.routes.entries = make([]rowBranch, min(cfg.RowRouteBytes/rowRouteEntryBytes, 16384))
+	if cfg.ReadOnly && cfg.RowRouteBytes > 0 && pager.Superblock().PageCount > uint64(pager.pool.maxPages) {
+		pager.routes.configure(cfg.RowRouteBytes)
 	}
 	cfg.CompactIntegerRows = pager.Superblock().FeatureFlags&FeatureCompactIntegers != 0
 
@@ -1694,7 +1693,7 @@ func (pb *PageBackend) Stats() PageBackendStats {
 	cache := pb.pager.CacheStats()
 	return PageBackendStats{
 		IOProfile:        pb.pager.profile,
-		RowRouteBytes:    int64(len(pb.pager.routes.entries)) * rowRouteEntryBytes,
+		RowRouteBytes:    pb.pager.routes.bytes(),
 		PageSize:         int(sb.PageSize),
 		PageCount:        sb.PageCount,
 		FreePages:        pb.pager.freeMgr.Count(),
@@ -1715,6 +1714,11 @@ func (pb *PageBackend) Stats() PageBackendStats {
 		DBPath:           pb.config.Path,
 		WALPath:          pb.config.Path + ".wal",
 	}
+}
+
+// RowRouteBudget reserves room for future misses within the backend limit.
+func (pb *PageBackend) RowRouteBudget() int64 {
+	return int64(len(pb.pager.routes.buckets)) * (bucketBytes + pointerBytes)
 }
 
 // PageBackendStats holds operational metrics.

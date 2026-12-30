@@ -96,9 +96,10 @@ func (c *conn) queryStatementWithExecution(ctx context.Context, st engine.Statem
 	if !streamSelect.Valid() {
 		var rs *engine.ResultSet
 		var columns *engine.ColumnarResultSet
+		var cursor *engine.SequenceCursor
 		var err error
 		if sel, ok := st.(*engine.Select); ok && prefersColumnarResult(sel) {
-			rs, columns, err = engine.ExecuteColumnarWithReadGuard(ctx, c.currentDB(), c.tenant, sel, &c.srv.mu)
+			rs, columns, err = engine.QueryColumnarWithReadGuard(ctx, c.currentDB(), c.tenant, sel, &c.srv.mu, &cursor)
 		} else {
 			rs, err = engine.ExecuteWithReadGuard(ctx, c.currentDB(), c.tenant, st, &c.srv.mu)
 		}
@@ -106,6 +107,9 @@ func (c *conn) queryStatementWithExecution(ctx context.Context, st engine.Statem
 		exec.release()
 		if err != nil {
 			return nil, err
+		}
+		if cursor != nil {
+			return newSequenceRows(ctx, c.srv, cursor, columns), nil
 		}
 		if columns != nil {
 			return newColumnarRows(columns), nil

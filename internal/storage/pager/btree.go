@@ -272,7 +272,7 @@ func (bt *BTree) findLeafPinned(key []byte) (PageID, []byte, error) {
 func (bt *BTree) findLeafWithReadAhead(key []byte, window *pageReadWindow) (PageID, []byte, bool, error) {
 	pageID := bt.root
 	routes := &bt.pager.routes
-	useRoutes := len(key) == 8 && len(routes.entries) > 0
+	useRoutes := len(key) == 8 && len(routes.buckets) > 0
 	var lastKey []byte
 	if window != nil {
 		lastKey = window.lastKey

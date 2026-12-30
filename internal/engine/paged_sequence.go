@@ -79,11 +79,13 @@ func (page *sequencePage) read(env ExecEnv, plan *simpleSelectPlan, out *Columna
 		return fmt.Errorf("paged SELECT source is unavailable")
 	}
 	_, projected := pagedSelectColumns(plan, true)
-	capacity := min(page.count, 4096)
 	if out != nil {
+		// Callers requesting a full result already need all of these
+		// cells. Avoid geometric growth up to 32 MiB of interface slots.
+		capacity := min(page.count, max(1, (2<<20)/max(len(plan.outputCols), 1)))
 		*out = newColumnarResult(plan.outputCols, capacity)
 	} else {
-		plan.rows = make([][]any, 0, capacity)
+		plan.rows = make([][]any, 0, min(page.count, 4096))
 	}
 	if page.count == 0 {
 		return nil

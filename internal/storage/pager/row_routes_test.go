@@ -34,7 +34,8 @@ func TestRowBranchMatchesSearch(t *testing.T) {
 				}
 			}
 			bp.SetRightChild(990)
-			r := rowRoutes{entries: make([]rowBranch, 4)}
+			var r rowRoutes
+			r.configure(bucketBytes + pointerBytes)
 			r.remember(5, bp)
 			for i := int64(-1); i <= 900; i++ {
 				got, known := r.lookup(5, uint64(i))
@@ -134,6 +135,51 @@ func TestRowBranchBoundedRead(t *testing.T) {
 		}
 		if i > 0 && (after.ReadCalls-before.ReadCalls != 1 || after.PageReads-before.PageReads != 5) {
 			t.Fatalf("got %d reads for %d pages", after.ReadCalls-before.ReadCalls, after.PageReads-before.PageReads)
+		}
+	}
+}
+
+func TestRowBranchLazyBudget(t *testing.T) {
+	const budget = 256 << 10
+	var r rowRoutes
+	r.configure(budget)
+	before := r.bytes()
+	if before <= 0 || before > budget/16 {
+		t.Fatalf("initial directory %d bytes", before)
+	}
+	buf := make([]byte, DefaultPageSize)
+	InitBTreePage(buf, 3, false)
+	bp := WrapBTreePage(buf)
+	r.remember(3, bp)
+	if r.bytes() != before+bucketBytes {
+		t.Fatal("first branch must allocate one bucket")
+	}
+	for id := PageID(1); id < 20000; id++ {
+		r.remember(id, bp)
+	}
+	if size := r.bytes(); size <= before || size > budget {
+		t.Fatalf("directory grew to %d bytes", size)
+	}
+}
+
+func TestRowBranchRegularStrides(t *testing.T) {
+	// Packed tables can allocate a new branch at almost exactly the same
+	// page interval throughout an import. A mostly empty directory should
+	// not evict large numbers of these branches.
+	var r rowRoutes
+	r.configure(256 << 10)
+	for _, stride := range []PageID{205, 227, 451} {
+		counts := make([]int, len(r.buckets))
+		evicted := 0
+		for i := range 640 {
+			index := r.bucket(3 + PageID(i)*stride)
+			counts[index]++
+			if counts[index] > len(routeBucket{}) {
+				evicted++
+			}
+		}
+		if evicted > 32 {
+			t.Errorf("stride %d: lost %d of 640 branches", stride, evicted)
 		}
 	}
 }
