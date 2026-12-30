@@ -34,6 +34,7 @@ type pagedSimpleSelectSource struct {
 	prefixBytes int
 	next        *storage.IndexNextBounds
 	keyList     *pagedKeyList
+	sequence    *sequencePage
 }
 
 // buildStreamingSimpleSelectPlanInto is the direct-stream counterpart of

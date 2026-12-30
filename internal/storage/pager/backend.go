@@ -22,6 +22,7 @@ import (
 
 // PageBackendConfig configures the page-based StorageBackend.
 type PageBackendConfig struct {
+	RowRouteBytes int64
 	IOProfile     IOProfile
 	Path          string // database file path (.db)
 	PageSize      int    // 0 = DefaultPageSize (8 KiB)
@@ -71,6 +72,10 @@ func NewPageBackend(cfg PageBackendConfig) (*PageBackend, error) {
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open page backend: %w", err)
+	}
+	// Reserve at most the directory budget. A rowBranch fits in 128 bytes.
+	if cfg.ReadOnly && cfg.RowRouteBytes >= 4*rowRouteEntryBytes && pager.Superblock().PageCount > uint64(pager.pool.maxPages) {
+		pager.routes.entries = make([]rowBranch, min(cfg.RowRouteBytes/rowRouteEntryBytes, 16384))
 	}
 	cfg.CompactIntegerRows = pager.Superblock().FeatureFlags&FeatureCompactIntegers != 0
 
@@ -392,6 +397,7 @@ func (pb *PageBackend) SaveTable(tenant string, td *TableData) error {
 			return fmt.Errorf("rebuild index %s: %w", index.Name, err)
 		}
 		index.RootPageID = indexRoot
+		index.detectSequence(len(td.Rows))
 		if !index.Unique {
 			index.IndexedRows = 0
 			for _, entry := range index.Entries {
@@ -590,6 +596,7 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 	for idxPos := range entry.Indexes {
 		idx := &entry.Indexes[idxPos]
 		keys, ok := newIndexKeys[idx.Name]
+		idx.extendSequence(firstRowID, len(newRows), keys)
 		if !ok {
 			continue
 		}
@@ -854,19 +861,40 @@ func (pb *PageBackend) LookupUniqueIndexRowByRoot(tableRoot, indexRoot PageID, i
 // LookupProjectedUniqueIndexRowByRoot preserves column positions while avoiding
 // assembly of large unrequested fields in overflow chains.
 func (pb *PageBackend) LookupProjectedUniqueIndexRowByRoot(ctx context.Context, tableRoot, indexRoot PageID, indexName string, key []byte, columns []bool) ([]any, bool, error) {
+	if !slices.Contains(columns, false) {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, false, context.Cause(ctx)
+		}
+		return pb.LookupUniqueIndexRowByRoot(tableRoot, indexRoot, indexName, key)
+	}
+	return pb.lookupProjection(ctx, tableRoot, indexRoot, indexName, key, columns, -1)
+}
+
+// LookupProjectedRow reads a physical row whose position was proved at build time.
+func (pb *PageBackend) LookupProjectedRow(ctx context.Context, tableRoot PageID, id int64, columns []bool) ([]any, bool, error) {
+	return pb.lookupProjection(ctx, tableRoot, InvalidPageID, "", nil, columns, id)
+}
+
+func (pb *PageBackend) lookupProjection(ctx context.Context, tableRoot, indexRoot PageID, indexName string, key []byte, columns []bool, id int64) ([]any, bool, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, false, context.Cause(ctx)
 	}
-	if !slices.Contains(columns, false) {
-		return pb.LookupUniqueIndexRowByRoot(tableRoot, indexRoot, indexName, key)
+	var scratch *overflowReadScratch
+	if slices.Contains(columns, false) {
+		scan := pb.pager.rowScanScratch(ctx, false)
+		scratch = &scan
+		defer scratch.releaseWindow()
+		scratch.keepColumn = func(i int) bool { return i < len(columns) && columns[i] }
 	}
-	scratch := pb.pager.rowScanScratch(ctx, false)
-	defer scratch.releaseWindow()
-	scratch.keepColumn = func(i int) bool { return i < len(columns) && columns[i] }
 	var row []any
-	found, err := pb.visitUniqueIndexRow(tableRoot, indexRoot, indexName, key, &scratch, func(encoded []byte, _ bool) error {
+	visit := func(encoded []byte, owned bool) error {
 		if ctx != nil && ctx.Err() != nil {
 			return context.Cause(ctx)
+		}
+		if scratch == nil {
+			var err error
+			row, err = pb.decodeRow(encoded, !owned)
+			return err
 		}
 		row = make([]any, len(columns))
 		if err := decodeProjectedRow(encoded, row, columns, pb.config.CompactIntegerRows); err != nil {
@@ -885,7 +913,19 @@ func (pb *PageBackend) LookupProjectedUniqueIndexRowByRoot(ctx context.Context, 
 			}
 		}
 		return nil
-	})
+	}
+	var found bool
+	var err error
+	if id >= 0 {
+		pb.mu.RLock()
+		defer pb.mu.RUnlock()
+		found, err = NewBTree(pb.pager, tableRoot).getValueWithScratch(RowKey(id), scratch, visit)
+		if !found && err == nil {
+			err = fmt.Errorf("missing physical row %d in integer sequence", id)
+		}
+	} else {
+		found, err = pb.visitUniqueIndexRow(tableRoot, indexRoot, indexName, key, scratch, visit)
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -1573,6 +1613,10 @@ func cloneIndexInfos(in []IndexInfo) []IndexInfo {
 		out[i] = index
 		out[i].Columns = append([]string(nil), index.Columns...)
 		out[i].Entries = nil
+		if index.SequenceStart != nil {
+			start := *index.SequenceStart
+			out[i].SequenceStart = &start
+		}
 	}
 	return out
 }
@@ -1650,6 +1694,7 @@ func (pb *PageBackend) Stats() PageBackendStats {
 	cache := pb.pager.CacheStats()
 	return PageBackendStats{
 		IOProfile:        pb.pager.profile,
+		RowRouteBytes:    int64(len(pb.pager.routes.entries)) * rowRouteEntryBytes,
 		PageSize:         int(sb.PageSize),
 		PageCount:        sb.PageCount,
 		FreePages:        pb.pager.freeMgr.Count(),
@@ -1674,6 +1719,7 @@ func (pb *PageBackend) Stats() PageBackendStats {
 
 // PageBackendStats holds operational metrics.
 type PageBackendStats struct {
+	RowRouteBytes    int64
 	IOProfile        IOProfile
 	ReadCalls        int64
 	CheckpointWrites int64

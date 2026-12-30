@@ -44,8 +44,11 @@ type IndexInfo struct {
 	RootPageID PageID   `json:"root_page_id"`
 	// Older batch writers maintained only unique indexes. For other
 	// indexes the reader needs proof that postings cover every row.
-	IndexedRows int64        `json:"indexed_rows,omitempty"`
-	Entries     []IndexEntry `json:"-"`
+	IndexedRows int64 `json:"indexed_rows,omitempty"`
+	// SequenceStart is present only for a complete unique integer index
+	// whose key at physical position i is SequenceStart + i.
+	SequenceStart *int64       `json:"sequence_start,omitempty"`
+	Entries       []IndexEntry `json:"-"`
 }
 
 // IndexEntry maps one canonical key to row IDs in table order.

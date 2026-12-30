@@ -10,6 +10,7 @@ import (
 // RowProjection selects fields from a stable table. A nil mask selects
 // every column. A nil RowIDs slice requests a sequential scan.
 type RowProjection struct {
+	RowLimit  int // hint for bounded physical reads
 	Root      PageID
 	Width     int
 	HasUnique bool
@@ -41,6 +42,7 @@ func (pb *PageBackend) ScanProjectedRows(ctx context.Context, scan RowProjection
 	tree := NewBTree(pb.pager, scan.Root)
 	scratch := pb.pager.rowScanScratch(ctx, scan.RowIDs == nil && scan.Cursor == nil)
 	defer scratch.releaseWindow()
+	scratch.rowLimit = scan.RowLimit
 	if w := scan.Cursor; w != nil && scan.RowIDs == nil && pb.pager.limits.adaptive && pb.pager.useReadAhead() {
 		if w.owner != pb.pager {
 			*w = RowScanWindow{owner: pb.pager, leaf: pageReadWindow{leafOnly: true}}

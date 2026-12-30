@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/SimonWaldherr/tinySQL/internal/storage/pager"
 )
 
 // IndexEntry is one canonical composite key and the table row positions that
@@ -671,7 +673,7 @@ func AppendCanonicalIndexValue(dst []byte, value any) []byte {
 }
 
 const (
-	canonicalIndexIntTag   = 0x02
+	canonicalIndexIntTag   = pager.IntegerIndexTag
 	canonicalIndexFloatTag = 0x03
 	canonicalIndexTextTag  = 0x04
 )
@@ -703,11 +705,7 @@ func AppendCanonicalIndexText(dst, text []byte) []byte {
 // ReadCanonicalIndexInt consumes the next component of an ordered index key
 // if it was encoded as int or int64.
 func ReadCanonicalIndexInt(key []byte) (int64, []byte, bool) {
-	const size = 1 + 4 + 8 // type tag, length, signed big-endian payload
-	if len(key) < size || key[0] != canonicalIndexIntTag || binary.BigEndian.Uint32(key[1:5]) != 8 {
-		return 0, nil, false
-	}
-	return int64(binary.BigEndian.Uint64(key[5:size]) ^ (1 << 63)), key[size:], true
+	return pager.ReadIndexInt(key)
 }
 
 // CanonicalIndexValueEqual reports whether two individual values have the

@@ -172,6 +172,33 @@ WHERE tile = 7 AND id BETWEEN 1000 AND 9191
 ORDER BY id LIMIT 32;
 ```
 
+For dense IDs, insert rows in ascending order and create a unique
+single-column index on the ID. The first ID can be any signed integer.
+The paged writer checks every key and physical row position during a
+rebuild or batch append. A gap, a non-integer key or a change in order
+disables this shortcut. Existing files without this metadata continue
+to use their B+Trees.
+
+On a read-only connection, a verified sequence lets tinySQL seek the
+table row directly for `WHERE id = ?`. An ordered range on the same
+column can apply both bounds, `LIMIT` and `OFFSET` before reading rows.
+For example, the following query seeks to the start of the requested
+page, reads it forward, then reverses the results. It skips the first
+128 matches without decoding them. Additional filters and other sort
+keys use the regular planner.
+
+```sql
+SELECT id, score FROM features
+WHERE id BETWEEN ? AND ?
+ORDER BY id DESC LIMIT 32 OFFSET 128;
+```
+
+For read-only files larger than the page cache, the pager can retain
+compact copies of regularly spaced branch keys and child page numbers.
+These use at most a quarter of the table cache budget, capped at 2 MiB.
+Irregular branches use ordinary page lookups. Range seeks can read nearby
+leaves together and still check each consumed page's checksum.
+
 In a filtered table scan with `ORDER BY`, the reader can defer decoding
 sort keys until the row passes `WHERE`. It still checks field boundaries
 and document validity on rejected rows. For a lookup by a unique key,
@@ -373,7 +400,8 @@ splits this budget between the pager and table cache. SQLite uses
 The Go memory limit is a soft target. Other allocations and the OS file
 cache are outside these cache budgets.
 
-The table reports median elapsed time per operation over five runs of
+The table below records the I/O profile comparison at `893ea90`.
+It reports median elapsed time per operation over five runs of
 five operations on an Apple M2 Max with Go 1.27.5. Each run uses one
 fresh `database/sql` connection and a prepared statement. Timings include
 the first query, scanning and checking every result. They exclude import,
@@ -417,6 +445,40 @@ GOMAXPROCS=2 GOMEMLIMIT=64MiB TINYSQL_BENCH_MILLION=1 \
   "$benchdir/read.test" -test.v -test.run '^$' \
   -test.bench '^BenchmarkPagedAutoSQLite$' -test.benchtime=5x \
   -test.count=5 -test.cpu=2 -test.benchmem
+```
+
+### Point lookups and ordered pages on consecutive IDs
+
+The following measurements use the same million-row fixture, cache budgets
+and hardware as the profile comparison. The keys run from 0 to 999,999 in
+physical row order. Both databases have a separate unique index on `id`.
+SQLite's `INTEGER PRIMARY KEY` layout would be a different comparison.
+
+Each cell is the median elapsed time per operation over five runs of
+100 operations. The two tinySQL builds used the same benchmark source
+and the automatic NVMe profile. Every query returns `id` and `score`.
+The benchmark advances the probe by 7,919 between queries and checks
+both values in order. The two short page cases each cover 8,192 IDs.
+
+| Work per operation | tinySQL at `893ea90` | tinySQL with sequence metadata | SQLite |
+| --- | ---: | ---: | ---: |
+| 128 scattered point queries | 1.86 ms | 709.6 µs | 804.3 µs |
+| One ascending `BETWEEN` range of 1,024 rows | 506.1 µs | 381.4 µs | 545.0 µs |
+| Eight ascending ranges with `LIMIT 32` | 302.2 µs | 196.7 µs | 229.2 µs |
+| Eight descending ranges with `LIMIT 32 OFFSET 128` | 29.22 ms | 181.5 µs | 383.8 µs |
+
+The results apply to these prepared, read-only queries with a warm OS file
+cache. Timings can vary with filesystem load. For descending pages, the
+reader can use the upper bound to skip the offset and seek to the final
+32 rows directly. SQLite allocated fewer Go heap bytes in all four cases.
+
+Run just these cases using the benchmark binary built above.
+
+```sh
+GOMAXPROCS=3 GOMEMLIMIT=64MiB TINYSQL_BENCH_MILLION=1 \
+  "$benchdir/read.test" -test.v -test.run '^$' \
+  -test.bench '^BenchmarkPagedAutoSQLite$/(^points$|^range$|^page$|^desc$)/(^tinySQL-auto$|^SQLite$)' \
+  -test.benchtime=100x -test.count=5 -test.cpu=2 -test.benchmem
 ```
 
 ### Filtered vector scans

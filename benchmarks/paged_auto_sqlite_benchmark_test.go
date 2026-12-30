@@ -25,6 +25,7 @@ func BenchmarkPagedAutoSQLite(b *testing.B) {
 		{"groups", "SELECT tile, COUNT(*) FROM features GROUP BY tile ORDER BY tile", 16, 1},
 		{"range", "SELECT id, score FROM features WHERE id BETWEEN ? AND ? ORDER BY id", 1024, 1},
 		{"page", "SELECT id, score FROM features WHERE id BETWEEN ? AND ? ORDER BY id LIMIT 32", 32, 8},
+		{"desc", "SELECT id, score FROM features WHERE id BETWEEN ? AND ? ORDER BY id DESC LIMIT 32 OFFSET 128", 32, 8},
 		{"points", "SELECT id, score FROM features WHERE id = ?", 1, 128},
 	} {
 		for _, engine := range []struct{ name, driver, dsn string }{
@@ -73,7 +74,7 @@ func (tc pagedReadCase) check(b *testing.B, stmt *sql.Stmt, count, probe int) {
 	case "range":
 		probe %= count - tc.rows + 1
 		args = []any{probe, probe + tc.rows - 1}
-	case "page":
+	case "page", "desc":
 		const span = 8192
 		probe %= count - span + 1
 		args = []any{probe, probe + span - 1}
@@ -91,6 +92,9 @@ func (tc pagedReadCase) check(b *testing.B, stmt *sql.Stmt, count, probe int) {
 			b.Fatal(err)
 		}
 		id := probe + n
+		if tc.name == "desc" {
+			id = probe + 8191 - 128 - n
+		}
 		if tc.name == "top" {
 			id = count - (n+5)*16 + probe%16
 		}

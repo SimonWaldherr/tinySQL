@@ -20,12 +20,16 @@ func readPagedSelect(env ExecEnv, plan *simpleSelectPlan) error {
 	}
 	source := plan.pagedSource
 	inOrder := plan.orderedIndexPage || (source.indexName == "" && len(plan.orderBy) == 0)
-	columns, projected := pagedSelectColumns(plan, inOrder || plan.limit == nil)
 	var err error
-	if inOrder {
-		err = readInOrderPage(env, backend, plan, columns, projected)
+	if source.sequence != nil {
+		err = source.sequence.read(env, plan, nil)
 	} else {
-		err = readRankedPage(env, backend, plan, columns, projected)
+		columns, projected := pagedSelectColumns(plan, inOrder || plan.limit == nil)
+		if inOrder {
+			err = readInOrderPage(env, backend, plan, columns, projected)
+		} else {
+			err = readRankedPage(env, backend, plan, columns, projected)
+		}
 	}
 	if err != nil {
 		return err

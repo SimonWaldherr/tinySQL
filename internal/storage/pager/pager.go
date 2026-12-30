@@ -356,6 +356,7 @@ type PagerConfig struct {
 // Pager manages page-level I/O, WAL, buffer pool, and free-list.
 type Pager struct {
 	profile  IOProfile
+	routes   rowRoutes
 	limits   ioLimits
 	mu       sync.RWMutex
 	file     *os.File

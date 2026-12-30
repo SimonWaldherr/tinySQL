@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"math"
 	"path/filepath"
 	"testing"
 
@@ -117,5 +118,67 @@ func TestPagedIndexLocatorCatalogLifetime(t *testing.T) {
 	save("first", "changed")
 	if first == lookup("first", "changed") || second != lookup("second", "two") {
 		t.Fatal("saving one table should invalidate only its own locators")
+	}
+}
+
+func TestPagedSequenceLocator(t *testing.T) {
+	dir := t.TempDir()
+	writer, err := NewPagedIndexBackend(dir, 2<<20, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	for name, ids := range map[string][]int64{
+		"dense":     {math.MinInt64, math.MinInt64 + 1},
+		"gap":       {42, 44},
+		"reordered": {43, 42},
+	} {
+		table := NewTable(name, []Column{{Name: "id", Type: IntType}, {Name: "data", Type: TextType}}, false)
+		table.Rows = [][]any{{ids[0], "one"}, {ids[1], "two"}}
+		if err := table.CreateSecondaryIndex("by_id", []string{"id"}, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.SaveTable("default", table); err != nil {
+			t.Fatal(err)
+		}
+		locator, found, err := writer.LocateIndex("default", name, "by_id")
+		if err != nil || !found || locator.sequenceLength != 0 {
+			t.Fatalf("writable locator for %s: %v", name, err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := NewPagedIndexBackend(dir, 2<<20, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	for _, name := range []string{"dense", "gap", "reordered"} {
+		loc, ok, err := reader.LocateIndex("default", name, "by_id")
+		if err != nil || !ok {
+			t.Fatalf("locate %s: %v", name, err)
+		}
+		first, n := loc.IntegerSequence()
+		if name == "dense" {
+			if first != math.MinInt64 || n != 2 {
+				t.Fatalf("sequence: %d, %d", first, n)
+			}
+			for _, v := range []any{int64(math.MaxInt64), int64(math.MinInt64 + 2), nil, "1"} {
+				rows, handled, err := reader.LookupIndexRows("default", name, "by_id", []any{v})
+				if err != nil || !handled || len(rows) != 0 {
+					t.Fatalf("miss for %v: %v, %v", v, rows, err)
+				}
+			}
+			row, ok, err := loc.LookupUniqueRow(AppendCanonicalIndexInt(nil, math.MinInt64+1))
+			if err != nil || !ok || row[1] != "two" {
+				t.Fatalf("direct lookup: %v, %v", row, err)
+			}
+		} else {
+			row, ok, err := loc.LookupUniqueRow(AppendCanonicalIndexInt(nil, 42))
+			if n != 0 || err != nil || !ok || len(row) != 2 {
+				t.Fatalf("fallback for %s: %d, %v, %v", name, n, row, err)
+			}
+		}
 	}
 }

@@ -30,6 +30,9 @@ func executeSimpleSelectFastPath(env ExecEnv, s *Select, columns *ColumnarResult
 		return executeSimpleSelectDistinctFastPath(env, plan)
 	}
 	if plan.pagedSource != nil {
+		if page := plan.pagedSource.sequence; page != nil && columns != nil && columnarProjections(plan.projs, false) {
+			return nil, true, page.read(env, plan, columns)
+		}
 		if err := readPagedSelect(env, plan); err != nil {
 			return nil, true, err
 		}

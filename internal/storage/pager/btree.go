@@ -271,7 +271,26 @@ func (bt *BTree) findLeafPinned(key []byte) (PageID, []byte, error) {
 
 func (bt *BTree) findLeafWithReadAhead(key []byte, window *pageReadWindow) (PageID, []byte, bool, error) {
 	pageID := bt.root
+	routes := &bt.pager.routes
+	useRoutes := len(key) == 8 && len(routes.entries) > 0
+	var lastKey []byte
+	if window != nil {
+		lastKey = window.lastKey
+	}
 	for {
+		known := false
+		if useRoutes {
+			child, hit := routes.lookup(pageID, uint64(ParseRowKey(key)))
+			if hit && child != InvalidPageID {
+				if lastKey != nil {
+					last, _ := routes.lookup(pageID, uint64(ParseRowKey(lastKey)))
+					window.prime(bt.pager, child, last)
+				}
+				pageID = child
+				continue
+			}
+			known = hit
+		}
 		var buf []byte
 		var err error
 		// When resuming a stream, branch lookups may use already buffered
@@ -290,7 +309,13 @@ func (bt *BTree) findLeafWithReadAhead(key []byte, window *pageReadWindow) (Page
 		if bp.IsLeaf() {
 			return pageID, buf, pinned, nil
 		}
+		if useRoutes && !known {
+			routes.remember(pageID, bp)
+		}
 		child := bp.SearchInternal(key)
+		if lastKey != nil {
+			window.prime(bt.pager, child, bp.SearchInternal(lastKey))
+		}
 		if pinned {
 			bt.pager.UnpinPage(pageID)
 		}
@@ -922,11 +947,22 @@ func (bt *BTree) scanRangeSeeking(startKey, endKey []byte, selectKey func([]byte
 // the callback returns. Larger overflow values have their own allocation.
 func (bt *BTree) scanRangeWithScratch(startKey, endKey []byte, selectKey func([]byte) (seek []byte, stop bool), scratch *overflowReadScratch, fn func(key, value []byte, owned bool) bool) error {
 	p := bt.pager
-	var leafWindow *pageReadWindow
+	var leafWindow, seekWindow *pageReadWindow
 	if scratch != nil && selectKey == nil {
-		leafWindow = scratch.leafWindow
+		leafWindow, seekWindow = scratch.leafWindow, scratch.leafWindow
+		if leafWindow == nil && scratch.readAhead != nil {
+			// Callbacks can read overflow pages while borrowing a leaf.
+			// Their windows must be independent.
+			leafWindow = p.acquireScanWindow()
+			defer leafWindow.release()
+			if scratch.rowLimit > 1 && len(startKey) == 8 {
+				leafWindow.batchCRC = true
+				leafWindow.lastKey = RowKey(ParseRowKey(startKey) + int64(scratch.rowLimit-1))
+				seekWindow = leafWindow
+			}
+		}
 	}
-	leafID, buf, pinned, err := bt.findLeafWithReadAhead(startKey, leafWindow)
+	leafID, buf, pinned, err := bt.findLeafWithReadAhead(startKey, seekWindow)
 	if err != nil {
 		return err
 	}
@@ -935,18 +971,23 @@ func (bt *BTree) scanRangeWithScratch(startKey, endKey []byte, selectKey func([]
 			p.UnpinPage(leafID)
 		}
 	}()
-	if leafWindow == nil && scratch != nil && scratch.readAhead != nil && selectKey == nil {
-		// The callback can read overflow pages while borrowing the current
-		// leaf. Keep the two windows independent for that lifetime.
-		leafWindow = p.acquireScanWindow()
-		defer leafWindow.release()
-	}
 	if leafWindow != nil {
 		leafWindow.highest = leafID
 		leafWindow.batchCRC = true
 	}
 
 	slot := WrapBTreePage(buf).searchLeaf(startKey)
+	// Estimate the remaining leaves after the first seek. The limit is a
+	// read-ahead hint only, as variable-size rows can span more leaves.
+	if leafWindow != nil && scratch.rowLimit > 0 {
+		if n := WrapBTreePage(buf).slotCount(); n > 0 {
+			leafWindow.maxPages = (scratch.rowLimit - 1) / n
+			if slot+(scratch.rowLimit-1)%n >= n {
+				leafWindow.maxPages++
+			}
+			leafWindow.maxPages = max(1, leafWindow.maxPages)
+		}
+	}
 leaves:
 	for leafID != InvalidPageID {
 		bp := WrapBTreePage(buf)
@@ -1020,6 +1061,9 @@ leaves:
 			buf = nil
 			if leafWindow != nil {
 				buf, err = leafWindow.page(p, leafID)
+				if leafWindow.maxPages > 1 {
+					leafWindow.maxPages--
+				}
 				if err != nil {
 					return err
 				}
@@ -1109,6 +1153,7 @@ type overflowReadScratch struct {
 	pages      []byte
 	readAhead  *pageReadWindow
 	leafWindow *pageReadWindow // optional cursor-owned window across batches
+	rowLimit   int             // sizing hint for bounded sequential scans
 	ctx        context.Context
 	keepColumn func(int) bool // optional projection for borrowed row scans
 }
@@ -1177,9 +1222,11 @@ type pageReadWindow struct {
 	batchCRC bool
 	leafOnly bool
 	nextLeaf PageID
-	rowSpan  int64 // last minus first ID in a nearby lookup batch
-	verified int   // length of the checksum-verified prefix of pages
-	used     int   // distinct forward pages consumed from the current run
+	lastKey  []byte // upper row key for the initial seek only
+	maxPages int    // caller expects a short run of leaves
+	rowSpan  int64  // last minus first ID in a nearby lookup batch
+	verified int    // length of the checksum-verified prefix of pages
+	used     int    // distinct forward pages consumed from the current run
 }
 
 func (w *pageReadWindow) checkedPage(offset, pageSize int) ([]byte, error) {
@@ -1232,9 +1279,29 @@ func (w *pageReadWindow) page(p *Pager, id PageID) ([]byte, error) {
 			windowPages = min(windowPages, (256<<10)/p.pageSize)
 		}
 	}
+	if w.maxPages > 0 {
+		windowPages = min(windowPages, w.maxPages)
+	}
+	if !w.fill(p, id, windowPages) {
+		return nil, nil
+	}
+	return w.checkedPage(0, p.pageSize)
+}
+
+// When both range endpoints fall under one branch, its child pointers
+// bound a possible run. Fetch the first page with its neighbors. The
+// search still follows the tree and checks every page it actually uses.
+func (w *pageReadWindow) prime(p *Pager, first, last PageID) {
+	if last <= first || len(w.pages) != 0 || p.limits.startPages < 2 || p.pageCached(first) {
+		return
+	}
+	w.fill(p, first, int(min(uint64(p.limits.startPages), uint64(last-first)+1)))
+}
+
+func (w *pageReadWindow) fill(p *Pager, id PageID, windowPages int) bool {
 	pageCount := p.Superblock().PageCount
 	if uint64(id)+1 >= pageCount {
-		return nil, nil
+		return false
 	}
 	count := int(min(uint64(windowPages), pageCount-uint64(id)))
 	w.pages = w.pages[:0]
@@ -1242,10 +1309,11 @@ func (w *pageReadWindow) page(p *Pager, id PageID) ([]byte, error) {
 	if err != nil {
 		// A short physical read can include a valid requested page. Let the
 		// ordinary pager decide whether that individual read can succeed.
-		return nil, nil
+		return false
 	}
 	w.first, w.pages, w.verified, w.used = id, pages, 0, 1
-	return w.checkedPage(0, p.pageSize)
+	w.highest = id
+	return true
 }
 
 func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scratch *overflowReadScratch) ([]byte, error) {

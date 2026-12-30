@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -109,7 +110,12 @@ func newPagedIndexBackend(cfg StorageConfig, artifactPageSize int) (*PagedIndexB
 		// older payload pages until the artifact is closed.
 		pageBudget = min(pageBudget, 8<<20)
 	}
+	var routeBudget int64
+	if readOnly && poolBudget >= 64<<10 {
+		routeBudget = min(poolBudget/4, 2<<20)
+	}
 	pb, err := pager.NewPageBackend(pager.PageBackendConfig{
+		RowRouteBytes:      routeBudget,
 		Path:               path,
 		PageSize:           artifactPageSize,
 		MaxCacheBytes:      pageBudget,
@@ -127,6 +133,7 @@ func newPagedIndexBackend(cfg StorageConfig, artifactPageSize int) (*PagedIndexB
 	}
 	// A larger on-disk page may raise the minimum for the pager's one frame.
 	maxMemoryBytes = max(maxMemoryBytes, int64(pb.Pager().PageSize())+poolBudget)
+	poolBudget -= pb.Stats().RowRouteBytes
 	pool := NewBufferPool(&MemoryPolicy{
 		MaxMemoryBytes:      poolBudget,
 		Strategy:            StrategyLRU,
@@ -412,7 +419,7 @@ func (b *PagedIndexBackend) Stats() BackendStats {
 		Mode:            ModePagedIndex,
 		IOProfile:       stats.IOProfile,
 		DiskUsedBytes:   size,
-		MemoryUsedBytes: int64(stats.CachedPages+stats.TransientFrames)*int64(stats.PageSize) + b.pool.GetMemoryUsage(),
+		MemoryUsedBytes: int64(stats.CachedPages+stats.TransientFrames)*int64(stats.PageSize) + b.pool.GetMemoryUsage() + stats.RowRouteBytes,
 		// MaxMemoryBytes is a backend-wide budget shared by the pager and the
 		// compatibility table pool. The page cache is intentionally only one
 		// portion of it, so reporting its rounded page capacity here would make
@@ -494,9 +501,14 @@ func (b *PagedIndexBackend) indexCatalog(tenant, name string) (*pagedIndexTableM
 	for _, index := range entry.Indexes {
 		metadata.hasUnique = metadata.hasUnique || index.Unique
 		if index.RootPageID != pager.InvalidPageID {
-			metadata.locators[strings.ToLower(index.Name)] = &PagedIndexLocator{
+			locator := &PagedIndexLocator{
 				page: b.page, tableRoot: entry.RootPageID, indexRoot: index.RootPageID, indexName: index.Name,
 			}
+			if b.IsReadOnly() && index.Unique && len(index.Columns) == 1 && index.SequenceStart != nil &&
+				entry.RowCount > 0 && entry.RowCount == index.IndexedRows && *index.SequenceStart <= math.MaxInt64-(entry.RowCount-1) {
+				locator.firstKey, locator.sequenceLength = *index.SequenceStart, entry.RowCount
+			}
+			metadata.locators[strings.ToLower(index.Name)] = locator
 		}
 	}
 	b.metadataMu.Lock()
@@ -545,6 +557,12 @@ func (b *PagedIndexBackend) ScanFilteredRows(ctx context.Context, tenant, name s
 // A stream can resume at the previous ID plus one without decoding it again.
 func (b *PagedIndexBackend) ScanProjectedRowsFrom(ctx context.Context, tenant, name string, firstID int, columns []bool, visit func(int, []any) (bool, error)) error {
 	return b.visitProjectedRows(ctx, tenant, name, pager.RowProjection{FirstID: firstID, Columns: columns}, visit)
+}
+
+// ScanRowInterval seeks once and follows neighboring leaves. The caller
+// stops the scan at the last requested row, even across fragmented pages.
+func (b *PagedIndexBackend) ScanRowInterval(ctx context.Context, tenant, name string, first, count int, columns []bool, visit func(int, []any) (bool, error)) error {
+	return b.visitProjectedRows(ctx, tenant, name, pager.RowProjection{FirstID: first, RowLimit: count, Columns: columns}, visit)
 }
 
 // VisitProjectedRows follows physical IDs in caller order, including repeated
@@ -622,17 +640,29 @@ func (b *PagedIndexBackend) LookupIndexRows(tenant, table, indexName string, val
 	if err != nil || !ok {
 		return nil, false, err
 	}
-	return b.page.LookupIndexRowsByRoot(locator.tableRoot, locator.indexRoot, indexName, CanonicalIndexKey(values))
+	key := CanonicalIndexKey(values)
+	if locator.sequenceLength > 0 {
+		row, found, err := locator.LookupUniqueRow(key)
+		if err != nil {
+			return nil, false, err
+		}
+		if !found {
+			return [][]any{}, true, nil
+		}
+		return [][]any{row}, true, nil
+	}
+	return b.page.LookupIndexRowsByRoot(locator.tableRoot, locator.indexRoot, indexName, key)
 }
 
 // PagedIndexLocator is an immutable resolved table/index pair. It is valid for
 // the lifetime of its read-only PagedIndexBackend and lets typed serving paths
 // bypass repeated catalog and metadata-map work.
 type PagedIndexLocator struct {
-	page      *pager.PageBackend
-	tableRoot pager.PageID
-	indexRoot pager.PageID
-	indexName string
+	page                     *pager.PageBackend
+	tableRoot                pager.PageID
+	indexRoot                pager.PageID
+	indexName                string
+	firstKey, sequenceLength int64
 }
 
 // LocateIndex resolves one physical index without reading table rows.
@@ -647,12 +677,15 @@ func (b *PagedIndexBackend) LocateIndex(tenant, table, indexName string) (*Paged
 	return locator, ok, nil
 }
 
+// IntegerSequence reports the physical order of a complete, immutable
+// single-column index. A zero length leaves the B+Tree as the access path.
+func (locator *PagedIndexLocator) IntegerSequence() (first, count int64) {
+	return locator.firstKey, locator.sequenceLength
+}
+
 // LookupUniqueRow decodes the row selected by a complete unique key.
 func (locator *PagedIndexLocator) LookupUniqueRow(key []byte) ([]any, bool, error) {
-	if locator == nil || locator.page == nil {
-		return nil, false, errors.New("paged index locator is unavailable")
-	}
-	return locator.page.LookupUniqueIndexRowByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, key)
+	return locator.LookupProjectedUniqueRow(context.Background(), key, nil)
 }
 
 // LookupProjectedUniqueRow returns an owned row with unrequested fields left
@@ -660,6 +693,19 @@ func (locator *PagedIndexLocator) LookupUniqueRow(key []byte) ([]any, bool, erro
 func (locator *PagedIndexLocator) LookupProjectedUniqueRow(ctx context.Context, key []byte, columns []bool) ([]any, bool, error) {
 	if locator == nil || locator.page == nil {
 		return nil, false, errors.New("paged index locator is unavailable")
+	}
+	if locator.sequenceLength > 0 {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, false, context.Cause(ctx)
+		}
+		value, rest, integer := ReadCanonicalIndexInt(key)
+		id := value - locator.firstKey
+		// Unsigned comparison also rejects keys below the base, even
+		// when subtracting the base crosses the signed integer boundary.
+		if !integer || len(rest) != 0 || uint64(id) >= uint64(locator.sequenceLength) {
+			return nil, false, nil
+		}
+		return locator.page.LookupProjectedRow(ctx, locator.tableRoot, id, columns)
 	}
 	return locator.page.LookupProjectedUniqueIndexRowByRoot(ctx, locator.tableRoot, locator.indexRoot, locator.indexName, key, columns)
 }

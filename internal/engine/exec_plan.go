@@ -81,6 +81,10 @@ func buildSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (
 				plan.scanType = "PAGED TABLE SCAN"
 			} else if point {
 				source.setPoint(plan, idx, values, residual)
+			} else if page := planSequencePage(env, plan); page != nil {
+				source.sequence = page
+				plan.scanType = "PAGED INTEGER SEQUENCE"
+				plan.orderedIndexPage = true
 			} else if r, found := selectRangeIndexWithBounds(metadata, colIndex, s.Where, pagedSQLRangeBounds); found {
 				source.setRange(plan, r)
 				plan.orderedIndexPage = pagedRangeInOrder(plan, r)
@@ -572,6 +576,9 @@ func selectSecondaryIndex(table *storage.Table, colIndex map[string]int, where E
 	}
 	equalities := make(map[int]any)
 	totalTerms := collectSecondaryEqualityTerms(where, table, colIndex, equalities)
+	if len(equalities) == 0 {
+		return nil, nil, false
+	}
 	var chosen *storage.SecondaryIndex
 	var values []any
 	bestEstimate := 0.0
