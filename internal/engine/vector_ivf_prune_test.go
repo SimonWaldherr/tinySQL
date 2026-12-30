@@ -9,6 +9,37 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/engine/search"
 )
 
+func TestIVFBoundedCosineCentroid(t *testing.T) {
+	check := func(query []float64, centroids [][]float64) {
+		t.Helper()
+		norm, norms := vectorL2Norm(query), centroidNorms(centroids)
+		if !boundedCosineNorm(norm) || !boundedIVFNorms(norms) {
+			t.Fatal("expected ordinary training norms")
+		}
+		want := nearestCentroid("cosine", query, norm, centroids, norms)
+		if got := nearestBoundedCosineCentroid(query, norm, centroids, norms); got != want {
+			t.Fatalf("dims=%d: assigned centroid %d, want %d", len(query), got, want)
+		}
+	}
+	// Distinct positive similarities can round to the same distance.
+	check([]float64{1, 0}, [][]float64{{0, 1}, {0x1p-55, 1}})
+	for _, scale := range []float64{0x1p-256, 1, 0x1p256} {
+		check([]float64{scale, 0}, [][]float64{{-scale, 0}, {0, scale}, {scale, 0}, {1, 0}})
+	}
+	for _, dims := range []int{1, 8, 17, 64, 384, 769} {
+		query, centroids, _ := ivfPruneFixture(dims, ivfMaxCells, false)
+		for i := range min(32, dims) {
+			query[i] *= -1
+			check(query, centroids)
+		}
+	}
+	for _, special := range []float64{0, math.NaN(), math.Inf(1), math.MaxFloat64, math.SmallestNonzeroFloat64} {
+		if boundedIVFNorms([]float64{1, special, 1}) {
+			t.Fatalf("expected generic cosine scoring for norm %g", special)
+		}
+	}
+}
+
 func ivfPruneFixture(dims, nlist int, clustered bool) ([]float64, [][]float64, int) {
 	rng := rand.New(rand.NewSource(831))
 	query := make([]float64, dims)

@@ -108,9 +108,15 @@ func ragVecTableRange(ctx context.Context, rows [][]any, col int, allowed []int,
 	if opts.cachedNorms != nil && len(opts.query) == dims && dims >= 64 && end-start >= 128 && k > 0 {
 		return ragScanCachedCosine(ctx, rows, col, allowed[start:end], opts.cachedNorms[start:end], opts.query, opts.queryNorm, k)
 	}
+	packedCosine := opts.needNorm && len(opts.query) == dims && !opts.nativeOnly && opts.newNorms == nil && opts.cachedNorms == nil
+	if packedCosine {
+		selection := vecPackedSelection{allowed: allowed}
+		if hits, handled, err := selection.scan(ctx, rows, col, start, end, k, opts.query, opts.queryNorm); handled {
+			return hits, err
+		}
+	}
 	h := newScoredHeap(k, end-start)
 	var scratch []float64
-	packedCosine := opts.needNorm && len(opts.query) == dims && !opts.nativeOnly && opts.newNorms == nil && opts.cachedNorms == nil
 	for i := start; i < end; i++ {
 		id := i
 		if allowed != nil {

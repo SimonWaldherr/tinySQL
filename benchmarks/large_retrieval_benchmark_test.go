@@ -45,6 +45,12 @@ type retrievalQuery struct {
 	want []int
 }
 
+func reportRetrievalCPU(b *testing.B, start int64) {
+	if end := benchmarkCPUTime(); start > 0 && end > start && b.N > 0 {
+		b.ReportMetric(float64(end-start)/float64(b.N), "cpu-ns/op")
+	}
+}
+
 func measureRetrieval(b *testing.B, db *sql.DB, query string, probes []retrievalQuery) {
 	b.Helper()
 	stmt, err := db.Prepare(query)
@@ -76,10 +82,12 @@ func measureRetrieval(b *testing.B, db *sql.DB, query string, probes []retrieval
 	read(probes[0]) // Includes any lazy index construction.
 	b.ReportAllocs()
 	i := 0
+	cpu := benchmarkCPUTime()
 	for b.Loop() {
 		read(probes[i%len(probes)])
 		i++
 	}
+	reportRetrievalCPU(b, cpu)
 }
 
 func BenchmarkMillionViewport(b *testing.B) {
@@ -141,6 +149,7 @@ func benchmarkMillionViewport(b *testing.B, scatter, appendPoint bool) {
 				return append(args, id, y, x)
 			})
 			query := "SELECT id FROM items WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ? ORDER BY id"
+			cpu := benchmarkCPUTime()
 			start := time.Now()
 			if eng.name == "SQLite-RTree" {
 				// SQLite R*Tree rounds its bounds outwards. Check the original
@@ -154,6 +163,7 @@ func benchmarkMillionViewport(b *testing.B, scatter, appendPoint bool) {
 				mustExec(b, db, "CREATE INDEX coords ON items(lat, lon)")
 			}
 			build := time.Since(start)
+			buildCPU := benchmarkCPUTime() - cpu
 			if appendPoint {
 				mustExec(b, db, "INSERT INTO items VALUES (1000000, 48.0005, 11.0005)")
 				if eng.name == "SQLite-RTree" {
@@ -162,6 +172,9 @@ func benchmarkMillionViewport(b *testing.B, scatter, appendPoint bool) {
 			}
 			measureRetrieval(b, db, query, probes)
 			b.ReportMetric(build.Seconds()*1000, "ms/build")
+			if cpu > 0 && buildCPU > 0 {
+				b.ReportMetric(float64(buildCPU)/1e6, "cpu-ms/build")
+			}
 		})
 	}
 }

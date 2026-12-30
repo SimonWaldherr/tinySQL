@@ -130,6 +130,64 @@ matching the general evaluator’s floating-point rounding. Host load
 varied considerably. Compare medians within each set of runs, with the
 same data distribution, index state and drivers.
 
+### Packed vectors and coordinate windows
+
+The [vector fixture](../benchmarks/packed_vector_benchmark_test.go) uses
+1,000,000 unclustered embeddings with 64 little-endian float32 components
+each. Each run checks 16 different top-ten queries against an independent
+exhaustive calculation. SQLite streams the rows through `database/sql`
+to a Go scorer without a vector extension. tinySQL runs `VEC_SEARCH` in
+the engine. Both exact methods returned all 160 IDs and distances. IVF
+recovered 149 of 160 neighbors (93.125%) in both tinySQL versions.
+
+The [viewport fixture](../benchmarks/large_retrieval_benchmark_test.go)
+contains 1,000,000 scattered points. A run cycles through 64 bounding
+boxes for 16,384 reads and checks every ordered page of 64 IDs. tinySQL
+uses an index over `(lat, lon)`. SQLite uses an R*Tree and rechecks the
+original double-precision coordinates after joining on rowid.
+
+The following comparisons use the same host and driver versions as
+above. Each figure is the median of five runs per tinySQL version and
+three SQLite runs. The tinySQL runs alternate the build order. The
+baseline uses the engine at `553ab40` with the same timing code. The
+benchmarks report process CPU time across threads on macOS and Linux
+alongside elapsed time. The latter includes scheduling delays on a
+heavily loaded host. Allocation figures exclude fixture setup.
+
+| Operation | CPU at `553ab40` | tinySQL CPU | SQLite CPU |
+| --- | ---: | ---: | ---: |
+| Exact cosine top ten | 38.73 ms | 30.93 ms | 590.42 ms |
+| IVF top ten, warm | 34.69 ms | 26.05 ms | — |
+| First IVF request including training | 5.327 s | 4.541 s | — |
+| Ordered viewport | 21.71 µs | 18.75 µs | 118.18 µs |
+| Coordinate index build | 639.1 ms | 559.8 ms | 9,650 ms |
+
+| Warm query | Elapsed at `553ab40` | tinySQL elapsed (range) | SQLite elapsed (range) |
+| --- | ---: | ---: | ---: |
+| Exact cosine | 45.99 ms | 26.98 ms (20.68–71.91) | 1,098.12 ms (1,024.78–1,395.62) |
+| IVF cosine | 26.31 ms | 23.54 ms (12.78–59.17) | — |
+| Ordered viewport | 53.89 µs | 66.21 µs (22.54–86.26) | 447.53 µs (174.36–477.83) |
+
+The viewport used 14% less CPU but took longer in elapsed time than
+the baseline. It allocated 4,248 Go bytes per query, down from 5,783.
+SQLite R*Tree allocated 624. Exact cosine allocated 7,450 Go bytes
+per query in tinySQL, up from 7,283. The SQLite streaming loop
+allocated 280,003,288 bytes per query.
+The vector comparison includes the cost of transferring a million
+BLOBs to Go and scoring them sequentially. A SQLite vector extension
+would have a different execution path.
+
+```sh
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillion(IVF)?Cosine$/^tinySQL$' \
+  -benchtime=16x -benchmem -count=5 -cpu=4 -timeout=35m
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillionCosine$/^SQLite-Go$' \
+  -benchtime=16x -benchmem -count=3 -cpu=4 -timeout=35m
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillionScatteredViewport$/^tinySQL$' \
+  -benchtime=16384x -benchmem -count=5 -cpu=4 -timeout=35m
+go test ./benchmarks -run '^$' -bench '^BenchmarkMillionScatteredViewport$/^SQLite-RTree$' \
+  -benchtime=16384x -benchmem -count=3 -cpu=4 -timeout=35m
+```
+
 ### Ranking and grouping one million features
 
 The [feature benchmark](../benchmarks/feature_ranking_benchmark_test.go)
@@ -188,6 +246,10 @@ go test ./benchmarks -run '^$' -bench '^BenchmarkMillion(Disjunction|Phrase)$' \
 
 ### Exact and approximate search on one million embeddings
 
+This earlier comparison predates batched direct scoring. See the
+[updated flat and IVF results](#packed-vectors-and-coordinate-windows)
+for the same corpus with separate CPU and elapsed times.
+
 The [vector benchmark](../benchmarks/packed_vector_benchmark_test.go)
 uses the same 16 queries and one million synthetic, unclustered vectors
 for each method. Each BLOB holds 64 little-endian float32 components.
@@ -245,7 +307,7 @@ TINYSQL_RAG_CACHE_HNSW_BYTES=536870912 go test ./benchmarks -run '^$' \
 
 ### Scattered map points
 
-With the same million-point layout as the viewport test below, 4,096
+In an earlier run with the same million-point layout, 4,096
 prepared reads per run took **16.83 µs** (14.23–18.19) in tinySQL and
 **86.79 µs** (86.20–87.17) in SQLite R*Tree. Each read checks all 64
 IDs in order. The tinySQL index on `(lat, lon)` took 0.364 seconds to

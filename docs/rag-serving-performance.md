@@ -176,6 +176,16 @@ queries use the existing per-worker buffer and numeric fallback. Invalid
 rows and zero vectors are excluded from cosine results. See the
 [measurements under a 192 MiB soft limit](memory-optimization.md#direct-scoring-of-packed-embeddings).
 
+On large scans each worker borrows up to 64 packed rows per call. The
+worker keeps their physical IDs alongside the scores, so ties with native
+vectors still favor the earlier row. The arm64 implementation prefetches
+later BLOBs in the batch. Dense IVF searches collect the selected row IDs
+from their cell labels before reading the embeddings. During IVF training,
+when all centroid norms and the training row norm are within safe bounds,
+a dot product below the current best similarity times the denominator can
+skip division. Final assignments still compare rounded distances. See the
+[million-embedding results](sqlite-retrieval.md#packed-vectors-and-coordinate-windows).
+
 The figures below measure Go bytes allocated per operation, excluding
 source data setup and SQL projection. They are medians of five runs
 against `896c408` on an Apple M2 Max with Go 1.27.5 and four Go workers.

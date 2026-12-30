@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -670,15 +671,28 @@ func AppendCanonicalIndexValue(dst []byte, value any) []byte {
 }
 
 const (
-	canonicalIndexIntTag  = 0x02
-	canonicalIndexTextTag = 0x04
+	canonicalIndexIntTag   = 0x02
+	canonicalIndexFloatTag = 0x03
+	canonicalIndexTextTag  = 0x04
 )
 
 // AppendCanonicalIndexInt appends an ordered integer key component.
 func AppendCanonicalIndexInt(dst []byte, value int64) []byte {
+	return appendIndexNumber(dst, canonicalIndexIntTag, uint64(value)^(1<<63))
+}
+
+func appendIndexNumber(dst []byte, tag byte, ordered uint64) []byte {
 	var payload [8]byte
-	binary.BigEndian.PutUint64(payload[:], uint64(value)^(1<<63))
-	return appendIndexPayload(dst, canonicalIndexIntTag, payload[:])
+	binary.BigEndian.PutUint64(payload[:], ordered)
+	return appendIndexPayload(dst, tag, payload[:])
+}
+
+func orderedFloatBits(value float64) uint64 {
+	bits := math.Float64bits(value)
+	if bits&(1<<63) != 0 {
+		return ^bits
+	}
+	return bits ^ (1 << 63)
 }
 
 // AppendCanonicalIndexText appends a text key component from its encoded bytes.
@@ -757,15 +771,7 @@ func appendCanonicalIndexValue(dst []byte, value any) []byte {
 	case int64:
 		return AppendCanonicalIndexInt(dst, v)
 	case float64:
-		bits := math.Float64bits(v)
-		if bits&(1<<63) != 0 {
-			bits = ^bits
-		} else {
-			bits ^= 1 << 63
-		}
-		var buf [8]byte
-		binary.BigEndian.PutUint64(buf[:], bits)
-		return appendIndexPayload(dst, 0x03, buf[:])
+		return appendIndexNumber(dst, canonicalIndexFloatTag, orderedFloatBits(v))
 	case string:
 		return AppendCanonicalIndexText(dst, []byte(v))
 	case []byte:
@@ -966,54 +972,117 @@ func (t *Table) buildSecondaryIndex(idx *SecondaryIndex) (*SkipList, error) {
 	return fast, nil
 }
 
-// Sort fixed-width composite keys before linking towers. Use the same byte
-// ordering as point and range lookups, including type tags and signed zero.
+// The numeric payloads already sort as unsigned integers. Keep the two
+// type tags for mixed integer/float columns and defer framing until after
+// sorting, when we know how many rows share each key.
+type numericIndexPair struct {
+	x, y uint64
+	row  int
+	tags [2]byte
+}
+
+func numericIndexValue(value any) (byte, uint64) {
+	switch v := value.(type) {
+	case int:
+		return canonicalIndexIntTag, uint64(v) ^ (1 << 63)
+	case int64:
+		return canonicalIndexIntTag, uint64(v) ^ (1 << 63)
+	case float64:
+		return canonicalIndexFloatTag, orderedFloatBits(v)
+	}
+	return 0, 0
+}
+
+func compareNumericPair(a, b numericIndexPair) int {
+	if a.tags[0] != b.tags[0] {
+		return cmp.Compare(a.tags[0], b.tags[0])
+	}
+	if a.x != b.x {
+		return cmp.Compare(a.x, b.x)
+	}
+	if a.tags[1] != b.tags[1] {
+		return cmp.Compare(a.tags[1], b.tags[1])
+	}
+	if a.y != b.y {
+		return cmp.Compare(a.y, b.y)
+	}
+	return a.row - b.row
+}
+
+// Size the towers together so even tall nodes share a bounded allocation.
+// Cap each slice at its own boundary. A second posting for a key must never
+// overwrite a neighbor's row ID. Removed nodes release their links in detach.
+func numericPairNodes(remaining int) []skipListNode {
+	const width = 2 * numericComponentLen
+	var heights [128]uint8
+	n := min(len(heights), remaining)
+	total := 0
+	for i := range n {
+		h := randomSkipListLevel()
+		heights[i] = uint8(h)
+		total += h
+	}
+	nodes := make([]skipListNode, n)
+	keys := make([]byte, width*n)
+	ids := make([]int, n)
+	links := make([]*skipListNode, total)
+	for i := range nodes {
+		h := heights[i]
+		nodes[i] = skipListNode{key: keys[:0:width], rowIDs: ids[i : i+1 : i+1], forward: links[:h:h]}
+		keys, links = keys[width:], links[h:]
+	}
+	return nodes
+}
+
+// Sort fixed-width composite keys before linking towers.
 // Return nil, nil for a nonnumeric or short row so the general builder can
 // preserve its encoding and diagnostics.
 func (t *Table) buildNumericPairs(idx *SecondaryIndex, positions []int) (*SkipList, error) {
-	type pair struct {
-		key [2 * numericComponentLen]byte
-		row int
-	}
-	pairs := make([]pair, len(t.Rows))
+	pairs := make([]numericIndexPair, len(t.Rows))
 	for i, row := range t.Rows {
 		if len(row) < 2 || positions[0] >= len(row) || positions[1] >= len(row) {
 			return nil, nil
 		}
-		key := pairs[i].key[:0]
-		for _, col := range positions {
-			switch row[col].(type) {
-			case int, int64, float64:
-				key = appendCanonicalIndexValue(key, row[col])
-			default:
-				return nil, nil
-			}
+		p := &pairs[i]
+		p.tags[0], p.x = numericIndexValue(row[positions[0]])
+		p.tags[1], p.y = numericIndexValue(row[positions[1]])
+		if p.tags[0] == 0 || p.tags[1] == 0 {
+			return nil, nil
 		}
-		pairs[i].row = i
+		p.row = i
 	}
-	slices.SortFunc(pairs, func(a, b pair) int {
-		if cmp := bytes.Compare(a.key[:], b.key[:]); cmp != 0 {
-			return cmp
-		}
-		return a.row - b.row
-	})
+	slices.SortFunc(pairs, compareNumericPair)
 
 	list := NewSkipList()
 	var last [skipListMaxLevel]*skipListNode
 	for i := range last {
 		last[i] = list.head
 	}
-	for i := range pairs {
-		key := pairs[i].key[:]
-		if i > 0 && pairs[i-1].key == pairs[i].key {
+	var nodes []skipListNode
+	for i := 0; i < len(pairs); {
+		p := pairs[i]
+		end := i + 1
+		for end < len(pairs) && pairs[end].x == p.x && pairs[end].y == p.y && pairs[end].tags == p.tags {
 			if idx.Unique {
 				return nil, fmt.Errorf("unique index %q: duplicate key", idx.Name)
 			}
-			last[0].rowIDs = append(last[0].rowIDs, pairs[i].row)
-			list.mutations++
-			continue
+			end++
 		}
-		list.appendBuildNode(&last, newSinglePostingNode(key, pairs[i].row, randomSkipListLevel()), 1)
+		if len(nodes) == 0 {
+			nodes = numericPairNodes(len(pairs) - i)
+		}
+		node := &nodes[0]
+		nodes = nodes[1:]
+		key := appendIndexNumber(node.key, p.tags[0], p.x)
+		node.key = appendIndexNumber(key, p.tags[1], p.y)
+		if end > i+1 {
+			node.rowIDs = make([]int, end-i)
+		}
+		for j := range node.rowIDs {
+			node.rowIDs[j] = pairs[i+j].row
+		}
+		list.appendBuildNode(&last, node, end-i)
+		i = end
 	}
 	list.buildNumericBands()
 	return list, nil

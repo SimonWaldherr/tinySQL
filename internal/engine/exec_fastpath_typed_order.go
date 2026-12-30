@@ -153,12 +153,17 @@ func runTypedOrderedSelect[K typedOrderKey](env ExecEnv, plan *simpleSelectPlan,
 
 	var top typedOrderHeap[K]
 	var items []typedOrderItem[K]
+	// Small index windows need their keys only until projection. Keep the
+	// sort buffer local instead of allocating it for every viewport.
+	var local [128]typedOrderItem[K]
 	if useTopN {
 		top = typedOrderHeap[K]{
 			items:      make([]typedOrderItem[K], 0, keepCount),
 			desc:       desc,
 			nullsFirst: nullsFirst,
 		}
+	} else if candidates <= len(local) {
+		items = local[:0:candidates]
 	} else {
 		items = make([]typedOrderItem[K], 0, candidates)
 	}
@@ -174,18 +179,20 @@ func runTypedOrderedSelect[K typedOrderKey](env ExecEnv, plan *simpleSelectPlan,
 				return nil, true, err
 			}
 		}
-		var match bool
-		var err error
-		if plan.filter != nil {
-			match, err = plan.filter(raw)
-		} else {
-			match, err = evalRawWhere(plan, raw)
-		}
-		if err != nil {
-			return nil, true, err
-		}
-		if !match {
-			continue
+		if plan.where != nil && !plan.filterFullyCovered {
+			var match bool
+			var err error
+			if plan.filter != nil {
+				match, err = plan.filter(raw)
+			} else {
+				match, err = evalRawWhere(plan, raw)
+			}
+			if err != nil {
+				return nil, true, err
+			}
+			if !match {
+				continue
+			}
 		}
 		item := typedOrderItem[K]{pos: int32(i), row: int32(rowID)}
 		if value := raw[column]; value == nil {

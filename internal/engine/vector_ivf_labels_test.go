@@ -50,6 +50,57 @@ func TestIVFLabelSearch(t *testing.T) {
 	}
 }
 
+func TestIVFLabelPackedCosine(t *testing.T) {
+	const dims, count = 64, 4103
+	table, queries := packedANNCorpus(count, dims, 2)
+	// Physical row zero ties for the best distance but sits outside the
+	// first two probes. Within them the packed row must win the tie with
+	// a native row, even when the latter is evaluated first.
+	tied, ok := packedSearchVector(table.Rows[1][1].([]byte))
+	if !ok {
+		t.Fatal("invalid fixture")
+	}
+	table.Rows[0][1] = table.Rows[1][1]
+	table.Rows[2][1] = tied
+	table.Rows[5][1] = make([]byte, dims*4)
+	table.Rows[6][1] = make([]byte, dims*4-1)
+	table.Rows[9][1] = nil
+	table.Rows[count-1][1] = table.Rows[1][1]
+
+	centroids := [][]float64{tied, tied, tied, tied}
+	idx := vecIVFIndex{
+		metric: "cosine", dims: dims, centroids: centroids, centroidNorms: centroidNorms(centroids),
+		labels: make([]uint8, count), cellCounts: make([]int, len(centroids)),
+	}
+	ref := idx
+	ref.labels, ref.lists = nil, make([][]int, len(centroids))
+	for row := range count {
+		cell := (row + 3) % len(centroids)
+		if row >= 64 && row < 128 {
+			cell = 3 // a whole batch outside the first probes
+		}
+		idx.labels[row] = uint8(cell)
+		idx.cellCounts[cell]++
+		ref.lists[cell] = append(ref.lists[cell], row)
+	}
+	direct := directVecColumn(table, 1, count)
+	cached := buildVecColumnCache(table, 1, true)
+	for _, query := range append(queries, tied) {
+		norm := vectorL2Norm(query)
+		for _, k := range []int{1, 10, 64} {
+			got, err := idx.search(t.Context(), query, norm, k, direct)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := ref.search(t.Context(), query, norm, k, cached)
+			if err != nil || len(want) != k {
+				t.Fatalf("reference returned %d results for k=%d: %v", len(want), k, err)
+			}
+			assertVecResultBits(t, got, want)
+		}
+	}
+}
+
 func TestIVFLabelProbeBudget(t *testing.T) {
 	table, _ := packedANNCorpus(ivfLargeRows, 1, 1)
 	idx := vecIVFIndex{

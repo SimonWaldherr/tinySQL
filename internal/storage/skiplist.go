@@ -66,6 +66,13 @@ func newSinglePostingNode(key []byte, rowID, height int) *skipListNode {
 	}
 }
 
+// Numeric builds allocate neighboring nodes together. An unlinked tower
+// must not keep later blocks reachable through its shared backing array.
+func (node *skipListNode) detach() {
+	clear(node.forward)
+	*node = skipListNode{}
+}
+
 // SkipList maps a canonically-encoded []byte key to a sorted []int of row
 // IDs, ordered by bytes.Compare. It is the runtime-only counterpart to the
 // GOB-persisted []IndexEntry slice: same ordering, same key/value shape, but
@@ -358,6 +365,7 @@ func (s *SkipList) Remove(key []byte, rowID int) (removed bool) {
 	if len(s.bands) != 0 {
 		s.removeBandNode(target)
 	}
+	target.detach()
 	s.length--
 	return true
 }
@@ -502,8 +510,11 @@ func (s *SkipList) renumberAfterRemoval(removed []int) {
 				}
 				last[i] = x
 			}
-		} else if sparse {
-			s.removeBandNode(x)
+		} else {
+			if sparse {
+				s.removeBandNode(x)
+			}
+			x.detach()
 		}
 		x = next
 	}

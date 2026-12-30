@@ -689,9 +689,13 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 	resolver := newVecRowResolver(&cache, needNorm)
 	pruneL2 := metric == "l2" && dims >= ivfL2PruneMinDims && nlist >= ivfL2PruneMinCentroids
 	workers := min(8, vecBuildWorkerCount(rows.count))
+	boundedCentroids := false
 	assign := func(i int, vec []float64, norm float64, prune bool) int {
 		if prune {
 			return nearestCentroidL2Pruned(vec, idx.centroids, int(assignments[i]))
+		}
+		if boundedCentroids && boundedCosineNorm(norm) {
+			return nearestBoundedCosineCentroid(vec, norm, idx.centroids, idx.centroidNorms)
 		}
 		return nearestCentroid(metric, vec, norm, idx.centroids, idx.centroidNorms)
 	}
@@ -711,6 +715,7 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 		} else if needNorm {
 			fillCentroidNorms(idx.centroidNorms, idx.centroids)
 		}
+		boundedCentroids = needNorm && boundedIVFNorms(idx.centroidNorms)
 		clear(sums)
 		clear(counts)
 		prune := pruneL2 && iter > 0
@@ -775,6 +780,7 @@ func buildVecIVFIndex(ctx context.Context, table *storage.Table, metric string, 
 	// then scatter rows stably into one exactly sized arena instead of growing
 	// every inverted list separately.
 	if !converged {
+		boundedCentroids = needNorm && boundedIVFNorms(idx.centroidNorms)
 		clear(counts)
 		if workers > 1 {
 			if err := assignParallel(pruneL2); err != nil {
@@ -960,18 +966,25 @@ const (
 // The label stream is immutable and shared. Each worker owns its heap
 // and decoder, and equal distances prefer the earlier physical row.
 func (idx *vecIVFIndex) searchLabels(ctx context.Context, frontier vecMinScoredHeap, probes, k int, scorer vecRowScorer) ([]vecScoredRow, error) {
-	var selected [ivfMaxCells]bool
+	var selected [ivfMaxCells]uint8
 	// Include enough cells for large pages before scanning the labels.
 	// Only unscorable rows can then require a second pass.
 	candidates := 0
 	for len(frontier) > 0 && (probes > 0 || candidates < k) {
 		cell := vecMinHeapPop(&frontier).rowIdx
-		selected[cell] = true
+		selected[cell] = 1
 		candidates += idx.cellCounts[cell]
 		probes--
 	}
 	workers := vecSearchWorkerCount(len(idx.labels), len(scorer.query))
 	hits, err := ragParallelVectorScan(len(idx.labels), k, workers, func(start, end int) (vecScoredHeap, error) {
+		cache := scorer.rows.cache
+		if d := cache.direct; scorer.kind == vecMetricCosine && d != nil && d.ids == nil {
+			selection := vecPackedSelection{labels: idx.labels, selected: &selected}
+			if h, handled, err := selection.scan(ctx, cache.table.Rows, d.col, start, end, k, scorer.query, scorer.queryNorm); handled {
+				return h, err
+			}
+		}
 		local := scorer
 		h := newScoredHeap(k, end-start)
 		for row := start; row < end; row++ {
@@ -980,7 +993,7 @@ func (idx *vecIVFIndex) searchLabels(ctx context.Context, frontier vecMinScoredH
 					return nil, err
 				}
 			}
-			if selected[idx.labels[row]] {
+			if selected[idx.labels[row]] != 0 {
 				if d, ok := local.distance(row); ok {
 					pushAscendingVecTopK(h, row, d, k)
 				}

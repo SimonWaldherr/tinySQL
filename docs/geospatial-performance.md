@@ -256,6 +256,26 @@ planner prefers the composite index if it can check longitude. This also
 applies after an equality prefix such as `(category, lat, lon)`. The scan
 compares the sortable 64-bit payloads of numeric keys directly.
 
+For a bulk build over two numeric columns, tinySQL sorts the two ordered
+payloads, their type tags and the original row ID. It encodes each distinct
+key once and allocates neighboring index nodes in blocks of up to 128.
+Each posting list has its own capacity limit, so adding a duplicate cannot
+overwrite the next key's row ID. Removing a node clears its links to other
+blocks.
+
+With 65,536 scattered points, building the index took 2,189 allocations
+instead of 163,949 at `553ab40`. Allocated bytes fell from 12.64 to
+11.58 MB. These are medians of three runs of six builds on an Apple M2 Max.
+For the [million-point comparison with SQLite R*Tree](sqlite-retrieval.md#packed-vectors-and-coordinate-windows),
+each viewport returns 64 sorted IDs. Small unpaged sorts keep up to 128
+typed keys in a local buffer. Every range candidate still passes the SQL
+coordinate checks.
+
+```sh
+go test ./internal/storage -run '^$' -bench '^BenchmarkBulkNumericPairs$' \
+  -benchtime=6x -count=3 -benchmem -cpu=1
+```
+
 `BenchmarkViewportRangePlan` uses 50,000 synthetic points, 2,001 latitude
 candidates and 12 matches. With both indexes present, query time fell from
 87.0 to 29.3 µs and allocations fell from 65,568 to 5,400 bytes per query.

@@ -88,6 +88,15 @@ func buildBoundRangeFilter(column int, lo, hi *Literal, outside bool) func([]any
 	upper := comparison(upperOp, hi)
 	return func(raw []any) (bool, error) {
 		value := raw[column]
+		// Coordinates and their two bound parameters commonly share this
+		// representation. Recheck the types on every prepared execution.
+		if v, ok := value.(float64); ok {
+			if low, ok := lo.Val.(float64); ok {
+				if high, ok := hi.Val.(float64); ok {
+					return rawRangeMatch(v, low, high, outside), nil
+				}
+			}
+		}
 		if lo.Val == nil {
 			if outside {
 				return upper(raw)

@@ -179,13 +179,18 @@ func benchmarkMillionCosine(b *testing.B, mode string) {
 			}
 			var allocated uint64
 			var cold time.Duration
+			var coldCPU int64
 			var recalled int
 			if approximate {
 				var before, after runtime.MemStats
 				runtime.ReadMemStats(&before)
+				cpu := benchmarkCPUTime()
 				start := time.Now()
 				first := run(&probes[0])
 				cold = time.Since(start)
+				if cpu > 0 {
+					coldCPU = benchmarkCPUTime() - cpu
+				}
 				b.Logf("%s first query: %v", mode, cold)
 				runtime.ReadMemStats(&after)
 				allocated = after.TotalAlloc - before.TotalAlloc
@@ -204,11 +209,16 @@ func benchmarkMillionCosine(b *testing.B, mode string) {
 			}
 			b.ReportAllocs()
 			i := 0
+			cpu := benchmarkCPUTime()
 			for b.Loop() {
 				check(&probes[i%len(probes)])
 				i++
 			}
+			reportRetrievalCPU(b, cpu)
 			if approximate {
+				if coldCPU > 0 {
+					b.ReportMetric(float64(coldCPU)/1e6, "cpu-ms/first")
+				}
 				b.ReportMetric(float64(allocated), "B/first")
 				b.ReportMetric(cold.Seconds()*1000, "ms/first")
 				b.ReportMetric(float64(recalled)/float64(len(probes)*10), "recall@10")

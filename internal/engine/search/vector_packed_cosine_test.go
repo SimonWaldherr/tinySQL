@@ -60,3 +60,44 @@ func TestPackedCosineInvalidRows(t *testing.T) {
 		binary.LittleEndian.PutUint32(data[i*4:], math.Float32bits(1))
 	}
 }
+
+func TestPackedCosineBatch(t *testing.T) {
+	for _, dims := range []int{16, 64, 96, 384, 1536} {
+		query := randomVec(dims, 19)
+		data := make([][]byte, 65)
+		out := make([]PackedCosineSums, len(data)+1)
+		for i := range data {
+			data[i] = make([]byte, dims*4+1)[1:]
+			for j, x := range randomVec(dims, int64(i)) {
+				binary.LittleEndian.PutUint32(data[i][4*j:], math.Float32bits(float32(x)))
+			}
+		}
+		_, _, supported := packedCosineParts(data[0], query)
+		for _, size := range []int{1, 3, 32, 63, 64, 65} {
+			clear(out)
+			if PackedCosineBatch(data[:size], query, out) != supported {
+				t.Fatal("inconsistent SIMD dispatch")
+			}
+			if !supported {
+				continue
+			}
+			for i, row := range data[:size] {
+				dot, norm2, _ := packedCosineParts(row, query)
+				if out[i] != (PackedCosineSums{dot, norm2}) {
+					t.Fatalf("dims=%d size=%d row=%d: unexpected dot product or norm", dims, size, i)
+				}
+			}
+			if out[size] != (PackedCosineSums{}) {
+				t.Fatal("wrote past last row")
+			}
+		}
+		if PackedCosineBatch(nil, query, out) || PackedCosineBatch(data, query, out[:1]) ||
+			PackedCosineBatch(data, nil, out) || PackedCosineBatch(data, query[1:], out) {
+			t.Fatal("accepted invalid batch shape")
+		}
+		data[31] = data[31][1:]
+		if PackedCosineBatch(data, query, out) {
+			t.Fatal("accepted short row")
+		}
+	}
+}

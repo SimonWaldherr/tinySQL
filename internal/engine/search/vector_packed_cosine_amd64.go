@@ -16,3 +16,20 @@ func packedCosineSSE2(data []byte, query []float64) (dot, norm2 float64)
 
 //go:noescape
 func packedCosineAVX2(data []byte, query []float64) (dot, norm2 float64)
+
+// Each row in the nonempty batch has the same width as the query. Dispatch
+// once and use the same reduction tree as for a single embedding.
+func packedCosineBatch(data [][]byte, query []float64, out []PackedCosineSums) bool {
+	if vectorUseAVX2 {
+		packedCosineBatchAVX2(data, query, out)
+	} else {
+		packedCosineBatchSSE2(data, query, out)
+	}
+	return true
+}
+
+//go:noescape
+func packedCosineBatchSSE2(data [][]byte, query []float64, out []PackedCosineSums)
+
+//go:noescape
+func packedCosineBatchAVX2(data [][]byte, query []float64, out []PackedCosineSums)

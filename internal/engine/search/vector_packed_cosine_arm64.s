@@ -1,14 +1,42 @@
 #include "textflag.h"
 #include "vector_packed_arm64.h"
 
-// Process 16 coordinates per iteration. V16..V23 accumulate the dot
-// product and V24..V31 the squared norm. Both reductions must match
-// vectorDotNEON, including its rounding order for tied distances.
-TEXT ·packedCosineNEON(SB), NOSPLIT, $0-64
+// A single row writes both sums to the return slots. A batch advances
+// through slice headers in R5 and writes consecutive pairs to R3.
+TEXT ·packedCosineNEON(SB), NOSPLIT|NOFRAME, $0-64
 	MOVD data_base+0(FP), R0
 	MOVD query_len+32(FP), R1
 	MOVD query_base+24(FP), R2
+	MOVD $dot+48(FP), R3
+	MOVD $1, R4
+	B packedCosineRows<>(SB)
 
+TEXT ·packedCosineBatchNEON(SB), NOSPLIT|NOFRAME, $0-72
+	MOVD data_base+0(FP), R5
+	MOVD data_len+8(FP), R4
+	MOVD query_len+32(FP), R1
+	MOVD query_base+24(FP), R2
+	MOVD out_base+48(FP), R3
+	MOVD (R5), R0
+	MOVD R1, R6
+	MOVD R2, R7
+	B packedCosineRows<>(SB)
+
+// Process 16 coordinates per iteration. V16..V23 accumulate the dot
+// product and V24..V31 the squared norm. Both reductions must match
+// vectorDotNEON, including its rounding order for tied distances.
+TEXT packedCosineRows<>(SB), NOSPLIT|NOFRAME, $0-0
+row:
+	// BLOB payloads need not be adjacent. Fetch the start of a later
+	// row while the current one is in flight, staying inside the batch.
+	CMP $6, R4
+	BLS init
+	MOVD 144(R5), R8
+	PRFM (R8), PLDL1KEEP
+	CMP $64, R1
+	BLT init
+	PRFM 128(R8), PLDL1KEEP
+init:
 	VEOR V16.B16, V16.B16, V16.B16
 	VEOR V17.B16, V17.B16, V17.B16
 	VEOR V18.B16, V18.B16, V18.B16
@@ -67,6 +95,13 @@ loop:
 	VFADD V25.D2, V24.D2, V24.D2
 	VFADDP V16.D2, V16.D2, V0.D2
 	VFADDP V24.D2, V24.D2, V1.D2
-	FMOVD F0, dot+48(FP)
-	FMOVD F1, norm2+56(FP)
+	FSTPD.P (F0, F1), 16(R3)
+	SUBS $1, R4
+	BEQ done
+	ADD $24, R5
+	MOVD (R5), R0
+	MOVD R6, R1
+	MOVD R7, R2
+	B row
+done:
 	RET

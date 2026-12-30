@@ -6,6 +6,41 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/engine/search"
 )
 
+// A training pass compares every embedding with the same centroids.
+// Check their norms once after each update, before starting any workers.
+func boundedIVFNorms(norms []float64) bool {
+	for _, norm := range norms {
+		if !boundedCosineNorm(norm) {
+			return false
+		}
+	}
+	return true
+}
+
+// Training rows and centroids share a dimension. With both norms bounded,
+// the dot product is finite and their product is a normal denominator.
+func nearestBoundedCosineCentroid(vec []float64, norm float64, centroids [][]float64, norms []float64) int {
+	best := 0
+	bestDist := math.MaxFloat64
+	bestSimilarity := math.Inf(-1)
+	for i, centroid := range centroids {
+		denom := norms[i] * norm
+		dot := search.VectorDotEqualLength(centroid, vec)
+		// A strict miss against the rounded product is also below the
+		// exact product. Its quotient cannot beat the previous similarity.
+		if dot < bestSimilarity*denom {
+			continue
+		}
+		similarity := dot / denom
+		// The subtraction can round distinct similarities to a tied
+		// distance. Keep the earlier centroid in that case.
+		if distance := 1 - similarity; distance < bestDist {
+			best, bestDist, bestSimilarity = i, distance, similarity
+		}
+	}
+	return best
+}
+
 const (
 	ivfL2PruneMinDims      = 256
 	ivfL2PruneMinCentroids = 32

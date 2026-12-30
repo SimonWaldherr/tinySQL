@@ -280,7 +280,7 @@ func TestPackedCosineFilteredScan(t *testing.T) {
 	isolateVecColumnCacheForBudgetTest(t, 1)
 	table, queries := packedANNCorpus(count, dims, 2)
 	// Mix physical representations and malformed cells in every search.
-	table.Rows[0][1] = nil
+	table.Rows[9][1] = nil
 	table.Rows[1][1] = append(table.Rows[1][1].([]byte), 0)
 	table.Rows[2][1] = make([]byte, dims*4)
 	table.Rows[3][1] = queries[0]
@@ -319,6 +319,52 @@ func TestPackedCosineFilteredScan(t *testing.T) {
 			}
 			assertVecResultBits(t, got, want)
 		}
+	}
+}
+
+func TestPackedCosineBatchSelection(t *testing.T) {
+	const dims, count = 64, 389
+	table, queries := packedANNCorpus(count, dims, 1)
+	query, ok := packedSearchVector(table.Rows[0][1].([]byte))
+	if !ok {
+		t.Fatal("invalid fixture")
+	}
+	// A native row can be scored before earlier packed rows from the
+	// same batch. Ties still use physical ID, even in a reversed filter.
+	table.Rows[1][1] = query
+	table.Rows[3][1] = table.Rows[0][1]
+	table.Rows[12][1] = []byte{1, 2}
+	table.Rows[30] = nil
+	table.Rows[64][1] = make([]byte, 4*dims)
+	binary.LittleEndian.PutUint32(table.Rows[200][1].([]byte), 0x7f800001)
+	packed := buildVecColumnCache(table, 1, true)
+	ids := make([]int, 0, count)
+	for id := count - 1; id >= 0; id-- {
+		if id%3 != 2 {
+			ids = append(ids, id)
+		}
+	}
+	ids[42], ids[70] = -1, count
+	for _, q := range [][]float64{query, queries[0]} {
+		norm := vectorL2Norm(q)
+		distance := buildVecDistanceFunc("cosine", q, norm)
+		for _, k := range []int{1, 10, count} {
+			want, err := ragVecTopKAllowed(t.Context(), ids, dims, k, packed, distance, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := ragVecTableScanOptions{needNorm: true, query: q, queryNorm: norm}
+			got, handled, err := ragVecTopKTableRows(t.Context(), table, 1, ids, dims, k, distance, opts)
+			if !handled || err != nil {
+				t.Fatalf("handled=%t err=%v", handled, err)
+			}
+			assertVecResultBits(t, got, want)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, handled, err := (vecPackedSelection{}).scan(ctx, table.Rows, 1, 0, count, 10, query, vectorL2Norm(query)); !handled || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled packed scan: handled=%t err=%v", handled, err)
 	}
 }
 

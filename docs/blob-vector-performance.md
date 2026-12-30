@@ -131,21 +131,21 @@ For scalar operations use an explicit conversion such as
 `VEC_DIM(VEC_FROM_BYTES(embedding))`.
 
 A decoded column can exceed the default 256 MiB vector column cache.
-For an exact flat scan over those BLOBs, each worker checks and widens
-one row at a time into a reusable float64 buffer. On ARM64 with NEON the
-decoder widens groups of 16 float32 values while checking for infinities
-and NaNs. A portable loop handles the tail and other architectures.
-Only the winning row IDs and distances need to survive the scan.
-Metadata filters restrict the rows read by the workers. See the [million-row comparison](sqlite-retrieval.md#million-row-comparison)
-for query costs and memory use with 64-dimensional embeddings.
+For a direct cosine scan on amd64 or arm64 with NEON, workers can group
+up to 64 BLOBs and compute the dot products and squared norms from the
+stored coordinates. The worker borrows each BLOB only for the duration
+of the scan. Metadata filters restrict the rows read by the workers.
+Widths that are not multiples of 16 and extreme query norms use the
+single-row scorer. See the [million-row comparison](sqlite-retrieval.md#packed-vectors-and-coordinate-windows)
+for query costs and allocation volume with 64-dimensional embeddings.
 
 ### Indexed search above the vector cache budget
 
-For packed columns that exceed the decoded cache budget, HNSW and IVF
-now reuse one float64 buffer per traversal. The scorer consumes each
-candidate before decoding the next. Graph construction still owns any
-vectors it must retain together. The ranking metric and probe settings
-are unchanged.
+Dense IVF indexes can group candidates from the selected cells in
+physical row order for the same batch calculation. For individual
+candidates, HNSW and IVF use a single-row scorer with reusable scratch
+space. Graph construction still owns any vectors it must retain together.
+The ranking metric and probe settings are unchanged.
 
 The [oversized ANN benchmark](../internal/engine/vector_oversized_benchmark_test.go)
 uses a 1 MiB column budget with 8,192 packed 96-dimensional embeddings

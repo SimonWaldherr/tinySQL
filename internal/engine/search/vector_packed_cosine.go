@@ -2,6 +2,28 @@ package search
 
 import "math"
 
+// PackedCosineSums holds the two reductions for one packed row. Norm2
+// also signals invalid rows, since non-finite inputs propagate through it.
+type PackedCosineSums struct {
+	Dot, Norm2 float64
+}
+
+// PackedCosineBatch computes row sums for a single query without widening
+// entire rows into temporary buffers. False leaves scoring to the caller's
+// ordinary path, including partial blocks and CPUs without a batch kernel.
+func PackedCosineBatch(data [][]byte, query []float64, out []PackedCosineSums) bool {
+	if len(data) == 0 || len(out) < len(data) || len(query) == 0 || len(query)%16 != 0 || len(query) > math.MaxInt/4 {
+		return false
+	}
+	width := 4 * len(query)
+	for _, row := range data {
+		if len(row) != width {
+			return false
+		}
+	}
+	return packedCosineBatch(data, query, out)
+}
+
 // PackedCosineDistance scores a little-endian float32 embedding directly.
 // Each worker supplies its own scratch space for partial blocks, portable
 // targets and queries requiring the scaled cosine fallback.

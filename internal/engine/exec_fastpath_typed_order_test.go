@@ -181,6 +181,39 @@ func TestTypedOrderDeclinesUnsupportedKeys(t *testing.T) {
 	}
 }
 
+func TestTypedOrderIndexWindow(t *testing.T) {
+	db := storage.NewDB()
+	t.Cleanup(func() { _ = db.Close() })
+	execSQL(t, db, "CREATE TABLE sites (id INT, lat REAL, lon REAL)")
+	table, err := db.Get("default", "sites")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4096 {
+		table.Rows = append(table.Rows, []any{4095 - i, float64(i / 256), float64(i % 256)})
+	}
+	table.Version++
+	execSQL(t, db, "CREATE INDEX coords ON sites(lat, lon)")
+	stmt := mustParse("SELECT id FROM sites WHERE lat BETWEEN 1.0 AND 1.0 AND lon BETWEEN 0.0 AND 0.0 ORDER BY id").(*Select)
+	upper := stmt.Where.(*Binary).Right.(*Binary).Right.(*Binary).Right.(*Literal)
+	upper.Parameter = true
+	for _, count := range []int{1, 128, 129, 64, 0} {
+		upper.Val = float64(count - 1)
+		out, err := ExecuteColumnar(t.Context(), db, "default", stmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.RowCount != count {
+			t.Fatalf("got %d rows, want %d", out.RowCount, count)
+		}
+		for i := range count {
+			if got, want := out.Values[0][i], 4096-256-count+i; got != want {
+				t.Fatalf("count=%d item=%d: got %v, want %d", count, i, got, want)
+			}
+		}
+	}
+}
+
 func TestTypedOrderFilterErrorsMatchGenericPath(t *testing.T) {
 	db := typedOrderFixture(t, 300)
 	for _, limit := range []string{" LIMIT 3", ""} {

@@ -8,6 +8,30 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
+func BenchmarkIVFCosineCentroid(b *testing.B) {
+	for _, dims := range []int{8, 64, 384} {
+		query, centroids, _ := ivfPruneFixture(dims, ivfMaxCells, false)
+		norm, norms := vectorL2Norm(query), centroidNorms(centroids)
+		for _, bounded := range []bool{false, true} {
+			b.Run(fmt.Sprintf("dims%d/bounded%t", dims, bounded), func(b *testing.B) {
+				vec := append([]float64(nil), query...)
+				i := 0
+				for b.Loop() {
+					vec[i%dims] *= -1
+					i++
+					var got int
+					if bounded {
+						got = nearestBoundedCosineCentroid(vec, norm, centroids, norms)
+					} else {
+						got = nearestCentroid("cosine", vec, norm, centroids, norms)
+					}
+					runtime.KeepAlive(got)
+				}
+			})
+		}
+	}
+}
+
 func BenchmarkIVFPrunedCentroid(b *testing.B) {
 	for _, dims := range []int{256, 384, 768, 1536} {
 		for _, clustered := range []bool{false, true} {
