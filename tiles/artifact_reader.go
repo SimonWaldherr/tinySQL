@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/SimonWaldherr/tinySQL/internal/importer"
+	"github.com/SimonWaldherr/tinySQL/internal/tileartifact"
 )
 
 // ImportMBTiles streams a flat or normalized MBTiles SQLite source into a
@@ -18,9 +18,9 @@ func ImportMBTiles(ctx context.Context, sourcePath, artifactPath string, opts *I
 	if err != nil {
 		return nil, err
 	}
-	result, err := importer.ImportMBTilesArtifact(ctx, sourcePath, artifactPath, internalOptions)
+	result, err := tileartifact.ImportMBTilesArtifact(ctx, sourcePath, artifactPath, internalOptions)
 	if err != nil {
-		if errors.Is(err, importer.ErrMBTilesArtifactSQLiteUnavailable) {
+		if errors.Is(err, tileartifact.ErrMBTilesArtifactSQLiteUnavailable) {
 			return nil, ErrSQLiteImportUnavailable
 		}
 		return nil, err
@@ -44,9 +44,9 @@ func ImportTiles(ctx context.Context, source Source, artifactPath string, opts *
 	if err != nil {
 		return nil, err
 	}
-	result, err := importer.ImportTileArtifact(ctx, tileSourceAdapter{source: source}, artifactPath, internalOptions)
+	result, err := tileartifact.ImportTileArtifact(ctx, tileSourceAdapter{source: source}, artifactPath, internalOptions)
 	if err != nil {
-		if errors.Is(err, importer.ErrTileArtifactImportUnavailable) {
+		if errors.Is(err, tileartifact.ErrTileArtifactImportUnavailable) {
 			return nil, ErrArtifactImportUnavailable
 		}
 		return nil, err
@@ -60,24 +60,24 @@ func ImportTiles(ctx context.Context, source Source, artifactPath string, opts *
 
 type tileSourceAdapter struct{ source Source }
 
-func (a tileSourceAdapter) Info(ctx context.Context) (importer.TileArtifactInfo, error) {
+func (a tileSourceAdapter) Info(ctx context.Context) (tileartifact.TileArtifactInfo, error) {
 	info, err := a.source.Info(ctx)
 	if err != nil {
-		return importer.TileArtifactInfo{}, err
+		return tileartifact.TileArtifactInfo{}, err
 	}
 	metadata := make(map[string]string, len(info.Metadata))
 	for name, value := range info.Metadata {
 		metadata[name] = value
 	}
-	return importer.TileArtifactInfo{
+	return tileartifact.TileArtifactInfo{
 		Name: info.Name, SourceBytes: info.SourceBytes, TileCount: info.TileCount,
 		TileBytes: info.TileBytes, MaxTileBytes: info.MaxTileBytes, Metadata: metadata,
 	}, nil
 }
 
-func (a tileSourceAdapter) ScanTiles(ctx context.Context, visit func(importer.TileArtifactTile) error) error {
+func (a tileSourceAdapter) ScanTiles(ctx context.Context, visit func(tileartifact.TileArtifactTile) error) error {
 	return a.source.ScanTiles(ctx, func(tile Tile) error {
-		return visit(importer.TileArtifactTile{Z: tile.Key.Z, X: tile.Key.X, Y: tile.Key.Y, Data: tile.Data})
+		return visit(tileartifact.TileArtifactTile{Z: tile.Key.Z, X: tile.Key.X, Y: tile.Key.Y, Data: tile.Data})
 	})
 }
 
@@ -85,7 +85,7 @@ func (a tileSourceAdapter) ScanTiles(ctx context.Context, visit func(importer.Ti
 // logical digest audit. It is safe to call before changing a publication
 // pointer or deploying an artifact to a reader fleet.
 func ValidateArtifact(ctx context.Context, artifactPath string) (ArtifactInfo, error) {
-	manifest, err := importer.ValidateMBTilesArtifact(ctx, artifactPath)
+	manifest, err := tileartifact.ValidateMBTilesArtifact(ctx, artifactPath)
 	if err != nil {
 		return ArtifactInfo{}, err
 	}
@@ -95,7 +95,7 @@ func ValidateArtifact(ctx context.Context, artifactPath string) (ArtifactInfo, e
 // OpenArtifact validates artifactPath before returning a read-only Reader.
 // The result has no database/sql dependency in its serving API.
 func OpenArtifact(ctx context.Context, artifactPath string, opts OpenOptions) (MetadataScanner, error) {
-	reader, err := importer.OpenMBTilesReader(ctx, artifactPath, opts.MaxMemoryBytes)
+	reader, err := tileartifact.OpenMBTilesReader(ctx, artifactPath, opts.MaxMemoryBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +110,7 @@ func OpenArtifact(ctx context.Context, artifactPath string, opts OpenOptions) (M
 // OpenArtifactReaders validates artifactPath once and opens count independent
 // readers of that revision. An error opening any reader closes the pool.
 func OpenArtifactReaders(ctx context.Context, artifactPath string, opts OpenOptions, count int) ([]MetadataScanner, error) {
-	opened, err := importer.OpenMBTilesReaders(ctx, artifactPath, opts.MaxMemoryBytes, count)
+	opened, err := tileartifact.OpenMBTilesReaders(ctx, artifactPath, opts.MaxMemoryBytes, count)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +123,7 @@ func OpenArtifactReaders(ctx context.Context, artifactPath string, opts OpenOpti
 }
 
 type artifactReader struct {
-	reader *importer.MBTilesReader
+	reader *tileartifact.MBTilesReader
 	info   ArtifactInfo
 }
 
@@ -231,7 +231,7 @@ func (r *artifactReader) Close() error {
 	return err
 }
 
-func toInternalImportOptions(options *ImportOptions) (*importer.MBTilesArtifactOptions, error) {
+func toInternalImportOptions(options *ImportOptions) (*tileartifact.MBTilesArtifactOptions, error) {
 	if options == nil {
 		return nil, nil
 	}
@@ -239,8 +239,8 @@ func toInternalImportOptions(options *ImportOptions) (*importer.MBTilesArtifactO
 	if err != nil {
 		return nil, fmt.Errorf("tiles: copy provenance: %w", err)
 	}
-	out := &importer.MBTilesArtifactOptions{
-		Schema:          importer.MBTilesArtifactSchema(options.Schema),
+	out := &tileartifact.MBTilesArtifactOptions{
+		Schema:          tileartifact.MBTilesArtifactSchema(options.Schema),
 		BatchSize:       options.BatchSize,
 		MaxMemoryBytes:  options.MaxMemoryBytes,
 		MinFreeBytes:    options.MinFreeBytes,
@@ -249,14 +249,14 @@ func toInternalImportOptions(options *ImportOptions) (*importer.MBTilesArtifactO
 		ReplaceExisting: options.ReplaceExisting,
 	}
 	if options.Progress != nil {
-		out.Progress = func(progress importer.MBTilesProgress) {
+		out.Progress = func(progress tileartifact.MBTilesProgress) {
 			options.Progress(publicProgress(progress))
 		}
 	}
 	return out, nil
 }
 
-func publicProgress(progress importer.MBTilesProgress) Progress {
+func publicProgress(progress tileartifact.MBTilesProgress) Progress {
 	out := Progress{
 		Phase:        progress.Phase,
 		RowsRead:     progress.RowsRead,
@@ -273,7 +273,7 @@ func publicProgress(progress importer.MBTilesProgress) Progress {
 	return out
 }
 
-func artifactInfo(manifest *importer.MBTilesArtifactManifest) ArtifactInfo {
+func artifactInfo(manifest *tileartifact.MBTilesArtifactManifest) ArtifactInfo {
 	if manifest == nil {
 		return ArtifactInfo{}
 	}
@@ -324,7 +324,7 @@ func artifactInfo(manifest *importer.MBTilesArtifactManifest) ArtifactInfo {
 	return info
 }
 
-func resourceEstimate(value importer.MBTilesResourceEstimate) ResourceEstimate {
+func resourceEstimate(value tileartifact.MBTilesResourceEstimate) ResourceEstimate {
 	return ResourceEstimate{
 		SourceBytes:     value.SourceBytes,
 		TileCount:       value.TileCount,

@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"io"
+	"strings"
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -69,5 +71,33 @@ func TestImportCSVRejectsInvalidUTF8(t *testing.T) {
 func TestCandidateDelims(t *testing.T) {
 	if got := candidateDelims([]rune{',', 0, ';'}); len(got) == 0 {
 		t.Fatalf("candidateDelims returned empty")
+	}
+}
+
+func TestSingleByteReader(t *testing.T) {
+	for _, tc := range []struct{ encoding, input, want string }{
+		{"iso-8859-1", "\x00A\x80\xa4\xff", "\x00A\u0080¤ÿ"},
+		{"iso-8859-2", "\x80\xa3\xf3d\xbc", "�Łódź"},
+		{"iso-8859-15", "\x9f\xa4\xa6\xa8\xb4\xb8\xbc\xbd\xbe", "�€ŠšŽžŒœŸ"},
+		{"windows-1252", "\x80\x81\x8c\x96\x92\xff", "€�Œ–’ÿ"},
+	} {
+		for _, size := range []int{1, 2, 3, 7, 4096} {
+			r := newSingleByteReader(bufio.NewReaderSize(strings.NewReader(strings.Repeat(tc.input, 100)), 16), tc.encoding)
+			var got bytes.Buffer
+			buf := make([]byte, size)
+			for {
+				n, err := r.Read(buf)
+				got.Write(buf[:n])
+				if err == io.EOF {
+					break
+				}
+				if n == 0 || err != nil {
+					t.Fatalf("%s read: %d bytes, %v", tc.encoding, n, err)
+				}
+			}
+			if got.String() != strings.Repeat(tc.want, 100) {
+				t.Fatalf("%s, buffer %d: unexpected decoding", tc.encoding, size)
+			}
+		}
 	}
 }

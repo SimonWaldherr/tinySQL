@@ -1,22 +1,6 @@
-// MBTILES_TILE, MBTILES_TILES and MBTILES_METADATA let a SQL query read
-// directly from an .mbtiles file's own SQLite storage, without the
-// GEO_FROM_WKT-style step of first running a separate Go-API import/open
-// call (ImportMBTiles, OpenMBTiles, ImportMBTilesArtifact -- all in
-// internal/importer, and all still the right tool when the goal is
-// *persisting* a tileset into tinySQL rather than reading it in place from
-// one query).
-//
-// This file adds no SQLite-reading code of its own: it is a thin bridge
-// from the SQL layer to internal/importer's existing, already-hardened
-// mbtiles readers (mbtiles_open.go's OpenMBTiles for the bulk/metadata
-// cases, mbtiles_lookup.go's LookupMBTilesTile for the single-tile case).
-// Those are gated behind the sqliteimport build tag with a same-signature
-// "not supported in this build" stub for every other target (js/wasm/
-// baremetal, or sqliteimport simply not requested) -- calling into them
-// unconditionally here, with no build tag on this file itself, means these
-// three SQL functions degrade the exact same way on those targets: they
-// exist and can be called, and return that same clear error, rather than
-// being silently absent from the function registry.
+// MBTiles SQL functions use the importer for metadata and bulk reads and
+// the tile artifact package for individual lookups. Both provide stubs
+// when the SQLite driver is unavailable.
 package engine
 
 import (
@@ -26,6 +10,7 @@ import (
 
 	"github.com/SimonWaldherr/tinySQL/internal/importer"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
+	"github.com/SimonWaldherr/tinySQL/internal/tileartifact"
 )
 
 // mbtilesTVFMaxTiles bounds MBTILES_TILES the same way every other
@@ -68,7 +53,7 @@ func evalMBTilesTile(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 	if z < 0 || z > tileMaxZoom {
 		return nil, fmt.Errorf("%s: zoom %d out of range 0..%d", ex.Name, z, tileMaxZoom)
 	}
-	data, found, err := importer.LookupMBTilesTile(mbtilesCtx(env), path, z, x, y)
+	data, found, err := tileartifact.LookupMBTilesTile(mbtilesCtx(env), path, z, x, y)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", ex.Name, err)
 	}

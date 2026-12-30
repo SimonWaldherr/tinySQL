@@ -39,9 +39,6 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"golang.org/x/text/encoding/charmap"
-	"golang.org/x/text/transform"
-
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -320,11 +317,7 @@ func prepareReader(ctx context.Context, src io.Reader, opts *ImportOptions) (io.
 		}
 		return bytes.NewReader(utf8data), enc, hasBOM, nil
 	case "iso-8859-1", "iso-8859-2", "iso-8859-15", "windows-1252":
-		decoder, err := textDecoder(enc)
-		if err != nil {
-			return nil, "", false, err
-		}
-		return newStrictUTF8Reader(transform.NewReader(br, decoder)), enc, false, nil
+		return newSingleByteReader(br, enc), enc, false, nil
 	default:
 		if hasBOM {
 			if _, err := br.Discard(3); err != nil {
@@ -353,21 +346,6 @@ func normalizeTextEncoding(enc string) (string, error) {
 		return "windows-1252", nil
 	default:
 		return "", fmt.Errorf("unsupported text encoding %q", enc)
-	}
-}
-
-func textDecoder(enc string) (transform.Transformer, error) {
-	switch enc {
-	case "iso-8859-1":
-		return charmap.ISO8859_1.NewDecoder(), nil
-	case "iso-8859-2":
-		return charmap.ISO8859_2.NewDecoder(), nil
-	case "iso-8859-15":
-		return charmap.ISO8859_15.NewDecoder(), nil
-	case "windows-1252":
-		return charmap.Windows1252.NewDecoder(), nil
-	default:
-		return nil, fmt.Errorf("unsupported text encoding %q", enc)
 	}
 }
 

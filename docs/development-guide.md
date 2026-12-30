@@ -151,6 +151,21 @@ never stages or overwrites unstaged work; when it reports a file, run
 `make fmt`, review and stage the result, then retry the commit. CI keeps the
 same `make fmt-check` gate as a backstop.
 
+## Package dependencies
+
+Use the package graph to check what an application actually builds. The
+module manifests also cover tests, optional build tags and other platforms.
+
+```bash
+go list -deps -f '{{if and .Module (not .Module.Main)}}{{.ImportPath}}{{end}}' ./tiles
+GOOS=js GOARCH=wasm go list -tags=tinysql_minimal -deps ./cmd/wasm_browser
+```
+
+The public `tiles` package uses `internal/tileartifact` directly. Keep
+the general file importer and its YAML, TOML and text codecs outside
+this path. The optional SQLite driver is selected with `-tags=sqliteimport`.
+The SQL engine still uses Unicode normalization for full-text search.
+
 ### Nested module dependencies
 
 The ODBC driver has its own `go.mod` and `go.sum`. Keep them in sync with the

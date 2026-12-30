@@ -15,9 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"golang.org/x/text/cases"
-	"golang.org/x/text/language"
+	"unicode"
 
 	tsql "github.com/SimonWaldherr/tinySQL"
 )
@@ -538,6 +536,27 @@ func (h *pageHandler) shellTemplate() (*template.Template, error) {
 	return h.compiledTemplate, h.templateErr
 }
 
+// Only filenames without explicit labels need a display name.
+func pageLabel(name string) string {
+	start := true
+	return strings.Map(func(r rune) rune {
+		if r == '_' {
+			r = ' '
+		}
+		if unicode.IsLetter(r) {
+			if start {
+				start = false
+				return unicode.ToTitle(r)
+			}
+			return unicode.ToLower(r)
+		}
+		if !unicode.IsMark(r) && r != '\'' && r != '’' {
+			start = !unicode.IsNumber(r)
+		}
+		return r
+	}, name)
+}
+
 // buildNavHTML constructs a small HTML fragment with links for every
 // `.sql` page found in `pagesDir`. It reads optional front-matter
 // (top `-- key: value` comments) to obtain friendly labels, order and
@@ -574,7 +593,7 @@ func (h *pageHandler) buildNavHTML(currentPage string) string {
 			if name == "index" {
 				label = "Home"
 			} else {
-				label = cases.Title(language.English).String(strings.ReplaceAll(name, "_", " "))
+				label = pageLabel(name)
 			}
 		}
 		order := 0

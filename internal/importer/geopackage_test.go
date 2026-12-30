@@ -112,12 +112,21 @@ func BenchmarkImportSQLiteGeospatial(b *testing.B) {
 		}
 	})
 	b.Run("MBTilesIndex", func(b *testing.B) {
-		payload := bytes.Repeat([]byte{7}, 4096)
-		fixture := make(tileRangeFixture, points)
-		for i := range fixture {
-			fixture[i] = TileArtifactTile{Z: 12, X: 0, Y: i, Data: payload}
+		path := filepath.Join(b.TempDir(), "source.mbtiles")
+		source, err := sql.Open("sqlite", path)
+		if err != nil {
+			b.Fatal(err)
 		}
-		path := seedFlatMBTiles(b, fixture)
+		_, err = source.Exec(`CREATE TABLE tiles(
+				zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB,
+				PRIMARY KEY(zoom_level,tile_column,tile_row)
+			) WITHOUT ROWID;
+			WITH RECURSIVE ids(y) AS (VALUES(0) UNION ALL SELECT y+1 FROM ids WHERE y+1<?)
+			INSERT INTO tiles SELECT 12,0,y,? FROM ids`, points, bytes.Repeat([]byte{7}, 4096))
+		closeErr := source.Close()
+		if err != nil || closeErr != nil {
+			b.Fatalf("seed MBTiles: %v, close: %v", err, closeErr)
+		}
 		b.ReportAllocs()
 		for b.Loop() {
 			db := storage.NewDB()

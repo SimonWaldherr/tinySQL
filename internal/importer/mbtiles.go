@@ -4,8 +4,10 @@ package importer
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +22,11 @@ import (
 // mbtilesDefaultBatchSize is the tile batch size used by ImportMBTiles,
 // OpenMBTiles and ExportMBTiles when the caller leaves BatchSize unset.
 const mbtilesDefaultBatchSize = 1000
+
+func checksumBytes(data []byte) string {
+	h := sha256.Sum256(data)
+	return hex.EncodeToString(h[:])
+}
 
 // mbtilesDefaultTableNames fills in "tiles" and "<tiles>_metadata" for
 // whichever of the two names the caller left blank.

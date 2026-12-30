@@ -8,6 +8,7 @@ import (
 
 	tinysql "github.com/SimonWaldherr/tinySQL"
 	ii "github.com/SimonWaldherr/tinySQL/internal/importer"
+	"github.com/SimonWaldherr/tinySQL/internal/tileartifact"
 )
 
 // ImportOptions controls structured data imports.
@@ -160,42 +161,42 @@ type OpenMBTilesResult = ii.OpenMBTilesResult
 
 // MBTilesArtifactSchema selects the physical representation of a published
 // dataset.tinysql artifact.
-type MBTilesArtifactSchema = ii.MBTilesArtifactSchema
-type MBTilesArtifactOptions = ii.MBTilesArtifactOptions
-type MBTilesProgress = ii.MBTilesProgress
-type MBTilesResourceEstimate = ii.MBTilesResourceEstimate
-type MBTilesArtifactTable = ii.MBTilesArtifactTable
-type MBTilesArtifactIndex = ii.MBTilesArtifactIndex
-type MBTilesArtifactManifest = ii.MBTilesArtifactManifest
-type MBTilesArtifactResult = ii.MBTilesArtifactResult
-type MBTilesReader = ii.MBTilesReader
+type MBTilesArtifactSchema = tileartifact.MBTilesArtifactSchema
+type MBTilesArtifactOptions = tileartifact.MBTilesArtifactOptions
+type MBTilesProgress = tileartifact.MBTilesProgress
+type MBTilesResourceEstimate = tileartifact.MBTilesResourceEstimate
+type MBTilesArtifactTable = tileartifact.MBTilesArtifactTable
+type MBTilesArtifactIndex = tileartifact.MBTilesArtifactIndex
+type MBTilesArtifactManifest = tileartifact.MBTilesArtifactManifest
+type MBTilesArtifactResult = tileartifact.MBTilesArtifactResult
+type MBTilesReader = tileartifact.MBTilesReader
 
 const (
-	MBTilesSchemaAuto       = ii.MBTilesSchemaAuto
-	MBTilesSchemaFlat       = ii.MBTilesSchemaFlat
-	MBTilesSchemaNormalized = ii.MBTilesSchemaNormalized
+	MBTilesSchemaAuto       = tileartifact.MBTilesSchemaAuto
+	MBTilesSchemaFlat       = tileartifact.MBTilesSchemaFlat
+	MBTilesSchemaNormalized = tileartifact.MBTilesSchemaNormalized
 )
 
 // ImportMBTilesArtifact builds and atomically publishes a validated
 // dataset.tinysql directory. It is available with the sqliteimport build tag.
 func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string, opts *MBTilesArtifactOptions) (*MBTilesArtifactResult, error) {
-	return ii.ImportMBTilesArtifact(ctx, sourcePath, artifactPath, opts)
+	return tileartifact.ImportMBTilesArtifact(ctx, sourcePath, artifactPath, opts)
 }
 
 // ValidateMBTilesArtifact verifies the marker, manifest, checksums, table
 // counts, unique tile keys, index coverage and tile payload parity.
 func ValidateMBTilesArtifact(ctx context.Context, artifactPath string) (*MBTilesArtifactManifest, error) {
-	return ii.ValidateMBTilesArtifact(ctx, artifactPath)
+	return tileartifact.ValidateMBTilesArtifact(ctx, artifactPath)
 }
 
 // OpenMBTilesArtifact validates an artifact before opening its read-only
 // paged-index database.
 func OpenMBTilesArtifact(ctx context.Context, artifactPath string, maxMemoryBytes int64) (*tinysql.DB, *MBTilesArtifactManifest, error) {
-	return ii.OpenMBTilesArtifact(ctx, artifactPath, maxMemoryBytes)
+	return tileartifact.OpenMBTilesArtifact(ctx, artifactPath, maxMemoryBytes)
 }
 
 func OpenMBTilesReader(ctx context.Context, artifactPath string, maxMemoryBytes int64) (*MBTilesReader, error) {
-	return ii.OpenMBTilesReader(ctx, artifactPath, maxMemoryBytes)
+	return tileartifact.OpenMBTilesReader(ctx, artifactPath, maxMemoryBytes)
 }
 
 // ExportMBTiles writes a tinySQL tileset to filePath as a spec-compliant MBTiles
@@ -219,5 +220,5 @@ func OpenMBTiles(ctx context.Context, db *tinysql.DB, tenant, filePath string, o
 // error when the tileset does not cover that tile. Requires the sqliteimport
 // build tag.
 func LookupMBTilesTile(ctx context.Context, filePath string, z, x, y int) (data []byte, found bool, err error) {
-	return ii.LookupMBTilesTile(ctx, filePath, z, x, y)
+	return tileartifact.LookupMBTilesTile(ctx, filePath, z, x, y)
 }

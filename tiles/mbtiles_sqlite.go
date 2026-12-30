@@ -5,15 +5,15 @@ package tiles
 import (
 	"context"
 
-	"github.com/SimonWaldherr/tinySQL/internal/importer"
+	"github.com/SimonWaldherr/tinySQL/internal/tileartifact"
 )
 
-type mbtilesReader struct{ *importer.SQLiteSource }
+type mbtilesReader struct{ *tileartifact.SQLiteSource }
 
 // OpenMBTiles opens a finalized SQLite archive read-only without copying
 // tiles. Close the reader before replacing the file. Requires sqliteimport.
 func OpenMBTiles(ctx context.Context, path string) (MBTiles, error) {
-	src, err := importer.OpenSQLiteSource(ctx, path)
+	src, err := tileartifact.OpenSQLiteSource(ctx, path)
 	if err != nil {
 		return nil, err
 	}

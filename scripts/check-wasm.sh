@@ -12,7 +12,7 @@ fi
 cp "$wasm_exec" "$wasm_tmp/wasm_exec.js"
 for target in wasm_browser wasm_node; do
     deps="$(GOOS=js GOARCH=wasm go list -tags=tinysql_minimal -deps -f '{{.ImportPath}}' "./cmd/$target")"
-    if forbidden="$(printf '%s\n' "$deps" | grep -E '^(net/http|crypto/tls|html/template|gopkg.in/yaml.v3|github.com/SimonWaldherr/tinySQL/(internal/)?driver)$')"; then
+    if forbidden="$(printf '%s\n' "$deps" | grep -E '^(net/http|crypto/tls|html/template|gopkg[.]in/yaml[.]v3|github[.]com/pelletier/go-toml/v2|golang[.]org/x/text/encoding/charmap|github.com/SimonWaldherr/tinySQL/(internal/)?driver)$')"; then
         echo "Minimal $target retains excluded dependencies: $forbidden" >&2
         exit 1
     fi

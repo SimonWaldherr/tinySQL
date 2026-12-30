@@ -861,7 +861,7 @@ GOMAXPROCS=2 go test ./internal/storage/pager -run '^$' \
   -benchtime=1000x -count=3 -benchmem
 GOMAXPROCS=2 go test ./internal/storage -run '^$' \
   -bench '^BenchmarkIndexedSnapshotLoadReader$' -benchtime=10x -count=3 -benchmem
-GOMAXPROCS=2 go test ./internal/importer -run '^$' \
+GOMAXPROCS=2 go test ./internal/tileartifact -run '^$' \
   -bench '^BenchmarkImportTileArtifactBatch$' -benchtime=3x -count=3 -benchmem
 TINYSQL_INDEXED_LOAD_MEMORY=1 go test ./internal/storage \
   -run '^TestIndexedSnapshotLoadFootprint$' -count=1 -v

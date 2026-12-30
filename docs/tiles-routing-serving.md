@@ -379,7 +379,7 @@ other small archive files.
 | Distinct | 110.0 → 119.1 ms | 17,014,784 → 17,530,880 | 10,682,076 → 13,290,516 |
 
 ```sh
-GOMAXPROCS=1 go test -p 1 ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test -p 1 ./internal/tileartifact -run '^$' \
   -bench '^BenchmarkDirectTileArtifactLayout$' -benchmem -benchtime=4x -count=5
 ```
 
@@ -401,7 +401,7 @@ The SQLite size control stores the same data in compact normalized
 | Distinct | 78.8 → 88.4 ms | 21,988,077 → 23,241,301 | 17,252,352 → 17,530,880 | 9,498,624 |
 
 ```sh
-GOMAXPROCS=1 go test -p 1 -tags sqliteimport ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test -p 1 -tags sqliteimport ./internal/tileartifact -run '^$' \
   -bench '^BenchmarkFlatMBTilesToNormalizedArtifact$' -benchmem -benchtime=3x -count=5
 ```
 
@@ -430,7 +430,7 @@ The benchmark used two builds with automatic page selection enabled or
 forced to the default, with five alternating 140 ms samples.
 
 ```sh
-GOMAXPROCS=1 go test -p 1 ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test -p 1 ./internal/tileartifact -run '^$' \
   -bench '^BenchmarkMediumTileArtifactPoint$' -benchmem -benchtime=140ms -count=5
 ```
 
@@ -614,7 +614,7 @@ uses warm filesystem reads, and excludes fixture creation and serving-reader
 setup.
 
 ```sh
-go test ./internal/importer -run '^$' \
+go test ./internal/tileartifact -run '^$' \
   -bench '^BenchmarkValidateTileArtifact$' -benchmem -cpu=2
 ```
 
@@ -625,7 +625,7 @@ of 53.7 ms and 51.2 MB allocated before the change, and 39.8 ms and 22.3 MB
 after it. Point lookups still return caller-owned bytes.
 
 ```sh
-GOMAXPROCS=1 go test ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test ./internal/tileartifact -run '^$' \
   -bench '^BenchmarkValidateTileArtifactOverflow$' -benchmem -benchtime=250ms -count=4
 ```
 
@@ -637,7 +637,7 @@ tiles in a normalized archive, median Go allocation volume fell from 73.4 to
 single-worker runs on the same host.
 
 ```sh
-GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/tileartifact -run '^$' \
   -bench '^BenchmarkValidateNormalizedMBTilesArtifact$' -benchmem -benchtime=3x -count=3
 ```
 
@@ -649,7 +649,7 @@ Decoding stored integer coordinates as integers subsequently cut the
 same audit to 13,972 allocations and 9.60 MB per run.
 
 ```sh
-GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/tileartifact -run '^$' \
   -bench '^BenchmarkValidateTileArtifact$' -benchmem -benchtime=5x -count=3
 ```
 
@@ -674,7 +674,7 @@ these medians for the range scan and ordered leaf packing changes.
 | SQLite | 209.0 µs | 135,869 | 283 |
 
 ```sh
-go test -tags sqliteimport ./internal/importer -run '^$' \
+go test -tags sqliteimport ./internal/tileartifact -run '^$' \
   -bench '^BenchmarkSparseTileRange(SQLite)?$' -benchmem -cpu=2
 ```
 
@@ -685,7 +685,7 @@ allocations per scan. Medians were 45.0 µs and 68,292 B/op for tinySQL,
 and 152.2 µs, 135,816 B/op and 283 allocations for SQLite.
 
 ```sh
-GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/tileartifact -run '^$' \
   -bench '^BenchmarkSparseTileRange(SQLite)?$' -benchmem -benchtime=250ms -count=3
 ```
 
@@ -715,7 +715,7 @@ gave these medians.
 | SQLite | 7.61 µs | 5,401 | 28 |
 
 ```sh
-GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/tileartifact -run '^$' \
   -bench '^BenchmarkNormalizedTilePoint$' -benchmem -benchtime=200ms -count=5
 ```
 
@@ -735,7 +735,7 @@ against `5f535c3` on the same host with one Go worker gave these medians.
 The flat sparse-range control fell from 251 to 126 allocations per scan.
 
 ```sh
-GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/tileartifact -run '^$' \
   -bench '^(BenchmarkNormalizedTileRange|BenchmarkSparseTileRange)$' \
   -benchmem -benchtime=160ms -count=5
 ```
@@ -758,7 +758,7 @@ range still used 66,108 B and 126 allocations, and the normalized point
 lookup still used 2,093 B and one allocation.
 
 ```sh
-GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/tileartifact -run '^$' \
   -bench '^(BenchmarkNormalizedTileRange|BenchmarkNormalizedTilePoint|BenchmarkSparseTileRange)$' \
   -benchmem -benchtime=160ms -count=5
 ```
@@ -788,7 +788,7 @@ from 31.6 to 32.5 µs. The 128-tile normalized controls dropped to 129 median
 allocations per scan, from 135 for inline tiles and 136 for mixed tiles.
 
 ```sh
-GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/tileartifact -run '^$' \
   -bench '^(BenchmarkSmall(Flat|Normalized)TileRange|BenchmarkSparseTileRange)$' \
   -benchmem -benchtime=130ms -count=5
 ```
@@ -815,7 +815,7 @@ tile and closes the reader on each iteration. SQLite's immutable open
 skips the full archive audit that tinySQL performs on its first open.
 
 ```sh
-GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/tileartifact -run '^$' \
   -bench '^(BenchmarkFirstNormalizedTileRead|BenchmarkValidateNormalizedMBTilesArtifact|BenchmarkValidateTileArtifact)$' \
   -benchmem -benchtime=140ms -count=3
 ```
@@ -889,7 +889,7 @@ within a few percent of their baselines.
 | SQLite immutable open and read | 93 µs | 24,488 | 87 |
 
 ```sh
-GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/tileartifact -run '^$' \
   -bench '^(BenchmarkFirstNormalizedTileRead|BenchmarkNormalizedTilePoint|BenchmarkNormalizedTileRange|BenchmarkValidateNormalizedMBTilesArtifact)$' \
   -benchmem -benchtime=140ms -count=5
 ```
@@ -917,7 +917,7 @@ Five alternating 160 ms samples against `6cc3ebe` on Apple M2 Max with Go
 | Open and read, cached audit | 86.9 → 83.5 µs | 24,073 → 24,073 | 141 → 141 |
 
 ```sh
-GOMAXPROCS=1 go test -tags sqliteimport ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test -tags sqliteimport ./internal/tileartifact -run '^$' \
   -bench '^(BenchmarkValidate(TileArtifact|TileArtifactOverflow|NormalizedMBTilesArtifact)|BenchmarkFirstNormalizedTileRead|BenchmarkNormalizedTilePoint)$' \
   -benchmem -benchtime=160ms -count=5
 ```
@@ -955,7 +955,7 @@ volume from 9.84 to 7.19 MB per audit and allocations from 4,845 to 3,474.
 Median audit times were 30.63 and 30.43 ms, respectively.
 
 ```sh
-GOMAXPROCS=1 go test -p 1 -tags sqliteimport ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test -p 1 -tags sqliteimport ./internal/tileartifact -run '^$' \
   -bench '^BenchmarkValidate(TileArtifact|TileArtifactOverflow|NormalizedMBTilesArtifact)$' \
   -benchmem -benchtime=6x -count=5
 ```
@@ -991,7 +991,7 @@ The normalized full audit allocated 10,511,973 → 10,446,437 B/op at
 file hashes.
 
 ```sh
-GOMAXPROCS=2 go test -tags sqliteimport ./internal/importer -run '^$' \
+GOMAXPROCS=2 go test -tags sqliteimport ./internal/tileartifact -run '^$' \
   -bench '^(BenchmarkValidate(TileArtifact|TileArtifactOverflow|NormalizedMBTilesArtifact)|BenchmarkFirstNormalizedTileRead)$' \
   -benchmem -benchtime=140ms -count=5
 ```
@@ -1073,7 +1073,7 @@ change and from 96 to 218 ms after it. The inline-only native batch
 control retained 2,669 allocations per import.
 
 ```sh
-GOMAXPROCS=1 go test -p 1 -tags sqliteimport ./internal/importer -run '^$' \
+GOMAXPROCS=1 go test -p 1 -tags sqliteimport ./internal/tileartifact -run '^$' \
   -bench '^Benchmark(FlatMBTilesToNormalizedArtifact|DirectTileArtifactLayout|ImportTileArtifactBatch)$' \
   -benchmem -benchtime=3x -count=5
 ```

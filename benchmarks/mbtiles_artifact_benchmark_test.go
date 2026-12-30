@@ -15,7 +15,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/SimonWaldherr/tinySQL/internal/importer"
+	"github.com/SimonWaldherr/tinySQL/internal/tileartifact"
 )
 
 // BenchmarkMBTilesArtifactAgainstSQLite measures production artifact import
@@ -63,13 +63,13 @@ func benchmarkMBTilesNormalizedSourceImport(b *testing.B, indexedMap bool) {
 	}
 
 	want := append([]byte("0775"), make([]byte, 9000)...)
-	for _, schema := range []importer.MBTilesArtifactSchema{importer.MBTilesSchemaFlat, importer.MBTilesSchemaNormalized} {
+	for _, schema := range []tileartifact.MBTilesArtifactSchema{tileartifact.MBTilesSchemaFlat, tileartifact.MBTilesSchemaNormalized} {
 		b.Run(string(schema), func(b *testing.B) {
 			target := filepath.Join(b.TempDir(), "dataset.tinysql")
-			opts := importer.MBTilesArtifactOptions{Schema: schema, BatchSize: 512, MaxMemoryBytes: 64 << 20}
+			opts := tileartifact.MBTilesArtifactOptions{Schema: schema, BatchSize: 512, MaxMemoryBytes: 64 << 20}
 			b.ReportAllocs()
 			for b.Loop() {
-				result, err := importer.ImportMBTilesArtifact(b.Context(), source, target, &opts)
+				result, err := tileartifact.ImportMBTilesArtifact(b.Context(), source, target, &opts)
 				b.StopTimer()
 				if err != nil {
 					b.Fatal(err)
@@ -77,7 +77,7 @@ func benchmarkMBTilesNormalizedSourceImport(b *testing.B, indexedMap bool) {
 				if result.Estimate.TileCount != 8192 {
 					b.Fatalf("unexpected estimate: %+v", result.Estimate)
 				}
-				reader, err := importer.OpenMBTilesReader(b.Context(), target, 16<<20)
+				reader, err := tileartifact.OpenMBTilesReader(b.Context(), target, 16<<20)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -120,14 +120,14 @@ func benchmarkMBTilesArtifactAgainstSQLite(b *testing.B, tileCount int, addXYInd
 		var openPointTime time.Duration
 		for i := 0; b.Loop(); i++ {
 			target := filepath.Join(dir, fmt.Sprintf("tinysql-%d.tinysql", i))
-			_, err := importer.ImportMBTilesArtifact(ctx, source, target, &importer.MBTilesArtifactOptions{Schema: importer.MBTilesSchemaFlat, BatchSize: 512, MaxMemoryBytes: 64 << 20})
+			_, err := tileartifact.ImportMBTilesArtifact(ctx, source, target, &tileartifact.MBTilesArtifactOptions{Schema: tileartifact.MBTilesSchemaFlat, BatchSize: 512, MaxMemoryBytes: 64 << 20})
 			b.StopTimer()
 			if err != nil {
 				b.Fatal(err)
 			}
 			totalBytes += directoryBytes(b, target)
 			openStart := time.Now()
-			reader, err := importer.OpenMBTilesReader(ctx, target, 16<<20)
+			reader, err := tileartifact.OpenMBTilesReader(ctx, target, 16<<20)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -216,7 +216,7 @@ func BenchmarkMBTilesArtifactDesktopFixtureAccess(b *testing.B) {
 	rng.Shuffle(len(corpus), func(i, j int) { corpus[i], corpus[j] = corpus[j], corpus[i] })
 
 	b.Run("tinySQL/point/warm", func(b *testing.B) {
-		reader, err := importer.OpenMBTilesReader(context.Background(), artifact, 64<<20)
+		reader, err := tileartifact.OpenMBTilesReader(context.Background(), artifact, 64<<20)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -244,7 +244,7 @@ func BenchmarkMBTilesArtifactDesktopFixtureAccess(b *testing.B) {
 	})
 
 	b.Run("tinySQL/spatial/warm", func(b *testing.B) {
-		reader, err := importer.OpenMBTilesReader(context.Background(), artifact, 64<<20)
+		reader, err := tileartifact.OpenMBTilesReader(context.Background(), artifact, 64<<20)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -325,7 +325,7 @@ func desktopFixtureBenchmarkCorpus(b *testing.B, db *sql.DB, limit int) []deskto
 	return corpus
 }
 
-func lookupDesktopFixtureArtifactPoint(b *testing.B, reader *importer.MBTilesReader, want desktopFixtureBenchmarkTile) {
+func lookupDesktopFixtureArtifactPoint(b *testing.B, reader *tileartifact.MBTilesReader, want desktopFixtureBenchmarkTile) {
 	b.Helper()
 	got, found, err := reader.LookupTile(context.Background(), want.z, want.x, want.y)
 	if err != nil || !found || !bytes.Equal(got, want.data) {
@@ -341,7 +341,7 @@ func lookupDesktopFixtureSQLitePoint(b *testing.B, stmt *sql.Stmt, want desktopF
 	}
 }
 
-func lookupDesktopFixtureArtifactRange(b *testing.B, reader *importer.MBTilesReader, want desktopFixtureBenchmarkTile) {
+func lookupDesktopFixtureArtifactRange(b *testing.B, reader *tileartifact.MBTilesReader, want desktopFixtureBenchmarkTile) {
 	b.Helper()
 	xMax, yMax := desktopFixtureBenchmarkRange(want)
 	matched := false

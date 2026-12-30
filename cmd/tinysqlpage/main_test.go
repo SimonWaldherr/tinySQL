@@ -68,3 +68,16 @@ func TestShellTemplateIsCompiledOnce(t *testing.T) {
 		t.Fatal("shell template was parsed more than once")
 	}
 }
+
+func TestPageLabel(t *testing.T) {
+	for name, want := range map[string]string{
+		"quarterly_SALES":   "Quarterly Sales",
+		"münchen_nord-west": "München Nord-West",
+		"o'clock":           "O'clock",
+		"e\u0301cole":       "E\u0301cole",
+	} {
+		if got := pageLabel(name); got != want {
+			t.Errorf("pageLabel(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
