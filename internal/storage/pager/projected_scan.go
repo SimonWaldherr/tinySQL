@@ -15,8 +15,15 @@ type RowProjection struct {
 	HasUnique bool
 	Columns   []bool
 	RowIDs    []int64
-	FirstID   int  // inclusive lower bound for sequential scans
-	ShortScan bool // avoid reading a full window for each small cursor batch
+	FirstID   int            // inclusive lower bound for sequential scans
+	Cursor    *RowScanWindow // optional private scratch across small sequential batches
+}
+
+// RowScanWindow carries verified, immutable leaf data across cursor batches.
+// One consumer owns it. It holds no pins or pager locks between reads.
+type RowScanWindow struct {
+	owner *Pager
+	leaf  pageReadWindow
 }
 
 // ScanProjectedRows lends one decoded row at a time under the pager read
@@ -28,8 +35,14 @@ func (pb *PageBackend) ScanProjectedRows(ctx context.Context, scan RowProjection
 	pb.mu.RLock()
 	defer pb.mu.RUnlock()
 	tree := NewBTree(pb.pager, scan.Root)
-	scratch := pb.pager.rowScanScratch(ctx, scan.RowIDs == nil && !scan.ShortScan)
+	scratch := pb.pager.rowScanScratch(ctx, scan.RowIDs == nil && scan.Cursor == nil)
 	defer scratch.releaseWindow()
+	if w := scan.Cursor; w != nil && scan.RowIDs == nil && pb.pager.limits.adaptive && pb.pager.useReadAhead() {
+		if w.owner != pb.pager {
+			*w = RowScanWindow{owner: pb.pager, leaf: pageReadWindow{leafOnly: true}}
+		}
+		scratch.leafWindow = &w.leaf
+	}
 	if scan.Columns != nil {
 		scratch.keepColumn = func(i int) bool {
 			return i < len(scan.Columns) && scan.Columns[i]
@@ -47,8 +60,8 @@ func (pb *PageBackend) ScanProjectedRows(ctx context.Context, scan RowProjection
 		return visit(id, row)
 	}
 	if scan.RowIDs != nil {
-		lookup := btreeLeafLookup{tree: *tree}
-		defer lookup.close()
+		lookup := tree.rowLookup(scan.RowIDs)
+		defer lookup.finishRowLookup()
 		for _, id := range scan.RowIDs {
 			if id < 0 || id > math.MaxInt {
 				return fmt.Errorf("invalid table row ID %d", id)

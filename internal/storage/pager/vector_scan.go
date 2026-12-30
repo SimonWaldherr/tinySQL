@@ -87,8 +87,8 @@ func (pb *PageBackend) ScanVectorColumn(ctx context.Context, root PageID, column
 		return false
 	}
 	if filter.RowIDs != nil {
-		lookup := btreeLeafLookup{tree: *tree}
-		defer lookup.close()
+		lookup := tree.rowLookup(filter.RowIDs)
+		defer lookup.finishRowLookup()
 		for _, id := range filter.RowIDs {
 			_, err := lookup.visitIndexedRow(id, "vector scan", &scratch, func(row []byte, owned bool) error {
 				visitRow(RowKey(id), row, owned)

@@ -715,6 +715,39 @@ func TestExecuteStreamingHonorsContextCancellation(t *testing.T) {
 	}
 }
 
+func TestStorageIOProfile(t *testing.T) {
+	parse := func(args ...string) (cliStorageOptions, error) {
+		t.Helper()
+		fs := flag.NewFlagSet("storage", flag.ContinueOnError)
+		flags := addStorageFlags(fs)
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		return flags.options()
+	}
+	for _, args := range [][]string{
+		{"-io-profile", "hdd"},
+		{"-storage", "disk", "-io-profile", "ssd"},
+		{"-storage", "paged_index", "-io-profile", "unknown"},
+	} {
+		if _, err := parse(args...); err == nil || !strings.Contains(err.Error(), "-io-profile") {
+			t.Errorf("%v error = %v", args, err)
+		}
+	}
+	opts, err := parse("-storage", "page_index", "-io-profile", "NVMe", "-memory-limit", "2MiB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, _, err := openDatabaseWithOptions(t.TempDir(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if cfg := db.Config(); cfg.IOProfile != tsql.IOProfileNVMe || cfg.MaxMemoryBytes != 2<<20 {
+		t.Fatalf("unexpected paged storage options: %+v", cfg)
+	}
+}
+
 func TestStorageFlagsAndOpenDatabase(t *testing.T) {
 	fs := flag.NewFlagSet("storage", flag.ContinueOnError)
 	flags := addStorageFlags(fs)

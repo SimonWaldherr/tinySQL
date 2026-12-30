@@ -29,6 +29,7 @@ type PagedRowCursor struct {
 	decodeJSON func(string) (any, bool)
 
 	firstID    int // next physical row for projected table batches
+	window     *pager.RowScanWindow
 	resumeKey  []byte
 	resumeSkip int
 	done       bool
@@ -248,7 +249,13 @@ func (c *PagedRowCursor) NextProjectedBatch(ctx context.Context, columns []bool,
 	// Match NextBatch's integer decoding, including legacy stream values.
 	scan := pager.RowProjection{
 		Root: meta.tableRoot, Width: meta.width, Columns: columns,
-		FirstID: c.firstID, RowIDs: c.rowIDs, ShortScan: true,
+		FirstID: c.firstID, RowIDs: c.rowIDs,
+	}
+	if !indexed {
+		if c.window == nil {
+			c.window = new(pager.RowScanWindow)
+		}
+		scan.Cursor = c.window
 	}
 	rows := make([][]any, 0, limit)
 	// A single row may exceed the target. Leave any unconsumed index
@@ -285,6 +292,9 @@ func (c *PagedRowCursor) NextProjectedBatch(ctx context.Context, columns []bool,
 		c.rowIDs = c.rowIDs[len(rows):]
 	} else {
 		c.done = !full
+		if c.done {
+			c.window = nil
+		}
 	}
 	return rows, nil
 }

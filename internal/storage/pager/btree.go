@@ -165,6 +165,36 @@ type btreeLeafLookup struct {
 	readAhead *pageReadWindow
 }
 
+// A batch of nearby row IDs can visit many adjacent leaves. Follow the
+// index as usual, allowing read-ahead only when the path actually reaches
+// the previous leaf's successor. Scattered and unordered batches use the
+// page cache alone.
+func (bt *BTree) rowLookup(ids []int64) btreeLeafLookup {
+	lookup := btreeLeafLookup{tree: *bt}
+	p := bt.pager
+	if !p.limits.adaptive || len(ids) < 128 || ids[0] < 0 || !p.useReadAhead() {
+		return lookup
+	}
+	for i := 1; i < len(ids); i++ {
+		if ids[i] <= ids[i-1] || ids[i]-ids[i-1] > 4 {
+			return lookup
+		}
+	}
+	lookup.readAhead = p.acquireScanWindow()
+	lookup.readAhead.leafOnly = true
+	lookup.readAhead.rowSpan = ids[len(ids)-1] - ids[0]
+	lookup.readAhead.batchCRC = true
+	return lookup
+}
+
+func (lookup *btreeLeafLookup) finishRowLookup() {
+	lookup.close()
+	if lookup.readAhead != nil {
+		lookup.readAhead.release()
+		lookup.readAhead = nil
+	}
+}
+
 func (lookup *btreeLeafLookup) close() {
 	if lookup.pinned {
 		lookup.tree.pager.UnpinPage(lookup.id)
@@ -182,6 +212,9 @@ func (lookup *btreeLeafLookup) seek(key []byte) (int, bool, error) {
 		}
 		if slots == 0 || bytes.Compare(key, lookup.leaf.leafKeyAt(0)) < 0 ||
 			bytes.Compare(key, lookup.leaf.leafKeyAt(slots-1)) > 0 {
+			if w := lookup.readAhead; w != nil && w.leafOnly {
+				w.highest, w.nextLeaf = lookup.id, lookup.leaf.NextLeaf()
+			}
 			lookup.close()
 		}
 	}
@@ -191,6 +224,14 @@ func (lookup *btreeLeafLookup) seek(key []byte) (int, bool, error) {
 			return 0, false, err
 		}
 		lookup.id, lookup.leaf, lookup.pinned = id, *WrapBTreePage(buf), pinned
+		// If a repeated ID range could fit, keep the leaves actually used.
+		// The estimate assumes similar occupancy across the batch.
+		if w := lookup.readAhead; !pinned && w != nil && w.rowSpan > 0 {
+			p := lookup.tree.pager
+			if slots := lookup.leaf.slotCount(); slots > 0 && w.rowSpan/int64(slots) < int64(p.pool.maxPages) {
+				p.cacheReadAheadLeaf(id, buf)
+			}
+		}
 	}
 	slot, found := lookup.leaf.FindLeafEntry(key)
 	if found {
@@ -233,7 +274,9 @@ func (bt *BTree) findLeafWithReadAhead(key []byte, window *pageReadWindow) (Page
 	for {
 		var buf []byte
 		var err error
-		if window != nil && pageID != bt.root {
+		// When resuming a stream, branch lookups may use already buffered
+		// pages but must not displace the sequential leaf window.
+		if window != nil && pageID != bt.root && (!window.leafOnly || pageID == window.nextLeaf || window.contains(pageID, bt.pager.pageSize)) {
 			buf, err = window.page(bt.pager, pageID)
 		}
 		pinned := buf == nil && err == nil
@@ -879,24 +922,28 @@ func (bt *BTree) scanRangeSeeking(startKey, endKey []byte, selectKey func([]byte
 // the callback returns. Larger overflow values have their own allocation.
 func (bt *BTree) scanRangeWithScratch(startKey, endKey []byte, selectKey func([]byte) (seek []byte, stop bool), scratch *overflowReadScratch, fn func(key, value []byte, owned bool) bool) error {
 	p := bt.pager
-	leafID, buf, err := bt.findLeafPinned(startKey)
+	var leafWindow *pageReadWindow
+	if scratch != nil && selectKey == nil {
+		leafWindow = scratch.leafWindow
+	}
+	leafID, buf, pinned, err := bt.findLeafWithReadAhead(startKey, leafWindow)
 	if err != nil {
 		return err
 	}
-	pinned := true
 	defer func() {
 		if pinned {
 			p.UnpinPage(leafID)
 		}
 	}()
-	var leafWindow *pageReadWindow
-	if scratch != nil && scratch.readAhead != nil && selectKey == nil {
+	if leafWindow == nil && scratch != nil && scratch.readAhead != nil && selectKey == nil {
 		// The callback can read overflow pages while borrowing the current
 		// leaf. Keep the two windows independent for that lifetime.
-		leafWindow = acquireScanWindow()
+		leafWindow = p.acquireScanWindow()
+		defer leafWindow.release()
+	}
+	if leafWindow != nil {
 		leafWindow.highest = leafID
 		leafWindow.batchCRC = true
-		defer leafWindow.release()
 	}
 
 	slot := WrapBTreePage(buf).searchLeaf(startKey)
@@ -1061,6 +1108,7 @@ type overflowReadScratch struct {
 	value      []byte
 	pages      []byte
 	readAhead  *pageReadWindow
+	leafWindow *pageReadWindow // optional cursor-owned window across batches
 	ctx        context.Context
 	keepColumn func(int) bool // optional projection for borrowed row scans
 }
@@ -1079,13 +1127,16 @@ func (p *Pager) auditOverflowScratch() overflowReadScratch {
 // Small archives already fit in a few frames. A sequential row scan can
 // borrow a separate overflow window without invalidating the current leaf.
 func (p *Pager) useReadAhead() bool {
+	if p.limits.adaptive {
+		return p.readOnly && p.limits.scanPages >= 2 && p.Superblock().PageCount >= uint64(2*p.limits.startPages)
+	}
 	return p.readOnly && p.Superblock().PageCount >= uint64(auditReadAheadMinSize/p.pageSize)
 }
 
 func (p *Pager) rowScanScratch(ctx context.Context, sequential bool) overflowReadScratch {
 	s := overflowReadScratch{ctx: ctx}
 	if sequential && p.useReadAhead() {
-		s.readAhead = acquireScanWindow()
+		s.readAhead = p.acquireScanWindow()
 	}
 	return s
 }
@@ -1099,8 +1150,12 @@ func (s *overflowReadScratch) releaseWindow() {
 
 var scanPageWindows sync.Pool
 
-func acquireScanWindow() *pageReadWindow {
+func (p *Pager) acquireScanWindow() *pageReadWindow {
 	if w, _ := scanPageWindows.Get().(*pageReadWindow); w != nil {
+		if cap(w.pages) > p.limits.scanPages*p.pageSize {
+			// A small cache must not inherit a larger profile's scratch.
+			w.pages = nil
+		}
 		return w
 	}
 	return new(pageReadWindow)
@@ -1120,7 +1175,11 @@ type pageReadWindow struct {
 	first    PageID
 	highest  PageID
 	batchCRC bool
-	verified int // length of the checksum-verified prefix of pages
+	leafOnly bool
+	nextLeaf PageID
+	rowSpan  int64 // last minus first ID in a nearby lookup batch
+	verified int   // length of the checksum-verified prefix of pages
+	used     int   // distinct forward pages consumed from the current run
 }
 
 func (w *pageReadWindow) checkedPage(offset, pageSize int) ([]byte, error) {
@@ -1137,18 +1196,41 @@ func (w *pageReadWindow) checkedPage(offset, pageSize int) ([]byte, error) {
 	return page, VerifyPageCRC(page)
 }
 
+func (w *pageReadWindow) contains(id PageID, pageSize int) bool {
+	return id >= w.first && uint64(id-w.first) < uint64(len(w.pages)/pageSize)
+}
+
 func (w *pageReadWindow) page(p *Pager, id PageID) ([]byte, error) {
 	previous := w.highest
 	w.highest = max(previous, id)
-	if id >= w.first && uint64(id-w.first) < uint64(len(w.pages)/p.pageSize) {
+	if w.contains(id, p.pageSize) {
+		if id > previous {
+			w.used++
+		}
 		offset := int(id-w.first) * p.pageSize
 		return w.checkedPage(offset, p.pageSize)
 	}
-	windowPages := auditReadAheadBytes / p.pageSize
+	windowPages := p.limits.startPages
 	// Revisits beyond the window use the cache. In normalized archives,
 	// successive coordinates can repeatedly revisit shared image payloads.
 	if previous == InvalidPageID || id <= previous || id-previous > PageID(windowPages) || p.pageCached(id) {
 		return nil, nil
+	}
+	if p.limits.adaptive {
+		// Avoid speculative reads for scattered seeks. Double the window
+		// only when we stepped off the end of a well-used physical run.
+		// Allow one intervening page for branches between adjacent leaves.
+		if id-previous > 2 || windowPages < 2 {
+			return nil, nil
+		}
+		n := len(w.pages) / p.pageSize
+		if n > 0 && w.used*4 >= n*3 && uint64(id-w.first) <= uint64(n+1) {
+			windowPages = min(p.limits.scanPages, 2*n)
+		}
+		if w.leafOnly {
+			// Short ID lists and paused consumers need smaller windows.
+			windowPages = min(windowPages, (256<<10)/p.pageSize)
+		}
 	}
 	pageCount := p.Superblock().PageCount
 	if uint64(id)+1 >= pageCount {
@@ -1162,7 +1244,7 @@ func (w *pageReadWindow) page(p *Pager, id PageID) ([]byte, error) {
 		// ordinary pager decide whether that individual read can succeed.
 		return nil, nil
 	}
-	w.first, w.pages, w.verified = id, pages, 0
+	w.first, w.pages, w.verified, w.used = id, pages, 0, 1
 	return w.checkedPage(0, p.pageSize)
 }
 
@@ -1196,7 +1278,7 @@ func (bt *BTree) readOverflow(headID PageID, totalSize uint32, tail []byte, scra
 		projection = overflowProjection{keep: scratch.keepColumn, offset: 2}
 		result = scratch.value[:0]
 		if readAhead == nil && bt.pager.readOnly {
-			readAhead = acquireScanWindow()
+			readAhead = bt.pager.acquireScanWindow()
 			scratch.readAhead = readAhead
 		}
 		if readAhead != nil {
@@ -1320,7 +1402,7 @@ func (bt *BTree) readContiguousOverflowTail(pid PageID, targetSize int, result, 
 	for pid != InvalidPageID && len(*result) < targetSize {
 		remaining := targetSize - len(*result)
 		remainingPages := 1 + (remaining-1)/capacity
-		batchPages := min(remainingPages, overflowReadBatchPages)
+		batchPages := min(remainingPages, bt.pager.limits.tailPages)
 		readBuffer := *scratch
 		// Unfilled space in the owned output can also hold physical pages.
 		// Each append copies at most one page's payload into the compacted

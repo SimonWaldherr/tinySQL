@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	tinysql "github.com/SimonWaldherr/tinySQL"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -38,8 +39,11 @@ type OpenConfig struct {
 	// hybrid, advanced_wal, json, paged_index, or sqlite. Empty preserves the
 	// legacy file/memory behavior.
 	StorageMode string
-	// MaxMemoryBytes bounds hybrid/index caches. Zero uses the backend default.
+	// MaxMemoryBytes bounds hybrid, index and paged_index caches. Zero uses the backend default.
 	MaxMemoryBytes int64
+	// IOProfile tunes paged_index I/O for hdd, ssd, nvme or network.
+	// An empty string or "default" keeps the standard behavior.
+	IOProfile tinysql.IOProfile
 	// ReadOnly opens an existing immutable artifact without creating files.
 	ReadOnly bool
 	// SyncOnMutate flushes disk-backed table mutations immediately.
@@ -168,6 +172,11 @@ func (c OpenConfig) DSN() (string, error) {
 	if mode == "" {
 		mode = "mem"
 	}
+	profile, err := tinysql.ParseIOProfile(string(c.IOProfile))
+	if err != nil {
+		return "", fmt.Errorf("tinysql: IOProfile: %w", err)
+	}
+	c.IOProfile = profile
 	if err := validateOpenConfig(c, mode); err != nil {
 		return "", err
 	}
@@ -196,6 +205,9 @@ func (c OpenConfig) DSN() (string, error) {
 	}
 	if c.MaxMemoryBytes > 0 {
 		q.Set("max_memory_bytes", strconv.FormatInt(c.MaxMemoryBytes, 10))
+	}
+	if c.IOProfile != tinysql.IOProfileDefault {
+		q.Set("io_profile", string(c.IOProfile))
 	}
 	if c.ReadOnly {
 		q.Set("read_only", "1")
@@ -301,8 +313,13 @@ func validateOpenConfig(c OpenConfig, mode string) error {
 	if err != nil {
 		return fmt.Errorf("tinysql: unsupported StorageMode %q", c.StorageMode)
 	}
-	if c.CompactIntegerRows && (mode != "file" || storageMode != storage.ModePagedIndex || strings.EqualFold(filepath.Clean(c.FilePath), ":memory:")) {
-		return fmt.Errorf("tinysql: CompactIntegerRows requires file mode with StorageMode paged_index")
+	if mode != "file" || storageMode != storage.ModePagedIndex || strings.EqualFold(filepath.Clean(c.FilePath), ":memory:") {
+		if c.CompactIntegerRows {
+			return fmt.Errorf("tinysql: CompactIntegerRows requires file mode with StorageMode paged_index")
+		}
+		if c.IOProfile != tinysql.IOProfileDefault {
+			return fmt.Errorf("tinysql: IOProfile requires file mode with StorageMode paged_index")
+		}
 	}
 	if mode != "file" && storageMode != storage.ModeMemory {
 		return fmt.Errorf("tinysql: StorageMode %q requires file mode and FilePath", c.StorageMode)

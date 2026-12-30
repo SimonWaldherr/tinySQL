@@ -124,6 +124,23 @@ func WithAuditText(ctx context.Context, sqlText string) context.Context {
 // Different modes trade off speed, memory usage, and durability.
 type StorageMode = storage.StorageMode
 
+// IOProfile selects per-open I/O tuning for ModePagedIndex.
+type IOProfile = storage.IOProfile
+
+const (
+	IOProfileDefault = storage.IOProfileDefault
+	IOProfileHDD     = storage.IOProfileHDD
+	IOProfileSSD     = storage.IOProfileSSD
+	IOProfileNVMe    = storage.IOProfileNVMe
+	IOProfileNetwork = storage.IOProfileNetwork
+)
+
+// ParseIOProfile parses default, hdd, ssd, nvme or network. Empty input
+// selects the default profile.
+func ParseIOProfile(s string) (IOProfile, error) {
+	return storage.ParseIOProfile(s)
+}
+
 // WALSyncMode controls the per-commit flush strength used by WAL storage
 // modes. WALSyncFull is the default; WALSyncNormal opts into regular fsync
 // where the platform distinguishes it from a full hardware flush.
@@ -215,6 +232,9 @@ const (
 	// proportional to schema size, not data size.
 	ModeIndex StorageMode = storage.ModeIndex
 
+	// ModePagedIndex stores rows and secondary indexes in paged B+Trees.
+	ModePagedIndex StorageMode = storage.ModePagedIndex
+
 	// ModeHybrid uses an LRU buffer pool with a configurable memory limit.
 	// Hot tables stay in RAM; cold tables spill to disk.
 	ModeHybrid StorageMode = storage.ModeHybrid
@@ -230,6 +250,7 @@ const (
 //	ModeWAL     – All data in RAM + Write-Ahead Log for crash recovery.
 //	ModeDisk    – Per-table files on disk, lazy-loaded into RAM.
 //	ModeIndex   – Schemas in RAM, rows on disk with small LRU cache.
+//	ModePagedIndex – On-disk B+Trees with a bounded page cache.
 //	ModeHybrid  – Disk-backed with configurable LRU memory limit.
 //
 // Examples:

@@ -48,8 +48,8 @@ func (pb *PageBackend) readRows(ctx context.Context, tableRoot PageID, name stri
 	}
 	pb.mu.RLock()
 	defer pb.mu.RUnlock()
-	lookup := btreeLeafLookup{tree: *NewBTree(pb.pager, tableRoot)}
-	defer lookup.close()
+	lookup := NewBTree(pb.pager, tableRoot).rowLookup(ids)
+	defer lookup.finishRowLookup()
 	rows := make([][]any, len(ids))
 	for i, id := range ids {
 		if i != 0 && i%64 == 0 && ctx != nil && ctx.Err() != nil {

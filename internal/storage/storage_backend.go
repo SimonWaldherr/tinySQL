@@ -215,9 +215,13 @@ type StorageConfig struct {
 	// Required for all modes except ModeMemory.
 	Path string
 
-	// MaxMemoryBytes limits in-memory table data. Used by ModeHybrid and
-	// ModeIndex. Zero means use a sensible default (256 MB).
+	// MaxMemoryBytes limits the cache in ModeHybrid, ModeIndex and
+	// ModePagedIndex. Zero uses the backend default.
 	MaxMemoryBytes int64
+
+	// IOProfile tunes ModePagedIndex for the storage medium. It applies
+	// only to this open database and leaves the file format unchanged.
+	IOProfile IOProfile
 
 	// SyncOnMutate forces a disk write after every INSERT / UPDATE / DELETE.
 	// Slower but provides immediate durability for ModeDisk / ModeHybrid.
@@ -460,9 +464,13 @@ type BackendStats struct {
 	MaxCachePages   int
 	// TableWrites counts table files written by the table-file backends
 	// (ModeDisk, ModeJSON, ModeHybrid, ModeIndex), whole files at a time: a
-	// Sync that finds nothing dirty leaves it unchanged. (Last, so that existing
-	// unkeyed BackendStats literals keep compiling.)
+	// Sync that finds nothing dirty leaves it unchanged.
 	TableWrites int64
+	// ReadCalls counts attempted page-data ReadAt calls, including read-ahead.
+	// CheckpointWrites counts WriteAt calls for dirty page runs during flush.
+	// Both exclude superblocks. They measure file requests, not device IOPS.
+	ReadCalls        int64
+	CheckpointWrites int64
 }
 
 // ───────────────────────────────────────────────────────────────────────────

@@ -339,6 +339,7 @@ func (bp *PageBufferPool) demoteOldest() {
 
 // PagerConfig configures a Pager.
 type PagerConfig struct {
+	IOProfile     IOProfile
 	DBPath        string
 	WALPath       string
 	PageSize      int
@@ -354,6 +355,7 @@ type PagerConfig struct {
 
 // Pager manages page-level I/O, WAL, buffer pool, and free-list.
 type Pager struct {
+	limits   ioLimits
 	mu       sync.RWMutex
 	file     *os.File
 	wal      *WALFile
@@ -366,17 +368,23 @@ type Pager struct {
 	readOnly bool
 	closed   bool
 
-	checkpointBuf []byte // bounded scratch for private artifact page runs
+	checkpointBuf []byte // bounded scratch for contiguous checkpoint writes
 	overflowFirst PageID
 	overflowRun   []byte // sealed overflow pages waiting for a private-build write
 
-	pageReads   atomic.Int64
-	cacheHits   atomic.Int64
-	cacheMisses atomic.Int64
+	pageReads        atomic.Int64
+	readCalls        atomic.Int64
+	checkpointWrites atomic.Int64
+	cacheHits        atomic.Int64
+	cacheMisses      atomic.Int64
 }
 
 // OpenPager opens or creates a page-based database.
 func OpenPager(cfg PagerConfig) (*Pager, error) {
+	profile, err := ParseIOProfile(string(cfg.IOProfile))
+	if err != nil {
+		return nil, err
+	}
 	ps := cfg.PageSize
 	if ps == 0 {
 		ps = DefaultPageSize
@@ -461,6 +469,11 @@ func OpenPager(cfg PagerConfig) (*Pager, error) {
 		maxCachePages = int(min(pages, int64(^uint(0)>>1)))
 	}
 	p.pool = newPageBufferPool(maxCachePages, cfg.ReadOnly)
+	p.limits = profileLimits(profile, p.pageSize, p.pool.maxPages)
+	if cfg.ArtifactBuild && profile == IOProfileDefault {
+		// Keep the original private builder batch for all stored page sizes.
+		p.limits.writePages = 32
+	}
 
 	// A published immutable artifact has no active WAL. Refuse a non-empty
 	// sidecar instead of opening recovery in writable mode or silently serving
@@ -560,6 +573,7 @@ func (p *Pager) readPageInto(id PageID, buf []byte) error {
 		}
 	}
 	off := int64(id) * int64(p.pageSize)
+	p.readCalls.Add(1)
 	if _, err := p.file.ReadAt(buf, off); err != nil {
 		return fmt.Errorf("read page %d: %w", id, err)
 	}
@@ -597,6 +611,7 @@ func (p *Pager) readContiguousPagesRaw(first PageID, count int, scratch []byte) 
 	off := int64(first) * int64(p.pageSize)
 	p.cacheMisses.Add(int64(count))
 	p.pageReads.Add(int64(count))
+	p.readCalls.Add(1)
 	if _, err := p.file.ReadAt(buf, off); err != nil {
 		return nil, fmt.Errorf("read contiguous pages %d..%d: %w", first, PageID(last), err)
 	}
@@ -611,6 +626,24 @@ func (p *Pager) pageCached(id PageID) bool {
 	_, ok := p.pool.pages[id]
 	p.pool.mu.Unlock()
 	return ok
+}
+
+// cacheReadAheadLeaf uses spare read-only frames for verified leaves from
+// a small index range. Never evict another page or compete with a reserved
+// load. The caller continues reading its own window without taking a pin.
+func (p *Pager) cacheReadAheadLeaf(id PageID, page []byte) {
+	bp := p.pool
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	if !bp.readOnly || bp.closed || len(bp.pages) >= bp.maxPages || bp.pages[id] != nil || bp.transient[id] != nil {
+		return
+	}
+	if _, loading := bp.loads[id]; loading {
+		return
+	}
+	buf := takeReadOnlyPageBuffer(p.pageSize)
+	copy(buf, page)
+	bp.putReadOnly(&PageFrame{id: id, buf: buf})
 }
 
 // writePageRaw writes a page directly to the database file (no cache).
@@ -678,6 +711,7 @@ func (r *overflowRunRead) readHead(p *Pager, id PageID, head []byte) error {
 		r.buf = new([pointRunBytes]byte)
 	}
 	run := r.buf[:r.count*p.pageSize]
+	p.readCalls.Add(1)
 	if _, err := p.file.ReadAt(run, int64(id)*int64(p.pageSize)); err != nil {
 		// Adjacent pages are speculative. A fragmented chain can cross EOF
 		// in the physical run but still be entirely readable.
@@ -1037,28 +1071,27 @@ func (p *Pager) Checkpoint() error {
 		return fmt.Errorf("checkpoint superblock: %w", err)
 	}
 
-	// Artifact batches flush pages to bound memory. Sync the completed
-	// database at Close before the importer validates and publishes it.
-	if p.wal == nil {
-		p.freeMgr.changed = false
-		p.trimArtifactCache()
-		return nil
-	}
-
-	// Fsync the main file.
-	if err := p.file.Sync(); err != nil {
-		return err
+	// A private artifact is synced once at Close. A recoverable database
+	// must sync the main file before it can discard any log records.
+	if p.wal != nil {
+		if err := p.file.Sync(); err != nil {
+			return err
+		}
 	}
 	p.freeMgr.changed = false
-
-	// Truncate WAL.
-	return p.wal.Truncate()
+	if p.wal != nil {
+		if err := p.wal.Truncate(); err != nil {
+			return err
+		}
+	}
+	p.trimCheckpointCache()
+	return nil
 }
 
-// trimArtifactCache releases excess frames that had to stay resident while
+// trimCheckpointCache releases excess frames that had to stay resident while
 // dirty. Scan from the LRU end once so older pinned pages do not make a large
 // trim repeatedly scan the same frames. The caller holds p.mu.
-func (p *Pager) trimArtifactCache() {
+func (p *Pager) trimCheckpointCache() {
 	p.pool.mu.Lock()
 	defer p.pool.mu.Unlock()
 	for frame := p.pool.tail; frame != nil && len(p.pool.pages) > p.pool.maxPages; {
@@ -1070,29 +1103,21 @@ func (p *Pager) trimArtifactCache() {
 	}
 }
 
-// flushDirtyPages is called with p.mu held. Published mutable databases
-// retain their WAL-backed page-at-a-time path.
+// flushDirtyPages is called with p.mu held and any WAL already synced.
+// Write in file order without touching clean gaps. Mark a run clean only
+// after its entire write succeeds, so a failed run remains eligible for retry.
 func (p *Pager) flushDirtyPages() error {
 	p.pool.mu.Lock()
 	defer p.pool.mu.Unlock()
-	if p.wal == nil && len(p.pool.dirty) > 1 {
-		return p.flushArtifactPages()
+	if len(p.pool.dirty) == 0 {
+		return nil
 	}
-	for id, f := range p.pool.dirty {
-		if err := p.writePageRaw(id, f.buf); err != nil {
-			return fmt.Errorf("checkpoint flush page %d: %w", id, err)
-		}
-		p.pool.markClean(f)
+	maxRunPages := p.writeRunBytes() / p.pageSize
+	var local [32]PageID
+	ids := local[:0]
+	if len(p.pool.dirty) > len(local) {
+		ids = make([]PageID, 0, len(p.pool.dirty))
 	}
-	return nil
-}
-
-// flushArtifactPages writes adjacent private-build pages in bounded runs.
-// The caller holds both pager and pool locks. Mark a run clean only after
-// the whole write succeeds, so a failed run remains eligible for retry.
-func (p *Pager) flushArtifactPages() error {
-	const maxRunPages = 32
-	ids := make([]PageID, 0, len(p.pool.dirty))
 	for id := range p.pool.dirty {
 		ids = append(ids, id)
 	}
@@ -1103,6 +1128,7 @@ func (p *Pager) flushArtifactPages() error {
 			n++
 		}
 		first := ids[0]
+		p.checkpointWrites.Add(1)
 		if n == 1 {
 			if err := p.writePageRaw(first, p.pool.dirty[first].buf); err != nil {
 				return fmt.Errorf("checkpoint flush page %d: %w", first, err)
@@ -1110,7 +1136,8 @@ func (p *Pager) flushArtifactPages() error {
 		} else {
 			size := n * p.pageSize
 			if cap(p.checkpointBuf) < size {
-				p.checkpointBuf = make([]byte, size)
+				growth := min(2*cap(p.checkpointBuf), maxRunPages*p.pageSize)
+				p.checkpointBuf = make([]byte, max(size, growth))
 			}
 			buf := p.checkpointBuf[:size]
 			for i, id := range ids[:n] {
@@ -1157,14 +1184,16 @@ func (p *Pager) PageSize() int { return p.pageSize }
 // counters are deliberately process-local: they describe this open snapshot,
 // not a persisted database property.
 type PagerCacheStats struct {
-	PageReads       int64
-	CacheHits       int64
-	CacheMisses     int64
-	CachedPages     int
-	PinnedPages     int
-	TransientPages  int
-	TransientFrames int
-	MaxPages        int
+	ReadCalls        int64
+	CheckpointWrites int64
+	PageReads        int64
+	CacheHits        int64
+	CacheMisses      int64
+	CachedPages      int
+	PinnedPages      int
+	TransientPages   int
+	TransientFrames  int
+	MaxPages         int
 }
 
 // CacheStats returns a snapshot of the pager's in-memory page cache.
@@ -1185,14 +1214,16 @@ func (p *Pager) CacheStats() PagerCacheStats {
 	transientPages := len(p.pool.transient)
 	p.pool.mu.Unlock()
 	return PagerCacheStats{
-		PageReads:       p.pageReads.Load(),
-		CacheHits:       p.cacheHits.Load(),
-		CacheMisses:     p.cacheMisses.Load(),
-		CachedPages:     cached,
-		PinnedPages:     pinned,
-		TransientPages:  transientPages,
-		TransientFrames: transientFrames,
-		MaxPages:        maxPages,
+		ReadCalls:        p.readCalls.Load(),
+		CheckpointWrites: p.checkpointWrites.Load(),
+		PageReads:        p.pageReads.Load(),
+		CacheHits:        p.cacheHits.Load(),
+		CacheMisses:      p.cacheMisses.Load(),
+		CachedPages:      cached,
+		PinnedPages:      pinned,
+		TransientPages:   transientPages,
+		TransientFrames:  transientFrames,
+		MaxPages:         maxPages,
 	}
 }
 

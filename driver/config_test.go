@@ -86,6 +86,10 @@ func TestOpenConfigValidation(t *testing.T) {
 		{cfg: OpenConfig{CompactIntegerRows: true}, msg: "CompactIntegerRows requires"},
 		{cfg: OpenConfig{Mode: "file", FilePath: "x", StorageMode: "disk", CompactIntegerRows: true}, msg: "CompactIntegerRows requires"},
 		{cfg: OpenConfig{Mode: "file", FilePath: "./:MEMORY:", StorageMode: "paged_index", CompactIntegerRows: true}, msg: "CompactIntegerRows requires"},
+		{cfg: OpenConfig{IOProfile: "hdd"}, msg: "IOProfile requires"},
+		{cfg: OpenConfig{Mode: "file", FilePath: "x", StorageMode: "disk", IOProfile: "ssd"}, msg: "IOProfile requires"},
+		{cfg: OpenConfig{Mode: "file", FilePath: "./:MEMORY:", StorageMode: "paged_index", IOProfile: "nvme"}, msg: "IOProfile requires"},
+		{cfg: OpenConfig{Mode: "file", FilePath: "x", StorageMode: "paged_index", IOProfile: "unknown"}, msg: "IOProfile"},
 	}
 
 	for _, tc := range tests {
@@ -96,6 +100,19 @@ func TestOpenConfigValidation(t *testing.T) {
 		if !strings.Contains(err.Error(), tc.msg) {
 			t.Fatalf("expected error containing %q, got %q", tc.msg, err.Error())
 		}
+	}
+}
+
+func TestOpenConfigIOProfile(t *testing.T) {
+	cfg := OpenConfig{Mode: "file", FilePath: "x", StorageMode: "page_index", IOProfile: " NVMe "}
+	dsn, err := cfg.DSN()
+	if err != nil || !strings.Contains(dsn, "io_profile=nvme") {
+		t.Fatalf("profile DSN = %q, err = %v", dsn, err)
+	}
+	cfg.IOProfile = "default"
+	dsn, err = cfg.DSN()
+	if err != nil || strings.Contains(dsn, "io_profile") {
+		t.Fatalf("default DSN = %q, err = %v", dsn, err)
 	}
 }
 

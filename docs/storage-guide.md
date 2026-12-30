@@ -55,7 +55,8 @@ rejects unknown options and malformed values.
 | `pool_readers`, `pool_writers` | non-negative integer | Driver admission limit (`0` = no driver limit) |
 | `busy_timeout` | Go duration or integer milliseconds | Wait bound for the driver pool |
 | `mode` | `memory`, `disk`, `json`, `index`, `hybrid`, `wal`, `advanced_wal`, `paged_index`, `sqlite` | Storage backend |
-| `max_memory_bytes` | bytes, `KiB`/`MiB`/`GiB`, or decimal `KB`/`MB`/`GB` | Hybrid/Index buffer-pool budget |
+| `max_memory_bytes` | bytes, `KiB`/`MiB`/`GiB`, or decimal `KB`/`MB`/`GB` | Cache budget for `hybrid`, `index` and `paged_index` |
+| `io_profile` | `default`, `hdd`, `ssd`, `nvme`, `network` | [Read-ahead and checkpoint writes](#storage-io-profiles) for `paged_index` |
 | `read_only` | strict boolean | Reject mutations and persistence actions |
 | `sync_on_mutate`, `compress_files` | strict boolean | Storage behaviour |
 | `persist_debounce_ms` | non-negative integer milliseconds (`0` by default) | Coalesce driver-triggered persistence into a background sync. See [durability and recovery](#durability-and-recovery). |
@@ -107,6 +108,50 @@ access, commit flushes, checkpoint cadence, and compression through the
 | Keep a working set of tables in a bounded cache | Use `index` or `hybrid`. A cache miss can still decode a whole table. See [cache residency](#bounded-modeindexhybrid-residency). |
 | Publish a read-mostly artifact larger than RAM | `paged_index` uses a page cache. See [indexed ranges and exact vector scans](memory-optimization.md#queries-larger-than-memory). |
 | Open the data from SQLite tools | `sqlite` produces a SQLite database and requires the `sqliteimport` build tag. |
+
+### Storage I/O profiles
+
+Select an I/O profile when opening a `paged_index` database. For example,
+use this DSN to scan a read-only dataset on a rotating drive.
+
+```text
+file:./corpus?mode=paged_index&read_only=1&max_memory_bytes=16MiB&io_profile=hdd
+```
+
+In Go, set `StorageConfig.IOProfile` or `driver.OpenConfig.IOProfile` to
+`tinysql.IOProfileHDD`, `tinysql.IOProfileSSD`, `tinysql.IOProfileNVMe`
+or `tinysql.IOProfileNetwork`. The zero value and `default` preserve the
+fixed scan window. The choice applies to this open handle. You can move
+the database and select a different profile on the next open. tinySQL
+does not guess which device backs a volume, VM or network mount.
+
+| Profile | Suggested use | Initial read | Maximum read | Maximum checkpoint write |
+| --- | --- | ---: | ---: | ---: |
+| `default` | Unspecified storage | 128 KiB | 128 KiB | 256 KiB |
+| `hdd` | Rotating media with costly seeks | 128 KiB | 1 MiB | 1 MiB |
+| `ssd` | Flash storage with frequent short scans | 64 KiB | 256 KiB | 256 KiB |
+| `nvme` | Local high-throughput flash | 128 KiB | 512 KiB | 512 KiB |
+| `network` | High request latency, such as a mounted read-only archive | 256 KiB | 1 MiB | 1 MiB |
+
+The table describes sequential read-only scans and WAL-backed checkpoints
+with 8 KiB pages and a sufficiently large cache. Explicit device profiles
+cap each run at half the pager cache, rounded down to whole pages with a
+one-page minimum. Read-ahead needs at least two pages. A scan can hold
+separate leaf and overflow buffers outside the cache. Streams and batches
+of nearby row IDs cap their leaf reads at 256 KiB.
+
+After consuming at least three quarters of a run and advancing to its end,
+the scan can double its read size up to the profile limit. A large jump
+breaks the run. Scattered row IDs keep ordinary point reads. Larger windows
+can save requests on a long scan but read unused pages when a query stops
+early. Check both `BackendStats().ReadCalls` and `PageReads` before and
+after a representative query. See the [request counts and benchmark](memory-optimization.md#measuring-storage-io).
+
+Checkpoints write dirty pages in physical order, joining adjacent pages
+without writing across clean gaps. `BackendStats().CheckpointWrites`
+counts these data writes. Profiles preserve the file format, page checksums,
+WAL protocol and sync points. The network profile only tunes request sizes.
+It does not add multi-host writer coordination or alter filesystem durability.
 
 ### Pager crash recovery
 

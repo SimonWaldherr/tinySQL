@@ -4,6 +4,7 @@ package pager
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 
 // PageBackendConfig configures the page-based StorageBackend.
 type PageBackendConfig struct {
+	IOProfile     IOProfile
 	Path          string // database file path (.db)
 	PageSize      int    // 0 = DefaultPageSize (8 KiB)
 	MaxCachePages int    // buffer pool size (0 = default 1024)
@@ -57,6 +59,7 @@ func NewPageBackend(cfg PageBackendConfig) (*PageBackend, error) {
 	walPath := cfg.Path + ".wal"
 
 	pager, err := OpenPager(PagerConfig{
+		IOProfile:          cfg.IOProfile,
 		DBPath:             cfg.Path,
 		WALPath:            walPath,
 		PageSize:           ps,
@@ -211,7 +214,8 @@ func (pb *PageBackend) LoadTable(tenant, name string) (*TableData, error) {
 	// Read all rows from the table's B+Tree.
 	bt := NewBTree(pb.pager, entry.RootPageID)
 	rows := make([][]any, 0, entry.RowCount)
-	var scratch overflowReadScratch
+	scratch := pb.pager.rowScanScratch(context.Background(), pb.pager.limits.adaptive)
+	defer scratch.releaseWindow()
 	var decodeErr error
 	err = bt.scanRangeWithScratch(RowKey(0), nil, nil, &scratch, func(key, val []byte, owned bool) bool {
 		var row []any
@@ -270,7 +274,8 @@ func (pb *PageBackend) ScanTableRows(tenant, name string, fn func(row []any) boo
 	}
 
 	bt := NewBTree(pb.pager, entry.RootPageID)
-	var scratch overflowReadScratch
+	scratch := pb.pager.rowScanScratch(context.Background(), pb.pager.limits.adaptive)
+	defer scratch.releaseWindow()
 	var decodeErr error
 	err = bt.scanRangeWithScratch(RowKey(0), nil, nil, &scratch, func(key, val []byte, owned bool) bool {
 		row, decErr := pb.decodeRow(val, !owned)
@@ -1603,45 +1608,49 @@ func (pb *PageBackend) Stats() PageBackendStats {
 	sb := pb.pager.Superblock()
 	cache := pb.pager.CacheStats()
 	return PageBackendStats{
-		PageSize:        int(sb.PageSize),
-		PageCount:       sb.PageCount,
-		FreePages:       pb.pager.freeMgr.Count(),
-		CheckpointLSN:   sb.CheckpointLSN,
-		NextTxID:        sb.NextTxID,
-		SyncCount:       pb.syncCount.Load(),
-		LoadCount:       pb.loadCount.Load(),
-		PageReads:       cache.PageReads,
-		CacheHits:       cache.CacheHits,
-		CacheMisses:     cache.CacheMisses,
-		CachedPages:     cache.CachedPages,
-		PinnedPages:     cache.PinnedPages,
-		TransientPages:  cache.TransientPages,
-		TransientFrames: cache.TransientFrames,
-		MaxCachePages:   cache.MaxPages,
-		DBPath:          pb.config.Path,
-		WALPath:         pb.config.Path + ".wal",
+		PageSize:         int(sb.PageSize),
+		PageCount:        sb.PageCount,
+		FreePages:        pb.pager.freeMgr.Count(),
+		CheckpointLSN:    sb.CheckpointLSN,
+		NextTxID:         sb.NextTxID,
+		SyncCount:        pb.syncCount.Load(),
+		LoadCount:        pb.loadCount.Load(),
+		PageReads:        cache.PageReads,
+		ReadCalls:        cache.ReadCalls,
+		CheckpointWrites: cache.CheckpointWrites,
+		CacheHits:        cache.CacheHits,
+		CacheMisses:      cache.CacheMisses,
+		CachedPages:      cache.CachedPages,
+		PinnedPages:      cache.PinnedPages,
+		TransientPages:   cache.TransientPages,
+		TransientFrames:  cache.TransientFrames,
+		MaxCachePages:    cache.MaxPages,
+		DBPath:           pb.config.Path,
+		WALPath:          pb.config.Path + ".wal",
 	}
 }
 
 // PageBackendStats holds operational metrics.
 type PageBackendStats struct {
-	PageSize        int
-	PageCount       uint64
-	FreePages       int
-	CheckpointLSN   LSN
-	NextTxID        TxID
-	SyncCount       int64
-	LoadCount       int64
-	PageReads       int64
-	CacheHits       int64
-	CacheMisses     int64
-	CachedPages     int
-	PinnedPages     int
-	TransientPages  int
-	TransientFrames int
-	MaxCachePages   int
-	DBPath          string
-	WALPath         string
+	ReadCalls        int64
+	CheckpointWrites int64
+	PageSize         int
+	PageCount        uint64
+	FreePages        int
+	CheckpointLSN    LSN
+	NextTxID         TxID
+	SyncCount        int64
+	LoadCount        int64
+	PageReads        int64
+	CacheHits        int64
+	CacheMisses      int64
+	CachedPages      int
+	PinnedPages      int
+	TransientPages   int
+	TransientFrames  int
+	MaxCachePages    int
+	DBPath           string
+	WALPath          string
 }
 
 // DBPath returns the database file path.

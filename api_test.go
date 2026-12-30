@@ -1022,6 +1022,49 @@ func TestSubscriptionResultLimits(t *testing.T) {
 	}
 }
 
+func TestPagedIOProfile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "paged")
+	for _, cfg := range []tsql.StorageConfig{
+		{Mode: tsql.ModePagedIndex, Path: path, IOProfile: "unsupported"},
+		{Mode: tsql.ModeDisk, Path: path, IOProfile: tsql.IOProfileSSD},
+	} {
+		if db, err := tsql.OpenDB(cfg); err == nil {
+			db.Close()
+			t.Fatalf("accepted IOProfile %q for %v", cfg.IOProfile, cfg.Mode)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("invalid IOProfile affected storage path: %v", err)
+		}
+	}
+	profile, err := tsql.ParseIOProfile(" Network ")
+	if err != nil || profile != tsql.IOProfileNetwork {
+		t.Fatalf("ParseIOProfile = %q, %v", profile, err)
+	}
+	cfg := driver.OpenConfig{Mode: "file", FilePath: path, StorageMode: "paged_index", IOProfile: profile}
+	writer, err := driver.OpenWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Exec("CREATE TABLE sample (id INT)"); err != nil {
+		writer.Close()
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := tsql.OpenDB(tsql.StorageConfig{Mode: tsql.ModePagedIndex, Path: path, IOProfile: " SSD ", ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if got := reader.Config().IOProfile; got != tsql.IOProfileSSD {
+		t.Errorf("reopened profile = %q", got)
+	}
+	if _, err := tsql.Execute(t.Context(), reader, "default", tsql.MustParseSQL("SELECT COUNT(*) FROM sample")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // --- JSON mode ---
 
 // TestJSONModeReadmeExample exercises the README's ModeJSON example: open,

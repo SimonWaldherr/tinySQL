@@ -64,6 +64,21 @@ type pagedIndexTableMetadata struct {
 
 const pagedIndexFilename = "tinysql.pages"
 
+// IOProfile selects per-open I/O tuning for ModePagedIndex.
+type IOProfile = pager.IOProfile
+
+const (
+	IOProfileDefault = pager.IOProfileDefault
+	IOProfileHDD     = pager.IOProfileHDD
+	IOProfileSSD     = pager.IOProfileSSD
+	IOProfileNVMe    = pager.IOProfileNVMe
+	IOProfileNetwork = pager.IOProfileNetwork
+)
+
+func ParseIOProfile(raw string) (IOProfile, error) {
+	return pager.ParseIOProfile(raw)
+}
+
 func NewPagedIndexBackend(dir string, maxMemoryBytes int64, readOnly bool) (*PagedIndexBackend, error) {
 	return newPagedIndexBackend(StorageConfig{Path: dir, MaxMemoryBytes: maxMemoryBytes, ReadOnly: readOnly}, 0)
 }
@@ -97,6 +112,7 @@ func newPagedIndexBackend(cfg StorageConfig, artifactPageSize int) (*PagedIndexB
 		Path:               path,
 		PageSize:           artifactPageSize,
 		MaxCacheBytes:      pageBudget,
+		IOProfile:          cfg.IOProfile,
 		ReadOnly:           readOnly,
 		CompactAppendRows:  artifactBuild,
 		CompactIntegerRows: cfg.CompactIntegerRows,
@@ -404,6 +420,8 @@ func (b *PagedIndexBackend) Stats() BackendStats {
 		SyncCount:        stats.SyncCount,
 		LoadCount:        stats.LoadCount,
 		PageReads:        stats.PageReads,
+		ReadCalls:        stats.ReadCalls,
+		CheckpointWrites: stats.CheckpointWrites,
 		CacheHits:        stats.CacheHits,
 		CacheMisses:      stats.CacheMisses,
 		CachedPages:      stats.CachedPages,

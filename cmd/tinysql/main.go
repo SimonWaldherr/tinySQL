@@ -293,6 +293,7 @@ func parseOutputMode(raw string) (OutputMode, error) {
 // Selecting a concrete backend opts into OpenDB and its lifecycle semantics.
 type cliStorageOptions struct {
 	Mode          string
+	IOProfile     tsql.IOProfile
 	ReadOnly      bool
 	MemoryLimit   int64
 	WALSync       tsql.WALSyncMode
@@ -302,6 +303,7 @@ type cliStorageOptions struct {
 
 type storageFlagValues struct {
 	mode          *string
+	ioProfile     *string
 	readOnly      *bool
 	memoryLimit   *string
 	walSync       *string
@@ -312,8 +314,9 @@ type storageFlagValues struct {
 func addStorageFlags(fs *flag.FlagSet) storageFlagValues {
 	return storageFlagValues{
 		mode:          fs.String("storage", "auto", "Storage backend: auto|memory|wal|disk|json|index|hybrid|advanced_wal|paged_index|sqlite"),
+		ioProfile:     fs.String("io-profile", "default", "I/O profile for paged_index (default|hdd|ssd|nvme|network)"),
 		readOnly:      fs.Bool("read-only", false, "Reject mutating SQL statements"),
-		memoryLimit:   fs.String("memory-limit", "", "Memory limit for hybrid/index storage (for example 256MiB)"),
+		memoryLimit:   fs.String("memory-limit", "", "Cache limit for hybrid, index or paged_index storage (for example 256MiB)"),
 		walSync:       fs.String("wal-sync", "full", "WAL durability: full|normal"),
 		syncOnMutate:  fs.Bool("sync-on-mutate", false, "Flush durable storage after each mutation"),
 		compressFiles: fs.Bool("compress", false, "Compress disk-backed table/checkpoint files"),
@@ -325,10 +328,19 @@ func (f storageFlagValues) options() (cliStorageOptions, error) {
 	if mode == "" {
 		mode = "auto"
 	}
+	profile, err := tsql.ParseIOProfile(*f.ioProfile)
+	if err != nil {
+		return cliStorageOptions{}, fmt.Errorf("-io-profile: %w", err)
+	}
+	var backend tsql.StorageMode
 	if mode != "auto" {
-		if _, err := tsql.ParseStorageMode(mode); err != nil {
+		backend, err = tsql.ParseStorageMode(mode)
+		if err != nil {
 			return cliStorageOptions{}, err
 		}
+	}
+	if profile != tsql.IOProfileDefault && backend != tsql.ModePagedIndex {
+		return cliStorageOptions{}, errors.New("-io-profile requires -storage paged_index")
 	}
 	walSync, err := tsql.ParseWALSyncMode(*f.walSync)
 	if err != nil {
@@ -340,6 +352,7 @@ func (f storageFlagValues) options() (cliStorageOptions, error) {
 	}
 	return cliStorageOptions{
 		Mode:          mode,
+		IOProfile:     profile,
 		ReadOnly:      *f.readOnly,
 		MemoryLimit:   memoryLimit,
 		WALSync:       walSync,
@@ -1403,6 +1416,7 @@ func openDatabaseWithOptions(path string, opts cliStorageOptions) (*tsql.DB, str
 		config.Path = path
 	}
 	config.ReadOnly = opts.ReadOnly
+	config.IOProfile = opts.IOProfile
 	config.MaxMemoryBytes = opts.MemoryLimit
 	config.WALSync = opts.WALSync
 	config.SyncOnMutate = opts.SyncOnMutate

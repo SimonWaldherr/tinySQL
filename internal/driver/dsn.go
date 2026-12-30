@@ -33,6 +33,7 @@ type cfg struct {
 	modeSet bool
 
 	maxMemoryBytes int64
+	ioProfile      storage.IOProfile
 	readOnly       bool
 	syncOnMutate   bool
 	compressFiles  bool
@@ -131,8 +132,13 @@ func parseDSN(dsn string) (cfg, error) {
 			return c, err
 		}
 	}
-	if c.compactIntegerRows && (!c.modeSet || c.mode != storage.ModePagedIndex || c.filePath == "") {
-		return c, fmt.Errorf("tinysql: compact_integer_rows requires mode=paged_index and a file path")
+	if !c.modeSet || c.mode != storage.ModePagedIndex || c.filePath == "" {
+		if c.compactIntegerRows {
+			return c, fmt.Errorf("tinysql: compact_integer_rows requires mode=paged_index and a file path")
+		}
+		if c.ioProfile != storage.IOProfileDefault {
+			return c, fmt.Errorf("tinysql: io_profile requires mode=paged_index and a file path")
+		}
 	}
 	return c, nil
 }

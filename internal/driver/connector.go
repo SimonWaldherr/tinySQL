@@ -138,6 +138,7 @@ func (c *connector) openServer() (*server, error) {
 		sc := storage.DefaultStorageConfig(c.cfg.mode)
 		sc.Path = c.cfg.filePath
 		sc.MaxMemoryBytes = c.cfg.maxMemoryBytes
+		sc.IOProfile = c.cfg.ioProfile
 		sc.ReadOnly = c.cfg.readOnly
 		sc.SyncOnMutate = c.cfg.syncOnMutate
 		sc.CompressFiles = c.cfg.compressFiles

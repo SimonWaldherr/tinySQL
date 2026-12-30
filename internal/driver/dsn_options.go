@@ -60,6 +60,12 @@ func applyDSNOption(c *cfg, key, value string) error {
 			return err
 		}
 		c.maxMemoryBytes = sz
+	case "io_profile":
+		profile, err := storage.ParseIOProfile(value)
+		if err != nil {
+			return fmt.Errorf("tinysql: %w", err)
+		}
+		c.ioProfile = profile
 	case "read_only":
 		v, err := parseDSNBool(value, key)
 		if err != nil {

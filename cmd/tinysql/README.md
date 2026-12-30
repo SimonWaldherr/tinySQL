@@ -45,7 +45,8 @@ the first argument, so they too must precede their flags.
 | `-version` | Print the build version and exit | — |
 | `-storage` | Backend: `auto`, `memory`, `wal`, `disk`, `json`, `index`, `hybrid`, `advanced_wal`, `paged_index`, `sqlite` | `auto` |
 | `-read-only` | Reject mutating statements | `false` |
-| `-memory-limit` | Cache limit for `index`/`hybrid`, e.g. `256MiB` | backend default |
+| `-memory-limit` | Cache limit for `index`, `hybrid` and `paged_index`, e.g. `256MiB` | backend default |
+| `-io-profile` | [I/O profile](../../docs/storage-guide.md#storage-io-profiles) for `paged_index`. Choose `default`, `hdd`, `ssd`, `nvme` or `network` | `default` |
 | `-wal-sync` | WAL durability: `full` or `normal` | `full` |
 | `-sync-on-mutate` | Flush durable storage after every mutation | `false` |
 | `-compress` | Compress disk-backed tables/checkpoints | `false` |

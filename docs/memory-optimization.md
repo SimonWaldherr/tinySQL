@@ -285,6 +285,65 @@ for query in top groups page count; do
 done
 ```
 
+### Measuring storage I/O
+
+[Storage I/O profiles](storage-guide.md#storage-io-profiles) change the
+size and number of file requests. Compare counter deltas on your own
+workload. `ReadCalls` counts attempted page-data `ReadAt` calls, while
+`PageReads` includes the pages requested by read-ahead. The OS may serve
+them from cache, split a request or merge several requests.
+
+The following measurements used one million rows with 1 KiB of binary
+payload each, 8 KiB pages, a 4 MiB database cache, `GOMEMLIMIT=64MiB` and
+two Go CPUs. Each case reopened the same local file on an Apple M2 Max
+and read the catalog before measuring one query. All profiles ran on the
+same filesystem with a warm OS file cache. The numbers describe file
+requests. Hardware latency and throughput depend on the actual device.
+
+| Workload | Default | HDD | SSD | NVMe | Network |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full scan, read calls | 8,973 | 1,128 | 4,492 | 2,248 | 1,127 |
+| First 32 rows, pages requested | 20 | 20 | 12 | 20 | 36 |
+| 1,024 nearby IDs, read calls | 297 | 15 | 16 | 15 | 15 |
+| 1,024 nearby IDs, pages requested | 297 | 309 | 317 | 309 | 325 |
+| 512 scattered IDs, read calls | 1,027 | 1,027 | 1,027 | 1,027 | 1,027 |
+| 256 adjacent dirty pages, checkpoint data writes | 8 | 2 | 8 | 4 | 2 |
+
+The full scan requested between 143,491 and 143,493 pages. The prefix
+needed five reads for every profile. Nearby IDs selected every second
+row in one region. Scattered IDs followed a deterministic permutation.
+The checkpoint benchmark isolates dirty page writes, excluding WAL,
+metadata and sync operations. The previous WAL-backed loop in `2dc4253`
+issued 256 separate writes for these same 2 MiB.
+
+For nearby IDs, the pager copies verified leaves into unused cache frames
+when the estimated range fits. It leaves existing frames in place. In this
+test the second and third reads of the same range needed no additional
+file requests. The following times are medians of three runs of three
+queries each, including the first query. Fewer calls did not consistently
+reduce elapsed time with a warm OS cache.
+
+| Elapsed time per query | Default | HDD | SSD | NVMe | Network |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Million-row scan | 187 ms | 195 ms | 181 ms | 183 ms | 181 ms |
+| 1,024 nearby IDs | 498 µs | 351 µs | 389 µs | 360 µs | 336 µs |
+
+```sh
+benchdir=$(mktemp -d)
+go test -c -o "$benchdir/io.test" ./benchmarks
+GOMAXPROCS=2 GOMEMLIMIT=64MiB TINYSQL_BENCH_MILLION=1 \
+  "$benchdir/io.test" -test.run '^$' -test.bench '^BenchmarkPagedIOProfiles$' \
+  -test.benchtime=1x -test.benchmem
+GOMAXPROCS=2 GOMEMLIMIT=64MiB TINYSQL_BENCH_MILLION=1 \
+  "$benchdir/io.test" -test.run '^$' -test.bench '^BenchmarkPagedIOProfiles$/(^scan$|^nearby$)' \
+  -test.benchtime=3x -test.count=3 -test.benchmem
+GOMAXPROCS=2 go test ./internal/storage/pager -run '^$' \
+  -bench '^BenchmarkCheckpointPageRuns$' -benchtime=32x -benchmem
+```
+
+Set `TMPDIR` to a directory on the target volume before running these
+benchmarks. The fixtures are created under the temporary directory.
+
 ### Filtered vector scans
 
 The next measurements compare the filtered path against `cb4998c` with

@@ -368,6 +368,47 @@ func TestConnectorForwardsStorageConfig(t *testing.T) {
 	}
 }
 
+func TestConnectorIOProfile(t *testing.T) {
+	for _, dsn := range []string{
+		"mem://?mode=paged_index&io_profile=hdd",
+		"file:data?io_profile=ssd",
+		"file:data?mode=index&io_profile=network",
+		"file:data?mode=paged_index&io_profile=typo",
+		"file:data?mode=paged_index&io_profile=hdd&io_profile=ssd",
+	} {
+		if _, err := parseDSN(dsn); err == nil || !strings.Contains(err.Error(), "io_profile") {
+			t.Errorf("parseDSN(%q) error = %v, want io_profile error", dsn, err)
+		}
+	}
+	dir := t.TempDir()
+	open := func(opts string) *storage.DB {
+		t.Helper()
+		co, err := (&drv{}).OpenConnector("file:" + dir + "?mode=paged_index" + opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = co.(*connector).Close() })
+		raw, err := co.Connect(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = raw.Close() })
+		return raw.(*conn).srv.db
+	}
+	writer, err := storage.OpenDB(storage.StorageConfig{Path: dir, Mode: storage.ModePagedIndex})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	slow := open("&read_only=1&io_profile=HDD")
+	fast := open("&io_profile=nvme&read_only=1")
+	if slow.Config().IOProfile != storage.IOProfileHDD || fast.Config().IOProfile != storage.IOProfileNVMe {
+		t.Fatalf("connector profiles = %q and %q", slow.Config().IOProfile, fast.Config().IOProfile)
+	}
+}
+
 func TestReadOnlyIndexDSNPreventsWritesAndArtifacts(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "artifact")
 	writeDSN := "file:" + dir + "?mode=index"

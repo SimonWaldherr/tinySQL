@@ -45,6 +45,15 @@ The second uses `readings.wal` for the log and `readings.wal.checkpoint` for
 the checkpoint. Use the same `-storage` option on subsequent opens. See the
 [storage guide](storage-guide.md#which-mode-should-i-use) for the other modes.
 
+For an existing `paged_index` database, choose an
+[I/O profile](storage-guide.md#storage-io-profiles) for the current medium.
+For example, scan a table on a hard drive with a 16 MiB cache.
+
+```sh
+./bin/tinysql query -storage paged_index -read-only -io-profile hdd \
+  -memory-limit 16MiB ./corpus 'SELECT tile, COUNT(*) FROM features GROUP BY tile'
+```
+
 ## Other commands
 
 | Command | Purpose |
