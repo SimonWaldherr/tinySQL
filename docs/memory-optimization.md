@@ -63,7 +63,7 @@ about 24 MiB when widened, exceeding the default 12 MiB column budget.
 Direct cosine scans avoid the initial copy. Repeated searches can benefit
 from retaining the widened column when there is room.
 
-| Operation | Before | With scaled defaults |
+| Operation | Before (`2dddb75`) | With scaled defaults (`1ab3200`) |
 | --- | ---: | ---: |
 | First top-10 cosine scan | 8.16 ms | 1.24 ms |
 | Bytes allocated on the first scan | 24.26 MiB | 3.30 KiB |
@@ -82,6 +82,24 @@ GOMAXPROCS=1 GOMEMLIMIT=192MiB go test -p 1 ./internal/storage ./internal/engine
   -run '^$' -bench '^Benchmark(RowBlockConstrainedLoad|VectorColdColumn|VectorWarmColumn)$' \
   -benchmem -benchtime=10x -count=5
 ```
+
+### Direct scoring of packed embeddings
+
+For widths divisible by 16, tinySQL can read packed float32 coordinates
+once and accumulate the dot product and squared norm together. This avoids
+allocating a 3,072-byte scratch vector per worker for the 384-dimensional
+fixture above. The default 12 MiB column budget stays unchanged.
+
+| Top-10 cosine scan | CPU time at `1ab3200` | CPU time with direct scoring | Bytes allocated per scan, before → after |
+| --- | ---: | ---: | ---: |
+| With cache purge after each scan | 1.54 ms | 0.59 ms | 3,379 → 307 |
+| Repeated, without result caching | 1.59 ms | 0.53 ms | 3,323 → 251 |
+
+These are medians of five alternating runs of 55 scans on the same host
+with one Go CPU and `GOMEMLIMIT=192MiB`. Times measure process CPU usage
+(user plus system) to limit the effect of scheduling delays. Compare them
+within this table. The Go benchmarks above report elapsed time. Allocation
+figures come from three alternating runs of ten operations each.
 
 ## Measure allocation and retention separately
 

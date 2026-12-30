@@ -142,7 +142,7 @@ TINYSQL_RAG_CACHE_VECTOR_COLUMN_BYTES=8388608 GOMAXPROCS=2 \
 
 ### Vector columns larger than the cache
 
-When a native `VECTOR` column is unlikely to fit, tinySQL reads the table
+When a `VECTOR` or packed float32 `BLOB` column is unlikely to fit, tinySQL reads the table
 directly. It estimates the space for a dense column from the row count,
 query width, a small sample of stored widths and per-row metadata. This
 avoids a full counting pass before a warm ANN lookup. Sparse or mixed-width
@@ -162,7 +162,19 @@ total memory used by a query.
   persisted topology have separate memory costs.
 - IVF uses physical positions directly when all rows have the requested
   dimension. For sparse or mixed columns it allocates an ID list sized to
-  the matching rows. The final inverted lists still store physical IDs.
+  the matching rows. During this step the engine checks the exponents in
+  packed float32 data without constructing a float64 vector. The final
+  inverted lists still store physical IDs.
+
+For direct cosine searches, amd64 and NEON-capable arm64 can widen packed
+coordinates in registers and accumulate both the dot product and squared
+norm in one pass. This applies to widths divisible by 16 in flat scans,
+filtered searches and ANN scoring. Both sums use the native dot kernel's
+reduction order. Cosine similarity uses the product of the two norms as
+the denominator, as it does for cached rows. Other widths and extreme
+queries use the existing per-worker buffer and numeric fallback. Invalid
+rows and zero vectors are excluded from cosine results. See the
+[measurements under a 192 MiB soft limit](memory-optimization.md#direct-scoring-of-packed-embeddings).
 
 The figures below measure Go bytes allocated per operation, excluding
 source data setup and SQL projection. They are medians of five runs

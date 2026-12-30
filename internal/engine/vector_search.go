@@ -1326,12 +1326,16 @@ type vecFlatScan struct {
 	cache       vecSearchColumnCacheEntry
 	distance    vecDistanceFunc
 	needNorm    bool
-	directQuery []float64 // non-nil only for adjacent segments without overrides
+	directQuery []float64 // available to specialized scans with known metrics
 	queryNorm   float64
 }
 
 func vecSearchFlat(ctx context.Context, rows [][]any, metric string, query []float64, queryNorm float64, k int, cache vecSearchColumnCacheEntry) ([]vecScoredRow, error) {
 	needNorm := vecDistanceFuncNeedsNorm(metric)
+	if d := cache.direct; needNorm && d != nil && d.ids == nil && len(rows) == cache.rows {
+		scan := vecFlatScan{cache: cache, needNorm: true, directQuery: query, queryNorm: queryNorm, distance: buildVecDistanceFunc(metric, query, queryNorm)}
+		return scan.topK(ctx, len(rows), len(query), k)
+	}
 	if (metric == "l2" || (needNorm && cache.normsReady)) &&
 		k > 0 && len(query) != 0 && len(rows) == cache.rows && cache.directScanSegments(0, len(rows)) {
 		scan := vecFlatScan{cache: cache, needNorm: needNorm, directQuery: query, queryNorm: queryNorm}
@@ -1347,6 +1351,10 @@ func vecSearchTopK(ctx context.Context, rows [][]any, queryLen int, k int, cache
 
 func (scan *vecFlatScan) scanRange(ctx context.Context, start, end, queryLen, k int) (vecScoredHeap, error) {
 	if scan.directQuery != nil {
+		if d := scan.cache.direct; d != nil {
+			opts := ragVecTableScanOptions{needNorm: true, query: scan.directQuery, queryNorm: scan.queryNorm}
+			return ragVecTableRange(ctx, scan.cache.table.Rows[:scan.cache.rows], d.col, nil, start, end, queryLen, k, scan.distance, opts)
+		}
 		if scan.needNorm {
 			return scanVecCosineRange(ctx, scan.cache.segments, scan.directQuery, scan.queryNorm, start, end, k)
 		}

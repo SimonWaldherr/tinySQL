@@ -110,6 +110,7 @@ func ragVecTableRange(ctx context.Context, rows [][]any, col int, allowed []int,
 	}
 	h := newScoredHeap(k, end-start)
 	var scratch []float64
+	packedCosine := opts.needNorm && len(opts.query) == dims && !opts.nativeOnly && opts.newNorms == nil && opts.cachedNorms == nil
 	for i := start; i < end; i++ {
 		id := i
 		if allowed != nil {
@@ -129,6 +130,16 @@ func ragVecTableRange(ctx context.Context, rows [][]any, col int, allowed []int,
 			switch value := cell.(type) {
 			case []byte:
 				if len(value)/4 != dims || dims == 0 {
+					continue
+				}
+				if packedCosine {
+					if d, valid := search.PackedCosineDistance(value, opts.query, opts.queryNorm, &scratch); valid {
+						if allowed == nil {
+							pushAscendingVecTopK(h, id, d, k)
+						} else {
+							pushTopK(h, id, d, k)
+						}
+					}
 					continue
 				}
 				if opts.nativeOnly {

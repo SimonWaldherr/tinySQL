@@ -35,6 +35,16 @@ func BenchmarkPackedEmbedding(b *testing.B) {
 					runtime.KeepAlive(segment)
 				}
 			})
+			b.Run("trainingIDs", func(b *testing.B) {
+				b.SetBytes(int64(rows * len(payload)))
+				column := directVecColumn(table, col, rows)
+				for b.Loop() {
+					ids, err := validVectorRows(b.Context(), column, dims)
+					if err != nil || ids.count != rows {
+						b.Fatalf("got %d rows, err %v", ids.count, err)
+					}
+				}
+			})
 			b.Run("scan", func(b *testing.B) {
 				b.SetBytes(int64(rows * len(payload)))
 				column := directVecColumn(table, col, rows)

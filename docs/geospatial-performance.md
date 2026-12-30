@@ -79,9 +79,29 @@ This is a predicate microbenchmark, not a spatial-SQL latency claim.
 
 ## Spatial candidate windows
 
-`GEO_SEARCH` selects direct grid-cell lookups for small bounding-box/radius
-windows and scans occupied cells for broad sparse windows. Spatial RAG
-pre-filters use the same path. Overflow geometries, deduplication, exact
+`GEO_SEARCH` and spatial RAG filters share the same grid. On a point
+layer each valid row occurs once. The builder counts the points per cell,
+computes offsets and fills one array of row IDs in column order. A viewport
+can then copy a single span per intersecting longitude column. The dimensions
+of the grid depend on the point count, so widely separated clusters do not
+require an array proportional to the distance between them.
+
+On a 262,144-point layer the build allocated 18.23 MB, down from 26.85 MB
+at `1ab3200`. The estimated cache charge fell from 21.47 to 18.22 MB.
+Median process CPU time on an Apple M2 Max with one Go CPU fell from
+63.85 to 44.45 ms for a build and from 215 to 52 ns for candidate selection
+in a small window. These measurements cover three alternating runs per
+build and exclude the exact geometry test and SQL projection. The Go
+benchmark below reports elapsed time and allocation counts.
+
+```sh
+GOMAXPROCS=1 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkSpatialPointGrid$' -benchmem -count=3
+```
+
+For general geometries the engine looks up individual cells for small
+windows and scans occupied cells for broad sparse windows.
+Overflow geometries, deduplication, exact
 residual predicates, and final row ordering are retained. Built indexes scan
 their sorted occupied columns once a window covers more than 16 cells; the
 sparse-map fallback uses the occupied-cell ratio only when those columns are

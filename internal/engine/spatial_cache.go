@@ -14,6 +14,9 @@ func (idx *geoGridIndex) estimatedBytes(key geoIndexCacheKey) uint64 {
 	bytes += uint64(cap(idx.centroids)) * uint64(unsafe.Sizeof(geoGridCentroid{}))
 	bytes += uint64(cap(idx.bboxes)) * uint64(unsafe.Sizeof(geoEditBBox{}))
 	bytes += uint64(cap(idx.valid)) + 4*(uint64(cap(idx.overflow))+uint64(cap(idx.centroidOutliers)))
+	if idx.points != nil {
+		return bytes + uint64(unsafe.Sizeof(*idx.points)) + 4*uint64(cap(idx.points.offsets)) + idx.postingBytes
+	}
 	bytes += uint64(cap(idx.columns)) * uint64(unsafe.Sizeof(geoGridColumn{}))
 	const perCell = unsafe.Sizeof(geoGridColumnCell{}) + unsafe.Sizeof(geoCellID{}) + unsafe.Sizeof([]int32(nil)) + 16
 	bytes += uint64(len(idx.cells)) * uint64(perCell)

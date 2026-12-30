@@ -2094,15 +2094,22 @@ func (r *vecRowResolver) transient(row, dims int, scratch *[]float64) ([]float64
 }
 
 func (s *vecRowScorer) distance(row int) (float64, bool) {
-	vec, norm, ok := s.rows.transient(row, len(s.query), &s.scratch)
-	if !ok {
-		return 0, false
-	}
-	return vecRankingDistanceKind(s.kind, vec, s.query, norm, s.queryNorm)
+	return s.distanceBetween(s.query, s.queryNorm, row)
 }
 
 // distanceBetween scores row against another row's already-resolved vector.
 func (s *vecRowScorer) distanceBetween(vec []float64, norm float64, row int) (float64, bool) {
+	if s.kind == vecMetricCosine && s.rows.cache.direct != nil && s.rows.needNorm {
+		cell := s.rows.cache.directCell(row)
+		if data, ok := cell.([]byte); ok {
+			return search.PackedCosineDistance(data, vec, norm, &s.scratch)
+		}
+		other, ok := vecRowValue(cell)
+		if !ok || len(other) != len(vec) {
+			return 0, false
+		}
+		return vecCosineRankingDistance(other, vec, vectorL2Norm(other), norm)
+	}
 	other, otherNorm, ok := s.rows.transient(row, len(vec), &s.scratch)
 	if !ok {
 		return 0, false
@@ -2159,7 +2166,6 @@ func validVectorRows(ctx context.Context, cache vecSearchColumnCacheEntry, dims 
 	// Count first. A sparse column only needs space for matching IDs and
 	// the dense case avoids both the second pass and the allocation.
 	resolver := newVecRowResolver(&cache, false)
-	var scratch []float64
 	collect := func(ids []int) (int, error) {
 		n := 0
 		if packed {
@@ -2184,8 +2190,14 @@ func validVectorRows(ctx context.Context, cache vecSearchColumnCacheEntry, dims 
 					return 0, err
 				}
 			}
-			vec, _, valid := resolver.transient(row, dims, &scratch)
-			if valid && len(vec) == dims {
+			var valid bool
+			if cache.direct != nil {
+				valid = cache.validDirectRow(row, dims)
+			} else {
+				v, _, ok := resolver.resolve(row)
+				valid = ok && len(v) == dims
+			}
+			if valid {
 				if ids != nil {
 					ids[n] = row
 				}
@@ -2206,6 +2218,9 @@ func validVectorRows(ctx context.Context, cache vecSearchColumnCacheEntry, dims 
 }
 
 func validCacheRow(cache vecSearchColumnCacheEntry, rowIdx int, dims int) bool {
+	if cache.direct != nil {
+		return cache.validDirectRow(rowIdx, dims)
+	}
 	if rowIdx < 0 || rowIdx >= cache.rowCount() {
 		return false
 	}

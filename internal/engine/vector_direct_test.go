@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"math"
 	"testing"
@@ -274,8 +275,59 @@ func TestPackedEmbeddingScanParity(t *testing.T) {
 	}
 }
 
+func TestPackedCosineFilteredScan(t *testing.T) {
+	const dims, count = 96, 8192
+	isolateVecColumnCacheForBudgetTest(t, 1)
+	table, queries := packedANNCorpus(count, dims, 2)
+	// Mix physical representations and malformed cells in every search.
+	table.Rows[0][1] = nil
+	table.Rows[1][1] = append(table.Rows[1][1].([]byte), 0)
+	table.Rows[2][1] = make([]byte, dims*4)
+	table.Rows[3][1] = queries[0]
+	encoded, err := json.Marshal(queries[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	table.Rows[4][1] = string(encoded)
+	binary.LittleEndian.PutUint32(table.Rows[5][1].([]byte)[4*63:], 0x7f800001)
+	table.Rows[6][1] = table.Rows[7][1]
+	packed := buildVecColumnCache(table, 1, true)
+	direct := directVecColumn(table, 1, count)
+	for _, query := range queries {
+		norm := vectorL2Norm(query)
+		dist := buildVecDistanceFunc("cosine", query, norm)
+		for _, size := range []int{32, 513, 5003, count} {
+			ids := make([]int, size)
+			for i := range ids {
+				ids[i] = i
+			}
+			ids[size-1] = count - 1
+			k := min(size, 64)
+			want, err := ragVecTopKAllowed(t.Context(), ids, dims, k, packed, dist, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []vecScoredRow
+			if size == count {
+				got, err = vecSearchFlat(t.Context(), table.Rows, "cosine", query, norm, k, direct)
+			} else {
+				args := vecSearchArgs{colName: table.Cols[1].Name, queryVec: query, k: k, metric: "cosine", indexMode: vecIndexFlat}
+				got, err = ragVecSearchCandidatesFiltered(t.Context(), ExecEnv{}, args, table, &ragRowFilter{rows: ids})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertVecResultBits(t, got, want)
+		}
+	}
+}
+
 func TestVecDirectPackedANN(t *testing.T) {
-	const dims = 33
+	t.Run("partial", func(t *testing.T) { testVecDirectPackedANN(t, 33) })
+	t.Run("full", func(t *testing.T) { testVecDirectPackedANN(t, 96) })
+}
+
+func testVecDirectPackedANN(t *testing.T, dims int) {
 	table, queries := packedANNCorpus(512, dims, 4)
 	table.Rows[5][1] = make([]byte, dims*4-1)
 	table.Rows[6][1] = make([]byte, dims*4+1)

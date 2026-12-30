@@ -52,20 +52,35 @@ func (c *vecSearchColumnCacheEntry) resolveDirect(row int, needNorm bool) (vec [
 	return c.resolveDirectInto(row, needNorm, 0, nil)
 }
 
-// Only transient distance calculations supply scratch. Graph construction
-// can retain several resolved vectors at once and needs independent storage.
-func (c *vecSearchColumnCacheEntry) resolveDirectInto(row int, needNorm bool, dims int, scratch *[]float64) (vec []float64, norm float64, valid bool) {
+func (c *vecSearchColumnCacheEntry) directCell(row int) any {
 	if row < 0 || row >= c.rows {
-		return nil, 0, false
+		return nil
 	}
 	if c.direct.ids != nil {
 		row = c.direct.ids[row]
 	}
 	cells := c.table.Rows[row]
 	if c.direct.col >= len(cells) {
-		return nil, 0, false
+		return nil
 	}
-	cell := cells[c.direct.col]
+	return cells[c.direct.col]
+}
+
+// Training ID collection needs the shape and validity of a row, not a
+// float64 copy. Check the original bytes before any training passes.
+func (c *vecSearchColumnCacheEntry) validDirectRow(row, dims int) bool {
+	cell := c.directCell(row)
+	if data, ok := cell.([]byte); ok {
+		return len(data)/4 == dims && search.ValidPackedVector(data)
+	}
+	v, ok := vecRowValue(cell)
+	return ok && len(v) == dims
+}
+
+// Only transient distance calculations supply scratch. Graph construction
+// can retain several resolved vectors at once and needs independent storage.
+func (c *vecSearchColumnCacheEntry) resolveDirectInto(row int, needNorm bool, dims int, scratch *[]float64) (vec []float64, norm float64, valid bool) {
+	cell := c.directCell(row)
 	if data, ok := cell.([]byte); ok && scratch != nil {
 		if dims == 0 || len(data)/4 != dims || len(data)%4 != 0 {
 			return nil, 0, false

@@ -75,6 +75,15 @@ type geoGridColumnCell struct {
 	rows []int32
 }
 
+// Point layers have one posting per valid row. Consecutive cells in a
+// longitude column cover a consecutive range in rows, including empty cells.
+type geoPointGrid struct {
+	minX, minY float64 // floored cell coordinates before rebasing
+	height     int
+	offsets    []int32
+	rows       []int32
+}
+
 // Grid centroids are planar coordinates. Cache the latitude cosine alongside
 // them for distance queries in the space a geoPoint uses for optional Z.
 type geoGridCentroid struct {
@@ -95,6 +104,7 @@ func (p geoGridCentroid) distanceFrom(lat, cosLat, lon float64) float64 {
 }
 
 type geoGridIndex struct {
+	points      *geoPointGrid
 	columns     []geoGridColumn
 	table       *storage.Table
 	version     int
@@ -342,7 +352,6 @@ func buildGeoGridIndex(ctx context.Context, table *storage.Table, colIdx int) (*
 		return nil, err
 	}
 
-	idx.cells = make(map[geoCellID][]int32)
 	idx.bounds = union
 	idx.validCount = validCount
 	idx.cellSizeLon, idx.cellSizeLat = geoGridMinCellSizeDegrees, geoGridMinCellSizeDegrees
@@ -365,6 +374,13 @@ func buildGeoGridIndex(ctx context.Context, table *storage.Table, colIdx int) (*
 	}
 	idx.cellSizeLon, idx.cellSizeLat = cellSizeLon, cellSizeLat
 
+	if ok, err := idx.buildPointGrid(ctx, cellsPerAxis); err != nil {
+		return nil, err
+	} else if ok {
+		return idx, nil
+	}
+
+	idx.cells = make(map[geoCellID][]int32)
 	for i := 0; i < n; i++ {
 		if i&1023 == 0 {
 			if err := checkCtx(ctx); err != nil {
@@ -400,6 +416,93 @@ func buildGeoGridIndex(ctx context.Context, table *storage.Table, colIdx int) (*
 	}
 	idx.buildColumns()
 	return idx, nil
+}
+
+// buildPointGrid counts cell occupants and scatters row IDs into one array.
+// The grid dimensions are bounded by the target cell count even for a sparse
+// layer. An extent spanning more than one point needs the general grid.
+func (idx *geoGridIndex) buildPointGrid(ctx context.Context, cellsPerAxis float64) (bool, error) {
+	if len(idx.valid) > math.MaxInt32 {
+		return false, nil
+	}
+	dx, dy := idx.cellSizeLon, idx.cellSizeLat
+	x0, y0 := math.Floor(idx.bounds.MinX/dx), math.Floor(idx.bounds.MinY/dy)
+	nx := math.Floor(idx.bounds.MaxX/dx) - x0 + 1
+	ny := math.Floor(idx.bounds.MaxY/dy) - y0 + 1
+	// Flooring both endpoints can add a cell. Guard against non-finite
+	// coordinates and loss of precision at extreme projected coordinates.
+	if !(nx >= 1 && nx <= cellsPerAxis+2 && ny >= 1 && ny <= cellsPerAxis+2) {
+		return false, nil
+	}
+	height := int(ny)
+	offsets := make([]int32, int(nx)*height+1)
+	cell := func(p geoGridCentroid) int {
+		return int(math.Floor(p.Lon/dx)-x0)*height + int(math.Floor(p.Lat/dy)-y0)
+	}
+	for i, valid := range idx.valid {
+		if i&1023 == 0 {
+			if err := checkCtx(ctx); err != nil {
+				return false, err
+			}
+		}
+		if !valid {
+			continue
+		}
+		b, p := idx.bboxes[i], idx.centroids[i]
+		if b.MinX != b.MaxX || b.MinY != b.MaxY || b.MinX != p.Lon || b.MinY != p.Lat {
+			return false, nil
+		}
+		offsets[cell(p)]++
+	}
+	// Prefix sums give each cell's exclusive end. Inserting in reverse
+	// leaves the starts in the same array and preserves physical row order.
+	for i := 1; i < len(offsets); i++ {
+		offsets[i] += offsets[i-1]
+	}
+	rows := make([]int32, idx.validCount)
+	for i := len(idx.valid) - 1; i >= 0; i-- {
+		if i&1023 == 0 {
+			if err := checkCtx(ctx); err != nil {
+				return false, err
+			}
+		}
+		if idx.valid[i] {
+			pos := cell(idx.centroids[i])
+			offsets[pos]--
+			rows[offsets[pos]] = int32(i)
+		}
+	}
+	idx.points = &geoPointGrid{minX: x0, minY: y0, height: height, offsets: offsets, rows: rows}
+	idx.postingBytes = 4 * uint64(len(rows))
+	return true, nil
+}
+
+// Each intersecting column contributes a single span. Count it before
+// copying so a viewport allocates exactly the IDs it returns.
+func (g *geoPointGrid) candidates(minX, minY, maxX, maxY float64) []int32 {
+	if !(minX <= maxX && minY <= maxY) {
+		return nil
+	}
+	lo, hi := int(math.Floor(minX)-g.minX), int(math.Floor(maxX)-g.minX)
+	y := int(math.Floor(minY) - g.minY)
+	height := int(math.Floor(maxY)-g.minY) + 1 - y
+	first, last := lo*g.height+y, hi*g.height+y
+	// All columns between two isolated clusters can be empty.
+	if g.offsets[first] == g.offsets[last+height] {
+		return nil
+	}
+	if lo == hi || height == g.height {
+		return slices.Clone(g.rows[g.offsets[first]:g.offsets[last+height]])
+	}
+	total := 0
+	for pos := first; pos <= last; pos += g.height {
+		total += int(g.offsets[pos+height] - g.offsets[pos])
+	}
+	out := make([]int32, 0, total)
+	for pos := first; pos <= last; pos += g.height {
+		out = append(out, g.rows[g.offsets[pos]:g.offsets[pos+height]]...)
+	}
+	return out
 }
 
 func (idx *geoGridIndex) buildColumns() {
@@ -466,6 +569,9 @@ func (idx *geoGridIndex) candidatesBBox(minLon, minLat, maxLon, maxLat float64) 
 	maxLon = math.Min(maxLon, idx.bounds.MaxX)
 	minLat = math.Max(minLat, idx.bounds.MinY)
 	maxLat = math.Min(maxLat, idx.bounds.MaxY)
+	if idx.points != nil {
+		return idx.points.candidates(minLon/idx.cellSizeLon, minLat/idx.cellSizeLat, maxLon/idx.cellSizeLon, maxLat/idx.cellSizeLat)
+	}
 	minCX := int32(math.Floor(minLon / idx.cellSizeLon))
 	maxCX := int32(math.Floor(maxLon / idx.cellSizeLon))
 	minCY := int32(math.Floor(minLat / idx.cellSizeLat))

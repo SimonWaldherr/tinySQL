@@ -205,15 +205,25 @@ func TestGISOrderedGridDifferential(t *testing.T) {
 			// Compare against the original cell semantics, including false positives.
 			want := map[int32]bool{}
 			if hiX >= idx.bounds.MinX && loX <= idx.bounds.MaxX && hiY >= idx.bounds.MinY && loY <= idx.bounds.MaxY {
-				for _, row := range idx.overflow {
-					want[row] = true
-				}
-				for cell, rows := range idx.cells {
-					if float64(cell.X) < math.Floor(max(loX, idx.bounds.MinX)/idx.cellSizeLon) || float64(cell.X) > math.Floor(min(hiX, idx.bounds.MaxX)/idx.cellSizeLon) || float64(cell.Y) < math.Floor(max(loY, idx.bounds.MinY)/idx.cellSizeLat) || float64(cell.Y) > math.Floor(min(hiY, idx.bounds.MaxY)/idx.cellSizeLat) {
+				// Derive the cells from each row's extent independently of
+				// the representation used by the index.
+				minCX := math.Floor(max(loX, idx.bounds.MinX) / idx.cellSizeLon)
+				maxCX := math.Floor(min(hiX, idx.bounds.MaxX) / idx.cellSizeLon)
+				minCY := math.Floor(max(loY, idx.bounds.MinY) / idx.cellSizeLat)
+				maxCY := math.Floor(min(hiY, idx.bounds.MaxY) / idx.cellSizeLat)
+				for row, box := range idx.bboxes {
+					if !idx.valid[row] {
 						continue
 					}
-					for _, row := range rows {
-						want[row] = true
+					left, right := math.Floor(box.MinX/idx.cellSizeLon), math.Floor(box.MaxX/idx.cellSizeLon)
+					bottom, top := math.Floor(box.MinY/idx.cellSizeLat), math.Floor(box.MaxY/idx.cellSizeLat)
+					hit := right >= minCX && left <= maxCX && top >= minCY && bottom <= maxCY
+					if (right-left+1)*(top-bottom+1) > geoGridMaxCellsPerGeometry {
+						// Overflow rows are filtered directly by their stored extent.
+						hit = box.MaxX >= loX && box.MinX <= hiX && box.MaxY >= loY && box.MinY <= hiY
+					}
+					if hit {
+						want[int32(row)] = true
 					}
 				}
 			}

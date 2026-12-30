@@ -2,10 +2,6 @@
 
 package search
 
-// Other architectures use the scalar sizing and conversion loops.
-func validatePackedBlocks([]byte) int         { return 0 }
-func widenPackedBlocks([]float64, []byte) int { return 0 }
-
 func hammingBlocks(a, b []float64) (int, int) { return 0, 0 }
 
 // The output slice is zeroed by VectorBinaryQuantize.

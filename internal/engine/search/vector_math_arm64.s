@@ -1,4 +1,5 @@
 #include "textflag.h"
+#include "vector_packed_arm64.h"
 
 // The reduction kernels below share one layout. The main loop consumes 16
 // float64 lanes per iteration with eight independent 2-lane accumulators
@@ -429,37 +430,65 @@ cosine_done:
 	FMOVD F2, normB2+64(FP)
 	RET
 
-// Widen complete blocks of 16 float32s. Return the largest unsigned
-// bit pattern with the sign shifted out, so validation needs one branch.
+// Collect the largest unsigned magnitude with the sign bit shifted
+// out. Two independent chains keep the integer reductions short.
+#define SHIFT_PACKED_16 \
+	VADD V0.S4, V0.S4, V0.S4; \
+	VADD V1.S4, V1.S4, V1.S4; \
+	VADD V2.S4, V2.S4, V2.S4; \
+	VADD V3.S4, V3.S4, V3.S4
+
+#define MAX_PACKED_16 \
+	VUMAX V0.S4, V2.S4, V0.S4; \
+	VUMAX V1.S4, V3.S4, V1.S4; \
+	VUMAX V0.S4, V16.S4, V16.S4; \
+	VUMAX V1.S4, V17.S4, V17.S4
+
+TEXT ·validatePackedNEON(SB), NOSPLIT, $0-28
+	MOVD data_base+0(FP), R0
+	MOVD data_len+8(FP), R1
+	VEOR V16.B16, V16.B16, V16.B16
+	VEOR V17.B16, V17.B16, V17.B16
+loop:
+	VLD1.P 64(R0), [V0.S4, V1.S4, V2.S4, V3.S4]
+	SHIFT_PACKED_16
+	MAX_PACKED_16
+	SUBS $64, R1
+	BNE loop
+
+	VUMAX V16.S4, V17.S4, V16.S4
+	VUMAXV V16.S4, V16
+	FMOVS F16, ret+24(FP)
+	RET
+
+TEXT ·widenPackedNEON(SB), NOSPLIT, $0-48
+	MOVD dst_base+0(FP), R0
+	MOVD dst_len+8(FP), R1
+	MOVD data_base+24(FP), R2
+loop:
+	VLD1.P 64(R2), [V0.S4, V1.S4, V2.S4, V3.S4]
+	WIDEN_PACKED_16
+	VST1.P [V4.D2, V5.D2, V6.D2, V7.D2], 64(R0)
+	VST1.P [V8.D2, V9.D2, V10.D2, V11.D2], 64(R0)
+	SUBS $16, R1
+	BNE loop
+	RET
+
 TEXT ·decodePackedNEON(SB), NOSPLIT, $0-52
 	MOVD dst_base+0(FP), R0
 	MOVD dst_len+8(FP), R1
 	MOVD data_base+24(FP), R2
 	VEOR V16.B16, V16.B16, V16.B16
 	VEOR V17.B16, V17.B16, V17.B16
-
-decodePackedNEON_loop:
+loop:
 	VLD1.P 64(R2), [V0.S4, V1.S4, V2.S4, V3.S4]
-	VFCVTL V0.S2, V4.D2
-	VFCVTL2 V0.S4, V5.D2
-	VFCVTL V1.S2, V6.D2
-	VFCVTL2 V1.S4, V7.D2
-	VFCVTL V2.S2, V8.D2
-	VFCVTL2 V2.S4, V9.D2
-	VFCVTL V3.S2, V10.D2
-	VFCVTL2 V3.S4, V11.D2
-	VADD V0.S4, V0.S4, V0.S4
-	VADD V1.S4, V1.S4, V1.S4
-	VADD V2.S4, V2.S4, V2.S4
-	VADD V3.S4, V3.S4, V3.S4
+	WIDEN_PACKED_16
+	SHIFT_PACKED_16
 	VST1.P [V4.D2, V5.D2, V6.D2, V7.D2], 64(R0)
 	VST1.P [V8.D2, V9.D2, V10.D2, V11.D2], 64(R0)
-	VUMAX V0.S4, V2.S4, V0.S4
-	VUMAX V1.S4, V3.S4, V1.S4
-	VUMAX V0.S4, V16.S4, V16.S4
-	VUMAX V1.S4, V17.S4, V17.S4
+	MAX_PACKED_16
 	SUBS $16, R1
-	BNE decodePackedNEON_loop
+	BNE loop
 
 	VUMAX V16.S4, V17.S4, V16.S4
 	VUMAXV V16.S4, V16

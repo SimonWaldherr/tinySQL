@@ -94,16 +94,46 @@ func vectorAccumulateKernel(dst, src []float64) {
 	VectorAccumulateUnrolled(dst, src)
 }
 
+// The sizing pass uses only the integer checks. The copy pass and
+// VEC_FROM_BYTES widen unconditionally, preserving all IEEE values.
+// Both phases receive whole blocks of 16 coordinates.
+//
+//go:noescape
+func validatePackedNEON(data []byte) uint32
+
+//go:noescape
+func widenPackedNEON(dst []float64, data []byte)
+
 //go:noescape
 func decodePackedNEON(dst []float64, data []byte) uint32
+
+// Doubling each bit pattern drops the sign and shifts the exponent
+// up by one bit. Infinity and NaN then sort above every finite value.
+const packedNonFinite = 0xff000000
+
+func validatePackedBlocks(data []byte) int {
+	if !vectorUseNEON {
+		return 0
+	}
+	if validatePackedNEON(data) >= packedNonFinite {
+		return -1
+	}
+	return len(data)
+}
+
+func widenPackedBlocks(dst []float64, data []byte) int {
+	if !vectorUseNEON {
+		return 0
+	}
+	widenPackedNEON(dst, data)
+	return len(dst)
+}
 
 func decodePackedBlocks(dst []float64, data []byte) int {
 	if !vectorUseNEON {
 		return 0
 	}
-	// Doubling each bit pattern drops the sign and shifts the exponent
-	// up by one bit. Infinity and NaN then sort above every finite value.
-	if decodePackedNEON(dst, data) >= 0xff000000 {
+	if decodePackedNEON(dst, data) >= packedNonFinite {
 		return -1
 	}
 	return len(dst)

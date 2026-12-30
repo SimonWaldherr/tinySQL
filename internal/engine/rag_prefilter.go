@@ -1384,10 +1384,11 @@ func ragVecSearchCandidatesFiltered(ctx context.Context, env ExecEnv, a vecSearc
 		allowed := len(filter.rows)
 		direct := !warm && (columnType == storage.VectorType || columnType == storage.BlobType)
 		sparse := ragDirectVectorScope(allowed, len(table.Rows))
+		opts := ragVecTableScanOptions{needNorm: needNorm, query: a.queryVec, queryNorm: queryNorm}
 		handled := false
 		switch {
 		case direct && (allowed <= min(64, len(table.Rows)/16) || (columnType == storage.BlobType && sparse)):
-			rows, handled, err = ragVecTopKTableRows(searchCtx, table, vecColIdx, filter.rows, len(a.queryVec), a.k, distFn, ragVecTableScanOptions{needNorm: needNorm})
+			rows, handled, err = ragVecTopKTableRows(searchCtx, table, vecColIdx, filter.rows, len(a.queryVec), a.k, distFn, opts)
 		case direct && sparse:
 			// Keep only the selected norms across requests. A legacy JSON
 			// cell falls through to the shared cache to amortize parsing.
@@ -1397,7 +1398,11 @@ func ragVecSearchCandidatesFiltered(ctx context.Context, env ExecEnv, a vecSearc
 			if !warm {
 				cache = vecColumnForSearch(tenant, table, vecColIdx, len(a.queryVec), needNorm)
 			}
-			rows, err = ragVecTopKAllowed(searchCtx, filter.rows, len(a.queryVec), a.k, cache, distFn, needNorm)
+			if d := cache.direct; needNorm && d != nil && d.ids == nil {
+				rows, _, err = ragVecTopKTableRows(searchCtx, table, d.col, filter.rows, len(a.queryVec), a.k, distFn, opts)
+			} else {
+				rows, err = ragVecTopKAllowed(searchCtx, filter.rows, len(a.queryVec), a.k, cache, distFn, needNorm)
+			}
 		}
 	}
 	if err != nil {
