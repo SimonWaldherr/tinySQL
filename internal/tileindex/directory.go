@@ -15,10 +15,12 @@ import (
 // A gap within the scanned prefix proves absence. Beyond a partial prefix
 // callers must use the B-trees.
 type Directory struct {
-	tenant    string
-	partial   bool
-	spans     []tileSpan
-	zoomStart [32]uint32
+	tenant      string
+	partial     bool
+	spans       []tileSpan
+	zoomStart   [32]uint32
+	repeatedRow int64
+	longest     uint64
 }
 
 type tileSpan struct {
@@ -103,6 +105,12 @@ func (d *Directory) Find(tenant string, z, x, y int) (row int64, found, covered 
 	return span.rowID, true, true
 }
 
+// IsRepeated reports whether a resolved row is the best candidate for a
+// single cached image. A long sequence of distinct row IDs does not qualify.
+func (d *Directory) IsRepeated(row int64) bool {
+	return d != nil && d.longest > 0 && d.repeatedRow == row
+}
+
 // Build scans a bounded prefix. The arrays share the budget during preparation.
 // Only spans (at most half the budget) survive publication. No BLOBs are read.
 func Build(ctx context.Context, tenant string, locator *storage.PagedIndexLocator, images *storage.SequentialIndexBytesLookup, budget int) (*Directory, error) {
@@ -115,24 +123,66 @@ func Build(ctx context.Context, tenant string, locator *storage.PagedIndexLocato
 	d := &Directory{tenant: tenant}
 	// Fixed ceilings include spare capacity. Grow only as the input requires.
 	maxSpans, maxKeys := budget/48, budget/2
-	// Retain image keys only while resolving the index. Do this after
-	// scanning map so the two pager read locks are never nested.
-	var keys []byte
+	b := builder{dir: d, maxSpans: maxSpans, maxKeys: maxKeys}
+	// Resolve a window at a time. Only the compacted prefix survives each
+	// window. Never hold the map scan lock while consulting the image index.
+	var resume []byte
+	for {
+		base := len(d.spans)
+		next, err := b.scan(ctx, locator, resume, base)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := b.resolve(ctx, images, base); err != nil {
+			return nil, err
+		}
+		if next == nil {
+			break
+		}
+		if len(d.spans) == b.maxSpans {
+			d.partial = true
+			break
+		}
+		resume = next
+	}
+	// Do not retain the build array when the compact index is smaller.
+	if len(d.spans) < cap(d.spans)*3/4 {
+		tight := make([]tileSpan, len(d.spans))
+		copy(tight, d.spans)
+		d.spans = tight
+	}
+	d.indexZooms()
+	return d, nil
+}
+
+type builder struct {
+	dir                      *Directory
+	maxSpans, maxKeys, count int
+	keys                     []byte
+}
+
+// The returned lower bound is inclusive. Copy the first unconsumed key
+// before leaving the scan. Count each accepted coordinate exactly once.
+func (b *builder) scan(ctx context.Context, locator *storage.PagedIndexLocator, resume []byte, base int) ([]byte, error) {
+	d := b.dir
+	keys := b.keys[:0]
+	var next []byte
 	var prevID []byte
-	var count int
 	var coords [3]int64
 	var idx, indexKey [64]byte
 	var indexLen int
-	err := locator.ScanIntegerPrefixPayloadsSeeking(nil, nil, coords[:], storage.TextType, func(key []byte) ([]byte, bool) {
+	err := locator.ScanIntegerPrefixPayloadsSeeking(resume, nil, coords[:], storage.TextType, func(key []byte) ([]byte, bool) {
 		indexLen = copy(indexKey[:], key)
-		d.partial = count >= 1<<20
+		d.partial = b.count >= 1<<20
 		return nil, d.partial || ctx.Err() != nil
 	}, func(id []byte) (bool, error) {
 		z, x, y := int(coords[0]), int(coords[1]), int(coords[2])
 		if z < 0 || z > 30 || x < 0 || x >= 1<<z || y < 0 || y >= 1<<z || !bytes.Equal(indexKey[:indexLen], AppendKey(idx[:0], z, x, y)) {
 			return false, errors.New("invalid MBTiles coordinate or locator")
 		}
-		count++
 		pos := tilePosition(z, x, y)
 		n := len(d.spans)
 		if n != 0 {
@@ -140,25 +190,33 @@ func Build(ctx context.Context, tenant string, locator *storage.PagedIndexLocato
 			if prev.last >= pos {
 				return false, errors.New("MBTiles keys out of order")
 			}
-			if prev.last+1 == pos && bytes.Equal(prevID, id) {
+			if n > base && prev.last+1 == pos && bytes.Equal(prevID, id) {
+				b.count++
 				prev.last = pos
 				return true, nil
 			}
 		}
 		// Canonical text components carry one type byte and a four-byte length.
 		start := len(keys)
-		if n >= maxSpans || len(id) > maxKeys-start-5 {
+		if len(id) > b.maxKeys-5 {
 			d.partial = true
 			return false, nil
 		}
+		// Keep ordinary windows small even for a large directory. An
+		// individual key may exceed the soft limit, up to the hard budget.
+		if n == b.maxSpans || (n > base && len(id) > min(b.maxKeys, 256<<10)-start-5) {
+			next = bytes.Clone(indexKey[:indexLen])
+			return false, nil
+		}
+		b.count++
 		if n == cap(d.spans) {
-			a := make([]tileSpan, n, min(maxSpans, max(256, n*2)))
+			a := make([]tileSpan, n, min(b.maxSpans, max(256, n*2)))
 			copy(a, d.spans)
 			d.spans = a
 		}
 		need := start + 5 + len(id)
 		if need > cap(keys) {
-			a := make([]byte, start, min(maxKeys, max(4096, need, 2*cap(keys))))
+			a := make([]byte, start, min(b.maxKeys, max(4096, need, 2*cap(keys))))
 			copy(a, keys)
 			keys = a
 		}
@@ -167,37 +225,41 @@ func Build(ctx context.Context, tenant string, locator *storage.PagedIndexLocato
 		d.spans = append(d.spans, tileSpan{pos, pos, int64(len(keys))})
 		return true, nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+	b.keys = keys
+	return next, err
+}
+
+func (b *builder) resolve(ctx context.Context, images *storage.SequentialIndexBytesLookup, base int) error {
+	d := b.dir
+	packed := d.spans[:base]
 	start := 0
-	packed := d.spans[:0]
-	for _, span := range d.spans {
+	var repeatedKey []byte
+	for _, span := range d.spans[base:] {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		end := int(span.rowID)
-		rowID, found, err := images.ResolveRowID(keys[start:end])
-		if err != nil {
-			return nil, err
+		key := b.keys[start:end]
+		start = end
+		rowID := d.repeatedRow
+		if !bytes.Equal(key, repeatedKey) {
+			var found bool
+			var err error
+			rowID, found, err = images.ResolveRowID(key)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return errors.New("MBTiles map refers to missing image")
+			}
 		}
-		if !found {
-			return nil, errors.New("MBTiles map refers to missing image")
+		if length := span.last - span.first; length > d.longest {
+			d.longest, d.repeatedRow = length, rowID
+			repeatedKey = key
 		}
 		span.rowID = rowID
 		packed = appendResolved(packed, span)
-		start = end
-	}
-	// Do not retain the build array when the compact index is smaller.
-	if len(packed) < cap(packed)*3/4 {
-		tight := make([]tileSpan, len(packed))
-		copy(tight, packed)
-		packed = tight
 	}
 	d.spans = packed
-	d.indexZooms()
-	return d, nil
+	return nil
 }

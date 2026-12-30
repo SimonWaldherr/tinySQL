@@ -103,8 +103,10 @@ err := conn.Raw(func(raw any) error {
 ```
 
 Preparation scans at most 1,048,576 ordered coordinates and resolves image
-row IDs without fetching image data. Adjacent runs of identical images share
-one span. Gaps in the scanned prefix are known misses. Further coordinates
+row IDs without fetching image data. The builder resolves temporary keys
+in windows and resumes at the first unconsumed key. Adjacent runs of identical
+images or consecutive row IDs share one span. Gaps in the scanned prefix are
+known misses. Further coordinates
 use the B-trees. The SQL pool shares one directory, while each physical
 connection retains its own leaf cursors. The budget limits the logical
 capacity of spans and temporary keys. Only spans (at most half the budget)
@@ -112,6 +114,30 @@ are retained. Allow extra space for growth during preparation, GC, the pager,
 pinned leaves and responses. Cold read-only overflow reads may use a 128 KiB
 scratch buffer per active read. The process retains up to four idle buffers.
 The head is cached normally and each linked page still undergoes CRC checks.
+
+For normalized database/sql projections the direct lookup also keeps one
+image per physical connection if it covers the longest constant run and is
+at most 1 KiB. It fills on demand, after the normal immutable, tenant and
+access checks. Responses are independent copies. A run of distinct, sequential
+image rows never qualifies. Benchmark with `go test ./internal/driver -run
+'^TestMBTileWindows$' -bench '^BenchmarkMBTileDirectoryWindow$' -benchmem`.
+
+### Streaming a private paged projection
+
+For a custom normalized projection, start with a `tinysql.StorageConfig`
+using `ModePagedIndex`, a new path below a private staging directory and
+optionally `CompactIntegerRows: true`. Its `CreatePagedArtifact()` method
+exclusively creates the directory. It uses the artifact builder's packed
+pages and omits the write-ahead log. A failed build must be discarded.
+Never use this writer for a live database.
+
+Create each empty table with its unique indexes using `Put`, then call
+`DiscardCachedTable` for that tenant and table before appending. Pass bounded
+batches of typed rows to `AppendRowsFast`. Treat a false result, an error or
+a failed `Close` as a failed build. Reopen read-only, verify coverage, metadata
+and payloads against the input, then publish the whole directory atomically.
+This creates an ordinary paged database. The separate `tiles.ImportTiles`
+API handles manifests and publication for managed tile artifacts.
 
 ## Route over an explicit graph
 

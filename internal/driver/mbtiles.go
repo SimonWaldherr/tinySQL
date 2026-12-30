@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"database/sql/driver"
 	"slices"
@@ -15,6 +16,7 @@ import (
 type mbtilesPlan struct {
 	mapIndex       *storage.PagedIndexLocator
 	coords, images storage.SequentialIndexBytesLookup
+	repeated       []byte
 }
 
 // LookupMBTile is the optional sql.Conn.Raw fast path for a normalized,
@@ -50,11 +52,23 @@ func (c *conn) LookupMBTile(ctx context.Context, z, x, y int) ([]byte, bool, err
 	receive := func(b []byte) error { payload = b; return nil }
 	var found bool
 	var err error
-	if row, exists, covered := c.srv.tileDirectory.Load().Find(c.tenant, z, x, y); covered {
+	directory := c.srv.tileDirectory.Load()
+	if row, exists, covered := directory.Find(c.tenant, z, x, y); covered {
 		if !exists {
 			return nil, false, nil
 		}
-		found, err = c.tiles.images.LookupRowID(row, receive)
+		// One tiny image (often open water) can cover most of a map.
+		// The shared directory and its chosen row are immutable. Never
+		// expose the cached slice or retain a whole overflow buffer.
+		repeated := directory.IsRepeated(row)
+		if repeated && c.tiles.repeated != nil {
+			payload, found = bytes.Clone(c.tiles.repeated), true
+		} else {
+			found, err = c.tiles.images.LookupRowID(row, receive)
+			if repeated && found && err == nil && len(payload) <= 1024 {
+				c.tiles.repeated = bytes.Clone(payload)
+			}
+		}
 	} else {
 		var coord [64]byte
 		key := tileindex.AppendKey(coord[:0], z, x, y)
