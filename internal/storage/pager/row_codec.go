@@ -430,9 +430,10 @@ func rowColumnPayload(data []byte, column int, shortTag, longTag byte) ([]byte, 
 	return nil, fmt.Errorf("row column %d was not decoded", column)
 }
 
-// rowFieldPayload skips one tag's body, borrowing variable-length payloads
-// without decoding scalars or allocating a row. off points just past the tag.
+// rowFieldPayload validates and borrows one cell without its tag or length
+// prefix. off points just past the tag.
 func rowFieldPayload(data []byte, off, i int, tag byte) ([]byte, int, error) {
+	start := off
 	switch tag {
 	case tagNil:
 	case tagBool:
@@ -468,7 +469,7 @@ func rowFieldPayload(data []byte, off, i int, tag byte) ([]byte, int, error) {
 	default:
 		return nil, 0, fmt.Errorf("unknown tag 0x%02x at column %d", tag, i)
 	}
-	return nil, off, nil
+	return data[start:off:off], off, nil
 }
 
 func readRowPayload(data []byte, off, column int, wide bool) ([]byte, int, error) {
@@ -588,115 +589,57 @@ func unmarshalRowColumnValue(data []byte, column int, copyBytes, exactIntegers b
 			return nil, fmt.Errorf("unexpected end of row at column %d", i)
 		}
 		tag := data[off]
-		off++
-		want := i == column
-		switch tag {
-		case tagNil:
-			if want {
-				return nil, nil
-			}
-		case tagBool:
-			if off >= len(data) {
-				return nil, fmt.Errorf("truncated bool at column %d", i)
-			}
-			value := data[off] != 0
-			off++
-			if want {
-				return value, nil
-			}
-		case tagInt64, tagCompactInt:
-			value, size := readRowInteger(data[off:], tag)
-			if size <= 0 {
-				return nil, rowIntegerError(tag, i)
-			}
-			off += size
-			if want {
-				if exactIntegers {
-					return value, nil
-				}
-				return float64(value), nil
-			}
-		case tagFloat64:
-			if off+8 > len(data) {
-				return nil, fmt.Errorf("truncated float64 at column %d", i)
-			}
-			value := math.Float64frombits(binary.LittleEndian.Uint64(data[off : off+8]))
-			off += 8
-			if want {
-				return value, nil
-			}
-		case tagString, tagBytes:
-			if off+2 > len(data) {
-				return nil, fmt.Errorf("truncated value len at column %d", i)
-			}
-			length := int(binary.LittleEndian.Uint16(data[off : off+2]))
-			off += 2
-			if off+length > len(data) {
-				return nil, fmt.Errorf("truncated value data at column %d", i)
-			}
-			payload := data[off : off+length]
-			off += length
-			if want {
-				if tag == tagString {
-					return string(payload), nil
-				}
-				if copyBytes {
-					return append([]byte(nil), payload...), nil
-				}
-				return payload, nil
-			}
-		case tagVecF64:
-			if off+4 > len(data) {
-				return nil, fmt.Errorf("truncated vector len at column %d", i)
-			}
-			n := int(binary.LittleEndian.Uint32(data[off : off+4]))
-			off += 4
-			if n < 0 || n > (len(data)-off)/8 {
-				return nil, fmt.Errorf("truncated vector data at column %d", i)
-			}
-			if want {
-				vector := make([]float64, n)
-				for j := range vector {
-					vector[j] = math.Float64frombits(binary.LittleEndian.Uint64(data[off+j*8 : off+(j+1)*8]))
-				}
-				return vector, nil
-			}
-			off += n * 8
-		case tagLongString, tagLongBytes, tagJSON, tagBSON:
-			if off+4 > len(data) {
-				return nil, fmt.Errorf("truncated long value len at column %d", i)
-			}
-			length := int(binary.LittleEndian.Uint32(data[off : off+4]))
-			off += 4
-			if length < 0 || length > MaxValueBytes || off+length > len(data) {
-				return nil, fmt.Errorf("truncated long value data at column %d", i)
-			}
-			payload := data[off : off+length]
-			off += length
-			if want {
-				if tag == tagBSON {
-					return decodeBSONCell(payload)
-				}
-				if tag == tagJSON {
-					var value any
-					if err := json.Unmarshal(payload, &value); err != nil {
-						return nil, err
-					}
-					return value, nil
-				}
-				if tag == tagLongString {
-					return string(payload), nil
-				}
-				if copyBytes {
-					return append([]byte(nil), payload...), nil
-				}
-				return payload, nil
-			}
-		default:
-			return nil, fmt.Errorf("unknown tag 0x%02x at column %d", tag, i)
+		payload, next, err := rowFieldPayload(data, off+1, i, tag)
+		if err != nil {
+			return nil, err
 		}
+		if i == column {
+			return decodeRowField(tag, payload, copyBytes, exactIntegers)
+		}
+		off = next
 	}
 	return nil, fmt.Errorf("row column %d was not decoded", column)
+}
+
+// decodeRowField consumes a checked rowFieldPayload. A filter can inspect
+// several columns in one pass without traversing the row prefix again.
+func decodeRowField(tag byte, payload []byte, copyBytes, exactIntegers bool) (any, error) {
+	switch tag {
+	case tagNil:
+		return nil, nil
+	case tagBool:
+		return payload[0] != 0, nil
+	case tagInt64, tagCompactInt:
+		value, _ := readRowInteger(payload, tag)
+		if exactIntegers {
+			return value, nil
+		}
+		return float64(value), nil
+	case tagFloat64:
+		return math.Float64frombits(binary.LittleEndian.Uint64(payload)), nil
+	case tagString, tagLongString:
+		return string(payload), nil
+	case tagBytes, tagLongBytes:
+		if copyBytes {
+			return append([]byte(nil), payload...), nil
+		}
+		return payload, nil
+	case tagVecF64:
+		vector := make([]float64, len(payload)/8)
+		for j := range vector {
+			vector[j] = math.Float64frombits(binary.LittleEndian.Uint64(payload[j*8:]))
+		}
+		return vector, nil
+	case tagBSON:
+		return decodeBSONCell(payload)
+	case tagJSON:
+		var value any
+		if err := json.Unmarshal(payload, &value); err != nil {
+			return nil, err
+		}
+		return value, nil
+	}
+	return nil, fmt.Errorf("unknown row tag 0x%02x", tag)
 }
 
 func decodeBSONCell(data []byte) (any, error) {

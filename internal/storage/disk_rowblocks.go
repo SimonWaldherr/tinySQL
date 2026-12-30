@@ -104,6 +104,76 @@ type diskRowBlock struct {
 	Rows [][]any
 }
 
+// Each worker owns a gob encoder so its message buffer can be reused for the
+// next block. Each block on disk must still be a complete, independent stream.
+type rowBlockEncoder struct {
+	buf   bytes.Buffer
+	enc   *gob.Encoder
+	types []byte
+}
+
+// The first Encode sends descriptors for diskRowBlock and its slices, then
+// the value. The second sends only that value. Keep the complete descriptor
+// messages without parsing type IDs. If the two values differ, fall back
+// to constructing a fresh encoder per block.
+func (e *rowBlockEncoder) init() {
+	e.enc = gob.NewEncoder(&e.buf)
+	if e.enc.Encode(diskRowBlock{}) != nil {
+		return
+	}
+	n := e.buf.Len()
+	if e.enc.Encode(diskRowBlock{}) != nil {
+		return
+	}
+	b := e.buf.Bytes()
+	if prefix, ok := bytes.CutSuffix(b[:n], b[n:]); ok && n < len(b) {
+		e.types = prefix
+	}
+}
+
+// Basic gob values need no additional type descriptors. A nested type sent
+// in one block would otherwise be missing from a later block. Keep oversized
+// single rows out of the reusable encoder as well.
+func reusableRowBlock(rows [][]any) bool {
+	if len(rows) < 2 {
+		return false
+	}
+	for _, row := range rows {
+		for _, v := range row {
+			switch v.(type) {
+			case nil, bool, string, []byte, int, int8, int16, int32, int64,
+				uint, uint8, uint16, uint32, uint64, float32, float64:
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (e *rowBlockEncoder) encode(block diskRowBlock, reuse []byte) ([]byte, error) {
+	if !reusableRowBlock(block.Rows) {
+		return encodeFramePayloadInto(block, false, reuse)
+	}
+	if e.enc == nil {
+		e.init()
+	}
+	if len(e.types) == 0 {
+		return encodeFramePayloadInto(block, false, reuse)
+	}
+	e.buf = *bytes.NewBuffer(reuse[:0])
+	_, _ = e.buf.Write(e.types)
+	err := e.enc.Encode(block)
+	payload := e.buf.Bytes()
+	// The writer now owns this payload. Keep only the encoder's scratch,
+	// and drop even that when a frame exceeded the reuse limit.
+	e.buf = bytes.Buffer{}
+	if err != nil || len(payload) > maxReusableFrameBytes {
+		*e = rowBlockEncoder{}
+	}
+	return payload, err
+}
+
 // estimateRowBytes is a cheap, deterministic estimate of a row's encoded size,
 // used only to choose block boundaries.
 func estimateRowBytes(row []any) int {
@@ -297,14 +367,18 @@ func (c tableFileConfig) writeRowBlocks(tmp string, dt diskTable) error {
 		}
 		return block
 	}
-	encodeBlock := func(_ int, block [][]any, buffer []byte) ([]byte, error) {
+	workers := min(rowBlockWorkers(), len(spans))
+	encodeBlock := func(enc *rowBlockEncoder, block [][]any, buffer []byte) ([]byte, error) {
+		if !c.gzip && len(spans) > workers {
+			return enc.encode(diskRowBlock{Rows: block}, buffer)
+		}
 		return encodeFramePayloadInto(diskRowBlock{Rows: block}, c.gzip, buffer)
 	}
-	workers := min(rowBlockWorkers(), len(spans))
 	if workers <= 1 {
 		var buffer []byte
+		var enc rowBlockEncoder
 		for i := range spans {
-			p, e := encodeBlock(i, prepareBlock(i), buffer)
+			p, e := encodeBlock(&enc, prepareBlock(i), buffer)
 			if e != nil {
 				return fmt.Errorf("encode row block %d: %w", i, e)
 			}
@@ -338,7 +412,7 @@ type blockResult struct {
 // writeBlocksParallel prepares and writes blocks in order on the caller's
 // goroutine, keeping custom JSON marshaling and its panics there. Workers
 // encode at most 2*workers blocks ahead and finish before the call unwinds.
-func writeBlocksParallel(w io.Writer, headerCRC uint32, n, workers int, prepare func(int) [][]any, encode func(int, [][]any, []byte) ([]byte, error)) error {
+func writeBlocksParallel(w io.Writer, headerCRC uint32, n, workers int, prepare func(int) [][]any, encode func(*rowBlockEncoder, [][]any, []byte) ([]byte, error)) error {
 	type encodeJob struct {
 		idx    int
 		rows   [][]any
@@ -356,8 +430,9 @@ func writeBlocksParallel(w io.Writer, headerCRC uint32, n, workers int, prepare 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var enc rowBlockEncoder
 			for job := range jobs {
-				p, err := encode(job.idx, job.rows, job.buffer)
+				p, err := encode(&enc, job.rows, job.buffer)
 				results[job.idx%window] <- blockResult{p, err}
 			}
 		}()

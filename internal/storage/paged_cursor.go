@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"slices"
+
+	"github.com/SimonWaldherr/tinySQL/internal/storage/pager"
 )
 
 // PagedRowCursor advances through one immutable PagedIndex table or index
@@ -19,10 +21,7 @@ type PagedRowCursor struct {
 	tenant  string
 	table   string
 
-	indexName  string
-	startKey   []byte
-	endKey     []byte
-	includeKey func([]byte) bool
+	interval pager.IndexRange
 
 	locator    *PagedIndexLocator
 	rowIDs     []int64
@@ -57,14 +56,21 @@ func (db *DB) OpenPagedIndexRangeCursor(tenant, table, indexName string, startKe
 	if !ok {
 		return nil, false, nil
 	}
-	return &PagedRowCursor{
-		backend:   backend,
-		tenant:    tenant,
-		table:     table,
-		indexName: indexName,
-		startKey:  append([]byte(nil), startKey...),
-		endKey:    append([]byte(nil), endKey...),
-	}, true, nil
+	r := pager.IndexRange{
+		Tenant: tenant, Table: table, IndexName: indexName,
+		StartKey: append([]byte(nil), startKey...),
+		EndKey:   append([]byte(nil), endKey...),
+	}
+	if backend.IsReadOnly() {
+		locator, found, err := backend.LocateIndex(tenant, table, indexName)
+		if err != nil {
+			return nil, false, err
+		}
+		if found {
+			r.TableRoot, r.IndexRoot = locator.tableRoot, locator.indexRoot
+		}
+	}
+	return &PagedRowCursor{backend: backend, interval: r}, true, nil
 }
 
 // TextKeyScan selects a window of the matching rows. Keys is scratch
@@ -115,14 +121,30 @@ func (locator *PagedIndexLocator) OpenTextKeyCursor(ctx context.Context, scan Te
 // Leave ambiguous keys to the query's residual predicate.
 func (c *PagedRowCursor) FilterNextComponent(prefixBytes int, bounds IndexNextBounds) {
 	filter := newNextComponentFilter(bounds)
-	if filter == nil {
+	if filter == nil || prefixBytes < 0 {
 		return
 	}
-	c.includeKey = func(key []byte) bool {
+	var scratch []byte
+	c.interval.Seek = func(key []byte) []byte {
 		if len(key) < prefixBytes || !validNumericKey(key[prefixBytes:]) {
-			return true
+			return nil
 		}
-		return !filter.excludes(key[prefixBytes+numericComponentLen:])
+		off := prefixBytes + numericComponentLen
+		y := key[off:]
+		if !filter.excludes(y) {
+			return nil
+		}
+		// Within one X, only skip Y components of the same numeric type.
+		// Leave different tags and missing components for SQL to recheck.
+		scratch = append(scratch[:0], key[:off]...)
+		if numericKeyPayload(y) < filter.lo {
+			scratch = appendIndexNumber(scratch, filter.tag, filter.lo)
+		} else {
+			// The following type tag sorts after even the largest value
+			// of this type and all suffixes attached to that value.
+			scratch = append(scratch, filter.tag+1)
+		}
+		return scratch
 	}
 }
 
@@ -132,11 +154,10 @@ func (c *PagedRowCursor) NextRowIDs(dst []int64) ([]int64, error) {
 	if c == nil || c.done {
 		return nil, nil
 	}
-	if c.indexName == "" {
+	if c.interval.IndexName == "" {
 		return nil, fmt.Errorf("row IDs require an index range cursor")
 	}
-	ids, nextKey, nextSkip, done, err := c.backend.page.ScanFilteredIndexRowIDsBatch(
-		c.tenant, c.table, c.indexName, c.startKey, c.endKey, c.resumeKey, c.resumeSkip, dst, c.includeKey)
+	ids, nextKey, nextSkip, done, err := c.backend.page.ScanRangeIDsBatch(c.interval, c.resumeKey, c.resumeSkip, dst)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +184,7 @@ func (c *PagedRowCursor) NextBatch(limit int) ([][]any, error) {
 		c.done = len(c.rowIDs) == 0
 		return rows, nil
 	}
-	if c.indexName == "" {
+	if c.interval.IndexName == "" {
 		rows, nextKey, done, err := c.backend.page.ScanTableRowsBatch(c.tenant, c.table, c.resumeKey, limit)
 		if err != nil {
 			return nil, err
@@ -173,8 +194,7 @@ func (c *PagedRowCursor) NextBatch(limit int) ([][]any, error) {
 		return rows, nil
 	}
 
-	rows, nextKey, nextSkip, done, err := c.backend.page.ScanFilteredIndexRowsRangeBatch(
-		c.tenant, c.table, c.indexName, c.startKey, c.endKey, c.resumeKey, c.resumeSkip, limit, c.includeKey)
+	rows, nextKey, nextSkip, done, err := c.backend.page.ScanRangeRowsBatch(c.interval, c.resumeKey, c.resumeSkip, limit)
 	if err != nil {
 		return nil, err
 	}

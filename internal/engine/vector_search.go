@@ -1628,7 +1628,7 @@ func findVecSearchCandidates(ctx context.Context, env ExecEnv, a vecSearchArgs, 
 	}
 	if !cacheHit {
 		if paged != nil {
-			scoredRowsOrdered, err = rankPagedVectors(searchCtx, paged, tenant, vecColIdx, a, queryNorm)
+			scoredRowsOrdered, err = rankPagedVectors(searchCtx, paged, tenant, vecColIdx, a, queryNorm, storage.VectorScanFilter{})
 		} else {
 			cache := vecColumnForSearch(tenant, table, vecColIdx, len(a.queryVec), a.metric == "cosine")
 			if opts.allowConcurrent && !cacheEnabled && a.indexMode == vecIndexFlat &&

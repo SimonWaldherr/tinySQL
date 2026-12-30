@@ -113,6 +113,7 @@ func TestPagedNumericRangePhysicalTies(t *testing.T) {
 func BenchmarkPagedNumericRangeOrdered(b *testing.B) {
 	db := openViewportDB(b, 100_000)
 	stmt := mustParse("SELECT id FROM points WHERE kind='poi' AND x BETWEEN 25 AND 74 AND y BETWEEN 40 AND 42 ORDER BY id DESC LIMIT 10")
+	before := db.BackendStats()
 	b.ReportAllocs()
 	for b.Loop() {
 		rs, err := Execute(b.Context(), db, "default", stmt)
@@ -120,5 +121,7 @@ func BenchmarkPagedNumericRangeOrdered(b *testing.B) {
 			b.Fatalf("result %v, error %v", rs, err)
 		}
 	}
-	b.ReportMetric(float64(db.BackendStats().LoadCount), "table-loads")
+	after := db.BackendStats()
+	b.ReportMetric(float64(after.PageReads-before.PageReads)/float64(b.N), "reads/op")
+	b.ReportMetric(float64(after.LoadCount), "table-loads")
 }

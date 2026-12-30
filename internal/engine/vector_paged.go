@@ -30,12 +30,12 @@ func resolveVecSource(db *storage.DB, tenant string, a vecSearchArgs, compact bo
 	return table, col, nil, err
 }
 
-func rankPagedVectors(ctx context.Context, b *storage.PagedIndexBackend, tenant string, col int, a vecSearchArgs, queryNorm float64) ([]vecScoredRow, error) {
+func rankPagedVectors(ctx context.Context, b *storage.PagedIndexBackend, tenant string, col int, a vecSearchArgs, queryNorm float64, filter storage.VectorScanFilter) ([]vecScoredRow, error) {
 	winners := newScoredHeap(a.k, 1024)
 	distance := buildVecDistanceFunc(a.metric, a.queryVec, queryNorm)
 	dims := len(a.queryVec)
 	var scratch []float64
-	err := b.ScanVectorColumn(ctx, tenant, a.tableName, col, dims, func(id int, vec []float64, packed []byte, text string) {
+	err := b.ScanVectorColumn(ctx, tenant, a.tableName, col, dims, filter, func(id int, vec []float64, packed []byte, text string) {
 		if packed != nil {
 			if a.metric == "cosine" {
 				if d, ok := search.PackedCosineDistance(packed, a.queryVec, queryNorm, &scratch); ok {

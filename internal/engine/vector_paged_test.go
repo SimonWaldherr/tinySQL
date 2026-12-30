@@ -96,7 +96,7 @@ func TestPagedVectorSearch(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(t.Context())
 	stop := errors.New("stop scan")
 	defer cancel(nil)
-	err = backend.ScanVectorColumn(ctx, "default", "chunks", 2, 2, func(int, []float64, []byte, string) { cancel(stop) })
+	err = backend.ScanVectorColumn(ctx, "default", "chunks", 2, 2, storage.VectorScanFilter{}, func(int, []float64, []byte, string) { cancel(stop) })
 	if !errors.Is(err, stop) {
 		t.Fatalf("scan cancellation: %v", err)
 	}

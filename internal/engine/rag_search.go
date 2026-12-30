@@ -173,8 +173,17 @@ func ragSearchExecute(ctx context.Context, env ExecEnv, fn ragSearchFunction, pr
 	var (
 		preFilterTable *storage.Table
 		rowFilter      *ragRowFilter
+		pagedHits      []vecScoredRow
 	)
-	if opts.PreFilter != nil {
+	contextExpansion := opts.ExpandBefore > 0 || opts.ExpandAfter > 0
+	if opts.PreFilter != nil && !hybrid && !contextExpansion {
+		var err error
+		preFilterTable, pagedHits, err = pagedFilteredVectors(ctx, env, searchArgs, opts.PreFilter)
+		if err != nil {
+			return nil, fmt.Errorf("RAG_SEARCH: %w", err)
+		}
+	}
+	if opts.PreFilter != nil && preFilterTable == nil {
 		var err error
 		preFilterTable, _, err = ragGetSourceTable(env, vecArgsParsed.tableName)
 		if err != nil {
@@ -191,18 +200,20 @@ func ragSearchExecute(ctx context.Context, env ExecEnv, fn ragSearchFunction, pr
 		sourceTable *storage.Table
 		contextHits ragSource
 	)
-	contextExpansion := opts.ExpandBefore > 0 || opts.ExpandAfter > 0
 	if !hybrid {
 		var (
 			table      *storage.Table
 			candidates []vecScoredRow
 			err        error
 		)
-		if rowFilter == nil {
-			table, candidates, err = findVecSearchCandidates(ctx, env, searchArgs, vecCandidateOptions{compact: !contextExpansion})
-		} else {
+		switch {
+		case rowFilter != nil:
 			table = preFilterTable
 			candidates, err = ragVecSearchCandidatesFiltered(ctx, env, searchArgs, table, rowFilter)
+		case preFilterTable != nil:
+			table, candidates = preFilterTable, pagedHits
+		default:
+			table, candidates, err = findVecSearchCandidates(ctx, env, searchArgs, vecCandidateOptions{compact: !contextExpansion})
 		}
 		if err != nil {
 			return nil, fmt.Errorf("RAG_SEARCH: vector pass: %w", err)

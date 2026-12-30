@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"sync"
 )
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -891,7 +892,17 @@ func (bt *BTree) scanRangeWithScratch(startKey, endKey []byte, selectKey func([]
 	if scratch != nil && scratch.readAhead != nil && selectKey == nil {
 		// The callback can read overflow pages while borrowing the current
 		// leaf. Keep the two windows independent for that lifetime.
-		leafWindow = &pageReadWindow{highest: leafID}
+		leafWindow, _ = scanLeafWindows.Get().(*pageReadWindow)
+		if leafWindow == nil {
+			leafWindow = new(pageReadWindow)
+		}
+		leafWindow.highest = leafID
+		defer func() {
+			// No leaf view outlives the callback. Reset both the range and
+			// its high-water mark before reuse, including on early return.
+			*leafWindow = pageReadWindow{pages: leafWindow.pages[:0]}
+			scanLeafWindows.Put(leafWindow)
+		}()
 	}
 
 	slot := WrapBTreePage(buf).searchLeaf(startKey)
@@ -923,6 +934,12 @@ leaves:
 				if seek != nil {
 					if bytes.Compare(seek, key) <= 0 {
 						return errors.New("range scan seek must advance")
+					}
+					// When the leading coordinate is almost unique, a seek
+					// often skips just one slot. Keep that case linear.
+					if slot+1 < sc && bytes.Compare(seek, bp.leafKeyAt(slot+1)) <= 0 {
+						slot++
+						continue
 					}
 					if bytes.Compare(seek, bp.leafKeyAt(sc-1)) <= 0 {
 						slot = bp.searchLeaf(seek)
@@ -1065,7 +1082,11 @@ func (p *Pager) auditOverflowScratch() overflowReadScratch {
 	return overflowReadScratch{}
 }
 
-// pageReadWindow is private to a read-only audit. Nearby forward reads
+// A scan owns at most one read-ahead window for its leaves. The runtime
+// can discard idle buffers under memory pressure.
+var scanLeafWindows sync.Pool
+
+// pageReadWindow is private to one read-only scan. Nearby forward reads
 // can share one physical read while unrelated pages stay on the normal pager
 // path. Verify the CRC of each page the caller consumes.
 type pageReadWindow struct {

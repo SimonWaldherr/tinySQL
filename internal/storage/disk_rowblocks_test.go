@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
@@ -479,6 +480,89 @@ func TestRowBlockFilesDetectTruncationAndCorruption(t *testing.T) {
 	}
 }
 
+func TestRowBlockEncoderIndependentStreams(t *testing.T) {
+	var enc rowBlockEncoder
+	var buffer []byte
+	check := func(rows [][]any) {
+		t.Helper()
+		block := diskRowBlock{Rows: rows}
+		got, err := enc.encode(block, buffer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := encodeFramePayload(block, false)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("frame differs from a fresh gob stream, error %v", err)
+		}
+		dec := gob.NewDecoder(bytes.NewReader(got))
+		var decoded diskRowBlock
+		if err := dec.Decode(&decoded); err != nil || !reflect.DeepEqual(decoded.Rows, rows) {
+			t.Fatalf("independent decode failed, error %v", err)
+		}
+		if err := dec.Decode(&decoded); err != io.EOF {
+			t.Fatalf("trailing data after block, error %v", err)
+		}
+		if enc.buf.Cap() != 0 {
+			t.Fatal("encoder retained a transferred payload")
+		}
+		buffer = reusableFramePayload(got)
+	}
+	scalars := [][]any{
+		{nil, true, "text", []byte("blob"), float32(0.5), float64(-3)},
+		{0, int8(-1), int16(-2), int32(-3), int64(1<<53 + 1)},
+		{uint(0), uint8(1), uint16(2), uint32(3), uint64(1<<63 + 4)},
+	}
+	check(scalars)
+	first := enc.enc
+	if first == nil || len(enc.types) == 0 {
+		t.Fatal("did not initialize encoder reuse")
+	}
+	nested := [][]any{{[]float64{1, 2}}, {[]float64{3, 4}}}
+	check(nested)
+	check([][]any{{42, []byte("second")}, {nil, "end"}})
+	check(nested)
+	check(scalars)
+	if enc.enc != first {
+		t.Fatal("scalar encoder was replaced")
+	}
+	// With no usable descriptor prefix a new encoder must emit everything.
+	enc.types = nil
+	check(scalars)
+	enc = rowBlockEncoder{}
+	check([][]any{{make([]byte, 3<<20)}})
+	if enc.enc != nil {
+		t.Fatal("oversized single row grew the reusable encoder")
+	}
+}
+
+func TestRowBlockEncoderParallel(t *testing.T) {
+	rows := make([][]any, 700)
+	for i := range rows {
+		rows[i] = []any{i, strings.Repeat("x", i%23), []byte{byte(i), byte(i >> 8)}}
+	}
+	path := filepath.Join(t.TempDir(), "rows")
+	var first []byte
+	for _, workers := range []int{1, 3, 8} {
+		setRowBlockTuning(t, 512, workers)
+		if err := (tableFileConfig{}).writeRowBlocks(path, diskTable{Rows: rows}); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first == nil {
+			first = raw
+		} else if !bytes.Equal(first, raw) {
+			t.Fatalf("output changed with %d workers", workers)
+		}
+		dt, err := decodeRowBlockFile(bytes.NewReader(raw))
+		if err != nil || !reflect.DeepEqual(dt.Rows, rows) {
+			t.Fatalf("%d workers: decoded rows differ, error %v", workers, err)
+		}
+	}
+}
+
 // The bytes of a block file do not depend on how many workers encoded it, and
 // are the same on every run.
 func TestRowBlockFilesAreIdenticalForEveryWorkerCount(t *testing.T) {
@@ -840,8 +924,9 @@ func TestRowBlockParallelErrorPathsDoNotLeakGoroutines(t *testing.T) {
 
 	// An encode that fails in the middle.
 	var sink bytes.Buffer
-	prepare := func(int) [][]any { return nil }
-	err := writeBlocksParallel(&sink, 0, 40, 4, prepare, func(i int, _ [][]any, _ []byte) ([]byte, error) {
+	prepare := func(i int) [][]any { return [][]any{{i}} }
+	err := writeBlocksParallel(&sink, 0, 40, 4, prepare, func(_ *rowBlockEncoder, rows [][]any, _ []byte) ([]byte, error) {
+		i := rows[0][0].(int)
 		if i == 13 {
 			return nil, fmt.Errorf("encode boom")
 		}
@@ -854,7 +939,7 @@ func TestRowBlockParallelErrorPathsDoNotLeakGoroutines(t *testing.T) {
 
 	// A write that fails in the middle.
 	fw := &failingWriter{w: &sink, left: 100}
-	err = writeBlocksParallel(fw, 0, 60, 4, prepare, func(int, [][]any, []byte) ([]byte, error) { return bytes.Repeat([]byte{1}, 30), nil })
+	err = writeBlocksParallel(fw, 0, 60, 4, prepare, func(*rowBlockEncoder, [][]any, []byte) ([]byte, error) { return bytes.Repeat([]byte{1}, 30), nil })
 	if err == nil {
 		t.Fatal("a write error was swallowed")
 	}

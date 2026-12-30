@@ -287,6 +287,40 @@ func ragBuildRowFilter(table *storage.Table, opts *ragPreFilterOptions) (*ragRow
 	return ragBuildRowFilterContext(context.Background(), "default", table, opts)
 }
 
+func validateRAGPreFilter(opts *ragPreFilterOptions) error {
+	if opts.AllowedRowIDs == nil && len(opts.Equals) == 0 && opts.Spatial == nil {
+		// Treating an empty object as an unrestricted search would be an
+		// especially dangerous foot-gun for the dedicated *_FILTERED APIs:
+		// callers could believe they installed an ACL boundary while returning
+		// every row. An explicit empty allowed_row_ids array is still valid and
+		// deliberately means deny all.
+		return fmt.Errorf("pre_filter requires allowed_row_ids, an equals predicate, or a spatial filter")
+	}
+	if opts.AllowedRowIDs == nil && strings.TrimSpace(opts.IDColumn) != "" {
+		return fmt.Errorf("pre_filter.id_column requires allowed_row_ids")
+	}
+	return nil
+}
+
+func ragAllowedIDValues(table *storage.Table, opts *ragPreFilterOptions) (string, int, []any, error) {
+	column, pos, err := ragAllowedIDColumn(table, opts.IDColumn)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	values := make([]any, 0, len(opts.AllowedRowIDs))
+	for _, raw := range opts.AllowedRowIDs {
+		if raw == nil {
+			return "", 0, nil, fmt.Errorf("pre_filter.allowed_row_ids must not contain null")
+		}
+		value, err := ragCoercePreFilterValue(raw, table.Cols[pos])
+		if err != nil {
+			return "", 0, nil, fmt.Errorf("pre_filter.allowed_row_ids for %q: %w", column, err)
+		}
+		values = append(values, value)
+	}
+	return column, pos, values, nil
+}
+
 // ragBuildRowFilterContext is the serving-path form. It reuses the tenant's
 // lazy spatial grid and allows cancellation while a concurrent cold build is
 // in progress; the wrapper above keeps focused unit tests source-compatible.
@@ -294,16 +328,8 @@ func ragBuildRowFilterContext(ctx context.Context, tenant string, table *storage
 	if opts == nil {
 		return nil, nil
 	}
-	if opts.AllowedRowIDs == nil && len(opts.Equals) == 0 && opts.Spatial == nil {
-		// Treating an empty object as an unrestricted search would be an
-		// especially dangerous foot-gun for the dedicated *_FILTERED APIs:
-		// callers could believe they installed an ACL boundary while returning
-		// every row. An explicit empty allowed_row_ids array is still valid and
-		// deliberately means deny all.
-		return nil, fmt.Errorf("pre_filter requires allowed_row_ids, an equals predicate, or a spatial filter")
-	}
-	if opts.AllowedRowIDs == nil && strings.TrimSpace(opts.IDColumn) != "" {
-		return nil, fmt.Errorf("pre_filter.id_column requires allowed_row_ids")
+	if err := validateRAGPreFilter(opts); err != nil {
+		return nil, err
 	}
 	key, cacheable := ragRowFilterCacheKeyFor(table, opts)
 	if cacheable {
@@ -318,20 +344,9 @@ func ragBuildRowFilterContext(ctx context.Context, tenant string, table *storage
 	var selected []int
 	hasSelection := false
 	if opts.AllowedRowIDs != nil {
-		column, pos, err := ragAllowedIDColumn(table, opts.IDColumn)
+		column, pos, values, err := ragAllowedIDValues(table, opts)
 		if err != nil {
 			return nil, err
-		}
-		values := make([]any, 0, len(opts.AllowedRowIDs))
-		for _, raw := range opts.AllowedRowIDs {
-			if raw == nil {
-				return nil, fmt.Errorf("pre_filter.allowed_row_ids must not contain null")
-			}
-			value, err := ragCoercePreFilterValue(raw, table.Cols[pos])
-			if err != nil {
-				return nil, fmt.Errorf("pre_filter.allowed_row_ids for %q: %w", column, err)
-			}
-			values = append(values, value)
 		}
 		rows, err := ragRowsForAllowedIDs(table, column, pos, values)
 		if err != nil {
@@ -1039,6 +1054,18 @@ func ragRowsForAllowedIDs(table *storage.Table, column string, pos int, values [
 		}
 	}
 
+	accept := ragIDMatcher(values)
+	for rowID, row := range table.Rows {
+		if pos < len(row) && accept(row[pos]) {
+			rows = append(rows, rowID)
+		}
+	}
+	return rows, nil
+}
+
+// ragIDMatcher is local to one scan. It lazily builds the float mirror
+// only if the column actually contains floating-point cells.
+func ragIDMatcher(values []any) func(any) bool {
 	// Fast path: pre_filter.allowed_row_ids batches are typically large ID
 	// lists (thousands of chunk IDs) checked against an unindexed table, and
 	// the linear per-row scan over values below was O(rows * values). Bucket
@@ -1093,11 +1120,7 @@ func ragRowsForAllowedIDs(table *storage.Table, column string, pos int, values [
 		}
 	}
 
-	for rowID, row := range table.Rows {
-		if pos >= len(row) {
-			continue
-		}
-		cell := row[pos]
+	return func(cell any) bool {
 		matched := false
 		switch c := cell.(type) {
 		case int:
@@ -1133,11 +1156,8 @@ func ragRowsForAllowedIDs(table *storage.Table, column string, pos int, values [
 				}
 			}
 		}
-		if matched {
-			rows = append(rows, rowID)
-		}
+		return matched
 	}
-	return rows, nil
 }
 
 // ragRowsForAllowedIDsScan is the exact O(rows * values) fallback: every cell
@@ -2045,6 +2065,11 @@ func (f *VecSearchFilteredTableFunc) searchCandidates(ctx context.Context, args 
 	}
 	if err := validateVecMaxDistance(a.metric, opts.MaxDistance); err != nil {
 		return nil, nil, "", fmt.Errorf("%s: %w", f.Name(), err)
+	}
+	if table, hits, err := pagedFilteredVectors(ctx, env, a, opts.PreFilter); err != nil {
+		return nil, nil, "", fmt.Errorf("%s: %w", f.Name(), err)
+	} else if table != nil {
+		return table, trimVecDistance(hits, opts.MaxDistance), a.metric, nil
 	}
 	table, tenant, err := ragGetSourceTable(env, a.tableName)
 	if err != nil {

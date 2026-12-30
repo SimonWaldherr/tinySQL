@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -487,9 +488,25 @@ func (b *PagedIndexBackend) indexCatalog(tenant, name string) (*pagedIndexTableM
 	return metadata, nil
 }
 
+type VectorScanFilter = pager.VectorScanFilter
+type VectorPredicate = pager.VectorPredicate
+
+// ResolveUniqueValues returns distinct physical positions in table order.
+// The locator must refer to a single-column unique index.
+func (locator *PagedIndexLocator) ResolveUniqueValues(ctx context.Context, values []any) ([]int64, error) {
+	ids, err := locator.page.ResolveUniqueKeys(ctx, locator.indexRoot, locator.indexName, len(values), len(values), func(dst []byte, i int) []byte {
+		return AppendCanonicalIndexValue(dst, values[i])
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids), nil
+}
+
 // ScanVectorColumn borrows the vector, packed bytes or legacy text for each
 // matching row. Callers must consume the data before their callback returns.
-func (b *PagedIndexBackend) ScanVectorColumn(ctx context.Context, tenant, name string, column, dims int, visit func(int, []float64, []byte, string)) error {
+func (b *PagedIndexBackend) ScanVectorColumn(ctx context.Context, tenant, name string, column, dims int, filter VectorScanFilter, visit func(int, []float64, []byte, string)) error {
 	meta, err := b.indexCatalog(tenant, name)
 	if err != nil {
 		return err
@@ -497,7 +514,7 @@ func (b *PagedIndexBackend) ScanVectorColumn(ctx context.Context, tenant, name s
 	if meta == nil {
 		return fmt.Errorf("scan vectors: no such table %s/%s", tenant, name)
 	}
-	return b.page.ScanVectorColumn(ctx, meta.tableRoot, column, dims, visit)
+	return b.page.ScanVectorColumn(ctx, meta.tableRoot, column, dims, filter, visit)
 }
 
 // ReadTableRows fetches physical row IDs from a stable table in caller order.

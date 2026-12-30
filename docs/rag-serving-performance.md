@@ -12,8 +12,9 @@ columns, ranking algorithms, and persisted index formats are unchanged.
 
 For exact search over a corpus that exceeds RAM, see the
 [read-only paged vector scan](memory-optimization.md#queries-larger-than-memory).
-Each uncached query reads the corpus sequentially. Budget for page reads and
-the largest stored row when sizing a deployment.
+An exact search can check metadata while scanning rows. An explicit list of
+allowed IDs with a compatible unique index can skip unrelated pages.
+Budget for page reads and the largest stored row when sizing a deployment.
 
 ## Cache identity across databases
 
@@ -37,6 +38,12 @@ A request waiting for a concurrent IVF/HNSW build can now leave when its context
 is canceled. This does not cancel another request's build or its waiters.
 
 ### Authorization filters and filtered FTS plans
+
+For flat vector search on a read-only `paged_index` artifact, the engine
+checks the requested ID and equality predicates before computing a score.
+It compares stored integer IDs exactly, even above 2^53. These requests
+bypass the unfiltered query cache. A physical row position is valid only
+for the immutable artifact that supplied it.
 
 Two process-wide caches have separate byte and entry limits. Set these
 environment variables to unsigned decimal byte counts before starting

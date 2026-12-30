@@ -8,9 +8,25 @@ import (
 	"math"
 )
 
+// VectorPredicate tests a single column before the embedding is decoded.
+// EqualText is an optional shortcut for bytewise equality on text cells.
+// Match must also handle values of other storage types in the same column.
+type VectorPredicate struct {
+	Column    int
+	Match     func(any) bool
+	EqualText *string
+}
+
+// VectorScanFilter is private to one scan. Predicates are ANDed in column
+// order. A nil ID list scans the table, an empty list selects no rows.
+type VectorScanFilter struct {
+	Predicates []VectorPredicate
+	RowIDs     []int64 // sorted, unique physical IDs from a stable index
+}
+
 // ScanVectorColumn visits vectors in physical row order. Both slice arguments
 // are borrowed only for the call. A visit must not reenter the backend.
-func (pb *PageBackend) ScanVectorColumn(ctx context.Context, root PageID, column, dims int, visit func(int, []float64, []byte, string)) error {
+func (pb *PageBackend) ScanVectorColumn(ctx context.Context, root PageID, column, dims int, filter VectorScanFilter, visit func(int, []float64, []byte, string)) error {
 	if ctx != nil && ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
@@ -18,10 +34,9 @@ func (pb *PageBackend) ScanVectorColumn(ctx context.Context, root PageID, column
 	defer pb.mu.RUnlock()
 
 	tree := NewBTree(pb.pager, root)
-	scratch := pb.pager.auditOverflowScratch()
 	var vector []float64
 	var scanErr error
-	err := tree.scanRangeWithScratch(RowKey(0), nil, nil, &scratch, func(key, row []byte, _ bool) bool {
+	visitRow := func(key, row []byte, _ bool) bool {
 		if ctx != nil && ctx.Err() != nil {
 			scanErr = context.Cause(ctx)
 			return false
@@ -31,7 +46,7 @@ func (pb *PageBackend) ScanVectorColumn(ctx context.Context, root PageID, column
 			return false
 		}
 		id := int(ParseRowKey(key))
-		tag, payload, err := vectorColumnPayload(row, column)
+		tag, payload, err := vectorColumnPayload(row, column, filter.Predicates)
 		if err != nil {
 			scanErr = fmt.Errorf("read vector row %d: %w", id, err)
 			return false
@@ -56,7 +71,26 @@ func (pb *PageBackend) ScanVectorColumn(ctx context.Context, root PageID, column
 			visit(id, nil, nil, string(payload))
 		}
 		return true
-	})
+	}
+
+	if filter.RowIDs != nil {
+		lookup := btreeLeafLookup{tree: *tree}
+		defer lookup.close()
+		var scratch overflowReadScratch
+		for _, id := range filter.RowIDs {
+			_, err := lookup.visitIndexedRow(id, "vector scan", &scratch, func(row []byte, owned bool) error {
+				visitRow(RowKey(id), row, owned)
+				return scanErr
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	scratch := pb.pager.auditOverflowScratch()
+	err := tree.scanRangeWithScratch(RowKey(0), nil, nil, &scratch, visitRow)
 	if scanErr != nil {
 		return scanErr
 	}
@@ -65,7 +99,7 @@ func (pb *PageBackend) ScanVectorColumn(ctx context.Context, root PageID, column
 
 // Validate field boundaries even after the requested vector. Rows predating
 // a column addition can be shorter than the schema and simply have no match.
-func vectorColumnPayload(data []byte, column int) (byte, []byte, error) {
+func vectorColumnPayload(data []byte, column int, predicates []VectorPredicate) (byte, []byte, error) {
 	if len(data) < 2 {
 		return 0, nil, fmt.Errorf("row data too short")
 	}
@@ -91,6 +125,16 @@ func vectorColumnPayload(data []byte, column int) (byte, []byte, error) {
 				return 0, nil, err
 			}
 		}
+		for len(predicates) != 0 && predicates[0].Column == i {
+			match, err := predicates[0].matches(t, value)
+			if err != nil {
+				return 0, nil, err
+			}
+			if !match {
+				break
+			}
+			predicates = predicates[1:]
+		}
 		if i == column {
 			tag, payload = t, value
 		}
@@ -99,5 +143,21 @@ func vectorColumnPayload(data []byte, column int) (byte, []byte, error) {
 	if off != len(data) {
 		return 0, nil, fmt.Errorf("trailing data after row: %d bytes", len(data)-off)
 	}
+	// A rejected predicate or an absent column leaves a pending check.
+	if len(predicates) != 0 {
+		return tagNil, nil, nil
+	}
 	return tag, payload, nil
+}
+
+func (p VectorPredicate) matches(tag byte, payload []byte) (bool, error) {
+	if p.EqualText != nil && (tag == tagString || tag == tagLongString) {
+		return string(payload) == *p.EqualText, nil
+	}
+	// Keep integer IDs exact even above 2^53. The cell cannot escape the read.
+	cell, err := decodeRowField(tag, payload, false, true)
+	if err != nil {
+		return false, err
+	}
+	return p.Match(cell), nil
 }

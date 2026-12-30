@@ -122,6 +122,8 @@ ORDER BY id DESC LIMIT 10;
 
 Simple queries projecting source columns can scan eligible numeric index
 ranges, fetch candidate rows in batches and recheck the SQL predicate.
+For each X coordinate, the cursor seeks past excluded Y ranges before
+reading their row IDs. Ambiguous key types still go through the SQL filter.
 An optional single ordering column and a limit keep only the best
 `LIMIT + OFFSET` matches. Without a limit the result can still be large.
 Physical row order breaks ties.
@@ -141,10 +143,27 @@ float32 BLOBs, native vectors and legacy text vectors use the existing
 distance metrics. The ranking heap grows with the requested neighbor
 count. A cache hit reuses row IDs and reads just the winning rows.
 
-This path also serves `VEC_TOP_K` and vector-only `RAG_SEARCH` without
-prefilters or context expansion. Writable databases, resident tables,
-hybrid retrieval and IVF/HNSW use the regular paths. These can still
-require memory for the entire table and its derived indexes.
+This path also serves `VEC_TOP_K`, `VEC_SEARCH_FILTERED` and vector-only
+`RAG_SEARCH`. To restrict the candidate set before ranking, use
+`pre_filter.equals`, `pre_filter.allowed_row_ids` or both.
+
+```sql
+SELECT id, _vec_distance
+FROM VEC_SEARCH_FILTERED('chunks', 'embedding', '[1,0,0]', 10,
+  '{"pre_filter":{"id_column":"id","allowed_row_ids":[3,7,9],"equals":{"scope":"local"}}}')
+ORDER BY _vec_rank;
+```
+
+For an eligible single-column unique index on the ID, tinySQL probes
+the keys, sorts the physical row positions and removes duplicates.
+Otherwise it scans the encoded rows and checks the requested fields.
+Every candidate must satisfy all restrictions, including after an index
+lookup. An empty ID array returns no hits. Memory for the ID list and
+its lookup structures grows with the number of supplied IDs.
+
+Writable databases, resident tables, spatial prefilters, context expansion,
+hybrid retrieval and IVF/HNSW use the regular paths. These can still require
+memory for the entire table and its derived indexes.
 
 ### Read-only benchmark
 
@@ -161,7 +180,7 @@ because host load varied.
 | Map window, allocated bytes on first query | 30,250,064 | 1,445,088 |
 | Map window, full table loads | 1 | 0 |
 
-The vector comparison used `08afbf0` and the same benchmark in separate
+The original vector comparison covered `08afbf0` and `cb4998c` in separate
 processes with `GOMEMLIMIT=96MiB`. Each ran three different queries over
 64-dimensional float32 vectors with 256 bytes of text per row. Peak RSS
 includes building the fixture in batches. The Go soft limit can be exceeded
@@ -176,18 +195,71 @@ GOMAXPROCS=2 go test ./internal/engine \
   -run '^$' -bench '^BenchmarkPagedNumericRangeOrdered$' -benchtime=1x -benchmem
 ```
 
+### Filtered vector scans
+
+The next measurements compare the filtered path against `cb4998c` with
+the same cache and Go memory settings as above. Each value is the median
+of three fresh processes per build, with three top-10 queries per process.
+Peak RSS includes the batched import. Each query checks its first hit,
+result count and the membership of all returned IDs.
+
+| Filter and corpus | Peak RSS before → after | CPU per query before → after | Elapsed per query before → after |
+| --- | ---: | ---: | ---: |
+| Text equality, 1 in 128 of 1,000,000 vectors, 64 dimensions | 2,057 → 33.2 MiB | 2,784 → 167 ms | 3,004 → 180 ms |
+| 128 indexed IDs among 65,536 vectors, 384 dimensions | 441 → 33.2 MiB | 359 → 1.28 ms | 494 → 1.62 ms |
+
+Unfiltered scans can reuse the leaf read-ahead buffer. With 65,536 vectors
+of 384 dimensions, allocated bytes per query fell from 239,514 to 119,481.
+Median CPU time rose from 36.6 to 38.5 ms and elapsed time from 73 to
+111 ms. This control used five alternating process pairs with 12 queries
+per process. Elapsed times varied considerably under concurrent host load.
+
+```sh
+TINYSQL_BENCH_MILLION=1 GOMAXPROCS=2 GOMEMLIMIT=96MiB go test ./benchmarks \
+  -run '^$' -bench '^BenchmarkPagedVectorFilter$' -benchtime=3x -benchmem
+GOMAXPROCS=2 GOMEMLIMIT=96MiB go test ./benchmarks \
+  -run '^$' -bench '^BenchmarkPagedVectorAllowedIDs$' -benchtime=3x -benchmem
+GOMAXPROCS=2 GOMEMLIMIT=96MiB go test ./benchmarks \
+  -run '^$' -bench '^BenchmarkPagedVectorSearch$' -benchtime=12x -benchmem
+```
+
+### Indexed map windows
+
+The map window above returns the same 10 IDs across repeated queries.
+Compared with `cb4998c`, the first query read 127 pages instead of 407.
+The reduced set fit the 2 MiB cache. Across 20 identical queries, median
+pager reads per query fell from 351.9 to 6.35 and allocated bytes from
+175,052 to 90,144. The read count includes the first query and measures
+pager activity even when the OS satisfies a read from memory. Moving
+the viewport changes the set of reusable pages.
+
+```sh
+GOMAXPROCS=2 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkPagedNumericRangeOrdered$' -benchtime=20x -benchmem
+```
+
 ### Row-block working memory
 
-With 16,384 IDs and 1 KiB BLOBs, the smaller blocks reduced peak process
+With 16,384 IDs and 1 KiB BLOBs, the smaller blocks in `cb4998c` reduced peak process
 RSS from 115.2 to 62.4 MiB. Read allocations fell from 79.7 to 40.4 MB
 per operation and write allocations from 119.9 to 88.4 MB. Writing more
 blocks took longer in this test, from 62.9 to 80.7 ms. These are medians
 of five alternating process runs per revision with a warm file cache.
 Use a fresh process for each peak RSS measurement.
 
+Reusing a GOB encoder per worker reduced allocations further for
+uncompressed scalar and BLOB data. In seven alternating runs of the
+write-only benchmark, allocated bytes per write fell from 88.4 to
+12.7 MB and peak RSS from 29.6 to 23.4 MiB. The median time dropped
+from 79.8 to 66.4 ms under varying host load. Each block remains an
+independently decodable GOB stream. Compressed blocks, complex cells
+and single-row blocks use a fresh encoder.
+
 ```sh
 GOMAXPROCS=2 GOMEMLIMIT=96MiB go test ./internal/storage \
   -run '^$' -bench '^BenchmarkRowBlockWorkingSet$' -benchtime=10x -benchmem
+GOMAXPROCS=2 GOMEMLIMIT=96MiB go test ./internal/storage \
+  -run '^$' -bench '^BenchmarkRowBlockWorkingSet$/write$' -benchtime=10x -benchmem
 ```
 
 ## Measure allocation and retention separately
