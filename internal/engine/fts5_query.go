@@ -5,7 +5,7 @@ import (
 	"strings"
 	"unicode"
 
-	"golang.org/x/text/unicode/norm"
+	"github.com/SimonWaldherr/tinySQL/internal/ftstext"
 )
 
 // The migration tokenizer keeps short tokens and stop words. Strip combining
@@ -41,7 +41,7 @@ func ftsUnicodeTokens(text string, visit func(string)) {
 	buf.Grow(len(text))
 	start := 0
 	latin := false
-	for _, r := range norm.NFD.String(text) {
+	ftstext.Decompose(text, func(r rune) {
 		switch {
 		case unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.Is(unicode.Co, r):
 			buf.WriteRune(unicode.ToLower(r))
@@ -54,7 +54,7 @@ func ftsUnicodeTokens(text string, visit func(string)) {
 			visit(buf.String()[start:])
 			start = buf.Len()
 		}
-	}
+	})
 	if buf.Len() > start {
 		visit(buf.String()[start:])
 	}

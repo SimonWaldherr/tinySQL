@@ -10,6 +10,7 @@ import (
 
 	"github.com/SimonWaldherr/tinySQL/internal/engine"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
+	"golang.org/x/crypto/argon2"
 )
 
 // DBHealth describes database lifecycle, storage, scheduler, and recovery state.
@@ -200,7 +201,8 @@ func NewEncryptor(key []byte) (*Encryptor, error) {
 //	    Mode: tinysql.ModeDisk, Path: "./data", EncryptionKey: key,
 //	})
 func DeriveKeyFromPassphrase(passphrase string, salt []byte) []byte {
-	return storage.DeriveKeyFromPassphrase(passphrase, salt)
+	// Keep the cost parameters stable so existing databases remain readable.
+	return argon2.IDKey([]byte(passphrase), salt, 1, 64*1024, 4, EncryptionKeySize)
 }
 
 // NewEncryptionSalt returns a fresh, cryptographically random salt for

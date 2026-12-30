@@ -10,7 +10,7 @@ import (
 	"syscall/js"
 	"time"
 
-	tsql "github.com/SimonWaldherr/tinySQL"
+	"github.com/SimonWaldherr/tinySQL/internal/engine"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 	"github.com/SimonWaldherr/tinySQL/internal/wasmbridge"
 )
@@ -29,7 +29,7 @@ var (
 	transactionDB *storage.DB
 	wasmTenant    = "default"
 	wasmConnected bool
-	queryCache    = tsql.NewQueryCache(wasmQueryCacheSize)
+	queryCache    = engine.NewQueryCache(wasmQueryCacheSize)
 )
 
 // apiResult builds the standardized API response shape as a plain
@@ -166,7 +166,7 @@ func wasmTenantFromDSN(dsn string) (string, error) {
 	return tenant, nil
 }
 
-func executeWASMStatement(sqlText string) (*tsql.ResultSet, error) {
+func executeWASMStatement(sqlText string) (*engine.ResultSet, error) {
 	source := currentStorageDB()
 	if source == nil {
 		return nil, fmt.Errorf("database not opened")
@@ -175,7 +175,7 @@ func executeWASMStatement(sqlText string) (*tsql.ResultSet, error) {
 	if err != nil {
 		return nil, err
 	}
-	return tsql.ExecuteCompiled(ctx, source, wasmTenant, compiled)
+	return compiled.Execute(ctx, source, wasmTenant)
 }
 
 // jsOpen opens a database connection
@@ -308,7 +308,7 @@ func jsQuery(this js.Value, args []js.Value) any {
 		return queryResultMap(nil, nil, err.Error(), 0, 0)
 	}
 	if resultSet == nil {
-		resultSet = &tsql.ResultSet{}
+		resultSet = &engine.ResultSet{}
 	}
 
 	// Prepare result rows
@@ -408,12 +408,12 @@ func convertValue(val any) any {
 	}
 }
 
-func resultRowsAffected(result *tsql.ResultSet) int {
+func resultRowsAffected(result *engine.ResultSet) int {
 	if result == nil || len(result.Rows) == 0 {
 		return 0
 	}
 	for _, key := range []string{"updated", "deleted"} {
-		if value, ok := tsql.GetVal(result.Rows[0], key); ok {
+		if value, ok := result.Rows[0][key]; ok {
 			switch n := value.(type) {
 			case int:
 				return n

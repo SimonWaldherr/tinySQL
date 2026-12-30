@@ -164,7 +164,25 @@ GOOS=js GOARCH=wasm go list -tags=tinysql_minimal -deps ./cmd/wasm_browser
 The public `tiles` package uses `internal/tileartifact` directly. Keep
 the general file importer and its YAML, TOML and text codecs outside
 this path. The optional SQLite driver is selected with `-tags=sqliteimport`.
-The SQL engine still uses Unicode normalization for full-text search.
+The browser and Node entry points use the SQL engine directly. The public
+Go API provides Argon2id passphrase derivation. Storage accepts the derived
+key, so the engine and WASM commands can omit Argon2 and BLAKE2b.
+Run `make wasm-smoke` to check the package graphs and execute both WASM
+profiles under Node.
+
+FTS5 streams canonical Unicode decompositions into the tokenizer. The
+`golang.org/x/text` module supplies the generation data and the test
+reference. After updating it or changing the Go Unicode version, run
+
+```bash
+go generate ./internal/ftstext
+go test ./internal/ftstext
+go test -run '^$' -bench '^BenchmarkFTS5UnicodeTokens$' -benchmem ./internal/engine
+```
+
+Commit the generated table with the change. Normal builds use the checked-in
+table and require no generation step. Invalid UTF-8 bytes act as separators,
+so a malformed byte cannot suppress normalization of the next valid letter.
 
 ### Nested module dependencies
 

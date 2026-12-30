@@ -22,6 +22,12 @@ async function main() {
   const db = globalThis.tinySQL;
   assert.ok(db, 'WASM API must become ready');
   success(db.open('mem://?tenant=integration'));
+  success(db.exec('CREATE TABLE places (name TEXT)'));
+  success(db.exec("INSERT INTO places VALUES ('Hôtel'), ('한글'), ('Αθήνα')"));
+  for (const [query, name] of [['hotel', 'Hôtel'], ['한글', '한글'], ['Αθη\u0301να', 'Αθήνα']]) {
+    const matches = db.query(`SELECT name FROM FTS5_SEARCH('places','${query}',5,'name')`);
+    assert.deepEqual(success(matches).rows, [[name]]);
+  }
   success(db.exec('CREATE TABLE items (id INT PRIMARY KEY, label TEXT, active BOOL)'));
   for (let id = 0; id < 200; id++) {
     success(db.exec(`INSERT INTO items VALUES (${id}, 'item_${id}', ${id % 2 === 0})`));

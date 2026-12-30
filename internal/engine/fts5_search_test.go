@@ -228,3 +228,24 @@ func TestFTS5TermUnionRanking(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkFTS5UnicodeTokens(b *testing.B) {
+	for _, tc := range []struct{ name, text string }{
+		{"Latin", "München Köln Rhône-Alpes École São Paulo "},
+		{"Mixed", "Hôtel ΕΛΛΆΔΑ 東京 제주도 한글 Ко́фе "},
+		{"Decomposed", "Cafe\u0301 re\u0301sume\u0301 Ha\u0308user "},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			text := strings.Repeat(tc.text, 200)
+			b.SetBytes(int64(len(text)))
+			b.ReportAllocs()
+			count := 0
+			for b.Loop() {
+				ftsUnicodeTokens(text, func(token string) { count += len(token) })
+			}
+			if count == 0 {
+				b.Fatal("no tokens")
+			}
+		})
+	}
+}

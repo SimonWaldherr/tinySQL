@@ -9,13 +9,6 @@
 // encryption at rest a side benefit of the same tamper-detection property
 // the audit log provides for statement history, applied to the data
 // files themselves.
-//
-// Why Argon2id for passphrase-based keys: PBKDF2 (also available in
-// golang.org/x/crypto) is checkable purely with CPU, which makes brute-force
-// guessing cheap on GPUs/ASICs at scale. Argon2id is memory-hard — an
-// attacker also needs the configured amount of RAM per guess, which is the
-// current best-practice recommendation (OWASP, and the Password Hashing
-// Competition it won) for deriving a key from a human-chosen passphrase.
 package storage
 
 import (
@@ -25,8 +18,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-
-	"golang.org/x/crypto/argon2"
 )
 
 // EncryptionKeySize is the required AES-256 key size in bytes.
@@ -34,20 +25,6 @@ const EncryptionKeySize = 32
 
 // EncryptionSaltSize is the recommended salt size for DeriveKeyFromPassphrase.
 const EncryptionSaltSize = 16
-
-// DeriveKeyFromPassphrase derives a 32-byte AES-256 key from a passphrase
-// using Argon2id. salt must be a fixed, persisted value of at least
-// EncryptionSaltSize bytes (see NewEncryptionSalt) — reusing a random salt
-// on every call would derive a different key each time and permanently
-// lock the caller out of data encrypted under the previous key.
-//
-// The cost parameters (time=1, memory=64 MiB, threads=4) follow OWASP's
-// Argon2id baseline recommendation: expensive enough to resist large-scale
-// offline guessing, cheap enough to run once at database-open time rather
-// than per-operation.
-func DeriveKeyFromPassphrase(passphrase string, salt []byte) []byte {
-	return argon2.IDKey([]byte(passphrase), salt, 1, 64*1024, 4, EncryptionKeySize)
-}
 
 // NewEncryptionSalt returns a fresh, cryptographically random salt sized
 // for DeriveKeyFromPassphrase. Persist it (e.g. in the backend's manifest)
