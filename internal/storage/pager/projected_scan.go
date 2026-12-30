@@ -14,9 +14,13 @@ type RowProjection struct {
 	Width     int
 	HasUnique bool
 	Columns   []bool
-	RowIDs    []int64
-	FirstID   int            // inclusive lower bound for sequential scans
-	Cursor    *RowScanWindow // optional private scratch across small sequential batches
+	// FilterColumns is the subset of Columns needed by Filter. Other
+	// selected cells can wait until the predicate has accepted the row.
+	FilterColumns []bool
+	Filter        func([]any) (bool, error)
+	RowIDs        []int64
+	FirstID       int            // inclusive lower bound for sequential scans
+	Cursor        *RowScanWindow // optional private scratch across small sequential batches
 }
 
 // RowScanWindow carries verified, immutable leaf data across cursor batches.
@@ -50,12 +54,24 @@ func (pb *PageBackend) ScanProjectedRows(ctx context.Context, scan RowProjection
 	}
 	row := make([]any, scan.Width)
 	exact := pb.config.CompactIntegerRows || scan.HasUnique
+	var pending deferredFields
+	if scan.Filter != nil {
+		pending.filter = scan.FilterColumns
+	}
 	consume := func(id int, data []byte) (bool, error) {
 		if ctx != nil && ctx.Err() != nil {
 			return false, context.Cause(ctx)
 		}
-		if err := decodeProjectedRow(data, row, scan.Columns, exact); err != nil {
+		if err := pending.decode(data, row, scan.Columns, exact); err != nil {
 			return false, fmt.Errorf("read row %d: %w", id, err)
+		}
+		if scan.Filter != nil {
+			if match, err := scan.Filter(row); !match || err != nil {
+				return true, err
+			}
+			if err := pending.finish(data, row, exact); err != nil {
+				return false, fmt.Errorf("read row %d: %w", id, err)
+			}
 		}
 		return visit(id, row)
 	}
@@ -95,10 +111,39 @@ func (pb *PageBackend) ScanProjectedRows(ctx context.Context, scan RowProjection
 }
 
 func decodeProjectedRow(data []byte, row []any, columns []bool, exactIntegers bool) error {
+	var d deferredFields
+	return d.decode(data, row, columns, exactIntegers)
+}
+
+// Keep offsets only, so a rejected row cannot retain its overflow buffer.
+// Validate the full framing and any documents before evaluating the filter.
+type deferredFields struct {
+	filter []bool
+	cells  []fieldOffset
+}
+
+type fieldOffset struct {
+	column, start, end int
+	tag                byte
+}
+
+func (d *deferredFields) finish(data []byte, row []any, exactIntegers bool) error {
+	for _, field := range d.cells {
+		value, err := decodeRowField(field.tag, data[field.start:field.end:field.end], false, exactIntegers)
+		if err != nil {
+			return fmt.Errorf("column %d: %w", field.column, err)
+		}
+		row[field.column] = value
+	}
+	return nil
+}
+
+func (d *deferredFields) decode(data []byte, row []any, columns []bool, exactIntegers bool) error {
 	if len(data) < 2 {
 		return fmt.Errorf("row data too short")
 	}
 	clear(row)
+	d.cells = d.cells[:0]
 	off := 2
 	for i := range int(binary.LittleEndian.Uint16(data)) {
 		if off >= len(data) {
@@ -111,6 +156,10 @@ func decodeProjectedRow(data []byte, row []any, columns []bool, exactIntegers bo
 		}
 		off = next
 		want := i < len(row) && (columns == nil || i < len(columns) && columns[i])
+		if want && i < len(d.filter) && !d.filter[i] && tag != tagJSON && tag != tagBSON {
+			d.cells = append(d.cells, fieldOffset{i, next - len(payload), next, tag})
+			continue
+		}
 		if want || tag == tagJSON || tag == tagBSON {
 			value, err := decodeRowField(tag, payload, false, exactIntegers)
 			if err != nil {

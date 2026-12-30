@@ -83,6 +83,7 @@ func buildSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (
 				source.setPoint(plan, idx, values, residual)
 			} else if r, found := selectRangeIndexWithBounds(metadata, colIndex, s.Where, pagedSQLRangeBounds); found {
 				source.setRange(plan, r)
+				plan.orderedIndexPage = pagedRangeInOrder(plan, r)
 			} else {
 				plan.scanType = "PAGED TABLE SCAN"
 			}

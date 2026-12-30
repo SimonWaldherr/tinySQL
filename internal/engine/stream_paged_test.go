@@ -209,6 +209,55 @@ func TestPagedScalarRespectsFilterAndBounds(t *testing.T) {
 	}
 }
 
+func TestPagedUniqueStreamProjection(t *testing.T) {
+	const size = 512 << 10
+	db, _ := pagedScanFixture(t, 4, size)
+	// The output and residual predicate both need fields after the large BLOB.
+	stmt := mustParse("SELECT id, score*2 AS points, tag FROM features WHERE id=3 AND tile=1 AND name='land'")
+	stream, err := ExecuteStream(t.Context(), db, "default", stmt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if !stream.Next() {
+		t.Fatalf("missing projected row: %v", stream.Err())
+	}
+	row := stream.Row()
+	if expectAsInt(t, row["id"]) != 3 || expectAsInt(t, row["points"]) != 2 || row["tag"].([]byte)[0] != 1 {
+		t.Fatalf("unexpected row: %v", row)
+	}
+	if stream.Next() || stream.Err() != nil || stream.Stats().RowsScanned != 1 {
+		t.Fatalf("expected one point read: %+v, %v", stream.Stats(), stream.Err())
+	}
+
+	for _, tc := range []struct {
+		query string
+		size  int
+	}{
+		{"SELECT tag FROM features WHERE id=3 AND tile=0", 0},
+		{"SELECT tag FROM features WHERE id=3 AND tile=1", 1},
+		{"SELECT tag FROM features WHERE id=3 LIMIT 1 OFFSET 1", 0},
+		{"SELECT payload FROM features WHERE id=3", size},
+	} {
+		stream, result, err := SelectForStreaming(mustParse(tc.query)).ExecuteOrRow(t.Context(), db, "default")
+		if stream != nil {
+			stream.Close()
+			t.Fatalf("%s: expected synchronous lookup", tc.query)
+		}
+		value, found, _ := result.ScalarValue()
+		if err != nil || result.Err != nil || found != (tc.size != 0) {
+			t.Fatalf("%s: found=%v err=%v row error=%v", tc.query, found, err, result.Err)
+		}
+		if found && (!result.OwnsScalar || len(value.([]byte)) != tc.size || value.([]byte)[0] != 1) {
+			t.Fatalf("%s: missing owned BLOB", tc.query)
+		}
+		result.ReleaseRow()
+	}
+	if stats := db.BackendStats(); stats.LoadCount != 0 || stats.PinnedPages != 0 {
+		t.Fatalf("unexpected table load or pin: %+v", stats)
+	}
+}
+
 func TestExecuteStreamPagedCancellationStopsBlockedConsumer(t *testing.T) {
 	db := openReadOnlyPagedStreamDB(t, 256)
 	ctx, cancel := context.WithCancel(context.Background())

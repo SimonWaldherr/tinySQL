@@ -68,6 +68,7 @@ const pagedIndexFilename = "tinysql.pages"
 type IOProfile = pager.IOProfile
 
 const (
+	IOProfileAuto    = pager.IOProfileAuto
 	IOProfileDefault = pager.IOProfileDefault
 	IOProfileHDD     = pager.IOProfileHDD
 	IOProfileSSD     = pager.IOProfileSSD
@@ -409,6 +410,7 @@ func (b *PagedIndexBackend) Stats() BackendStats {
 	}
 	return BackendStats{
 		Mode:            ModePagedIndex,
+		IOProfile:       stats.IOProfile,
 		DiskUsedBytes:   size,
 		MemoryUsedBytes: int64(stats.CachedPages+stats.TransientFrames)*int64(stats.PageSize) + b.pool.GetMemoryUsage(),
 		// MaxMemoryBytes is a backend-wide budget shared by the pager and the
@@ -531,6 +533,14 @@ func (b *PagedIndexBackend) ScanProjectedRows(ctx context.Context, tenant, name 
 	return b.ScanProjectedRowsFrom(ctx, tenant, name, 0, columns, visit)
 }
 
+// ScanFilteredRows defers decoding selected values outside filterColumns
+// until filter accepts the row. Both callbacks borrow the same row.
+func (b *PagedIndexBackend) ScanFilteredRows(ctx context.Context, tenant, name string, columns, filterColumns []bool, filter func([]any) (bool, error), visit func(int, []any) (bool, error)) error {
+	return b.visitProjectedRows(ctx, tenant, name, pager.RowProjection{
+		Columns: columns, FilterColumns: filterColumns, Filter: filter,
+	}, visit)
+}
+
 // ScanProjectedRowsFrom seeks to the first physical ID at or above firstID.
 // A stream can resume at the previous ID plus one without decoding it again.
 func (b *PagedIndexBackend) ScanProjectedRowsFrom(ctx context.Context, tenant, name string, firstID int, columns []bool, visit func(int, []any) (bool, error)) error {
@@ -643,6 +653,15 @@ func (locator *PagedIndexLocator) LookupUniqueRow(key []byte) ([]any, bool, erro
 		return nil, false, errors.New("paged index locator is unavailable")
 	}
 	return locator.page.LookupUniqueIndexRowByRoot(locator.tableRoot, locator.indexRoot, locator.indexName, key)
+}
+
+// LookupProjectedUniqueRow returns an owned row with unrequested fields left
+// nil. A nil mask selects every column.
+func (locator *PagedIndexLocator) LookupProjectedUniqueRow(ctx context.Context, key []byte, columns []bool) ([]any, bool, error) {
+	if locator == nil || locator.page == nil {
+		return nil, false, errors.New("paged index locator is unavailable")
+	}
+	return locator.page.LookupProjectedUniqueIndexRowByRoot(ctx, locator.tableRoot, locator.indexRoot, locator.indexName, key, columns)
 }
 
 // LookupUniqueColumn performs an exact seek through a unique index and

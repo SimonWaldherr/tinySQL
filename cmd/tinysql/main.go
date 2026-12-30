@@ -24,6 +24,7 @@ import (
 	tsql "github.com/SimonWaldherr/tinySQL"
 	"github.com/SimonWaldherr/tinySQL/exporter"
 	"github.com/SimonWaldherr/tinySQL/internal/engine"
+	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
 // Version is replaced at build time, for example with:
@@ -314,7 +315,7 @@ type storageFlagValues struct {
 func addStorageFlags(fs *flag.FlagSet) storageFlagValues {
 	return storageFlagValues{
 		mode:          fs.String("storage", "auto", "Storage backend: auto|memory|wal|disk|json|index|hybrid|advanced_wal|paged_index|sqlite"),
-		ioProfile:     fs.String("io-profile", "default", "I/O profile for paged_index (default|hdd|ssd|nvme|network)"),
+		ioProfile:     fs.String("io-profile", "auto", "I/O profile for paged_index (auto|default|hdd|ssd|nvme|network)"),
 		readOnly:      fs.Bool("read-only", false, "Reject mutating SQL statements"),
 		memoryLimit:   fs.String("memory-limit", "", "Cache limit for hybrid, index or paged_index storage (for example 256MiB)"),
 		walSync:       fs.String("wal-sync", "full", "WAL durability: full|normal"),
@@ -339,7 +340,7 @@ func (f storageFlagValues) options() (cliStorageOptions, error) {
 			return cliStorageOptions{}, err
 		}
 	}
-	if profile != tsql.IOProfileDefault && backend != tsql.ModePagedIndex {
+	if profile != tsql.IOProfileAuto && profile != tsql.IOProfileDefault && backend != tsql.ModePagedIndex {
 		return cliStorageOptions{}, errors.New("-io-profile requires -storage paged_index")
 	}
 	walSync, err := tsql.ParseWALSyncMode(*f.walSync)
@@ -436,11 +437,14 @@ func (r *Repl) Run(ctx context.Context) error {
 func (r *Repl) run(ctx context.Context, input io.Reader, sigChan <-chan os.Signal) error {
 	fmt.Fprintf(r.out, "TinySQL version %s (mimicking sqlite3)\n", versionString())
 	fmt.Fprintf(r.out, "Enter \".help\" for usage hints.\n")
-	if r.savePath == "" {
-		fmt.Fprintln(r.out, "Connected to: :memory:")
-	} else {
-		fmt.Fprintf(r.out, "Connected to: %s\n", r.savePath)
+	path := r.savePath
+	if cfg := r.db.Config(); path == "" && cfg != nil {
+		path = cfg.Path
 	}
+	if path == "" {
+		path = ":memory:"
+	}
+	fmt.Fprintf(r.out, "Connected to: %s\n", path)
 
 	scanner := bufio.NewScanner(input)
 	scanner.Buffer(nil, 10<<20)
@@ -868,35 +872,40 @@ func countTables(ctx context.Context, out io.Writer, db *tsql.DB, tenant string,
 
 // showStats displays database-level statistics.
 func showStats(out io.Writer, db *tsql.DB, tenant string) error {
-	tables := db.ListTables(tenant)
-	totalTables := len(tables)
-	totalRows := 0
-	totalCols := 0
-	ctx := context.Background()
-
-	for _, t := range tables {
-		tbl, err := db.Get(tenant, t.Name)
+	var totalTables, totalCols int
+	var totalRows int64
+	paged, _ := db.Backend().(*storage.PagedIndexBackend)
+	if paged != nil && paged.IsReadOnly() {
+		// The immutable catalog has exact counts. ListTables would load every row.
+		names, err := paged.ListTableNames(tenant)
 		if err != nil {
-			continue
+			return err
 		}
-		totalCols += len(tbl.Cols)
-
-		stmt, _ := tsql.ParseSQL(fmt.Sprintf("SELECT COUNT(*) AS cnt FROM %s", t.Name))
-		if stmt != nil {
-			rs, err := tsql.Execute(ctx, db, tenant, stmt)
-			if err == nil && rs != nil && len(rs.Rows) > 0 {
-				if v, ok := rs.Rows[0]["cnt"]; ok {
-					switch n := v.(type) {
-					case int:
-						totalRows += n
-					case int64:
-						totalRows += int(n)
-					case float64:
-						totalRows += int(n)
-					}
-				}
+		totalTables = len(names)
+		for _, name := range names {
+			table, err := paged.IndexMetadata(tenant, name)
+			if err != nil {
+				return err
 			}
+			if table == nil {
+				return fmt.Errorf("missing catalog metadata for table %q", name)
+			}
+			rows, err := paged.TableRowCount(tenant, name)
+			if err != nil {
+				return err
+			}
+			totalCols += len(table.Cols)
+			totalRows += rows
 		}
+	} else {
+		db.LockContentForRead()
+		tables := db.ListTables(tenant)
+		totalTables = len(tables)
+		for _, table := range tables {
+			totalCols += len(table.Cols)
+			totalRows += int64(len(table.Rows))
+		}
+		db.UnlockContentForRead()
 	}
 
 	fmt.Fprintf(out, "Database Statistics:\n")
@@ -904,6 +913,9 @@ func showStats(out io.Writer, db *tsql.DB, tenant string) error {
 	fmt.Fprintf(out, "  Tables:       %d\n", totalTables)
 	fmt.Fprintf(out, "  Columns:      %d\n", totalCols)
 	fmt.Fprintf(out, "  Total rows:   %d\n", totalRows)
+	if paged != nil {
+		fmt.Fprintf(out, "  I/O profile:  %s\n", db.BackendStats().IOProfile)
+	}
 	return nil
 }
 

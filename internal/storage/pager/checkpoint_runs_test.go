@@ -154,10 +154,10 @@ func TestCheckpointFailedRunCanRetry(t *testing.T) {
 // iteration reuses the same 2 MiB of committed pages on the local filesystem.
 func BenchmarkCheckpointPageRuns(b *testing.B) {
 	const count = 256
-	for _, profile := range []IOProfile{IOProfileDefault, IOProfileHDD, IOProfileSSD, IOProfileNVMe, IOProfileNetwork} {
+	for _, profile := range []IOProfile{IOProfileAuto, IOProfileDefault, IOProfileHDD, IOProfileSSD, IOProfileNVMe, IOProfileNetwork} {
 		name := string(profile)
-		if name == "" {
-			name = "default"
+		if profile == IOProfileAuto {
+			name = "auto"
 		}
 		b.Run(name, func(b *testing.B) {
 			p, _ := stageCheckpointRun(b, PagerConfig{IOProfile: profile}, count)

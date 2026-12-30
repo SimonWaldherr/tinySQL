@@ -136,7 +136,7 @@ func parseDSN(dsn string) (cfg, error) {
 		if c.compactIntegerRows {
 			return c, fmt.Errorf("tinysql: compact_integer_rows requires mode=paged_index and a file path")
 		}
-		if c.ioProfile != storage.IOProfileDefault {
+		if c.ioProfile != storage.IOProfileAuto && c.ioProfile != storage.IOProfileDefault {
 			return c, fmt.Errorf("tinysql: io_profile requires mode=paged_index and a file path")
 		}
 	}

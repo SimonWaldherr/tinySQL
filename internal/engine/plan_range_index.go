@@ -76,14 +76,14 @@ func (r rangeTerm) bounded() bool { return !r.lo.Absent || !r.hi.Absent }
 //
 // Only AND is descended. Under OR a term does not constrain the result, so
 // treating it as a bound would drop rows.
-func collectRangeTerms(expr Expr, colIndex map[string]int, out map[int]*rangeTerm) {
+func collectRangeTerms(expr Expr, table *storage.Table, colIndex map[string]int, out map[int]*rangeTerm) {
 	b, ok := expr.(*Binary)
 	if !ok {
 		return
 	}
 	if b.Op == "AND" {
-		collectRangeTerms(b.Left, colIndex, out)
-		collectRangeTerms(b.Right, colIndex, out)
+		collectRangeTerms(b.Left, table, colIndex, out)
+		collectRangeTerms(b.Right, table, colIndex, out)
 		return
 	}
 	// An equality is not a range bound. Recording an empty term for it would
@@ -96,11 +96,11 @@ func collectRangeTerms(expr Expr, colIndex map[string]int, out map[int]*rangeTer
 	// operator, so both spellings are recognized.
 	op := b.Op
 	ref, refOK := b.Left.(*VarRef)
-	lit, litOK := b.Right.(*Literal)
-	if !refOK || !litOK {
+	operand := b.Right
+	if !refOK {
 		ref, refOK = b.Right.(*VarRef)
-		lit, litOK = b.Left.(*Literal)
-		if !refOK || !litOK {
+		operand = b.Left
+		if !refOK {
 			return
 		}
 		switch op {
@@ -121,6 +121,30 @@ func collectRangeTerms(expr Expr, colIndex map[string]int, out map[int]*rangeTer
 	if !found {
 		return
 	}
+	var value any
+	if lit, ok := operand.(*Literal); ok {
+		value = lit.Val
+	} else {
+		// A sign is a separate AST node. Generic comparisons involving
+		// NaN, decimals or mixed types can differ from an index walk.
+		n, ok := signedNumericLiteral(operand)
+		if !ok {
+			return
+		}
+		key, ok := signedIntegerKey(n)
+		if !ok {
+			return
+		}
+		if len(table.Rows) == 0 {
+			col := table.Cols[pos]
+			if col.Type != storage.IntType || col.Affinity != storage.AffinityDefault {
+				return
+			}
+		} else if !numericColumnIsIntegerOrNull(table, pos) {
+			return
+		}
+		value = key
+	}
 	term, exists := out[pos]
 	if !exists {
 		t := newRangeTerm()
@@ -129,13 +153,13 @@ func collectRangeTerms(expr Expr, colIndex map[string]int, out map[int]*rangeTer
 	}
 	switch op {
 	case ">":
-		term.tightenLower(lit.Val, false)
+		term.tightenLower(value, false)
 	case ">=":
-		term.tightenLower(lit.Val, true)
+		term.tightenLower(value, true)
 	case "<":
-		term.tightenUpper(lit.Val, false)
+		term.tightenUpper(value, false)
 	case "<=":
-		term.tightenUpper(lit.Val, true)
+		term.tightenUpper(value, true)
 	}
 }
 
@@ -168,7 +192,7 @@ func selectRangeIndexWithBounds(table *storage.Table, colIndex map[string]int, w
 	}
 
 	ranges := make(map[int]*rangeTerm)
-	collectRangeTerms(where, colIndex, ranges)
+	collectRangeTerms(where, table, colIndex, ranges)
 	if len(ranges) == 0 {
 		return nil, false
 	}

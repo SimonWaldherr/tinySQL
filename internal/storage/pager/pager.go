@@ -355,6 +355,7 @@ type PagerConfig struct {
 
 // Pager manages page-level I/O, WAL, buffer pool, and free-list.
 type Pager struct {
+	profile  IOProfile
 	limits   ioLimits
 	mu       sync.RWMutex
 	file     *os.File
@@ -469,6 +470,10 @@ func OpenPager(cfg PagerConfig) (*Pager, error) {
 		maxCachePages = int(min(pages, int64(^uint(0)>>1)))
 	}
 	p.pool = newPageBufferPool(maxCachePages, cfg.ReadOnly)
+	if profile == IOProfileAuto {
+		profile = detectIOProfile(f)
+	}
+	p.profile = profile
 	p.limits = profileLimits(profile, p.pageSize, p.pool.maxPages)
 	if cfg.ArtifactBuild && profile == IOProfileDefault {
 		// Keep the original private builder batch for all stored page sizes.

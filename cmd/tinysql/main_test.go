@@ -199,11 +199,57 @@ func TestShowStats(t *testing.T) {
 		t.Fatalf("showStats: %v", err)
 	}
 	out := buf.String()
-	if !strings.Contains(out, "Tables:") {
-		t.Errorf("expected 'Tables:' in output, got:\n%s", out)
+	if !strings.Contains(out, "Tables:       2\n") || !strings.Contains(out, "Total rows:   3\n") || strings.Contains(out, "I/O profile:") {
+		t.Errorf("unexpected memory database stats:\n%s", out)
 	}
-	if !strings.Contains(out, "Total rows:") {
-		t.Errorf("expected 'Total rows:' in output, got:\n%s", out)
+}
+
+func TestPagedStatsUseCatalog(t *testing.T) {
+	path := t.TempDir()
+	db, _, err := openDatabaseWithOptions(path, cliStorageOptions{Mode: "paged_index"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		"CREATE TABLE readings (id INT, value TEXT)",
+		"INSERT INTO readings VALUES (1, 'one'), (2, 'two')",
+		"CREATE TABLE empty_data (id INT)",
+	} {
+		if _, err := tsql.ExecSQL(t.Context(), db, "default", query); err != nil {
+			db.Close()
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, profile := range []tsql.IOProfile{tsql.IOProfileAuto, tsql.IOProfileDefault, tsql.IOProfileHDD} {
+		t.Run(fmt.Sprintf("profile=%q", profile), func(t *testing.T) {
+			db, _, err := openDatabaseWithOptions(path, cliStorageOptions{
+				Mode: "paged_index", ReadOnly: true, MemoryLimit: 64 << 10, IOProfile: profile,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var out bytes.Buffer
+			repl := NewRepl(db, &Config{Tenant: "default"}, "", &out)
+			if err := repl.run(t.Context(), strings.NewReader(".stats\n.quit\n"), nil); err != nil {
+				t.Fatal(err)
+			}
+			stats := db.BackendStats()
+			if stats.LoadCount != 0 || stats.PinnedPages != 0 {
+				t.Fatalf(".stats loaded a table or retained pages: %+v", stats)
+			}
+			if stats.IOProfile == tsql.IOProfileAuto || (profile != tsql.IOProfileAuto && stats.IOProfile != profile) {
+				t.Fatalf("effective profile %q for setting %q", stats.IOProfile, profile)
+			}
+			for _, line := range []string{"Connected to: " + path, "Tables:       2", "Columns:      3", "Total rows:   2", "I/O profile:  " + string(stats.IOProfile)} {
+				if !strings.Contains(out.String(), line+"\n") {
+					t.Errorf("missing %q in .stats:\n%s", line, out.String())
+				}
+			}
+		})
 	}
 }
 
@@ -724,6 +770,18 @@ func TestStorageIOProfile(t *testing.T) {
 			t.Fatal(err)
 		}
 		return flags.options()
+	}
+	for _, tc := range []struct {
+		args []string
+		want tsql.IOProfile
+	}{
+		{[]string{"-storage", "paged_index"}, tsql.IOProfileAuto},
+		{[]string{"-storage", "paged_index", "-io-profile", "auto"}, tsql.IOProfileAuto},
+		{[]string{"-storage", "paged_index", "-io-profile", "default"}, tsql.IOProfileDefault},
+	} {
+		if opts, err := parse(tc.args...); err != nil || opts.IOProfile != tc.want {
+			t.Errorf("%v profile = %q, err = %v, want %q", tc.args, opts.IOProfile, err, tc.want)
+		}
 	}
 	for _, args := range [][]string{
 		{"-io-profile", "hdd"},

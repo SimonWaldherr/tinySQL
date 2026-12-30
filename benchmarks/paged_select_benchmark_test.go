@@ -87,6 +87,10 @@ func BenchmarkPagedWideRows(b *testing.B) {
 }
 
 func buildWideRows(b *testing.B, count int) string {
+	return buildWideTable(b, count, false)
+}
+
+func buildWideTable(b *testing.B, count int, indexed bool) string {
 	b.Helper()
 	dir := b.TempDir()
 	builder, err := storage.OpenPagedArtifactBuilder(dir, 8<<20, 0)
@@ -94,15 +98,34 @@ func buildWideRows(b *testing.B, count int) string {
 		b.Fatal(err)
 	}
 	defer builder.Close()
+	b.Logf("automatic I/O profile on the fixture volume: %s", builder.BackendStats().IOProfile)
 	table := storage.NewTable("features", []storage.Column{
 		{Name: "id", Type: storage.IntType},
 		{Name: "payload", Type: storage.BlobType},
 		{Name: "tile", Type: storage.IntType},
 		{Name: "score", Type: storage.IntType},
 	}, false)
+	if indexed {
+		if err := table.CreateSecondaryIndex("by_id", []string{"id"}, true); err != nil {
+			b.Fatal(err)
+		}
+	}
 	if err := builder.Backend().SaveTable("default", table); err != nil {
 		b.Fatal(err)
 	}
+	wideRowBatches(count, func(block [][]any) {
+		if ok, err := builder.AppendRowsFast("default", table.Name, block); !ok || err != nil {
+			b.Fatalf("append: %t %v", ok, err)
+		}
+	})
+	if err := builder.Close(); err != nil {
+		b.Fatal(err)
+	}
+	return dir
+}
+
+// Both database builders consume the same rows, reusing one batch of BLOBs.
+func wideRowBatches(count int, consume func([][]any)) {
 	rows := make([][]any, 1024)
 	for i := range rows {
 		rows[i] = []any{nil, make([]byte, 1024), i % 16, nil}
@@ -114,12 +137,6 @@ func buildWideRows(b *testing.B, count int) string {
 			row[0], row[3] = id, id/64
 			binary.LittleEndian.PutUint64(row[1].([]byte), uint64(id))
 		}
-		if ok, err := builder.AppendRowsFast("default", table.Name, block); !ok || err != nil {
-			b.Fatalf("append: %t %v", ok, err)
-		}
+		consume(block)
 	}
-	if err := builder.Close(); err != nil {
-		b.Fatal(err)
-	}
-	return dir
 }

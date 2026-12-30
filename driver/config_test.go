@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	tinysql "github.com/SimonWaldherr/tinySQL"
 )
 
 func TestDefaultOpenConfigDSN(t *testing.T) {
@@ -111,8 +113,14 @@ func TestOpenConfigIOProfile(t *testing.T) {
 	}
 	cfg.IOProfile = "default"
 	dsn, err = cfg.DSN()
-	if err != nil || strings.Contains(dsn, "io_profile") {
-		t.Fatalf("default DSN = %q, err = %v", dsn, err)
+	if err != nil || !strings.Contains(dsn, "io_profile=default") {
+		t.Fatalf("fixed profile DSN = %q, err = %v", dsn, err)
+	}
+	for _, profile := range []tinysql.IOProfile{"", " AUTO "} {
+		cfg.IOProfile = profile
+		if dsn, err := cfg.DSN(); err != nil || strings.Contains(dsn, "io_profile") {
+			t.Fatalf("automatic DSN = %q, err = %v", dsn, err)
+		}
 	}
 }
 

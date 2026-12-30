@@ -28,6 +28,34 @@ func TestProjectedRowValidation(t *testing.T) {
 	}
 }
 
+func TestProjectedDeferredFields(t *testing.T) {
+	pending := deferredFields{filter: []bool{false, true, false, false, false}}
+	want := []any{int64(-400), "match", []float64{1, 2}, []byte{4, 5}, strings.Repeat("x", 70000)}
+	row := make([]any, len(want))
+	for _, compact := range []bool{true, false} {
+		data := marshalRow(want, nil, compact)
+		if err := pending.decode(data, row, nil, true); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(row, []any{nil, "match", nil, nil, nil}) {
+			t.Fatal("materialized fields before the filter")
+		}
+		if err := pending.finish(data, row, true); err != nil || !reflect.DeepEqual(row, want) {
+			t.Fatalf("incomplete projection, compact=%t: %v", compact, err)
+		}
+		short := marshalRow([]any{nil}, nil, compact)
+		if err := pending.decode(short, row, nil, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := pending.finish(short, row, true); err != nil || !reflect.DeepEqual(row, make([]any, len(want))) {
+			t.Fatalf("retained fields from previous row: %v", err)
+		}
+	}
+	if err := pending.decode([]byte{1, 0, tagJSON, 1, 0, 0, 0, '{'}, row, nil, true); err == nil {
+		t.Fatal("deferred invalid JSON")
+	}
+}
+
 // Split the length headers, values and optional inline tail at different
 // offsets. The projected row stays small across multiple omitted fields.
 func TestOverflowProjectionFragments(t *testing.T) {

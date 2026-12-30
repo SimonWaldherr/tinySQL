@@ -22,6 +22,24 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
+func TestSignedRangeParameter(t *testing.T) {
+	table := storage.NewTable("places", []storage.Column{{Name: "lon", Type: storage.IntType}}, false)
+	stmt := mustParseSelect(t, "SELECT lon FROM places WHERE -45 <= lon AND lon < +2")
+	operand := stmt.Where.(*Binary).Left.(*Binary).Left.(*Unary).Expr.(*Literal)
+	for i, west := range []int64{45, 12, 90} {
+		if i > 0 {
+			operand.Parameter = true
+			operand.BindValue(west, false)
+		}
+		bounds := make(map[int]*rangeTerm)
+		collectRangeTerms(stmt.Where, table, map[string]int{"lon": 0}, bounds)
+		r := bounds[0]
+		if r == nil || r.lo.Value != -west || !r.lo.Inclusive || r.hi.Value != int64(2) || r.hi.Inclusive {
+			t.Fatalf("unexpected longitude bounds for %v: %+v", west, r)
+		}
+	}
+}
+
 func TestOrderedIntegerRangePagePreservesTiesAndFilters(t *testing.T) {
 	db := storage.NewDB()
 	t.Cleanup(func() { _ = db.Close() })

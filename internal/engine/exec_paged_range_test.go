@@ -110,6 +110,64 @@ func TestPagedNumericRangePhysicalTies(t *testing.T) {
 	}
 }
 
+func TestPagedNumericRangeUniqueOrder(t *testing.T) {
+	table := storage.NewTable("locations", []storage.Column{
+		{Name: "tile", Type: storage.IntType},
+		{Name: "id", Type: storage.IntType},
+		{Name: "keep", Type: storage.IntType},
+	}, false)
+	// Physical order opposes index order. Keys repeat across tiles.
+	for i := 2100; i >= -100; i-- {
+		for tile := range 2 {
+			table.Rows = append(table.Rows, []any{int64(tile), int64(i), int64(i % 2)})
+		}
+	}
+	if err := table.CreateSecondaryIndex("by_tile", []string{"tile", "id"}, true); err != nil {
+		t.Fatal(err)
+	}
+	db := openPagedSpatialFixture(t, table)
+	const query = "SELECT id FROM locations WHERE tile = 1 AND id > -6 AND id <= 2100 AND keep = 0 "
+	for _, tc := range []struct {
+		page           string
+		n, start, step int
+	}{
+		{"ORDER BY id LIMIT 2 OFFSET 3", 2, 2, 2},
+		{"ORDER BY id", 1053, -4, 2},
+		{"ORDER BY id LIMIT 4 OFFSET 1051", 2, 2098, 2},
+		{"ORDER BY id DESC LIMIT 3", 3, 2100, -2},
+	} {
+		stmt := mustParseSelect(t, query+tc.page)
+		plan, ok, err := buildSimpleSelectPlan(ExecEnv{ctx: t.Context(), tenant: "default", db: db}, stmt)
+		if err != nil || !ok || plan.orderedIndexPage != (tc.step > 0) {
+			t.Fatalf("%s: unexpected index order, ok=%t, err=%v", tc.page, ok, err)
+		}
+		rs, err := Execute(t.Context(), db, "default", stmt)
+		if err != nil || len(rs.Rows) != tc.n {
+			t.Fatalf("%s: expected %d rows, error %v", tc.page, tc.n, err)
+		}
+		for i, row := range rs.Rows {
+			if got, want := expectAsInt(t, row["id"]), tc.start+i*tc.step; got != want {
+				t.Fatalf("%s: row %d has id %d, want %d", tc.page, i, got, want)
+			}
+		}
+	}
+}
+
+func TestPagedNumericRangeOpenEndMixedAffinity(t *testing.T) {
+	table := storage.NewTable("mixed", []storage.Column{
+		{Name: "id", Type: storage.IntType, Affinity: storage.AffinityInteger},
+	}, false)
+	table.Rows = [][]any{{int64(3)}, {1.5}, {int64(1)}}
+	if err := table.CreateSecondaryIndex("by_id", []string{"id"}, true); err != nil {
+		t.Fatal(err)
+	}
+	db := openPagedSpatialFixture(t, table)
+	rs, err := Execute(t.Context(), db, "default", mustParse("SELECT id FROM mixed WHERE id >= 1 ORDER BY id LIMIT 2"))
+	if err != nil || len(rs.Rows) != 2 || rs.Rows[1]["id"] != 1.5 {
+		t.Fatalf("mixed key order: result %v, error %v", rs, err)
+	}
+}
+
 func BenchmarkPagedNumericRangeOrdered(b *testing.B) {
 	db := openViewportDB(b, 100_000)
 	stmt := mustParse("SELECT id FROM points WHERE kind='poi' AND x BETWEEN 25 AND 74 AND y BETWEEN 40 AND 42 ORDER BY id DESC LIMIT 10")

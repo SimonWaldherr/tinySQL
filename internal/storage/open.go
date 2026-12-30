@@ -69,12 +69,12 @@ func OpenPagedArtifactBuilder(path string, maxMemoryBytes int64, pageSize int) (
 }
 
 func openDB(cfg StorageConfig, artifactPageSize int) (*DB, error) {
-	if cfg.IOProfile != IOProfileDefault {
+	if cfg.IOProfile != IOProfileAuto {
 		profile, err := ParseIOProfile(string(cfg.IOProfile))
 		if err != nil {
 			return nil, fmt.Errorf("IOProfile: %w", err)
 		}
-		if profile != IOProfileDefault && cfg.Mode != ModePagedIndex {
+		if profile != IOProfileAuto && profile != IOProfileDefault && cfg.Mode != ModePagedIndex {
 			return nil, fmt.Errorf("IOProfile requires paged_index storage")
 		}
 		cfg.IOProfile = profile

@@ -660,7 +660,8 @@ func lookupPagedSelectRow(ctx context.Context, db *storage.DB, plan *simpleSelec
 	if !ok {
 		return nil, 0, fmt.Errorf("paged stream source is unavailable")
 	}
-	raw, found, err := locator.LookupUniqueRow(source.startKey)
+	columns, _ := pagedSelectColumns(plan, true)
+	raw, found, err := locator.LookupProjectedUniqueRow(ctx, source.startKey, columns)
 	if err != nil || !found {
 		return nil, 0, err
 	}
@@ -673,9 +674,8 @@ func lookupPagedSelectRow(ctx context.Context, db *storage.DB, plan *simpleSelec
 	if plan.offset != nil && *plan.offset > 0 {
 		return nil, 1, nil
 	}
-	// LookupUniqueRow copies inline BLOBs out of the pinned page and owns
-	// overflow buffers. A single direct column can transfer that ownership
-	// after the WHERE and OFFSET checks, without building a projected map.
+	// The lookup owns its BLOBs. A direct column can transfer that ownership
+	// after the WHERE and OFFSET checks without building a projected map.
 	if result != nil && len(plan.projs) == 1 && len(plan.outputCols) == 1 && plan.projs[0].colIdx >= 0 {
 		*result = CompletedSelectRow{
 			Cols: plan.outputCols, value: raw[plan.projs[0].colIdx],

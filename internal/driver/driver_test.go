@@ -407,6 +407,19 @@ func TestConnectorIOProfile(t *testing.T) {
 	if slow.Config().IOProfile != storage.IOProfileHDD || fast.Config().IOProfile != storage.IOProfileNVMe {
 		t.Fatalf("connector profiles = %q and %q", slow.Config().IOProfile, fast.Config().IOProfile)
 	}
+	if slow.BackendStats().IOProfile != storage.IOProfileHDD || fast.BackendStats().IOProfile != storage.IOProfileNVMe {
+		t.Fatal("automatic detection replaced an explicit device profile")
+	}
+	fixed := open("&read_only=1&io_profile=default")
+	if fixed.Config().IOProfile != storage.IOProfileDefault || fixed.BackendStats().IOProfile != storage.IOProfileDefault {
+		t.Fatal("fixed profile was not preserved")
+	}
+	for _, options := range []string{"&read_only=1", "&read_only=1&io_profile=auto"} {
+		db := open(options)
+		if db.Config().IOProfile != storage.IOProfileAuto || db.BackendStats().IOProfile == storage.IOProfileAuto {
+			t.Errorf("%s: requested %q, resolved %q", options, db.Config().IOProfile, db.BackendStats().IOProfile)
+		}
+	}
 }
 
 func TestReadOnlyIndexDSNPreventsWritesAndArtifacts(t *testing.T) {

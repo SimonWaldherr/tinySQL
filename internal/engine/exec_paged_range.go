@@ -8,20 +8,22 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
+const pagedRangeBatchSize = 1024
+
 // readPagedSelect consumes an immutable source without loading the table.
-// Physical scans can stop as soon as the requested unordered page is full.
-// Index scans restore physical order, including ties on ORDER BY keys.
+// Scans in result order can stop as soon as the requested page is full.
+// Other index scans restore physical order, including ties on ORDER BY keys.
 func readPagedSelect(env ExecEnv, plan *simpleSelectPlan) error {
 	backend, ok := env.db.Backend().(*storage.PagedIndexBackend)
 	if !ok || !backend.IsReadOnly() {
 		return fmt.Errorf("paged SELECT source is unavailable")
 	}
 	source := plan.pagedSource
-	sequential := source.indexName == "" && len(plan.orderBy) == 0
-	columns, projected := pagedSelectColumns(plan, sequential || plan.limit == nil)
+	inOrder := plan.orderedIndexPage || (source.indexName == "" && len(plan.orderBy) == 0)
+	columns, projected := pagedSelectColumns(plan, inOrder || plan.limit == nil)
 	var err error
-	if sequential {
-		err = readSequentialPage(env, backend, plan, columns, projected)
+	if inOrder {
+		err = readInOrderPage(env, backend, plan, columns, projected)
 	} else {
 		err = readRankedPage(env, backend, plan, columns, projected)
 	}
@@ -33,6 +35,22 @@ func readPagedSelect(env ExecEnv, plan *simpleSelectPlan) error {
 	plan.filterFullyCovered = true
 	plan.estimatedRows = len(plan.rows)
 	return nil
+}
+
+// Both endpoints must lie in the same integer block. A one-sided scan
+// can also reach real or text keys on a column with integer affinity.
+// Non-unique keys need physical tie breaks.
+func pagedRangeInOrder(plan *simpleSelectPlan, r *rangeIndexPlan) bool {
+	if r.lo.Absent || r.hi.Absent || !r.index.Unique || len(r.prefix)+1 != len(r.index.Columns) ||
+		len(plan.orderCols) != 1 || plan.orderBy[0].Desc {
+		return false
+	}
+	pos, err := plan.table.ColIndex(r.index.Columns[len(r.prefix)])
+	if err != nil || pos != plan.orderCols[0] {
+		return false
+	}
+	real, ok := pagedStreamRangeKind(plan.table.Cols[pos])
+	return ok && !real
 }
 
 // A bounded sort needs only keys and row IDs until the page is known.
@@ -75,7 +93,7 @@ func copyPagedProjection(raw []any, projected []bool) []any {
 	return row
 }
 
-func readSequentialPage(env ExecEnv, backend *storage.PagedIndexBackend, plan *simpleSelectPlan, columns, projected []bool) error {
+func readInOrderPage(env ExecEnv, backend *storage.PagedIndexBackend, plan *simpleSelectPlan, columns, projected []bool) error {
 	source := plan.pagedSource
 	plan.rows = make([][]any, 0)
 	skip := 0
@@ -83,7 +101,7 @@ func readSequentialPage(env ExecEnv, backend *storage.PagedIndexBackend, plan *s
 		skip = max(0, *plan.offset)
 	}
 	var skipped []any
-	if skip > 0 && plan.where != nil {
+	if skip > 0 && plan.where != nil && source.indexName == "" {
 		for _, p := range plan.projs {
 			if p.colIdx < 0 {
 				// Filtered SELECT evaluates expressions on skipped rows too.
@@ -92,7 +110,7 @@ func readSequentialPage(env ExecEnv, backend *storage.PagedIndexBackend, plan *s
 			}
 		}
 	}
-	return backend.ScanProjectedRows(env.ctx, source.tenant, source.table, columns, func(_ int, row []any) (bool, error) {
+	visit := func(_ int, row []any) (bool, error) {
 		if match, err := plan.filter(row); !match || err != nil {
 			return true, err
 		}
@@ -105,6 +123,17 @@ func readSequentialPage(env ExecEnv, backend *storage.PagedIndexBackend, plan *s
 		}
 		plan.rows = append(plan.rows, copyPagedProjection(row, projected))
 		return plan.limit == nil || len(plan.rows) < *plan.limit, nil
+	}
+	if source.indexName == "" {
+		return backend.ScanProjectedRows(env.ctx, source.tenant, source.table, columns, visit)
+	}
+	first := boundedLimitRows(plan.limit, plan.offset, pagedRangeBatchSize)
+	return walkPagedIndex(env, source, first, func(ids []int64) (bool, error) {
+		if cap(plan.rows) == 0 {
+			plan.rows = slices.Grow(plan.rows, len(ids))
+		}
+		err := backend.VisitProjectedRows(env.ctx, source.tenant, source.table, ids, columns, visit)
+		return plan.limit == nil || len(plan.rows) < *plan.limit, err
 	})
 }
 
@@ -114,9 +143,6 @@ func readRankedPage(env ExecEnv, backend *storage.PagedIndexBackend, plan *simpl
 	top := orderedRawRowHeap{plan: plan}
 	var keys []any
 	visit := func(id int, row []any) (bool, error) {
-		if match, err := plan.filter(row); !match || err != nil {
-			return true, err
-		}
 		item := orderedRawRow{idx: id}
 		if len(plan.orderExprs) > 1 {
 			if keys == nil {
@@ -157,10 +183,20 @@ func readRankedPage(env ExecEnv, backend *storage.PagedIndexBackend, plan *simpl
 		return true, nil
 	}
 	if source.indexName == "" {
-		if err := backend.ScanProjectedRows(env.ctx, source.tenant, source.table, columns, visit); err != nil {
+		// Avoid boxing sort keys for rows discarded by WHERE.
+		var filterColumns []bool
+		if plan.where != nil && columns != nil {
+			filterColumns = pagedReadColumns(plan.colIndex, len(columns), plan.where)
+		}
+		if err := backend.ScanFilteredRows(env.ctx, source.tenant, source.table, columns, filterColumns, plan.filter, visit); err != nil {
 			return err
 		}
-	} else if err := scanPagedCandidates(env, backend, source, columns, &top, keep, visit); err != nil {
+	} else if err := scanPagedCandidates(env, backend, source, columns, &top, keep, func(id int, row []any) (bool, error) {
+		if match, err := plan.filter(row); !match || err != nil {
+			return true, err
+		}
+		return visit(id, row)
+	}); err != nil {
 		return err
 	}
 	slices.SortFunc(top.items, func(a, b orderedRawRow) int { return compareOrderedRawRows(plan, &a, &b) })
@@ -185,19 +221,7 @@ func readRankedPage(env ExecEnv, backend *storage.PagedIndexBackend, plan *simpl
 }
 
 func scanPagedCandidates(env ExecEnv, backend *storage.PagedIndexBackend, source *pagedSimpleSelectSource, columns []bool, top *orderedRawRowHeap, keep int, visit func(int, []any) (bool, error)) error {
-	cursor, err := source.openCursor(env.db)
-	if err != nil {
-		return err
-	}
-	var batch [1024]int64
-	for !cursor.Done() {
-		if err := checkCtx(env.ctx); err != nil {
-			return err
-		}
-		ids, err := cursor.NextRowIDs(batch[:])
-		if err != nil {
-			return err
-		}
+	return walkPagedIndex(env, source, pagedRangeBatchSize, func(ids []int64) (bool, error) {
 		// Adjacent locators can share a leaf. Without ORDER BY a later
 		// physical position cannot displace an earlier page.
 		slices.Sort(ids)
@@ -205,11 +229,35 @@ func scanPagedCandidates(env ExecEnv, backend *storage.PagedIndexBackend, source
 			cut, _ := slices.BinarySearch(ids, int64(top.items[0].idx))
 			ids = ids[:cut]
 		}
+		if len(ids) == 0 {
+			return true, nil
+		}
+		return true, backend.VisitProjectedRows(env.ctx, source.tenant, source.table, ids, columns, visit)
+	})
+}
+
+func walkPagedIndex(env ExecEnv, source *pagedSimpleSelectSource, first int, visit func([]int64) (bool, error)) error {
+	cursor, err := source.openCursor(env.db)
+	if err != nil {
+		return err
+	}
+	var batch [pagedRangeBatchSize]int64
+	size := first
+	for !cursor.Done() {
+		if err := checkCtx(env.ctx); err != nil {
+			return err
+		}
+		ids, err := cursor.NextRowIDs(batch[:size])
+		if err != nil {
+			return err
+		}
 		if len(ids) != 0 {
-			if err := backend.VisitProjectedRows(env.ctx, source.tenant, source.table, ids, columns, visit); err != nil {
+			if more, err := visit(ids); err != nil || !more {
 				return err
 			}
 		}
+		// Residual predicates can reject an entire short LIMIT batch.
+		size = min(2*size, len(batch))
 	}
 	return nil
 }

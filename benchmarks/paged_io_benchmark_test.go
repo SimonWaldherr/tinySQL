@@ -27,12 +27,12 @@ func BenchmarkPagedIOProfiles(b *testing.B) {
 		nearby[i] = int64(count/2 + i*2)
 	}
 	for _, profile := range []storage.IOProfile{
-		storage.IOProfileDefault, storage.IOProfileHDD, storage.IOProfileSSD,
+		storage.IOProfileAuto, storage.IOProfileDefault, storage.IOProfileHDD, storage.IOProfileSSD,
 		storage.IOProfileNVMe, storage.IOProfileNetwork,
 	} {
 		name := string(profile)
-		if name == "" {
-			name = "default"
+		if profile == storage.IOProfileAuto {
+			name = "auto"
 		}
 		cfg := storage.StorageConfig{
 			Path: dir, Mode: storage.ModePagedIndex, ReadOnly: true,

@@ -128,6 +128,9 @@ type StorageMode = storage.StorageMode
 type IOProfile = storage.IOProfile
 
 const (
+	// IOProfileAuto is the zero value and probes the opened database file.
+	IOProfileAuto = storage.IOProfileAuto
+	// IOProfileDefault bypasses detection and uses the fixed read window.
 	IOProfileDefault = storage.IOProfileDefault
 	IOProfileHDD     = storage.IOProfileHDD
 	IOProfileSSD     = storage.IOProfileSSD
@@ -135,8 +138,8 @@ const (
 	IOProfileNetwork = storage.IOProfileNetwork
 )
 
-// ParseIOProfile parses default, hdd, ssd, nvme or network. Empty input
-// selects the default profile.
+// ParseIOProfile parses auto, default, hdd, ssd, nvme or network. Empty
+// input selects automatic detection.
 func ParseIOProfile(s string) (IOProfile, error) {
 	return storage.ParseIOProfile(s)
 }

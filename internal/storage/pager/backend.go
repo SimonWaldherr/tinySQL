@@ -851,6 +851,47 @@ func (pb *PageBackend) LookupUniqueIndexRowByRoot(tableRoot, indexRoot PageID, i
 	return row, found, err
 }
 
+// LookupProjectedUniqueIndexRowByRoot preserves column positions while avoiding
+// assembly of large unrequested fields in overflow chains.
+func (pb *PageBackend) LookupProjectedUniqueIndexRowByRoot(ctx context.Context, tableRoot, indexRoot PageID, indexName string, key []byte, columns []bool) ([]any, bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false, context.Cause(ctx)
+	}
+	if !slices.Contains(columns, false) {
+		return pb.LookupUniqueIndexRowByRoot(tableRoot, indexRoot, indexName, key)
+	}
+	scratch := pb.pager.rowScanScratch(ctx, false)
+	defer scratch.releaseWindow()
+	scratch.keepColumn = func(i int) bool { return i < len(columns) && columns[i] }
+	var row []any
+	found, err := pb.visitUniqueIndexRow(tableRoot, indexRoot, indexName, key, &scratch, func(encoded []byte, _ bool) error {
+		if ctx != nil && ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		row = make([]any, len(columns))
+		if err := decodeProjectedRow(encoded, row, columns, pb.config.CompactIntegerRows); err != nil {
+			return err
+		}
+		// Inline BLOBs must outlive the pin. A BLOB larger than a page can
+		// only reside in this lookup's private overflow buffer. Transfer it
+		// with capacity clipped so appending cannot overwrite another field.
+		for i, value := range row {
+			if b, ok := value.([]byte); ok {
+				if len(b) > pb.pager.pageSize {
+					row[i] = b[:len(b):len(b)]
+				} else {
+					row[i] = slices.Clone(b)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return row, found, nil
+}
+
 // LookupUniqueIndexRowColumnByRoot resolves one unique index entry and decodes
 // only the requested table column. It avoids allocating a row-ID slice, an
 // outer rows slice and values for columns the typed caller does not consume.
@@ -1608,6 +1649,7 @@ func (pb *PageBackend) Stats() PageBackendStats {
 	sb := pb.pager.Superblock()
 	cache := pb.pager.CacheStats()
 	return PageBackendStats{
+		IOProfile:        pb.pager.profile,
 		PageSize:         int(sb.PageSize),
 		PageCount:        sb.PageCount,
 		FreePages:        pb.pager.freeMgr.Count(),
@@ -1632,6 +1674,7 @@ func (pb *PageBackend) Stats() PageBackendStats {
 
 // PageBackendStats holds operational metrics.
 type PageBackendStats struct {
+	IOProfile        IOProfile
 	ReadCalls        int64
 	CheckpointWrites int64
 	PageSize         int

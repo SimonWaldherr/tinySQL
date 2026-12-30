@@ -41,8 +41,8 @@ type OpenConfig struct {
 	StorageMode string
 	// MaxMemoryBytes bounds hybrid, index and paged_index caches. Zero uses the backend default.
 	MaxMemoryBytes int64
-	// IOProfile tunes paged_index I/O for hdd, ssd, nvme or network.
-	// An empty string or "default" keeps the standard behavior.
+	// IOProfile selects automatic detection (zero value or "auto"), a fixed
+	// window ("default") or an explicit device profile for paged_index.
 	IOProfile tinysql.IOProfile
 	// ReadOnly opens an existing immutable artifact without creating files.
 	ReadOnly bool
@@ -206,7 +206,7 @@ func (c OpenConfig) DSN() (string, error) {
 	if c.MaxMemoryBytes > 0 {
 		q.Set("max_memory_bytes", strconv.FormatInt(c.MaxMemoryBytes, 10))
 	}
-	if c.IOProfile != tinysql.IOProfileDefault {
+	if c.IOProfile != tinysql.IOProfileAuto {
 		q.Set("io_profile", string(c.IOProfile))
 	}
 	if c.ReadOnly {
@@ -317,7 +317,7 @@ func validateOpenConfig(c OpenConfig, mode string) error {
 		if c.CompactIntegerRows {
 			return fmt.Errorf("tinysql: CompactIntegerRows requires file mode with StorageMode paged_index")
 		}
-		if c.IOProfile != tinysql.IOProfileDefault {
+		if c.IOProfile != tinysql.IOProfileAuto && c.IOProfile != tinysql.IOProfileDefault {
 			return fmt.Errorf("tinysql: IOProfile requires file mode with StorageMode paged_index")
 		}
 	}

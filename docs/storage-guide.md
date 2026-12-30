@@ -56,7 +56,7 @@ rejects unknown options and malformed values.
 | `busy_timeout` | Go duration or integer milliseconds | Wait bound for the driver pool |
 | `mode` | `memory`, `disk`, `json`, `index`, `hybrid`, `wal`, `advanced_wal`, `paged_index`, `sqlite` | Storage backend |
 | `max_memory_bytes` | bytes, `KiB`/`MiB`/`GiB`, or decimal `KB`/`MB`/`GB` | Cache budget for `hybrid`, `index` and `paged_index` |
-| `io_profile` | `default`, `hdd`, `ssd`, `nvme`, `network` | [Read-ahead and checkpoint writes](#storage-io-profiles) for `paged_index` |
+| `io_profile` | `auto` (when omitted), `default`, `hdd`, `ssd`, `nvme`, `network` | [Read-ahead and checkpoint writes](#storage-io-profiles) for `paged_index` |
 | `read_only` | strict boolean | Reject mutations and persistence actions |
 | `sync_on_mutate`, `compress_files` | strict boolean | Storage behaviour |
 | `persist_debounce_ms` | non-negative integer milliseconds (`0` by default) | Coalesce driver-triggered persistence into a background sync. See [durability and recovery](#durability-and-recovery). |
@@ -111,30 +111,48 @@ access, commit flushes, checkpoint cadence, and compression through the
 
 ### Storage I/O profiles
 
-Select an I/O profile when opening a `paged_index` database. For example,
-use this DSN to scan a read-only dataset on a rotating drive.
+When you open a `paged_index` database, tinySQL chooses an I/O profile
+from the volume of the open data file. This follows symlinks and mount
+points. The choice lasts until close. Reopening a database after moving it
+lets tinySQL adapt to its new location.
+
+Omit `io_profile` or use `io_profile=auto` to enable detection. Go callers
+can leave `StorageConfig.IOProfile` or `driver.OpenConfig.IOProfile` at
+its zero value, `tinysql.IOProfileAuto`. Check `db.BackendStats().IOProfile`
+for the effective profile. `db.Config().IOProfile` retains the requested
+setting. In the CLI shell, use `.stats`.
+
+| Platform | Information used at open |
+| --- | --- |
+| Linux | Network filesystem type, block device, partition parent, rotational flag and NVMe transport in sysfs. Stacked devices require agreement among visible members. |
+| macOS | Network mount type or local disk metadata from `/usr/sbin/diskutil info -plist`. A probe receives only the device name and has a 400 ms timeout. Concurrent opens share results for up to five minutes, or 15 seconds for an inconclusive probe. |
+| Windows | Remote protocol on the file handle, or the backing volume's storage bus and seek penalty. |
+
+Unknown media, unavailable metadata and unsupported platforms use the fixed
+`default` profile. A VM can report virtual device characteristics that
+differ from the host. To bypass probing and keep the previous fixed windows,
+choose `io_profile=default` or `tinysql.IOProfileDefault`. You can also
+override detection for a known device. For example, use the following DSN
+for a read-only dataset on a rotating drive.
 
 ```text
 file:./corpus?mode=paged_index&read_only=1&max_memory_bytes=16MiB&io_profile=hdd
 ```
 
-In Go, set `StorageConfig.IOProfile` or `driver.OpenConfig.IOProfile` to
+The corresponding device constants in Go are
 `tinysql.IOProfileHDD`, `tinysql.IOProfileSSD`, `tinysql.IOProfileNVMe`
-or `tinysql.IOProfileNetwork`. The zero value and `default` preserve the
-fixed scan window. The choice applies to this open handle. You can move
-the database and select a different profile on the next open. tinySQL
-does not guess which device backs a volume, VM or network mount.
+and `tinysql.IOProfileNetwork`.
 
 | Profile | Suggested use | Initial read | Maximum read | Maximum checkpoint write |
 | --- | --- | ---: | ---: | ---: |
-| `default` | Unspecified storage | 128 KiB | 128 KiB | 256 KiB |
+| `default` | Fixed windows or unknown storage | 128 KiB | 128 KiB | 256 KiB |
 | `hdd` | Rotating media with costly seeks | 128 KiB | 1 MiB | 1 MiB |
 | `ssd` | Flash storage with frequent short scans | 64 KiB | 256 KiB | 256 KiB |
 | `nvme` | Local high-throughput flash | 128 KiB | 512 KiB | 512 KiB |
 | `network` | High request latency, such as a mounted read-only archive | 256 KiB | 1 MiB | 1 MiB |
 
 The table describes sequential read-only scans and WAL-backed checkpoints
-with 8 KiB pages and a sufficiently large cache. Explicit device profiles
+with 8 KiB pages and a sufficiently large cache. All four device profiles
 cap each run at half the pager cache, rounded down to whole pages with a
 one-page minimum. Read-ahead needs at least two pages. A scan can hold
 separate leaf and overflow buffers outside the cache. Streams and batches

@@ -219,8 +219,8 @@ type StorageConfig struct {
 	// ModePagedIndex. Zero uses the backend default.
 	MaxMemoryBytes int64
 
-	// IOProfile tunes ModePagedIndex for the storage medium. It applies
-	// only to this open database and leaves the file format unchanged.
+	// IOProfile tunes ModePagedIndex for the storage medium. The zero value
+	// selects automatic detection. BackendStats reports the resolved profile.
 	IOProfile IOProfile
 
 	// SyncOnMutate forces a disk write after every INSERT / UPDATE / DELETE.
@@ -431,6 +431,8 @@ type searchIndexPersistenceSkipper interface {
 
 // BackendStats provides observability into storage backend behaviour.
 type BackendStats struct {
+	// IOProfile is the effective profile for this paged database.
+	IOProfile        IOProfile
 	Mode             StorageMode
 	TablesInMemory   int
 	TablesOnDisk     int

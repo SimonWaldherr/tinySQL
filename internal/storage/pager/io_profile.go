@@ -10,7 +10,10 @@ import (
 type IOProfile string
 
 const (
-	IOProfileDefault IOProfile = ""
+	// IOProfileAuto is the zero value. IOProfileDefault explicitly selects
+	// the fixed limits used when the storage medium cannot be identified.
+	IOProfileAuto    IOProfile = ""
+	IOProfileDefault IOProfile = "default"
 	IOProfileHDD     IOProfile = "hdd"
 	IOProfileSSD     IOProfile = "ssd"
 	IOProfileNVMe    IOProfile = "nvme"
@@ -20,12 +23,12 @@ const (
 // ParseIOProfile accepts a storage hint from a connection string or Go config.
 func ParseIOProfile(name string) (IOProfile, error) {
 	switch profile := IOProfile(strings.ToLower(strings.TrimSpace(name))); profile {
-	case IOProfileDefault, "default":
-		return IOProfileDefault, nil
-	case IOProfileHDD, IOProfileSSD, IOProfileNVMe, IOProfileNetwork:
+	case IOProfileAuto, "auto":
+		return IOProfileAuto, nil
+	case IOProfileDefault, IOProfileHDD, IOProfileSSD, IOProfileNVMe, IOProfileNetwork:
 		return profile, nil
 	default:
-		return "", fmt.Errorf("invalid io_profile %q (expected default, hdd, ssd, nvme or network)", name)
+		return "", fmt.Errorf("invalid io_profile %q (expected auto, default, hdd, ssd, nvme or network)", name)
 	}
 }
 

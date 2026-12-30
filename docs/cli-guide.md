@@ -45,9 +45,12 @@ The second uses `readings.wal` for the log and `readings.wal.checkpoint` for
 the checkpoint. Use the same `-storage` option on subsequent opens. See the
 [storage guide](storage-guide.md#which-mode-should-i-use) for the other modes.
 
-For an existing `paged_index` database, choose an
-[I/O profile](storage-guide.md#storage-io-profiles) for the current medium.
-For example, scan a table on a hard drive with a 16 MiB cache.
+For `paged_index`, the CLI chooses an
+[I/O profile](storage-guide.md#storage-io-profiles) automatically.
+Use `.stats` in the shell to see the active profile. On read-only paged
+databases this reads the catalog without loading the tables. Pass
+`-io-profile default` for fixed windows or select a specific device.
+This example forces the hard drive profile with a 16 MiB cache.
 
 ```sh
 ./bin/tinysql query -storage paged_index -read-only -io-profile hdd \

@@ -153,12 +153,30 @@ ORDER BY id DESC LIMIT 10;
 ```
 
 Simple queries can scan eligible numeric index ranges, fetch candidate
-rows in batches and recheck the SQL predicate.
+rows in batches and recheck the SQL predicate. Signed integer bounds such as
+`x >= -125` also participate in index selection on integer columns.
 For each X coordinate, the cursor seeks past excluded Y ranges before
 reading their row IDs. Ambiguous key types still go through the SQL filter.
 With a limit, the reader ranks candidates before fetching output columns.
 Multiple sort keys and supported expressions are allowed. Physical row
 order breaks ties.
+
+A unique integer index can serve a bounded range in ascending order.
+For example, with a unique index on `(tile, id)`, the following query
+stops after the first 32 matching rows. The fixed tile and the two
+integer bounds let the reader use the index order directly.
+
+```sql
+SELECT id, score FROM features
+WHERE tile = 7 AND id BETWEEN 1000 AND 9191
+ORDER BY id LIMIT 32;
+```
+
+In a filtered table scan with `ORDER BY`, the reader can defer decoding
+sort keys until the row passes `WHERE`. It still checks field boundaries
+and document validity on rejected rows. For a lookup by a unique key,
+selecting just the columns you need also avoids assembling large unused
+BLOBs stored across multiple pages.
 
 Batch imports maintain both unique and non-unique secondary indexes.
 For repeated keys each batch rewrites the affected posting lists. Larger
@@ -299,6 +317,7 @@ two Go CPUs. Each case reopened the same local file on an Apple M2 Max
 and read the catalog before measuring one query. All profiles ran on the
 same filesystem with a warm OS file cache. The numbers describe file
 requests. Hardware latency and throughput depend on the actual device.
+The Default column below uses the fixed `io_profile=default` setting.
 
 | Workload | Default | HDD | SSD | NVMe | Network |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -343,6 +362,62 @@ GOMAXPROCS=2 go test ./internal/storage/pager -run '^$' \
 
 Set `TMPDIR` to a directory on the target volume before running these
 benchmarks. The fixtures are created under the temporary directory.
+
+### Read-only SQL compared with SQLite
+
+`BenchmarkPagedAutoSQLite` builds the same one million rows in each
+database, with a 1 KiB BLOB per row and a unique secondary index on
+`id`. Both engines use 8 KiB pages and a 4 MiB cache budget. tinySQL
+splits this budget between the pager and table cache. SQLite uses
+`modernc.org/sqlite` v1.64.0, immutable reads and no memory mapping.
+The Go memory limit is a soft target. Other allocations and the OS file
+cache are outside these cache budgets.
+
+The table reports median elapsed time per operation over five runs of
+five operations on an Apple M2 Max with Go 1.27.5. Each run uses one
+fresh `database/sql` connection and a prepared statement. Timings include
+the first query, scanning and checking every result. They exclude import,
+opening the database, volume detection and statement preparation. The OS
+file cache was warm. All profiles ran on the same local volume.
+
+In this run `auto` selected `nvme`. Each cell gives elapsed time followed
+by process CPU time in parentheses. Background load varied between runs.
+For example, the five SQLite top-ten measurements ranged from 332 to
+824 ms. Use the request counts above to evaluate read-ahead and
+repeat the timings on the target device.
+
+| Work per operation | tinySQL auto | tinySQL fixed | SQLite |
+| --- | ---: | ---: | ---: |
+| Filter one tile, rank by score and ID, return ten rows | 222 ms (213 ms) | 360 ms (242 ms) | 360 ms (309 ms) |
+| Count by tile, 16 groups | 347 ms (235 ms) | 244 ms (220 ms) | 741 ms (556 ms) |
+| One ordered range, 1,024 IDs | 606 µs (654 µs) | 750 µs (795 µs) | 558 µs (559 µs) |
+| Eight ordered ranges, first 32 of 8,192 IDs each | 450 µs (509 µs) | 383 µs (432 µs) | 211 µs (188 µs) |
+| 128 scattered point queries | 1.72 ms (1.67 ms) | 1.63 ms (1.64 ms) | 1.01 ms (0.95 ms) |
+
+tinySQL used less CPU on the two full scans. SQLite was faster for the
+indexed reads. The automatic profile reduced file requests on long scans
+and nearby IDs, with a larger scratch buffer. The fixed profile had the
+lower elapsed time for grouping on this warm file.
+
+Running the same benchmark with the engine from `9ab134c` and fixed
+windows gives a separate comparison of Go allocations. Deferring sort
+keys reduced the top-ten query from 1,983,494 to 124,091 allocations.
+Using the unique index order reduced the eight short range queries from
+67,793 to 1,979 allocations in total. Both comparisons use fixed windows
+on each revision.
+
+Run the comparison from the repository root. Set `TMPDIR` to choose
+the volume. The verbose benchmark log shows the profile selected while
+creating the fixture.
+
+```sh
+benchdir=$(mktemp -d)
+go test -c -o "$benchdir/read.test" ./benchmarks
+GOMAXPROCS=2 GOMEMLIMIT=64MiB TINYSQL_BENCH_MILLION=1 \
+  "$benchdir/read.test" -test.v -test.run '^$' \
+  -test.bench '^BenchmarkPagedAutoSQLite$' -test.benchtime=5x \
+  -test.count=5 -test.cpu=2 -test.benchmem
+```
 
 ### Filtered vector scans
 
