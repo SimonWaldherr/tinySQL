@@ -18,6 +18,7 @@ type page struct {
 }
 
 type file struct {
+	window []byte
 	*os.File
 	size  int
 	pages uint32
@@ -128,19 +129,8 @@ func (f *file) payload(ctx context.Context, b []byte, n uint64, index bool) ([]b
 	id := be.Uint32(b[local:])
 	data := make([]byte, n)
 	pos := copy(data, b[:local])
-	for pos < len(data) {
-		if id < 2 {
-			return nil, errCorrupt
-		}
-		p, err := f.get(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		id = be.Uint32(p)
-		pos += copy(data[pos:], p[4:])
-	}
-	if id != 0 {
-		return nil, errCorrupt
+	if err := f.readOverflow(ctx, id, data[pos:]); err != nil {
+		return nil, err
 	}
 	return data, nil
 }
