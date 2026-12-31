@@ -129,7 +129,7 @@ func applyOneForeignKeyReference(env ExecEnv, ref fkReference, changes map[any]f
 	// nested SQL UPDATE/DELETE. Move that child to its writer-private copy
 	// first when a ResultStream is still reading the old table instance.
 	if ref.action == storage.Cascade || ref.action == storage.SetNull {
-		if env.db.DetachPinnedTableForWrite(env.tenant, ref.childTable.Name) {
+		if env.db.TableAccess(env.tenant, ref.childTable.Name) == storage.AccessReadWrite && env.db.DetachPinnedTableForWrite(env.tenant, ref.childTable.Name) {
 			child, err := env.db.Get(env.tenant, ref.childTable.Name)
 			if err != nil {
 				return err
@@ -213,6 +213,9 @@ func setNullForeignKeyReference(env ExecEnv, ref fkReference, changes map[any]fk
 	}
 	if len(matchingRows) == 0 {
 		return nil
+	}
+	if err := env.db.CheckTableWrite(env.tenant, child.Name, false); err != nil {
+		return fmt.Errorf("foreign key action on %q: %w", child.Name, err)
 	}
 
 	col := child.Cols[ref.childColIdx]
@@ -300,6 +303,9 @@ func cascadeForeignKeyReference(env ExecEnv, ref fkReference, changes map[any]fk
 	}
 	if len(toRemove) == 0 && len(updates) == 0 {
 		return nil
+	}
+	if err := env.db.CheckTableWrite(env.tenant, child.Name, false); err != nil {
+		return fmt.Errorf("foreign key action on %q: %w", child.Name, err)
 	}
 	for _, update := range updates {
 		if isNull(update.newVal) && (child.Cols[ref.childColIdx].NotNull || child.Cols[ref.childColIdx].Constraint == storage.PrimaryKey) {

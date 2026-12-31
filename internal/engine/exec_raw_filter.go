@@ -18,17 +18,18 @@ import (
 )
 
 // bindSimplePlanClock runs only on an execution-private plan. Cached filters
-// may capture their own synthetic plan, so clock-dependent predicates must
-// instead evaluate against this execution's timestamp.
+// may capture their own synthetic plan, so clock and archive predicates must
+// instead evaluate against this execution's state.
 func bindSimplePlanClock(plan *simpleSelectPlan, env ExecEnv) {
 	plan.now = envNow(env)
-	if rawExprUsesStatementClock(plan.where) {
+	plan.ctx, plan.statementCache = env.ctx, env.subqueryCache
+	if rawExprUsesStatementState(plan.where) {
 		plan.filter = buildRawClockFilter(plan, plan.where)
 	}
 }
 
 func buildRawClockFilter(plan *simpleSelectPlan, e Expr) func([]any) (bool, error) {
-	if !rawExprUsesStatementClock(e) {
+	if !rawExprUsesStatementState(e) {
 		return buildRawFilter(plan.colIndex, e)
 	}
 	if ex, ok := e.(*Binary); ok && (ex.Op == "AND" || ex.Op == "OR") {
@@ -37,7 +38,7 @@ func buildRawClockFilter(plan *simpleSelectPlan, e Expr) func([]any) (bool, erro
 		if ex.Op == "AND" {
 			// Match the existing filter compiler's preference for a cheap
 			// specialized conjunct before an expensive expression fallback.
-			if rawExprUsesStatementClock(ex.Left) && !rawExprUsesStatementClock(ex.Right) && buildRawFilterSpecialized(plan.colIndex, ex.Right) != nil {
+			if rawExprUsesStatementState(ex.Left) && !rawExprUsesStatementState(ex.Right) && buildRawFilterSpecialized(plan.colIndex, ex.Right) != nil {
 				left, right = right, left
 			}
 			return func(raw []any) (bool, error) {
@@ -62,20 +63,20 @@ func buildRawClockFilter(plan *simpleSelectPlan, e Expr) func([]any) (bool, erro
 	}
 }
 
-func rawExprUsesStatementClock(e Expr) bool {
+func rawExprUsesStatementState(e Expr) bool {
 	switch ex := e.(type) {
 	case *FuncCall:
-		if rawExprUsesStatementClock(ex.Filter) {
+		if rawExprUsesStatementState(ex.Filter) {
 			return true
 		}
 		name := strings.ToUpper(ex.Name)
 		for _, arg := range ex.Args {
-			if rawExprUsesStatementClock(arg) {
+			if rawExprUsesStatementState(arg) {
 				return true
 			}
 		}
 		switch name {
-		case "NOW", "GETDATE", "TODAY", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP",
+		case "MBTILES_TILE", "NOW", "GETDATE", "TODAY", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP",
 			"IN_PERIOD", "RECENCY_SCORE", "RAG_HYBRID_SCORE", "RAG_RANK_SCORE":
 			return true
 		case "DATE", "TIME", "DATETIME", "JULIANDAY", "UNIXEPOCH", "STRFTIME":
@@ -93,32 +94,32 @@ func rawExprUsesStatementClock(e Expr) bool {
 			return true
 		}
 	case *CaseExpr:
-		if rawExprUsesStatementClock(ex.Operand) || rawExprUsesStatementClock(ex.Else) {
+		if rawExprUsesStatementState(ex.Operand) || rawExprUsesStatementState(ex.Else) {
 			return true
 		}
 		for _, branch := range ex.Whens {
-			if rawExprUsesStatementClock(branch.When) || rawExprUsesStatementClock(branch.Then) {
+			if rawExprUsesStatementState(branch.When) || rawExprUsesStatementState(branch.Then) {
 				return true
 			}
 		}
 	case *Unary:
-		return rawExprUsesStatementClock(ex.Expr)
+		return rawExprUsesStatementState(ex.Expr)
 	case *Binary:
-		return rawExprUsesStatementClock(ex.Left) || rawExprUsesStatementClock(ex.Right)
+		return rawExprUsesStatementState(ex.Left) || rawExprUsesStatementState(ex.Right)
 	case *IsNull:
-		return rawExprUsesStatementClock(ex.Expr)
+		return rawExprUsesStatementState(ex.Expr)
 	case *LikeExpr:
-		return rawExprUsesStatementClock(ex.Expr) || rawExprUsesStatementClock(ex.Pattern) || rawExprUsesStatementClock(ex.Escape)
+		return rawExprUsesStatementState(ex.Expr) || rawExprUsesStatementState(ex.Pattern) || rawExprUsesStatementState(ex.Escape)
 	case *RegexpExpr:
-		return rawExprUsesStatementClock(ex.Expr) || rawExprUsesStatementClock(ex.Pattern)
+		return rawExprUsesStatementState(ex.Expr) || rawExprUsesStatementState(ex.Pattern)
 	case *BetweenExpr:
-		return rawExprUsesStatementClock(ex.Expr) || rawExprUsesStatementClock(ex.Lo) || rawExprUsesStatementClock(ex.Hi)
+		return rawExprUsesStatementState(ex.Expr) || rawExprUsesStatementState(ex.Lo) || rawExprUsesStatementState(ex.Hi)
 	case *InExpr:
-		if rawExprUsesStatementClock(ex.Expr) {
+		if rawExprUsesStatementState(ex.Expr) {
 			return true
 		}
 		for _, value := range ex.Values {
-			if rawExprUsesStatementClock(value) {
+			if rawExprUsesStatementState(value) {
 				return true
 			}
 		}

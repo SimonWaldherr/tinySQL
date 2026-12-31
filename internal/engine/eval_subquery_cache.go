@@ -21,6 +21,8 @@ import (
 	"math"
 	"strings"
 	"sync"
+
+	"github.com/SimonWaldherr/tinySQL/internal/tileartifact"
 )
 
 // subqueryCacheEntry holds the cached outcome for one *ExistsExpr,
@@ -53,6 +55,7 @@ type subqueryCacheEntry struct {
 // that outlived one execution would risk serving stale rows.
 type subqueryResultCache struct {
 	entries map[Expr]*subqueryCacheEntry
+	tiles   tileartifact.TileLookups
 }
 
 var subqueryCachePool = sync.Pool{
@@ -73,6 +76,7 @@ func releaseSubqueryResultCache(c *subqueryResultCache) {
 	if len(c.entries) > 0 {
 		clear(c.entries)
 	}
+	_ = c.tiles.Close()
 	subqueryCachePool.Put(c)
 }
 

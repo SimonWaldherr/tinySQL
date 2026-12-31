@@ -17,12 +17,10 @@ func execStmtWithColumns(env ExecEnv, stmt Statement, columns *ColumnarResultSet
 	if isCachedInsertCommand(stmt) {
 		return nil, fmt.Errorf("cached insert commands require a top-level statement")
 	}
-	if env.db.IsReadOnly() {
-		if err := rejectIfMutating(stmt); err != nil {
+	if !isReadOnlyStatementWithProc(stmt, env.procedureOverride) {
+		if err := checkWriteAccess(env.db, env.tenant, stmt); err != nil {
 			return nil, err
 		}
-	}
-	if !isReadOnlyStatementWithProc(stmt, env.procedureOverride) {
 		// Nested trigger/procedure statements reuse their caller's content
 		// write lock and therefore bypass executeStatement. Keep their table
 		// mutations on the copy-on-write side of any active stream snapshot.
@@ -136,13 +134,6 @@ func isReadOnlyStatementWithProc(stmt Statement, resolved *storedProcedure) bool
 // remain conservatively mutating until execution reports the lookup error.
 func IsReadOnlyStatement(stmt Statement) bool {
 	return isReadOnlyStatement(stmt)
-}
-
-func rejectIfMutating(stmt Statement) error {
-	if isReadOnlyStatement(stmt) {
-		return nil
-	}
-	return fmt.Errorf("database is in read-only mode: %T statements are not allowed", stmt)
 }
 
 func executeAnalyze(env ExecEnv, s *Analyze) (*ResultSet, error) {

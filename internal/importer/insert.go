@@ -20,6 +20,9 @@ func createTable(ctx context.Context, db *storage.DB, tenant, tableName string, 
 }
 
 func createTableWithPrimaryKey(ctx context.Context, db *storage.DB, tenant, tableName string, colNames []string, colTypes []storage.ColType, primaryKey string) error {
+	if err := db.CheckTableWrite(tenant, tableName, true); err != nil {
+		return err
+	}
 	// Build table structure
 	cols := make([]storage.Column, len(colNames))
 	foundPrimaryKey := primaryKey == ""
@@ -61,6 +64,9 @@ func createTableWithPrimaryKey(ctx context.Context, db *storage.DB, tenant, tabl
 
 // truncateTable removes all rows from a table.
 func truncateTable(ctx context.Context, db *storage.DB, tenant, tableName string) error {
+	if err := db.CheckTableWrite(tenant, tableName, false); err != nil {
+		return err
+	}
 	// Get the table
 	tbl, err := db.Get(tenant, tableName)
 	if err != nil {
@@ -83,6 +89,9 @@ func truncateTable(ctx context.Context, db *storage.DB, tenant, tableName string
 func flushInsertBatch(db *storage.DB, tenant, tableName string, batch [][]any) (rowsAdded int64, remaining [][]any, err error) {
 	if len(batch) == 0 {
 		return 0, batch, nil
+	}
+	if err := db.CheckTableWrite(tenant, tableName, true); err != nil {
+		return 0, batch, err
 	}
 	tbl, err := db.Get(tenant, tableName)
 	if err != nil {

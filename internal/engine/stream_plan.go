@@ -14,6 +14,7 @@ var streamPlanPool = sync.Pool{
 func releaseStreamPlan(plan *simpleSelectPlan) {
 	// Drop the loaded table, decoded keys and any filter that closes over this
 	// execution before the next owner borrows the plan.
+	releaseSubqueryResultCache(plan.statementCache)
 	*plan = simpleSelectPlan{}
 	streamPlanPool.Put(plan)
 }
@@ -45,6 +46,11 @@ type pagedSimpleSelectSource struct {
 // pager roots can change between cursor batches, so pretending that a long
 // stream were an immutable snapshot would weaken query consistency.
 func buildStreamingSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (bool, error) {
+	// A stream can transfer its execution plan to a producer goroutine.
+	// Keep statement resources alive until that plan is released, even if
+	// planning returned early or replaced the plan with a cached template.
+	env.subqueryCache = newSubqueryResultCache()
+	defer func() { plan.statementCache = env.subqueryCache }()
 	metadata, paged, err := env.db.PagedIndexMetadata(env.tenant, s.From.Table)
 	if err != nil {
 		return true, err

@@ -181,8 +181,8 @@ func (db *DB) backendTablesEvictable() bool {
 // backend to prevent duplicates, and optionally persisted immediately when
 // SyncOnMutate is configured.
 func (db *DB) Put(tn string, t *Table) error {
-	if db.IsReadOnly() {
-		return ErrReadOnlyStorage
+	if err := db.CheckTableWrite(tn, t.Name, true); err != nil {
+		return err
 	}
 	exists := func() bool {
 		db.mu.Lock()
@@ -224,8 +224,8 @@ func (db *DB) Put(tn string, t *Table) error {
 // table -- that check exists for CREATE TABLE's "already exists" error,
 // which does not apply to a caller that is deliberately replacing content.
 func (db *DB) Replace(tn string, t *Table) error {
-	if db.IsReadOnly() {
-		return ErrReadOnlyStorage
+	if err := db.CheckTableWrite(tn, t.Name, false); err != nil {
+		return err
 	}
 	func() {
 		db.mu.Lock()
@@ -276,8 +276,8 @@ func (db *DB) DiscardCachedTable(tenant, name string) bool {
 
 // Drop removes a table from the tenant (and from the backend if attached).
 func (db *DB) Drop(tn, name string) error {
-	if db.IsReadOnly() {
-		return ErrReadOnlyStorage
+	if err := db.CheckTableWrite(tn, name, false); err != nil {
+		return err
 	}
 	onDisk, found := func() (bool, bool) {
 		db.mu.Lock()

@@ -46,6 +46,8 @@ type OpenConfig struct {
 	IOProfile tinysql.IOProfile
 	// ReadOnly opens an existing immutable artifact without creating files.
 	ReadOnly bool
+	// AppendOnly permits reads, new tables and non-updating inserts.
+	AppendOnly bool
 	// SyncOnMutate flushes disk-backed table mutations immediately.
 	SyncOnMutate bool
 	// CompressFiles compresses supported table/checkpoint files.
@@ -209,6 +211,9 @@ func (c OpenConfig) DSN() (string, error) {
 	if c.IOProfile != tinysql.IOProfileAuto {
 		q.Set("io_profile", string(c.IOProfile))
 	}
+	if c.AppendOnly {
+		q.Set("append_only", "1")
+	}
 	if c.ReadOnly {
 		q.Set("read_only", "1")
 	}
@@ -323,6 +328,9 @@ func validateOpenConfig(c OpenConfig, mode string) error {
 	}
 	if mode != "file" && storageMode != storage.ModeMemory {
 		return fmt.Errorf("tinysql: StorageMode %q requires file mode and FilePath", c.StorageMode)
+	}
+	if c.AppendOnly && c.ReadOnly {
+		return fmt.Errorf("tinysql: AppendOnly and ReadOnly cannot be combined")
 	}
 	if c.ReadOnly && (storageMode == storage.ModeWAL || storageMode == storage.ModeAdvancedWAL) {
 		return fmt.Errorf("tinysql: ReadOnly is not supported with StorageMode %q", c.StorageMode)

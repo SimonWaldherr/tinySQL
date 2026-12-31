@@ -52,7 +52,11 @@ func evalMBTilesTile(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 	if z < 0 || z > tileMaxZoom {
 		return nil, fmt.Errorf("%s: zoom %d out of range 0..%d", ex.Name, z, tileMaxZoom)
 	}
-	data, found, err := tileartifact.LookupMBTilesTile(mbtilesCtx(env), path, z, x, y)
+	lookup := tileartifact.LookupMBTilesTile
+	if env.subqueryCache != nil {
+		lookup = env.subqueryCache.tiles.LookupXYZ
+	}
+	data, found, err := lookup(mbtilesCtx(env), path, z, x, y)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", ex.Name, err)
 	}

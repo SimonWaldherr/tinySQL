@@ -66,6 +66,12 @@ func applyDSNOption(c *cfg, key, value string) error {
 			return fmt.Errorf("tinysql: %w", err)
 		}
 		c.ioProfile = profile
+	case "append_only":
+		v, err := parseDSNBool(value, key)
+		if err != nil {
+			return err
+		}
+		c.appendOnly = v
 	case "read_only":
 		v, err := parseDSNBool(value, key)
 		if err != nil {

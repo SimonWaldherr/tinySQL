@@ -135,11 +135,12 @@ func buildLoadedSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Sel
 		if mv, ok := env.db.Catalog().GetMaterializedView(schema, name); ok {
 			// Streamed table scans never evaluate subqueries during raw
 			// projection. A source view refresh may run a full SELECT.
-			if env.subqueryCache == nil {
-				env.subqueryCache = newSubqueryResultCache()
-				defer releaseSubqueryResultCache(env.subqueryCache)
+			viewEnv := env
+			if viewEnv.subqueryCache == nil {
+				viewEnv.subqueryCache = newSubqueryResultCache()
+				defer releaseSubqueryResultCache(viewEnv.subqueryCache)
 			}
-			table, err = ensureMaterializedViewCache(env, s.From.Table, mv)
+			table, err = ensureMaterializedViewCache(viewEnv, s.From.Table, mv)
 			if err != nil {
 				return true, err
 			}

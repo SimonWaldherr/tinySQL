@@ -137,6 +137,13 @@ func (c *conn) commitTxApply(ctx context.Context, oldDB, newDB *storage.DB) (wal
 	if err := oldDB.CheckOpenForWrite(); err != nil {
 		return nil, false, err
 	}
+	// A live table may have been sealed since BEGIN. Never publish writes
+	// validated against an older access policy.
+	if oldDB.IsReadOnly() || !oldDB.SameAccessPolicy(newDB) {
+		_ = c.shadow.AbortAmbientWALTx()
+		c.clearTxState()
+		return nil, false, fmt.Errorf("%w: database access rules changed", ErrTransactionConflict)
+	}
 	changes := c.txBase.Changes(newDB)
 	// The transaction's catalog work — CREATE VIEW/TRIGGER/JOB, GRANT, and the
 	// materialized-view staleness marks DML leaves behind — lives on the

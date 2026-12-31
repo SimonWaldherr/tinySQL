@@ -118,6 +118,11 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 			notifyTables = []storage.TableRef{}
 			return nil, err
 		}
+		if err := checkWriteAccess(db, tenant, stmt); err != nil {
+			notifyTables = []storage.TableRef{}
+			recordAudit(ctx, db, tenant, stmt, err)
+			return nil, err
+		}
 		if lockPhase != nil {
 			lockPhase.finish(0)
 			preparePhase = profile.start(rootID, "PREPARE", "write plan and rollback state")
@@ -134,9 +139,6 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 					preparePhase.finish(0)
 				}
 				return executeInsertBufferOnly(ctx, db, tenant, stmt)
-			}
-			if db.IsReadOnly() {
-				return nil, rejectIfMutating(stmt)
 			}
 			stageOwner = insertCacheOwner(ctx)
 			stage = db.StagedInsertTable(tenant, flush.Table, stageOwner)

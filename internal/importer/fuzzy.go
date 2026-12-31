@@ -162,6 +162,9 @@ func fuzzyEnsureTable(db *storage.DB, tenant, tableName string, headers []string
 
 // Helper: insert rows with fuzzy conversion and report into result
 func fuzzyInsertRows(db *storage.DB, tenant, tableName string, headers []string, columnTypes []storage.ColType, dataRecords [][]string, result *ImportResult, opts *FuzzyImportOptions) error {
+	if err := db.CheckTableWrite(tenant, tableName, true); err != nil {
+		return err
+	}
 	table, err := db.Get(tenant, tableName)
 	if err != nil {
 		return fmt.Errorf("failed to get table: %v", err)
@@ -821,6 +824,9 @@ func FuzzyImportJSON(
 		}
 	}
 
+	if err := db.CheckTableWrite(tenant, tableName, true); err != nil {
+		return nil, err
+	}
 	table, err := db.Get(tenant, tableName)
 	if err != nil {
 		return nil, err

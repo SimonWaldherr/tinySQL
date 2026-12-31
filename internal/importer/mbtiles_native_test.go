@@ -98,3 +98,27 @@ func TestMBTilesArchiveRejectsUncommittedSidecars(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenMBTilesReadOnly(t *testing.T) {
+	db := storage.NewDB()
+	defer db.Close()
+	opts := &OpenMBTilesOptions{ReadOnly: true, TilesTable: "base", Zooms: []int{4}}
+	const path = "../mbfile/testdata/flat.mbtiles"
+	if _, err := OpenMBTiles(t.Context(), db, "default", path, opts); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"base", "base_metadata"} {
+		if err := db.Drop("default", name); !errors.Is(err, storage.ErrReadOnlyStorage) {
+			t.Fatalf("drop %s: %v", name, err)
+		}
+		if err := truncateTable(t.Context(), db, "default", name); !errors.Is(err, storage.ErrReadOnlyStorage) {
+			t.Fatalf("truncate %s: %v", name, err)
+		}
+	}
+	if _, err := OpenMBTiles(t.Context(), db, "default", path, opts); !errors.Is(err, storage.ErrReadOnlyStorage) {
+		t.Fatalf("replace: %v", err)
+	}
+	if err := db.Put("default", storage.NewTable("notes", []storage.Column{{Name: "note", Type: storage.TextType}}, false)); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -318,7 +318,7 @@ func (db *DB) DetachAllPinnedForWrite() {
 	if len(db.streamSnapshots) > 0 || db.txPinGroups != nil || db.txShared != nil {
 		for tn, tdb := range db.tenants {
 			for _, t := range tdb.tables {
-				if db.pinnedLocked(t) {
+				if db.pinnedLocked(t) && !db.tableSealed(tn, t.Name) {
 					pinned = append(pinned, ref{tn, t.Name})
 				}
 			}

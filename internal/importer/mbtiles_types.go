@@ -46,6 +46,10 @@ type ExportMBTilesResult struct {
 
 // OpenMBTilesOptions configures opening an .mbtiles file for querying in place.
 type OpenMBTilesOptions struct {
+	// ReadOnly protects both populated tables from subsequent changes on
+	// this database handle. The source archive is always read-only.
+	ReadOnly bool
+
 	// TilesTable and MetadataTable name the tinySQL tables the tileset is
 	// exposed as. They default to "tiles" and "tiles_metadata".
 	TilesTable    string

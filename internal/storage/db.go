@@ -192,6 +192,7 @@ type DB struct {
 	// day) use this to guarantee cache/index stability: no write can invalidate
 	// vector index or column caches, and the WAL is never appended to.
 	readOnly atomic.Bool
+	access   atomic.Pointer[accessPolicy]
 
 	// shadow marks this database as an uncommitted working copy — the private
 	// snapshot the SQL driver runs a BEGIN…COMMIT block against. StatementWAL
@@ -377,6 +378,7 @@ func (db *DB) copyRuntimeState(out *DB, isolateCatalog bool) {
 	out.lastRecovery = db.lastRecovery
 	db.mu.RUnlock()
 	out.readOnly.Store(db.readOnly.Load())
+	out.access.Store(db.access.Load())
 
 	live := db.Catalog()
 	if isolateCatalog {
@@ -710,6 +712,9 @@ func (db *DB) ScanPagedIndexRange(tenant, table, indexName string, startValues, 
 // everything" rebuild would make every batch after the first cost the size
 // of everything imported so far, not just its own size.
 func (db *DB) AppendRowsFast(tenant, tableName string, newRows [][]any) (ok bool, err error) {
+	if err := db.CheckTableWrite(tenant, tableName, true); err != nil {
+		return false, err
+	}
 	backend, isPaged := db.backend.(*PagedIndexBackend)
 	if !isPaged {
 		return false, nil

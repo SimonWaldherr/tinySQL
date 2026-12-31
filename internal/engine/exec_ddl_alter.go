@@ -60,6 +60,19 @@ func executeAlterTable(env ExecEnv, s *AlterTable) (*ResultSet, error) {
 		t.MarkDirtyFrom(-1)
 	}
 	if s.RenameColumnFrom != "" {
+		// Renaming a referenced column also rewrites child schemas.
+		// Check before changing either side of the foreign key.
+		children := env.db.ListTables(env.tenant)
+		for _, child := range children {
+			if err := env.db.CheckTableWrite(env.tenant, child.Name, false); err != nil {
+				for _, col := range child.Cols {
+					ref := col.ForeignKey
+					if ref != nil && strings.EqualFold(ref.Table, s.Table) && strings.EqualFold(ref.Column, s.RenameColumnFrom) {
+						return nil, fmt.Errorf("foreign key on %q: %w", child.Name, err)
+					}
+				}
+			}
+		}
 		if err := t.RenameColumn(s.RenameColumnFrom, s.RenameColumnTo); err != nil {
 			return nil, err
 		}
@@ -67,7 +80,10 @@ func executeAlterTable(env ExecEnv, s *AlterTable) (*ResultSet, error) {
 		// catalog (for sys.indexes/PRAGMA introspection and persistence).
 		env.db.Catalog().RenameIndexColumnForTenant(env.tenant, s.Table, s.RenameColumnFrom, s.RenameColumnTo)
 		invalidateConstraintIndexes(t)
-		for _, child := range env.db.ListTables(env.tenant) {
+		for _, child := range children {
+			if env.db.TableAccess(env.tenant, child.Name) != storage.AccessReadWrite {
+				continue
+			}
 			if env.db.DetachPinnedTableForSchemaWrite(env.tenant, child.Name) {
 				child, err = env.db.Get(env.tenant, child.Name)
 				if err != nil {

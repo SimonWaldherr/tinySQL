@@ -160,6 +160,20 @@ const (
 // create a database with the desired persistence strategy.
 type StorageConfig = storage.StorageConfig
 
+// AccessMode controls writes through an open database or table.
+type AccessMode = storage.AccessMode
+
+const (
+	AccessReadWrite  = storage.AccessReadWrite
+	AccessAppendOnly = storage.AccessAppendOnly
+	AccessReadOnly   = storage.AccessReadOnly
+)
+
+var (
+	ErrAppendOnly      = storage.ErrAppendOnly
+	ErrReadOnlyStorage = storage.ErrReadOnlyStorage
+)
+
 // StorageBackend is the interface implemented by all storage backends.
 type StorageBackend = storage.StorageBackend
 

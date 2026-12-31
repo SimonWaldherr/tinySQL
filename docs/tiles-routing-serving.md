@@ -38,6 +38,34 @@ The importer hashes each tile while its bytes are available and can reuse
 the payload buffer on the next row. Retained tiles always own their bytes.
 `MBTILES_METADATA` reads metadata without visiting tile payloads.
 
+The source archive is always read-only. To protect the imported `tiles` and
+`tiles_metadata` tables as well, pass `ReadOnly: true` to `OpenMBTiles`.
+This takes effect after loading both tables. Other tables stay writable
+under the default database settings. See [table access](storage-guide.md#table-access)
+for how to apply the same rules when reopening a saved database.
+
+```go
+_, err := importer.OpenMBTiles(ctx, db, "default", "region.mbtiles",
+    &importer.OpenMBTilesOptions{
+        Zooms: []int{0, 1, 2, 3, 4, 5},
+        WithoutTileData: true,
+        ReadOnly: true,
+    })
+if err != nil {
+    return err
+}
+```
+
+For a batch of XYZ requests, use a single query to share the archive reader
+and its page cache across rows. The reader closes when the path changes or
+the statement finishes. Close a streaming result promptly when stopping
+early. Running the same prepared statement again opens the archive afresh.
+
+```sql
+SELECT z, x, y, MBTILES_TILE('region.mbtiles', z, x, y) AS tile_data
+FROM requests;
+```
+
 For fast overview queries, use a unique coordinate key starting with
 `zoom_level`. On `WITHOUT ROWID` tables the native reader seeks to each
 requested range and skips unrelated subtrees. For a separate coordinate

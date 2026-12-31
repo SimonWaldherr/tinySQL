@@ -140,6 +140,7 @@ func (c *connector) openServer() (*server, error) {
 		sc.MaxMemoryBytes = c.cfg.maxMemoryBytes
 		sc.IOProfile = c.cfg.ioProfile
 		sc.ReadOnly = c.cfg.readOnly
+		sc.AppendOnly = c.cfg.appendOnly
 		sc.SyncOnMutate = c.cfg.syncOnMutate
 		sc.CompressFiles = c.cfg.compressFiles
 		sc.SkipSearchIndexPersistence = c.cfg.skipSearchIndexPersistence
@@ -163,6 +164,9 @@ func (c *connector) openServer() (*server, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	if c.cfg.appendOnly && !c.cfg.modeSet {
+		db.EnableAppendOnly()
 	}
 	notifyServerOpen(db, c.cfg)
 	c.ownsServer = true

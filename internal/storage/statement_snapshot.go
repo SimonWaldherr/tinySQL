@@ -286,7 +286,13 @@ func (db *DB) SnapshotForStatement() *StatementSnapshot {
 	for tenant, tenantDB := range db.tenants {
 		tables := make(map[string]tableState, len(tenantDB.tables))
 		for name, table := range tenantDB.tables {
-			tables[name] = tableState{table: table, state: cloneTable(table)}
+			// Table-level read-only rules cannot be relaxed while the handle
+			// is open. Retain the identity without copying large immutable rows.
+			saved := tableState{table: table}
+			if !db.tableSealed(tenant, name) {
+				saved.state = cloneTable(table)
+			}
+			tables[name] = saved
 		}
 		snapshot.tables[tenant] = tables
 	}
@@ -568,7 +574,9 @@ func (db *DB) RestoreStatementSnapshot(snapshot *StatementSnapshot) {
 		for tenant, tables := range snapshot.tables {
 			tenantDB := &tenantDB{tables: make(map[string]*Table, len(tables))}
 			for name, saved := range tables {
-				if db.IsTablePinnedForStream(saved.table) {
+				if saved.state == nil {
+					tenantDB.tables[name] = saved.table
+				} else if db.IsTablePinnedForStream(saved.table) {
 					// saved.table is an active stream source. saved.state is an
 					// independent pre-image, so install a fresh copy and leave the
 					// pinned table byte-for-byte untouched.

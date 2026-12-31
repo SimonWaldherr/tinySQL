@@ -58,6 +58,7 @@ rejects unknown options and malformed values.
 | `max_memory_bytes` | bytes, `KiB`/`MiB`/`GiB`, or decimal `KB`/`MB`/`GB` | Cache budget for `hybrid`, `index` and `paged_index` |
 | `io_profile` | `auto` (when omitted), `default`, `hdd`, `ssd`, `nvme`, `network` | [Read-ahead and checkpoint writes](#storage-io-profiles) for `paged_index` |
 | `read_only` | strict boolean | Reject mutations and persistence actions |
+| `append_only` | strict boolean | Allow new tables and inserts, reject destructive writes. See [table access](#table-access). |
 | `sync_on_mutate`, `compress_files` | strict boolean | Storage behaviour |
 | `persist_debounce_ms` | non-negative integer milliseconds (`0` by default) | Coalesce driver-triggered persistence into a background sync. See [durability and recovery](#durability-and-recovery). |
 | `skip_search_index_persistence` | strict boolean | Keep FTS/vector index images out of table files (`disk`/`json`/`hybrid`/`index`) |
@@ -576,6 +577,58 @@ The disk backend independently rejects direct persistence calls too. `wal` and
 `advanced_wal` are intentionally rejected in read-only mode at present because
 their recovery code opens and can repair/truncate WAL sidecars; use a published
 checkpointed artifact for serving instead.
+
+### Table access
+
+Use `StorageConfig.TableAccess` to serve static data and record new events in
+one database. Unlisted tables keep the database default. The stricter rule
+wins, and tenant and table names are case-insensitive.
+
+```go
+cfg := tsql.DefaultStorageConfig(tsql.ModeDisk)
+cfg.Path = "./data"
+cfg.TableAccess = map[tsql.TableRef]tsql.AccessMode{
+    {Tenant: "default", Table: "tiles"}:          tsql.AccessReadOnly,
+    {Tenant: "default", Table: "tiles_metadata"}: tsql.AccessReadOnly,
+    {Tenant: "default", Table: "events"}:         tsql.AccessAppendOnly,
+}
+db, err := tsql.OpenDB(cfg)
+if err != nil {
+    return err
+}
+defer db.Close()
+```
+
+Pass the handle to `driver.OpenWithDB(db)` for `database/sql`. Use
+`db.TableAccess("default", "tiles")` to inspect the effective rule.
+
+- `AccessReadOnly` rejects SQL mutations, including changes to indexes.
+  Full statement rollback snapshots can share the original table and skip
+  copying its rows and BLOBs.
+- `AccessAppendOnly` allows table creation, inserts, cached insert flushes and
+  `ON CONFLICT DO NOTHING`. It rejects updates, deletes, schema changes and
+  `ON CONFLICT DO UPDATE`, even when the keys would be new.
+
+The checks cover trigger writes and foreign key actions. Use
+`errors.Is` with `tsql.ErrReadOnlyStorage` or `tsql.ErrAppendOnly` for
+direct writes denied by a table rule.
+
+For a whole append-only database, set `StorageConfig.AppendOnly` or
+`driver.OpenConfig.AppendOnly`, or use `file:./events?mode=disk&append_only=1`.
+This also restricts catalog changes. Set up indexes and triggers before
+enabling this mode. Enabling both `read_only` and `append_only` is an error.
+
+After an import, call `db.RestrictTables("default", tsql.AccessReadOnly, "roads")`
+and check the returned error, or use `db.EnableAppendOnly()` for the whole
+database. Apply these restrictions between statements. They can only be
+tightened on this handle. A driver transaction with pending writes started
+under an older policy fails to commit with `driver.ErrTransactionConflict`.
+
+Reapply table and append-only rules on every open. These rules govern SQL
+and checked database operations. Code with direct access to mutable Go rows
+or a storage backend can bypass them. The backend may still rewrite files
+during persistence. Use a database-wide `ReadOnly` open for a published
+snapshot that must remain unchanged.
 
 ### Bounded ModeIndex/Hybrid residency
 

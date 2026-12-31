@@ -8,6 +8,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -122,5 +124,95 @@ func BenchmarkMBTilesTiles(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// A path supplied by a column can change within a single query.
+func TestTileLookupStatementLifetime(t *testing.T) {
+	db := storage.NewDB()
+	defer db.Close()
+	execSQL(t, db, "CREATE TABLE archives (id INT, path TEXT)")
+	execSQL(t, db, "INSERT INTO archives VALUES (1,'../mbfile/testdata/flat.mbtiles'),(2,'../mbfile/testdata/normalized.mbtiles'),(3,'../mbfile/testdata/flat.mbtiles')")
+	stmt := mustParse("SELECT MBTILES_TILE(path,4,2,12) AS data FROM archives ORDER BY id")
+	for range 2 {
+		rs, err := Execute(t.Context(), db, "default", stmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rs.Rows) != 3 {
+			t.Fatal(rs.Rows)
+		}
+		for i, want := range []string{"0023", "\x00\xff", "0023"} {
+			data := rs.Rows[i]["data"].([]byte)
+			if string(data) != want {
+				t.Fatalf("row %d: %x", i, data)
+			}
+			data[0]++
+		}
+	}
+}
+
+func BenchmarkMBTilesSQLPoints(b *testing.B) {
+	db := storage.NewDB()
+	defer db.Close()
+	requests := storage.NewTable("requests", []storage.Column{{Name: "x", Type: storage.IntType}, {Name: "y", Type: storage.IntType}}, false)
+	for i := range 256 {
+		requests.Rows = append(requests.Rows, []any{i % 10, 15 - i/10%10})
+	}
+	if err := db.Put("default", requests); err != nil {
+		b.Fatal(err)
+	}
+	stmt := mustParse("SELECT MBTILES_TILE('../mbfile/testdata/flat.mbtiles',4,x,y) AS data FROM requests")
+	b.ReportAllocs()
+	for b.Loop() {
+		rs, err := Execute(b.Context(), db, "default", stmt)
+		if err != nil || len(rs.Rows) != 256 || string(rs.Rows[23]["data"].([]byte)) != "0032" {
+			b.Fatalf("lookup: %v", err)
+		}
+	}
+}
+
+func TestTileLookupReopenAndStream(t *testing.T) {
+	db := storage.NewDB()
+	defer db.Close()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tiles.mbtiles")
+	execSQL(t, db, "CREATE TABLE coordinates (x INT)")
+	execSQL(t, db, "INSERT INTO coordinates VALUES (2),(2),(2),(2),(2),(2),(2),(2),(2),(2)")
+	stmt := mustParse("SELECT MBTILES_TILE('" + strings.ReplaceAll(filepath.ToSlash(path), "'", "''") + "',4,x,12) AS data FROM coordinates")
+	for _, name := range []string{"flat", "normalized"} {
+		raw, err := os.ReadFile("../mbfile/testdata/" + name + ".mbtiles")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmp := filepath.Join(dir, "new.mbtiles")
+		if err = os.WriteFile(tmp, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Rename(tmp, path); err != nil {
+			t.Fatal(err)
+		}
+		want := "0023"
+		if name == "normalized" {
+			want = "\x00\xff"
+		}
+		rs, err := Execute(t.Context(), db, "default", stmt)
+		if err != nil || len(rs.Rows) != 10 || string(rs.Rows[0]["data"].([]byte)) != want {
+			t.Fatalf("%s: wrong result, %v", name, err)
+		}
+		stream, err := ExecuteStream(t.Context(), db, "default", stmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for stream.Next() {
+			if string(stream.Row()["data"].([]byte)) != want {
+				t.Errorf("%s: stale reader", name)
+			}
+			n++
+		}
+		if err := stream.Close(); err != nil || n != 10 {
+			t.Fatalf("%s: rows=%d, %v", name, n, err)
+		}
 	}
 }

@@ -7,6 +7,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"time"
 
@@ -69,6 +70,11 @@ func OpenPagedArtifactBuilder(path string, maxMemoryBytes int64, pageSize int) (
 }
 
 func openDB(cfg StorageConfig, artifactPageSize int) (*DB, error) {
+	policy, policyErr := newAccessPolicy(cfg)
+	if policyErr != nil {
+		return nil, policyErr
+	}
+	cfg.TableAccess = maps.Clone(cfg.TableAccess)
 	if cfg.IOProfile != IOProfileAuto {
 		profile, err := ParseIOProfile(string(cfg.IOProfile))
 		if err != nil {
@@ -339,6 +345,7 @@ func openDB(cfg StorageConfig, artifactPageSize int) (*DB, error) {
 		return nil, err
 	}
 
+	db.access.Store(policy)
 	if cfg.ReadOnly {
 		db.SetReadOnly(true)
 	}

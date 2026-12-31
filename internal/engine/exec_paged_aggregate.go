@@ -98,6 +98,7 @@ func executePagedAggregate(env ExecEnv, plan *simpleAggregatePlan) (*ResultSet, 
 	}
 	source := plan.pagedAggregateSource(env.tenant)
 	source.now = envNow(env)
+	source.ctx, source.statementCache = env.ctx, env.subqueryCache
 	if plan.where != nil {
 		source.filter = buildRawClockFilter(source, plan.where)
 	}

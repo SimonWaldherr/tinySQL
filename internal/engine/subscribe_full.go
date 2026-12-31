@@ -12,7 +12,9 @@ import (
 // would acquire the same lock again and deadlock when a writer is waiting.
 func (s *querySubscriptionState) refreshFull(ctx context.Context) (*QueryChange, error) {
 	s.fullRefreshes.Add(1)
-	rs, err := executeSelect(ExecEnv{ctx: ctx, db: s.db, tenant: s.tenant, now: time.Now(), subqueryCache: newSubqueryResultCache()}, s.query)
+	cache := newSubqueryResultCache()
+	defer releaseSubqueryResultCache(cache)
+	rs, err := executeSelect(ExecEnv{ctx: ctx, db: s.db, tenant: s.tenant, now: time.Now(), subqueryCache: cache}, s.query)
 	if err != nil {
 		return nil, err
 	}

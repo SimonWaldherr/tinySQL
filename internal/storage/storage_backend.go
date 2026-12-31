@@ -259,6 +259,10 @@ type StorageConfig struct {
 	// night, query during the day) — vector index and column caches can never
 	// be invalidated and the WAL is never appended to.
 	ReadOnly bool
+	// AppendOnly permits reads, new tables and inserts that cannot update existing rows.
+	AppendOnly bool
+	// TableAccess restricts individual tenant/table pairs for this open handle.
+	TableAccess map[TableRef]AccessMode
 
 	// EncryptionKey, if set, must be exactly EncryptionKeySize (32) bytes
 	// and enables AES-256-GCM encryption at rest for table and catalog files

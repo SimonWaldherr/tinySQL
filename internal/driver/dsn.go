@@ -35,6 +35,7 @@ type cfg struct {
 	maxMemoryBytes int64
 	ioProfile      storage.IOProfile
 	readOnly       bool
+	appendOnly     bool
 	syncOnMutate   bool
 	compressFiles  bool
 	// skipSearchIndexPersistence keeps FTS/ANN index images out of table files
@@ -131,6 +132,9 @@ func parseDSN(dsn string) (cfg, error) {
 		if err := applyQueryOptions(query, &c); err != nil {
 			return c, err
 		}
+	}
+	if c.appendOnly && c.readOnly {
+		return c, fmt.Errorf("tinysql: append_only and read_only cannot be combined")
 	}
 	if !c.modeSet || c.mode != storage.ModePagedIndex || c.filePath == "" {
 		if c.compactIntegerRows {

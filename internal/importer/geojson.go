@@ -216,6 +216,9 @@ func importGeoFeatures(ctx context.Context, db *storage.DB, tenant, tableName st
 		}
 	}
 
+	if err := db.CheckTableWrite(tenant, tableName, true); err != nil {
+		return nil, err
+	}
 	tbl, err := db.Get(tenant, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("get table: %w", err)

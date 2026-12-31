@@ -51,6 +51,12 @@ func OpenMBTiles(
 		tenant = "default"
 	}
 
+	// Check both destinations before replacing either table.
+	for _, name := range []string{opts.MetadataTable, opts.TilesTable} {
+		if err := db.CheckTableWrite(tenant, name, false); err != nil {
+			return nil, fmt.Errorf("open mbtiles: %q: %w", name, err)
+		}
+	}
 	src, err := openMBTilesInput(ctx, filePath)
 	if err != nil {
 		return nil, fmt.Errorf("open mbtiles: %w", err)
@@ -137,6 +143,11 @@ func OpenMBTiles(
 	if result.TilesExposed == 0 {
 		res := &ImportResult{Encoding: "binary", ColumnNames: colNames, ColumnTypes: colTypes}
 		if err := insertTypedRows(ctx, db, tenant, opts.TilesTable, colNames, colTypes, nil, batchOpts, res); err != nil {
+			return nil, err
+		}
+	}
+	if opts.ReadOnly {
+		if err := db.RestrictTables(tenant, storage.AccessReadOnly, opts.TilesTable, opts.MetadataTable); err != nil {
 			return nil, err
 		}
 	}

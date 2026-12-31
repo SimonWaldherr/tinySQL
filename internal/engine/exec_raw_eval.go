@@ -548,9 +548,9 @@ func evalRawFuncCall(plan *simpleSelectPlan, raw []any, ex *FuncCall) (any, erro
 		// Handler resolved at parse time; call it directly instead of going
 		// back through evalFuncCall's registry dispatch. ex.Over was already
 		// rejected above, so this cannot bypass the window-function check.
-		return h(ExecEnv{now: plan.now}, &sc.call, rawEmptyRow)
+		return h(ExecEnv{now: plan.now, ctx: plan.ctx, subqueryCache: plan.statementCache}, &sc.call, rawEmptyRow)
 	}
-	return evalFuncCall(ExecEnv{now: plan.now}, &sc.call, rawEmptyRow)
+	return evalFuncCall(ExecEnv{now: plan.now, ctx: plan.ctx, subqueryCache: plan.statementCache}, &sc.call, rawEmptyRow)
 }
 
 // evalRawRowToText is the raw-row equivalent of evalRowToTextFunc. The

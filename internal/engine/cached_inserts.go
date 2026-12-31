@@ -193,9 +193,6 @@ func executeInsertBufferOnly(ctx context.Context, db *storage.DB, tenant string,
 			err = fmt.Errorf("internal error executing statement: %v", r)
 		}
 	}()
-	if db.IsReadOnly() {
-		return nil, rejectIfMutating(stmt)
-	}
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
