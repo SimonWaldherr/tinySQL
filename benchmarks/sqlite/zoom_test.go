@@ -188,18 +188,24 @@ func TestSecondaryZoomOwnedTiles(t *testing.T) {
 	check(t, db.Close())
 	reader, err := mbfile.OpenDatabase(ctx, path)
 	check(t, err)
-	defer reader.Close()
-	var got [][]byte
-	check(t, mbfile.ScanTiles(ctx, reader, []int{6}, func(z, x, y int, data []byte) error {
-		got = append(got, data)
-		return nil
-	}))
-	if len(got) != len(want) {
-		t.Fatalf("got %d tiles, want %d", len(got), len(want))
-	}
-	for i, data := range got {
-		if string(data) != want[i] {
-			t.Fatalf("wrong payload at position %d", i)
-		}
+	t.Cleanup(func() { check(t, reader.Close()) })
+	// Start with a cold plan and retain results from independent cursors.
+	for i := range 4 {
+		t.Run(fmt.Sprintf("scan%d", i), func(t *testing.T) {
+			t.Parallel()
+			var got [][]byte
+			check(t, mbfile.ScanTiles(ctx, reader, []int{6}, func(z, x, y int, data []byte) error {
+				got = append(got, data)
+				return nil
+			}))
+			if len(got) != len(want) {
+				t.Fatalf("got %d tiles, want %d", len(got), len(want))
+			}
+			for i, data := range got {
+				if string(data) != want[i] {
+					t.Fatalf("wrong payload at position %d", i)
+				}
+			}
+		})
 	}
 }

@@ -13,8 +13,8 @@ type node struct {
 	index, interior  bool
 }
 
-func (f *file) node(ctx context.Context, id uint32, index bool) (node, error) {
-	p, err := f.get(ctx, id)
+func (f *file) node(ctx context.Context, id uint32, index bool, scratch *[]byte) (node, error) {
+	p, err := f.get(ctx, id, scratch)
 	if err != nil {
 		return node{}, err
 	}
@@ -163,7 +163,7 @@ func (f *file) seek(ctx context.Context, id uint32, index bool, dst record, desc
 		if cursor != nil {
 			t, err = f.walkNode(ctx, id, index, depth)
 		} else {
-			t, err = f.node(ctx, id, index)
+			t, err = f.node(ctx, id, index, f.probe)
 		}
 		if err != nil {
 			return 0, false, err
@@ -237,7 +237,7 @@ func (f *file) seek(ctx context.Context, id uint32, index bool, dst record, desc
 // a full scan from displacing the pages used for nested index probes.
 func (f *file) walkNode(ctx context.Context, id uint32, index bool, depth int) (node, error) {
 	if f.scanPath == nil {
-		return f.node(ctx, id, index)
+		return f.node(ctx, id, index, nil)
 	}
 	if err := ctx.Err(); err != nil {
 		return node{}, err

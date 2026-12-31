@@ -32,3 +32,31 @@ func BenchmarkZoom(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkParallelZoom reads a full overview through a single shared handle.
+func BenchmarkParallelZoom(b *testing.B) {
+	path := os.Getenv("MBTILES_BENCH_PATH")
+	if path == "" {
+		b.Skip("set MBTILES_BENCH_PATH to the archive created with fixture.sql")
+	}
+	scan, closeReader, err := openReader(path, 4)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer closeReader()
+	var want result
+	if err := scan(&want); err != nil || want.count != 256 {
+		b.Fatalf("overview: %+v, %v", want, err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			var got result
+			if err := scan(&got); err != nil || got != want {
+				b.Errorf("parallel overview: %+v, %v", got, err)
+				return
+			}
+		}
+	})
+}

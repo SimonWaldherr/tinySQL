@@ -2,8 +2,8 @@ package mbfile
 
 import "context"
 
-// Keep long payloads out of the B-tree cache. The reader serializes access
-// and copies all bytes into the caller's record before reusing this window.
+// Keep long payloads out of the B-tree cache. Each cursor copies bytes
+// into the caller's record before reusing its private window.
 const overflowWindow = 64 << 10
 
 func (f *file) readOverflow(ctx context.Context, id uint32, dst []byte) error {
@@ -18,8 +18,13 @@ func (f *file) readOverflow(ctx context.Context, id uint32, dst []byte) error {
 		}
 		pages := int(min(uint32((len(dst)+step-1)/step), uint32(overflowWindow/f.size), f.pages-id+1))
 		// After a jump, follow one link at a time until adjacency resumes.
-		if !sequential || pages == 1 {
-			p, err := f.get(ctx, id)
+		if !sequential {
+			pages = 1
+		}
+		// Streaming scans already own a window. Keep their overflow chains
+		// out of the shared random-access cache.
+		if pages == 1 && f.scanPath == nil {
+			p, err := f.get(ctx, id, &f.window)
 			if err != nil {
 				return err
 			}

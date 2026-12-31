@@ -2,9 +2,10 @@ package tiles
 
 import "context"
 
-// MBTiles reads a finalized SQLite file directly. Open one per concurrent
-// reader. A missing tile returns found=false without an error. Returned
-// bytes belong to the caller. The file is not an audited tinySQL artifact.
+// MBTiles reads a finalized SQLite file directly. Native handles support
+// concurrent lookups. A missing tile returns found=false without an error.
+// Returned bytes belong to the caller. The file is not an audited tinySQL
+// artifact.
 type MBTiles interface {
 	Close() error
 	Metadata(ctx context.Context, name string) (value string, found bool, err error)

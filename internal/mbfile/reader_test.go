@@ -195,7 +195,7 @@ func TestZoomSkipsUnselectedSubtree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := db.f.node(ctx, plan.coords.root, true)
+	root, err := db.f.node(ctx, plan.coords.root, true, nil)
 	if err != nil || !root.interior {
 		t.Fatalf("want an interior page: %v", err)
 	}

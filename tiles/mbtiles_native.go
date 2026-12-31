@@ -4,12 +4,14 @@ package tiles
 
 import (
 	"context"
+
 	"github.com/SimonWaldherr/tinySQL/internal/mbfile"
 )
 
 type nativeMBTiles struct{ *mbfile.Reader }
 
 // OpenNativeMBTiles reads supported immutable MBTiles layouts without SQL.
+// Share one handle across goroutines. Close waits for in-flight lookups.
 func OpenNativeMBTiles(ctx context.Context, path string) (MBTiles, error) {
 	r, err := mbfile.Open(ctx, path)
 	if err != nil {

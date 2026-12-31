@@ -59,23 +59,24 @@ func (a *access) scanZooms(ctx context.Context, f *file, zooms []int, filter pre
 	}
 	// Preserve rowid order for callers that stop at MaxTiles.
 	slices.Sort(ids.list)
+	row := make(record, len(t.cols))
 	var cursor rowidCursor
 	for i := range ids.count {
 		id := ids.at(i)
 		if i > 0 && id == ids.at(i-1) {
 			return errCorrupt
 		}
-		n, ok, err := cursor.find(ctx, f, t.root, id, a.row)
+		n, ok, err := cursor.find(ctx, f, t.root, id, row)
 		if err != nil {
 			return err
 		}
 		if !ok {
 			return errCorrupt
 		}
-		if err = t.finish(a.row, id, n); err != nil {
+		if err = t.finish(row, id, n); err != nil {
 			return err
 		}
-		if err = visit(a.row); err != nil {
+		if err = visit(row); err != nil {
 			return err
 		}
 	}

@@ -8,7 +8,7 @@ import (
 
 func TestBorrowedOverflowReuse(t *testing.T) {
 	const size = 512
-	f := file{size: size, pages: 2, cache: []page{{id: 2, data: make([]byte, size)}}, recordBuf: []byte{}}
+	f := file{size: size, pages: 2, cache: singlePageCache(2, make([]byte, size)), recordBuf: []byte{}}
 	first, err := f.overflow(t.Context(), []byte{1}, 2, 509)
 	if err != nil {
 		t.Fatal(err)

@@ -64,8 +64,17 @@ and build with `-tags=sqliteimport`. `OpenNativeMBTiles` always selects
 the built-in reader, including in comparison builds.
 
 Open a finalized, checkpointed file and keep it unchanged until close. The
-reader rejects a nonempty WAL or rollback journal. Reuse one handle per worker across requests
-to reuse schema checks and cached pages.
+reader rejects a nonempty WAL or rollback journal. Share one native handle
+across request goroutines. `Lookup`, `LookupXYZ` and `Metadata` can run
+concurrently. `Close` waits for active lookups. The optional SQLite adapter
+uses one connection per handle.
+
+The native reader shares a read-only query plan and up to 4 MiB of cached
+page data per open archive. On a cache collision, a point lookup first reads
+the new page into private scratch. A repeat miss for that page in the same
+slot can promote it into the cache. This protects frequently reused pages
+during scattered reads. Allow additional memory for each active lookup's
+coordinate page, optional image page, overflow window and returned bytes.
 
 ```go
 reader, err := tiles.OpenMBTiles(ctx, path)
@@ -143,8 +152,8 @@ be reclaimed during a scan, so allocated bytes can exceed peak RSS.
 On an Apple M2 Max with Go 1.27.5, the median of three fresh processes
 per reader gave the following warm scan times and peak RSS. The SQLite
 build uses a prepared statement through `database/sql` and the optional
-Go SQLite driver. Both readers return owned bytes. The baseline is
-`ff44513` with the same benchmark harness.
+Go SQLite driver. Both readers return owned bytes. This scan comparison
+measured `758b67f` against `ff44513` with the same benchmark harness.
 
 | Zoom | Tiles | Previous time / MiB | Native time / MiB | SQLite time / MiB |
 | ---: | ---: | ---: | ---: | ---: |
@@ -157,6 +166,57 @@ for SQLite. Zoom 6 roughly halved cumulative allocation while peak RSS
 remained effectively unchanged. The small synthetic payloads emphasize
 index traversal and page reuse. Large raster payloads can shift the cost
 toward copying and overflow reads.
+
+### Concurrent MBTiles queries
+
+Use the fixture and binaries above. In point mode, `-n` is the total number
+of queries across all workers. The warm-up visits each coordinate once.
+The timed loop repeats the same permutation for all worker counts.
+`-dedicated` opens one handle per worker. By default all workers share
+one native reader or one SQLite statement with up to one connection per
+worker. The second benchmark scans the complete zoom-4 overview in parallel.
+
+```sh
+export GOMAXPROCS=8
+for reader in native sqlite; do
+  for zoom in 4 7; do
+    for workers in 1 8; do
+      /usr/bin/time -l "$dir/$reader" -workers "$workers" -zoom "$zoom" -n 196608 "$MBTILES_BENCH_PATH"
+    done
+    /usr/bin/time -l "$dir/$reader" -workers 8 -dedicated -zoom "$zoom" -n 196608 "$MBTILES_BENCH_PATH"
+  done
+done
+go test -bench BenchmarkParallelZoom -benchtime=500ms -count=3 ./zoomrss
+go test -tags sqlite -bench BenchmarkParallelZoom -benchtime=500ms -count=3 ./zoomrss
+```
+
+On an Apple M2 Max with Go 1.27.5, the median of three alternating runs
+gave the following point lookup rates and peak process RSS for the same
+10,506,496-tile fixture. Each cell shows **queries/s and MiB**. The baseline
+was `758b67f`. SQLite used the optional Go driver through `database/sql`.
+
+| Reader | Workers | Zoom 4, cached | Zoom 7, scattered |
+| --- | ---: | ---: | ---: |
+| Previous native | 1 | 835,867 / 9.64 | 278,611 / 15.31 |
+| Native | 1 | 804,246 / 9.69 | 373,596 / 15.22 |
+| SQLite | 1 | 478,072 / 14.84 | 213,187 / 17.17 |
+| Previous native, shared | 8 | 617,466 / 10.61 | 235,466 / 15.91 |
+| Previous native, dedicated | 8 | 5,371,192 / 11.52 | 694,897 / 74.52 |
+| Native, shared | 8 | 5,093,494 / 11.33 | 810,542 / 17.13 |
+| SQLite, shared | 8 | 216,488 / 18.50 | 129,486 / 38.52 |
+| SQLite, dedicated | 8 | 223,303 / 17.75 | 138,861 / 37.97 |
+
+For scattered reads, sharing the native cache cut peak RSS by 77% compared
+with eight previous dedicated handles. For the small cached overview, eight
+previous dedicated handles were about 5% faster. These measurements include
+the cost of returning an owned 96-byte payload. Disk-bound workloads and
+large tiles can give different results.
+
+For eight workers scanning all 256 zoom-4 tiles, aggregate throughput rose
+from 45,710 to 59,916 scans/s. Go heap allocation fell from 45,330 to
+24,972 bytes per scan. SQLite reached 2,853 scans/s at 56,055 bytes per
+scan. These are aggregate rates derived from the median benchmark time
+per operation. They do not measure individual request latency.
 
 ## Run the tile server
 

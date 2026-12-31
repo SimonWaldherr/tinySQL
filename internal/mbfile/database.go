@@ -7,16 +7,21 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
 // Database reads immutable UTF-8 SQLite archives. Its schema is fixed at
-// open, while each traversal has its own bounded page cache.
+// open. Concurrent traversals share immutable pages and the tile plan.
 type Database struct {
-	f       *file
-	closed  atomic.Bool
-	tables  map[string]schema
-	indexes map[string][]schema
+	f         *file
+	closed    atomic.Bool
+	scanPaths *sync.Pool
+	planOnce  sync.Once
+	tiles     *tilePlan
+	planErr   error
+	tables    map[string]schema
+	indexes   map[string][]schema
 }
 
 type schema struct {
@@ -40,6 +45,9 @@ func OpenDatabase(ctx context.Context, path string) (*Database, error) {
 		return nil, err
 	}
 	db := &Database{f: f, tables: make(map[string]schema), indexes: make(map[string][]schema)}
+	// A separate pool lets the archive and shared cache be collected as
+	// soon as the database is released, even if the pool still has buffers.
+	db.scanPaths = &sync.Pool{New: func() any { return new([32]page) }}
 	row := make(record, 5)
 	budget := 8 << 20
 	err = f.walk(ctx, 1, false, row, prefixFilter{}, func(_ int64, n int) error {
@@ -118,15 +126,12 @@ func (db *Database) Columns(name string) ([]Column, error) {
 	return t.cols, nil
 }
 
-func (db *Database) newCursor(lookupImages bool) *file {
+func (db *Database) newCursor() *file {
 	f := *db.f
 	f.window = nil // Never share mutable overflow scratch between cursors.
-	f.scanPath = new([32]page)
-	// Flat scans only need a random page cache if a payload overflows.
-	f.cache = nil
-	if lookupImages {
-		f.cache = make([]page, len(db.f.cache))
-	}
+	// Paths belong to this immutable file, so a reused path can retain its
+	// last page at each depth. Each active scan owns its path exclusively.
+	f.scanPath = db.scanPaths.Get().(*[32]page)
 	return &f
 }
 
@@ -162,7 +167,9 @@ func (db *Database) Scan(ctx context.Context, name string, visit func([]any) err
 		return err
 	}
 	out := make([]any, len(t.cols))
-	return t.scan(ctx, db.newCursor(false), prefixFilter{}, func(row record) error {
+	f := db.newCursor()
+	defer db.scanPaths.Put(f.scanPath)
+	return t.scan(ctx, f, prefixFilter{}, func(row record) error {
 		for i, v := range row {
 			col := t.order[i]
 			if v.kind == 'i' && t.real[col] {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"sync/atomic"
 )
 
 var errCorrupt = errors.New("sqlite: invalid database page or record")
@@ -18,15 +19,23 @@ type page struct {
 	data []byte
 }
 
+// Pages are immutable once published. Replacing a slot cannot invalidate
+// an outstanding record or a key used by a nested image lookup.
+type pageCache []struct {
+	current   atomic.Pointer[page]
+	candidate atomic.Uint32
+}
+
 type file struct {
 	window []byte
+	probe  *[]byte // private scratch for a single B-tree descent
 	// Non-nil only on cursors that lend a record until the next read.
 	recordBuf []byte
 	scanPath  *[32]page // private to a streaming cursor
 	*os.File
 	size                       int
 	pages                      uint32
-	cache                      []page
+	cache                      pageCache
 	applicationID, userVersion int32
 }
 
@@ -85,31 +94,46 @@ func openFile(path string) (*file, error) {
 	// A small archive never needs more cache slots than it has pages.
 	slots := min(count, uint32((4<<20)/size))
 	return &file{
-		File: f, size: size, pages: count, cache: make([]page, slots),
+		File: f, size: size, pages: count, cache: make(pageCache, slots),
 		applicationID: int32(be.Uint32(h[68:])), userVersion: int32(be.Uint32(h[60:])),
 	}, nil
 }
 
-func (f *file) get(ctx context.Context, id uint32) ([]byte, error) {
+func (f *file) get(ctx context.Context, id uint32, scratch *[]byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if id == 0 || id > f.pages {
 		return nil, errCorrupt
 	}
-	if f.cache == nil {
-		f.cache = make([]page, min(f.pages, 128))
-	}
 	slot := &f.cache[id%uint32(len(f.cache))]
-	if slot.id != id {
-		// Previously returned slices may still be in use during a nested lookup.
-		b := make([]byte, f.size)
-		if _, err := f.ReadAt(b, int64(id-1)*int64(f.size)); err != nil {
-			return nil, err
-		}
-		*slot = page{id, b}
+	p := slot.current.Load()
+	if p != nil && p.id == id {
+		return p.data, nil
 	}
-	return slot.data, nil
+	// One-off lookups in large tables should not evict popular pages.
+	// On a collision, promote a page on its second miss in this slot.
+	// The hint can race with another miss without affecting correctness.
+	var b []byte
+	transient := scratch != nil && p != nil && slot.candidate.Load() != id
+	if transient {
+		if cap(*scratch) < f.size {
+			*scratch = make([]byte, f.size)
+		}
+		b = (*scratch)[:f.size]
+	} else {
+		b = make([]byte, f.size)
+	}
+	if _, err := f.ReadAt(b, int64(id-1)*int64(f.size)); err != nil {
+		return nil, err
+	}
+	if transient {
+		slot.candidate.Store(id)
+	} else {
+		slot.current.Store(&page{id, b})
+		slot.candidate.Store(0)
+	}
+	return b, nil
 }
 
 func number(b []byte) (uint64, []byte, error) {

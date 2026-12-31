@@ -9,8 +9,9 @@ import (
 	"sync"
 )
 
+// Reader supports concurrent tile and metadata lookups over one snapshot.
 type Reader struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	db       *Database
 	tiles    *tilePlan
 	metadata map[string]string
@@ -70,12 +71,14 @@ func (r *Reader) Close() error {
 	}
 	err := r.db.Close()
 	r.db = nil
+	r.tiles = nil
+	r.metadata = nil
 	return err
 }
 
 func (r *Reader) Metadata(ctx context.Context, key string) (string, bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	if r.db == nil {
 		return "", false, os.ErrClosed
 	}
@@ -86,22 +89,52 @@ func (r *Reader) Metadata(ctx context.Context, key string) (string, bool, error)
 	return v, ok, nil
 }
 
+// A point lookup needs one row and probe page per tree, plus an overflow
+// window. Never retain cached pages or returned data in the pool.
+type lookupScratch struct {
+	rows           [8]value // common map and image columns
+	window         []byte
+	coords, images []byte
+}
+
+var lookupBuffers = sync.Pool{New: func() any { return new(lookupScratch) }}
+
 func (r *Reader) LookupTile(ctx context.Context, z, x, y int) ([]byte, bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	if r.db == nil {
 		return nil, false, os.ErrClosed
 	}
-	p := r.tiles
-	defer clear(p.coords.row)
-	if p.images != nil {
-		defer clear(p.images.row)
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
-	row, ok, err := p.coords.lookup(ctx, r.db.f, integer(int64(z)), integer(int64(x)), integer(int64(y)))
+	p := r.tiles
+	f := *r.db.f
+	buf := lookupBuffers.Get().(*lookupScratch)
+	f.window = buf.window
+	f.probe = &buf.coords
+	n := len(p.coords.table.cols)
+	total := n
+	if p.images != nil {
+		total += len(p.images.table.cols)
+	}
+	rows := buf.rows[:]
+	if total > len(rows) {
+		rows = make(record, total)
+	}
+	defer func() {
+		clear(buf.rows[:])
+		buf.window = f.window
+		lookupBuffers.Put(buf)
+	}()
+	row := rows[:n]
+	ok, err := p.coords.lookup(ctx, &f, row, integer(int64(z)), integer(int64(x)), integer(int64(y)))
 	if err != nil || !ok {
 		return nil, false, err
 	}
-	data, err := p.tile(ctx, r.db.f, row)
+	// The image ID can still refer to the coordinate probe page.
+	f.probe = &buf.images
+	data, err := p.tile(ctx, &f, row, rows[n:total])
 	return data.bytes(), err == nil, err
 }
 
@@ -111,6 +144,14 @@ type tilePlan struct {
 }
 
 func (db *Database) plan() (*tilePlan, error) {
+	if db.closed.Load() {
+		return nil, os.ErrClosed
+	}
+	db.planOnce.Do(func() { db.tiles, db.planErr = db.buildPlan() })
+	return db.tiles, db.planErr
+}
+
+func (db *Database) buildPlan() (*tilePlan, error) {
 	name, payload := "tiles", "tile_data"
 	if !db.HasTable(name) {
 		if db.HasTable("tiles_with_hash") {
@@ -142,10 +183,10 @@ func (db *Database) plan() (*tilePlan, error) {
 	return p, nil
 }
 
-func (p *tilePlan) tile(ctx context.Context, f *file, row record) (value, error) {
+func (p *tilePlan) tile(ctx context.Context, f *file, row, image record) (value, error) {
 	data := row[p.field]
 	if p.images != nil {
-		image, ok, err := p.images.lookup(ctx, f, data)
+		ok, err := p.images.lookup(ctx, f, image, data)
 		if err != nil {
 			return value{}, err
 		}
@@ -183,16 +224,21 @@ func scanTiles(ctx context.Context, db *Database, zooms []int, borrow bool, visi
 	if p.images != nil && p.images.root == 0 {
 		return fmt.Errorf("%w: scanning normalized MBTiles requires an image ID key", errUnsupported)
 	}
-	f := db.newCursor(p.images != nil)
-	lookup := f
+	f := db.newCursor()
+	defer db.scanPaths.Put(f.scanPath)
 	if borrow {
 		f.recordBuf = []byte{}
-		if p.images != nil {
-			// The map key may point into an overflow record. Share cached
-			// pages but give the nested image lookup its own record buffer.
-			images := *f
-			lookup = &images
-		}
+	}
+	lookup := f
+	var image record
+	if p.images != nil {
+		image = make(record, len(p.images.table.cols))
+		// Nested probes must leave the coordinate page and its overflow
+		// buffer intact until the image has been resolved.
+		images := *f
+		images.scanPath = nil
+		images.probe = new([]byte)
+		lookup = &images
 	}
 	var filter prefixFilter
 	if len(zooms) > 0 {
@@ -213,7 +259,7 @@ func scanTiles(ctx context.Context, db *Database, zooms []int, borrow bool, visi
 		if len(zooms) > 0 && !slices.Contains(zooms, xyz[0]) {
 			return nil
 		}
-		data, err := p.tile(ctx, lookup, row)
+		data, err := p.tile(ctx, lookup, row, image)
 		if err != nil {
 			return err
 		}
@@ -232,7 +278,6 @@ type access struct {
 	root   uint32
 	order  [3]int
 	desc   uint8
-	row    record
 }
 
 func (db *Database) access(name string, keys ...string) (*access, error) {
@@ -240,7 +285,7 @@ func (db *Database) access(name string, keys ...string) (*access, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &access{table: t, row: make(record, len(t.cols))}
+	a := &access{table: t}
 	for _, k := range keys {
 		i := t.field(k)
 		if i < 0 {
@@ -323,7 +368,7 @@ func (a *access) matches(row record, keys []value) (bool, error) {
 	return true, nil
 }
 
-func (a *access) lookup(ctx context.Context, f *file, keys ...value) (record, bool, error) {
+func (a *access) lookup(ctx context.Context, f *file, dst record, keys ...value) (bool, error) {
 	t := a.table
 	if a.root == 0 {
 		found := false
@@ -339,11 +384,11 @@ func (a *access) lookup(ctx context.Context, f *file, keys ...value) (record, bo
 			if found {
 				return errCorrupt
 			}
-			copy(a.row, row)
+			copy(dst, row)
 			found = true
 			return nil
 		})
-		return a.row, found, err
+		return found, err
 	}
 
 	var ordered [3]value
@@ -355,31 +400,31 @@ func (a *access) lookup(ctx context.Context, f *file, keys ...value) (record, bo
 		var idx [4]value
 		n, ok, err := f.find(ctx, a.root, true, idx[:], a.desc, search...)
 		if err != nil || !ok {
-			return nil, false, err
+			return false, err
 		}
 		if n != len(keys)+1 || idx[n-1].kind != 'i' {
-			return nil, false, errCorrupt
+			return false, errCorrupt
 		}
 		search = idx[n-1 : n]
 	}
 	if !t.withoutRowID && search[0].kind != 'i' {
-		return nil, false, errCorrupt
+		return false, errCorrupt
 	}
-	n, ok, err := f.find(ctx, t.root, t.withoutRowID, a.row, a.desc, search...)
+	n, ok, err := f.find(ctx, t.root, t.withoutRowID, dst, a.desc, search...)
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
 	if !ok {
 		if a.root != t.root {
-			return nil, false, errCorrupt
+			return false, errCorrupt
 		}
-		return nil, false, nil
+		return false, nil
 	}
-	if err = t.finish(a.row, search[0].i, n); err != nil {
-		return nil, false, err
+	if err = t.finish(dst, search[0].i, n); err != nil {
+		return false, err
 	}
-	if match, err := a.matches(a.row, keys); err != nil || !match {
-		return nil, false, errCorrupt
+	if match, err := a.matches(dst, keys); err != nil || !match {
+		return false, errCorrupt
 	}
-	return a.row, true, nil
+	return true, nil
 }
