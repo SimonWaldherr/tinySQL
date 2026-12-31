@@ -1,4 +1,4 @@
-//go:build !sqliteimport || js || wasm || baremetal
+//go:build js || wasm || baremetal
 
 package importer
 
@@ -10,7 +10,7 @@ import (
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
-// ImportMBTiles reports that MBTiles import requires the sqliteimport build tag.
+// ImportMBTiles reports that MBTiles import is unavailable on this target.
 func ImportMBTiles(
 	ctx context.Context,
 	db *storage.DB,
@@ -19,10 +19,10 @@ func ImportMBTiles(
 	filePath string,
 	opts *ImportOptions,
 ) (*ImportResult, error) {
-	return nil, fmt.Errorf("MBTiles/SQLite import requires the sqliteimport build tag")
+	return nil, fmt.Errorf("MBTiles/SQLite import is unavailable on this target")
 }
 
-// ImportMBTilesReader reports that MBTiles import requires the sqliteimport build tag.
+// ImportMBTilesReader reports that MBTiles import is unavailable on this target.
 func ImportMBTilesReader(
 	ctx context.Context,
 	db *storage.DB,
@@ -31,5 +31,19 @@ func ImportMBTilesReader(
 	src io.Reader,
 	opts *ImportOptions,
 ) (*ImportResult, error) {
-	return nil, fmt.Errorf("MBTiles/SQLite import requires the sqliteimport build tag")
+	return nil, fmt.Errorf("MBTiles/SQLite import is unavailable on this target")
+}
+
+func ReadMBTilesMetadata(context.Context, string) ([][]any, error) {
+	return nil, fmt.Errorf("MBTiles metadata is unavailable on this target")
+}
+
+func OpenMBTiles(
+	ctx context.Context,
+	db *storage.DB,
+	tenant string,
+	filePath string,
+	opts *OpenMBTilesOptions,
+) (*OpenMBTilesResult, error) {
+	return nil, fmt.Errorf("MBTiles/SQLite open is unavailable on this target")
 }

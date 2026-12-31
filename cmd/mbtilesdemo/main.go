@@ -18,7 +18,7 @@
 //     as base64 TEXT, not BLOB — see the comment on buildBrowserDB) and saved
 //     as a tinySQL snapshot the WASM demo loads with one importDatabase call.
 //
-// Run: go run -tags=sqliteimport ./cmd/mbtilesdemo
+// Run: scripts/with-sqlite.sh go run -tags=sqliteimport ./cmd/mbtilesdemo
 package main
 
 import (

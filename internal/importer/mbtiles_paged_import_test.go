@@ -20,8 +20,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	_ "modernc.org/sqlite"
-
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -32,6 +31,7 @@ import (
 // cannot reach.
 func seedMBTilesN(t *testing.T, path string, n int) {
 	t.Helper()
+	sqlitetest.Require(t)
 	src, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)

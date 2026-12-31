@@ -36,7 +36,7 @@ package benchmarks
 //
 // Run with:
 //
-//	go test ./benchmarks/ -run='^$' -bench='Parity' -benchtime=200x
+//	scripts/with-sqlite.sh go test -tags=sqlitecompare ./benchmarks/ -run='^$' -bench='Parity' -benchtime=200x
 //
 // The vector benchmark is separate (BenchmarkParityVectorTopK): SQLite has no
 // vector type here, so its baseline is what an application without a vector
@@ -56,7 +56,7 @@ import (
 	"testing"
 
 	_ "github.com/SimonWaldherr/tinySQL/driver"
-	_ "modernc.org/sqlite"
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 )
 
 // parityEngine is one database under test, plus the dialect details that differ
@@ -153,6 +153,9 @@ func parityEngines() []parityEngine {
 
 func openParity(b *testing.B, driverName, dsn string) *sql.DB {
 	b.Helper()
+	if driverName == "sqlite" {
+		sqlitetest.Require(b)
+	}
 	db, err := sql.Open(driverName, dsn)
 	if err != nil {
 		b.Fatalf("open %s %q: %v", driverName, dsn, err)

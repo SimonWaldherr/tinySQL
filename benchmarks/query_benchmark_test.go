@@ -8,9 +8,8 @@ import (
 	"testing"
 
 	tinysql "github.com/SimonWaldherr/tinySQL"
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
-
-	_ "modernc.org/sqlite"
 )
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -89,6 +88,7 @@ func openTinyQuery(mode storage.StorageMode, sql_ string) func(b testing.TB) que
 func openSQLiteQuery(sql_ string) func(b testing.TB) queryOps {
 	return func(b testing.TB) queryOps {
 		b.Helper()
+		sqlitetest.Require(b)
 		dir := b.TempDir()
 		dbPath := filepath.Join(dir, "bench.sqlite3")
 		db, err := sql.Open("sqlite", dbPath)

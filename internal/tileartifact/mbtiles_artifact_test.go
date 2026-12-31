@@ -13,10 +13,11 @@ import (
 	"sync"
 	"testing"
 
-	_ "modernc.org/sqlite"
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 )
 
 func TestMBTilesArtifactFlatRoundTripAndRejectsCorruption(t *testing.T) {
+	sqlitetest.Require(t)
 	source := filepath.Join(t.TempDir(), "source #50%.mbtiles")
 	db, err := sql.Open("sqlite", source)
 	if err != nil {
@@ -112,6 +113,7 @@ CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, t
 }
 
 func TestMBTilesArtifactResourceFailureLeavesNoTarget(t *testing.T) {
+	sqlitetest.Require(t)
 	source := filepath.Join(t.TempDir(), "source.mbtiles")
 	db, err := sql.Open("sqlite", source)
 	if err != nil {
@@ -131,6 +133,7 @@ func TestMBTilesArtifactResourceFailureLeavesNoTarget(t *testing.T) {
 }
 
 func TestMBTilesArtifactParallelReadersAcrossRestarts(t *testing.T) {
+	sqlitetest.Require(t)
 	source := filepath.Join(t.TempDir(), "source.mbtiles")
 	db, err := sql.Open("sqlite", source)
 	if err != nil {
@@ -194,6 +197,7 @@ func TestMBTilesArtifactParallelReadersAcrossRestarts(t *testing.T) {
 }
 
 func TestMBTilesArtifactNormalizedSourcePreservesSharedImages(t *testing.T) {
+	sqlitetest.Require(t)
 	source := filepath.Join(t.TempDir(), "normalized.mbtiles")
 	db, err := sql.Open("sqlite", source)
 	if err != nil {
@@ -242,6 +246,7 @@ INSERT INTO metadata VALUES('format','pbf');`); err != nil {
 }
 
 func BenchmarkValidateNormalizedMBTilesArtifact(b *testing.B) {
+	sqlitetest.Require(b)
 	dir := b.TempDir()
 	source := filepath.Join(dir, "source.mbtiles")
 	db, err := sql.Open("sqlite", source)

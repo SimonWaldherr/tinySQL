@@ -11,7 +11,7 @@ package benchmarks
 //
 // Run with:
 //
-//	go test ./benchmarks/ -run='^$' -bench='ParityTx' -benchmem
+//	scripts/with-sqlite.sh go test -tags=sqlitecompare ./benchmarks/ -run='^$' -bench='ParityTx' -benchmem
 
 import (
 	"database/sql"

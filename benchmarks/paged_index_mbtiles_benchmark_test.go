@@ -11,15 +11,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
-	_ "modernc.org/sqlite"
 )
 
 // BenchmarkPagedIndexMBTilesAccess measures the actual MBTiles access shape:
 // z/x/y -> tile_id in map -> tile_data in images. Run with a fixed iteration
 // count when comparing machines, for example:
 //
-// go test ./benchmarks -run '^$' -bench '^BenchmarkPagedIndexMBTilesAccess$' -benchmem -benchtime=1000x -count=5
+// scripts/with-sqlite.sh go test -tags=sqlitecompare ./benchmarks -run '^$' -bench '^BenchmarkPagedIndexMBTilesAccess$' -benchmem -benchtime=1000x -count=5
 //
 // The output includes p50/p95/p99 latency, live heap, peak RSS and artifact
 // bytes in addition to Go's ns/op and allocation metrics. The persistent
@@ -30,7 +30,10 @@ func BenchmarkPagedIndexMBTilesAccess(b *testing.B) {
 	dir := b.TempDir()
 	requests := mbtilesBenchmarkRequests(rows, 1_024)
 	pagedDir := buildPagedMBTilesBenchmarkArtifact(b, filepath.Join(dir, "paged"), rows)
-	sqlitePath := buildSQLiteMBTilesBenchmarkArtifact(b, filepath.Join(dir, "tiles.mbtiles"), rows)
+	var sqlitePath string
+	if sqlitetest.Available() {
+		sqlitePath = buildSQLiteMBTilesBenchmarkArtifact(b, filepath.Join(dir, "tiles.mbtiles"), rows)
+	}
 
 	b.Run("tinySQL/paged_index/warm", func(b *testing.B) {
 		reader, err := storage.NewPagedIndexBackend(pagedDir, 32<<20, true)
@@ -49,6 +52,7 @@ func BenchmarkPagedIndexMBTilesAccess(b *testing.B) {
 	})
 
 	b.Run("SQLite/immutable/warm", func(b *testing.B) {
+		sqlitetest.Require(b)
 		db := openReadOnlySQLite(b, sqlitePath)
 		defer db.Close()
 		mapStmt, imageStmt := prepareSQLiteMBTileLookups(b, db)
@@ -76,6 +80,7 @@ func BenchmarkPagedIndexMBTilesAccess(b *testing.B) {
 	})
 
 	b.Run("SQLite/immutable/cold", func(b *testing.B) {
+		sqlitetest.Require(b)
 		benchmarkLatencyCorpus(b, artifactSize(b, sqlitePath), func(i int) {
 			db := openReadOnlySQLite(b, sqlitePath)
 			mapStmt, imageStmt := prepareSQLiteMBTileLookups(b, db)
@@ -127,6 +132,7 @@ func buildPagedMBTilesBenchmarkArtifact(b *testing.B, dir string, rows int) stri
 
 func buildSQLiteMBTilesBenchmarkArtifact(b *testing.B, path string, rows int) string {
 	b.Helper()
+	sqlitetest.Require(b)
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		b.Fatal(err)

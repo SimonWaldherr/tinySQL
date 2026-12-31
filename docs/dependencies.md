@@ -73,9 +73,56 @@ GOOS=js GOARCH=wasm go list -deps \
   ./cmd/wasm_browser
 ```
 
+## Optional SQLite driver
+
+The root module has six direct requirements and no indirect requirements.
+Native builds inspect GeoPackage catalogs and import vector layers without
+a driver. They also support [MBTiles point reads, scans and imports](tiles-routing-serving.md#read-an-existing-mbtiles-file).
+Both formats require a finalized UTF-8 SQLite file with standard pages.
+Checkpoint the database and close its writers before opening the file.
+The reader rejects a nonempty WAL or rollback journal. The maximum record
+size is 32 MiB. The reader decodes tables and indexes directly and never
+executes SQL from the file.
+
+Use the driver for `ModeSQLite`, MBTiles export, conversion to paged tile
+artifacts (`tiles.ImportMBTiles`) and queries that need SQLite views.
+Applications using those features need **both** the `sqliteimport` build
+tag and a driver registered as `sqlite` with `database/sql`. Add the
+separate `extensions/sqlite` module to the application and register it once
+in the main package.
+
+```go
+import _ "github.com/SimonWaldherr/tinySQL/extensions/sqlite"
+```
+
+With only the tag, reads use the native path and operations that require
+SQLite report the missing driver. Applications already registering the
+same driver can keep their existing import. `cmd/migrate` and
+`cmd/tinyTiles` register the driver in their own modules, and
+`benchmarks/fourengines` keeps its own SQLite comparisons.
+
+From a checkout, the helper script uses a temporary Go workspace and a
+build overlay to register the extension for one invocation. It leaves the
+root module files unchanged. Tests that need a live SQLite instance skip
+when no driver is present. The `sqlitecompare` tag makes a missing driver
+an error in those tests.
+
+```sh
+make check-sqlite-deps
+make test-sqlite
+scripts/with-sqlite.sh go build -tags=sqliteimport -o bin/tinysql ./cmd/tinysql
+scripts/with-sqlite.sh go test -tags=sqliteimport,sqlitecompare ./...
+(cd benchmarks/sqlite && go test -bench '^BenchmarkMBTilesLookup$' -benchmem .)
+```
+
+The standalone comparison builds flat, hashed and normalized archives, compares
+all requested bytes against SQLite and times prepared point reads on the
+same files. For other SQLite benchmarks in the root module, prefix the
+`go test` command with `scripts/with-sqlite.sh`.
+
 ## Go module inventory
 
-The 15 tracked `go.mod` files declare 72 distinct external modules.
+The 17 tracked `go.mod` files declare 72 distinct external modules.
 The tables group them by purpose. Direct means explicitly required in at
 least one manifest. Indirect includes requirements pulled in by tests,
 platform support or a dependency's tools. Each row gives the selected
@@ -83,7 +130,7 @@ version across these manifests. The nested modules reference tinySQL
 itself through local replacements. Use `go mod why -m MODULE` inside the
 relevant module to trace an import chain.
 
-### Root module and shared infrastructure
+### Root module
 
 | Module | Version | Requirement | Purpose |
 | --- | --- | --- | --- |
@@ -93,6 +140,11 @@ relevant module to trace an import chain.
 | `golang.org/x/crypto` | `v0.62.0` | Direct | bcrypt password hashing and verification, plus Argon2id key derivation in the Go API. |
 | `golang.org/x/sys` | `v0.51.0` | Direct | CPU feature checks, filesystem operations, storage detection and platform-specific synchronization. |
 | `golang.org/x/text` | `v0.45.0` | Direct | Unicode table generation and conformance tests for FTS5. Some nested modules also need text processing. |
+
+### SQLite extension, tools and comparisons
+
+| Module | Version | Requirement | Purpose |
+| --- | --- | --- | --- |
 | `modernc.org/sqlite` | `v1.64.0` | Direct | Pure Go SQLite driver for optional SQLite storage, imports, integration tests and comparisons. |
 | `modernc.org/libc` | `v1.83.2` | Indirect | C runtime operations for the translated SQLite implementation. |
 | `modernc.org/mathutil` | `v1.7.1` | Indirect | Integer arithmetic helpers for SQLite and its runtime. |

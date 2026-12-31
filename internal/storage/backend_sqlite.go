@@ -3,9 +3,7 @@
 // Package storage - ModeSQLite backend.
 //
 // What: A StorageBackend that persists every tinySQL table as a native table
-// in a real SQLite database file, via the pure-Go modernc.org/sqlite driver
-// (already a project dependency for MBTiles/SQLite import — see
-// internal/importer/mbtiles_open.go).
+// in a real SQLite database file, via a registered database/sql SQLite driver.
 // How: A small "__tinysql_meta" table records each table's schema (as JSON,
 // reusing the same diskColumn/SecondaryIndex/TableStats shapes ModeJSON
 // already serializes), plus the name of the real SQL table holding its rows.
@@ -28,7 +26,7 @@ import (
 	"strings"
 	"sync"
 
-	_ "modernc.org/sqlite"
+	"github.com/SimonWaldherr/tinySQL/internal/sqliteconn"
 )
 
 // SQLiteBackend implements StorageBackend on top of a live SQLite database
@@ -67,14 +65,12 @@ func NewSQLiteBackend(path string) (*SQLiteBackend, error) {
 	if path == "" {
 		return nil, fmt.Errorf("ModeSQLite requires a Path")
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := sqliteconn.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite db: %w", err)
 	}
-	// A single physical connection: modernc's SQLite driver serializes
-	// writers internally, and tinySQL's own backend mutex already serializes
-	// callers, so a pool of connections would only add contention without
-	// adding concurrency.
+	// The backend mutex serializes callers. Keep one connection so all
+	// operations use the same connection-local PRAGMAs.
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
 		_ = db.Close()

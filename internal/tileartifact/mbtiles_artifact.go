@@ -15,9 +15,8 @@ import (
 	"runtime/debug"
 	"time"
 
-	_ "modernc.org/sqlite"
-
 	"github.com/SimonWaldherr/tinySQL/internal/errutil"
+	"github.com/SimonWaldherr/tinySQL/internal/sqliteconn"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -58,7 +57,7 @@ func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string,
 	if err != nil {
 		return nil, fmt.Errorf("stat MBTiles source: %w", err)
 	}
-	src, err := openSQLiteSource(sourcePath)
+	src, err := sqliteconn.OpenArchive(sourcePath)
 	if err != nil {
 		return nil, fmt.Errorf("open MBTiles source: %w", err)
 	}

@@ -113,7 +113,7 @@ func ImportTableName(filePath string) string {
 //   - GeoJSON (.geojson), TopoJSON (.topojson), KML (.kml)
 //   - Shapefile (.shp) and Shapefile ZIP archives (.zip), with the shapefile build tag
 //   - OSM XML (.osm, .osm.xml)
-//   - OGC GeoPackage (.gpkg, .gpkx, .geopackage) and MBTiles (.mbtiles), with the sqliteimport build tag
+//   - OGC GeoPackage (.gpkg, .gpkx, .geopackage) and MBTiles (.mbtiles) on native targets
 //   - Routing graph (.rg, .routinggraph)
 //   - Gzip-compressed CSV, TSV, JSON, JSON Lines, YAML and TOML (.gz)
 //
@@ -241,13 +241,13 @@ func ImportOSM(ctx context.Context, db *DB, tenant, tableName string, src io.Rea
 }
 
 // InspectGeoPackage lists vector feature layers through the standard
-// gpkg_contents/gpkg_geometry_columns catalog. It requires -tags=sqliteimport.
+// gpkg_contents/gpkg_geometry_columns catalog on native targets.
 func InspectGeoPackage(ctx context.Context, filePath string) (*GeoPackageInfo, error) {
 	return importer.InspectGeoPackage(ctx, filePath)
 }
 
-// ImportGeoPackage imports one OGC GeoPackage feature layer. It requires
-// -tags=sqliteimport. Use ImportOptions.GeoPackageLayer for multi-layer files;
+// ImportGeoPackage imports one OGC GeoPackage feature layer on native targets.
+// Use ImportOptions.GeoPackageLayer for multi-layer files. The
 // projected geometry remains in its native binary CRS unless explicitly
 // reprojected before requesting GeoJSON.
 func ImportGeoPackage(ctx context.Context, db *DB, tenant, tableName, filePath string, opts *ImportOptions) (*ImportResult, error) {
@@ -255,21 +255,19 @@ func ImportGeoPackage(ctx context.Context, db *DB, tenant, tableName, filePath s
 }
 
 // ImportGeoPackageReader imports one OGC GeoPackage feature layer from a
-// reader by spooling it to a temporary random-access file. It requires
-// -tags=sqliteimport.
+// reader by spooling it to a temporary random-access file on native targets.
 func ImportGeoPackageReader(ctx context.Context, db *DB, tenant, tableName string, src io.Reader, opts *ImportOptions) (*ImportResult, error) {
 	return importer.ImportGeoPackageReader(ctx, db, tenant, tableName, src, opts)
 }
 
-// ImportMBTiles imports tiles from an MBTiles SQLite database path. It requires
-// a build with -tags=sqliteimport; SQLite remains the recommended production
-// backend for standard MBTiles serving.
+// ImportMBTiles imports a finalized MBTiles archive in bounded batches.
+// Use tiles.OpenMBTiles for point reads without importing the archive.
 func ImportMBTiles(ctx context.Context, db *DB, tenant, tableName, filePath string, opts *ImportOptions) (*ImportResult, error) {
 	return importer.ImportMBTiles(ctx, db, tenant, tableName, filePath, opts)
 }
 
 // ImportMBTilesReader imports MBTiles from a reader by spooling to a temporary
-// SQLite file. It requires a build with -tags=sqliteimport.
+// SQLite file on native targets.
 func ImportMBTilesReader(ctx context.Context, db *DB, tenant, tableName string, src io.Reader, opts *ImportOptions) (*ImportResult, error) {
 	return importer.ImportMBTilesReader(ctx, db, tenant, tableName, src, opts)
 }

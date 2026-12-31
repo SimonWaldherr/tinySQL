@@ -28,7 +28,6 @@ import (
 
 	_ "github.com/SimonWaldherr/tinySQL/driver"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
-	_ "modernc.org/sqlite"
 )
 
 // tileBenchZoom is the zoom whose full grid is loaded. Zoom 8 is 65,536 tiles,

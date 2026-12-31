@@ -1,25 +1,21 @@
-//go:build sqliteimport && !js && !wasm && !baremetal
+//go:build !js && !wasm && !baremetal
 
 package importer
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 
-	_ "modernc.org/sqlite"
-
 	"github.com/SimonWaldherr/tinySQL/internal/errutil"
 	"github.com/SimonWaldherr/tinySQL/internal/geoencoding"
 	"github.com/SimonWaldherr/tinySQL/internal/gpkg"
+	"github.com/SimonWaldherr/tinySQL/internal/mbfile"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -29,10 +25,13 @@ const (
 	geoPackage11ID          int64 = 0x47503131 // ASCII "GP11"
 )
 
-type geoPackageColumn struct {
-	Name         string
-	DeclaredType string
-	PrimaryKey   bool
+// Both readers stream feature rows in schema order. The slice of values
+// may be reused after a callback, but each BLOB belongs to its recipient.
+type geoPackageSource interface {
+	io.Closer
+	header(context.Context) (int64, int, error)
+	columns(context.Context, string) ([]mbfile.Column, error)
+	scan(context.Context, string, []mbfile.Column, func([]any) error) error
 }
 
 // InspectGeoPackage reads only OGC catalog tables and returns the available
@@ -46,31 +45,12 @@ func InspectGeoPackage(ctx context.Context, filePath string) (out *GeoPackageInf
 	return inspectGeoPackageDB(ctx, source)
 }
 
-func openGeoPackage(ctx context.Context, filePath string) (*sql.DB, error) {
-	clean := filepath.Clean(filePath)
-	dsn := "file:" + filepath.ToSlash(clean) + "?mode=ro&immutable=1"
-	source, err := sql.Open("sqlite", dsn)
+func inspectGeoPackageDB(ctx context.Context, source geoPackageSource) (*GeoPackageInfo, error) {
+	appID, version, err := source.header(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("open GeoPackage: %w", err)
+		return nil, err
 	}
-	if err := source.PingContext(ctx); err != nil {
-		_ = source.Close()
-		return nil, fmt.Errorf("open GeoPackage: %w", err)
-	}
-	return source, nil
-}
-
-func inspectGeoPackageDB(ctx context.Context, source *sql.DB) (out *GeoPackageInfo, err error) {
-	info := &GeoPackageInfo{}
-	if err := source.QueryRowContext(ctx, "PRAGMA application_id").Scan(&info.ApplicationID); err != nil {
-		return nil, fmt.Errorf("read GeoPackage application_id: %w", err)
-	}
-	if info.ApplicationID != geoPackageApplicationID && info.ApplicationID != geoPackage10ID && info.ApplicationID != geoPackage11ID {
-		return nil, fmt.Errorf("not an OGC GeoPackage: application_id is 0x%x, want GPKG, GP10, or GP11", info.ApplicationID)
-	}
-	if err := source.QueryRowContext(ctx, "PRAGMA user_version").Scan(&info.UserVersion); err != nil {
-		return nil, fmt.Errorf("read GeoPackage user_version: %w", err)
-	}
+	info := &GeoPackageInfo{ApplicationID: appID, UserVersion: version}
 	switch info.ApplicationID {
 	case geoPackage10ID:
 		info.Version = "1.0"
@@ -81,67 +61,16 @@ func inspectGeoPackageDB(ctx context.Context, source *sql.DB) (out *GeoPackageIn
 			return nil, fmt.Errorf("invalid OGC GeoPackage: GPKG application_id requires user_version >= 10200, got %d", info.UserVersion)
 		}
 		info.Version = fmt.Sprintf("%d.%d.%d", info.UserVersion/10000, (info.UserVersion/100)%100, info.UserVersion%100)
+	default:
+		return nil, fmt.Errorf("not an OGC GeoPackage: application_id is 0x%x, want GPKG, GP10, or GP11", info.ApplicationID)
 	}
 
-	definitionColumn := "s.definition"
-	if sqliteTableHasColumn(ctx, source, "gpkg_spatial_ref_sys", "definition_12_063") {
-		// OGC's CRS WKT extension carries ISO 19162/WKT2 in this column. Prefer
-		// it over the mandatory legacy definition while retaining compatibility
-		// with base GeoPackage 1.x files that do not implement the extension.
-		definitionColumn = "COALESCE(s.definition_12_063, s.definition)"
-	}
-
-	catalogQuery := `
-		SELECT c.table_name, COALESCE(c.identifier, ''), COALESCE(c.description, ''),
-		       COALESCE(c.last_change, ''), c.min_x, c.min_y, c.max_x, c.max_y,
-		       g.column_name, g.geometry_type_name, g.srs_id, g.z, g.m,
-		       COALESCE(s.srs_name, ''), COALESCE(s.organization, ''),
-		       COALESCE(s.organization_coordsys_id, 0), COALESCE(` + definitionColumn + `, '')
-		FROM gpkg_contents AS c
-		JOIN gpkg_geometry_columns AS g ON g.table_name = c.table_name
-		LEFT JOIN gpkg_spatial_ref_sys AS s ON s.srs_id = g.srs_id
-		WHERE lower(c.data_type) = 'features'
-		ORDER BY c.table_name`
-	rows, err := source.QueryContext(ctx, catalogQuery)
+	layers, err := readGeoPackageCatalog(ctx, source)
 	if err != nil {
 		return nil, fmt.Errorf("read GeoPackage feature catalog: %w", err)
 	}
-	defer errutil.Close(rows, &err, "close GeoPackage catalog rows")
-	for rows.Next() {
-		var layer GeoPackageLayer
-		var minX, minY, maxX, maxY sql.NullFloat64
-		if err := rows.Scan(
-			&layer.TableName, &layer.Identifier, &layer.Description, &layer.LastChange,
-			&minX, &minY, &maxX, &maxY,
-			&layer.GeometryColumn, &layer.GeometryType, &layer.SRID, &layer.Z, &layer.M,
-			&layer.SRSName, &layer.SRSOrganization, &layer.SRSOrganizationID, &layer.SRSDefinition,
-		); err != nil {
-			return nil, fmt.Errorf("scan GeoPackage feature catalog: %w", err)
-		}
-		if layer.Z < 0 || layer.Z > 2 || layer.M < 0 || layer.M > 2 {
-			return nil, fmt.Errorf("GeoPackage layer %q has invalid z/m flags %d/%d", layer.TableName, layer.Z, layer.M)
-		}
-		layer.MinX, layer.MinY, layer.MaxX, layer.MaxY = nullFloatPointer(minX), nullFloatPointer(minY), nullFloatPointer(maxX), nullFloatPointer(maxY)
-		info.Layers = append(info.Layers, layer)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read GeoPackage feature catalog: %w", err)
-	}
+	info.Layers = layers
 	return info, nil
-}
-
-func sqliteTableHasColumn(ctx context.Context, source *sql.DB, tableName, columnName string) bool {
-	var count int
-	err := source.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info(?) WHERE lower(name) = lower(?)`, tableName, columnName).Scan(&count)
-	return err == nil && count > 0
-}
-
-func nullFloatPointer(value sql.NullFloat64) *float64 {
-	if !value.Valid {
-		return nil
-	}
-	v := value.Float64
-	return &v
 }
 
 // ImportGeoPackage imports one standards-discovered vector feature layer.
@@ -158,6 +87,9 @@ func ImportGeoPackage(
 		opts = &ImportOptions{}
 	}
 	applyDefaults(opts)
+	if err := checkArchiveSize(filePath, opts); err != nil {
+		return nil, err
+	}
 
 	source, err := openGeoPackage(ctx, filePath)
 	if err != nil {
@@ -187,30 +119,10 @@ func ImportGeoPackageReader(
 	tableName string,
 	src io.Reader,
 	opts *ImportOptions,
-) (out *ImportResult, err error) {
-	if opts == nil {
-		opts = &ImportOptions{}
-	}
-	tmp, err := os.CreateTemp("", "tinysql-geopackage-*.gpkg")
-	if err != nil {
-		return nil, fmt.Errorf("create temporary GeoPackage: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		if cleanupErr := os.Remove(tmpName); cleanupErr != nil {
-			err = errors.Join(err, fmt.Errorf("remove temporary GeoPackage: %w", cleanupErr))
-		}
-	}()
-	limited := limitInput(ctx, src, opts)
-	if _, err := io.Copy(tmp, limited); err != nil {
-		err = fmt.Errorf("write temporary GeoPackage: %w", err)
-		errutil.Close(tmp, &err, "close temporary GeoPackage")
-		return nil, err
-	}
-	if err := tmp.Close(); err != nil {
-		return nil, fmt.Errorf("close temporary GeoPackage: %w", err)
-	}
-	return ImportGeoPackage(ctx, db, tenant, tableName, tmpName, opts)
+) (*ImportResult, error) {
+	return importArchiveReader(ctx, src, opts, "gpkg", func(path string) (*ImportResult, error) {
+		return ImportGeoPackage(ctx, db, tenant, tableName, path, opts)
+	})
 }
 
 func selectGeoPackageLayer(layers []GeoPackageLayer, requested string) (GeoPackageLayer, error) {
@@ -246,12 +158,12 @@ func importGeoPackageLayer(
 	ctx context.Context,
 	db *storage.DB,
 	tenant, tableName string,
-	source *sql.DB,
+	source geoPackageSource,
 	info *GeoPackageInfo,
 	layer GeoPackageLayer,
 	opts *ImportOptions,
 ) (out *ImportResult, err error) {
-	columns, err := geoPackageColumns(ctx, source, layer.TableName)
+	columns, err := source.columns(ctx, layer.TableName)
 	if err != nil {
 		return nil, err
 	}
@@ -259,7 +171,7 @@ func importGeoPackageLayer(
 	sourceNames := make([]string, len(columns))
 	for i, column := range columns {
 		sourceNames[i] = column.Name
-		if column.Name == layer.GeometryColumn {
+		if strings.EqualFold(column.Name, layer.GeometryColumn) {
 			geometryIndex = i
 		}
 	}
@@ -273,7 +185,7 @@ func importGeoPackageLayer(
 	}
 	columnTypes := make([]storage.ColType, len(columns))
 	for i, column := range columns {
-		columnTypes[i] = sqliteDeclaredColumnType(column.DeclaredType)
+		columnTypes[i] = sqliteDeclaredColumnType(column.Type)
 	}
 	columnTypes[geometryIndex] = geometryType
 
@@ -281,70 +193,49 @@ func importGeoPackageLayer(
 		Encoding: "OGC GeoPackage", Errors: make([]string, 0),
 		ColumnNames: columnNames, ColumnTypes: columnTypes,
 	}
-	query := "SELECT * FROM " + quoteSQLiteIdentifier(layer.TableName)
-	sourceRows, err := source.QueryContext(ctx, query)
-	if err != nil {
-		return nil, fmt.Errorf("query GeoPackage layer %q: %w", layer.TableName, err)
-	}
-	defer errutil.Close(sourceRows, &err, "close GeoPackage layer rows")
 
 	batchSize := opts.BatchSize
-	if batchSize <= 0 {
-		batchSize = 1000
-	}
 	appendOpts := *opts
 	appendOpts.CreateTable = false
 	appendOpts.Truncate = false
 	batchOpts := opts
-	batch := make([][]any, 0, batchSize)
+	batch := make([][]any, 0, min(batchSize, 1000))
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
 		}
-		batchResult := &ImportResult{Encoding: result.Encoding, Errors: make([]string, 0), ColumnNames: columnNames, ColumnTypes: columnTypes}
-		if err := insertTypedRows(ctx, db, tenant, tableName, columnNames, columnTypes, batch, batchOpts, batchResult); err != nil {
+		if err := insertTypedRows(ctx, db, tenant, tableName, columnNames, columnTypes, batch, batchOpts, result); err != nil {
 			return err
 		}
-		result.RowsInserted += batchResult.RowsInserted
-		result.RowsSkipped += batchResult.RowsSkipped
-		result.Errors = append(result.Errors, batchResult.Errors...)
+		clear(batch)
 		batch = batch[:0]
 		batchOpts = &appendOpts
 		return nil
 	}
 
-	values := make([]any, len(columns))
-	destinations := make([]any, len(columns))
-	for i := range values {
-		destinations[i] = &values[i]
-	}
 	rowNumber := int64(0)
-	for sourceRows.Next() {
+	err = source.scan(ctx, layer.TableName, columns, func(values []any) error {
 		rowNumber++
-		if err := sourceRows.Scan(destinations...); err != nil {
-			return nil, fmt.Errorf("scan GeoPackage layer %q row %d: %w", layer.TableName, rowNumber, err)
+		if len(values) != len(columns) {
+			return fmt.Errorf("row %d: got %d fields for %d columns", rowNumber, len(values), len(columns))
 		}
 		row, err := convertGeoPackageRow(values, columnTypes, geometryIndex, layer, mode)
 		if err != nil {
 			message := fmt.Sprintf("row %d: %v", rowNumber, err)
 			if opts.StrictTypes {
-				return nil, fmt.Errorf("GeoPackage layer %q: %s", layer.TableName, message)
+				return errors.New(message)
 			}
 			result.RowsSkipped++
 			result.Errors = append(result.Errors, message)
-			continue
+			return nil
 		}
 		batch = append(batch, row)
 		if len(batch) >= batchSize {
-			if err := flush(); err != nil {
-				return nil, err
-			}
+			return flush()
 		}
-		if err := checkContext(ctx); err != nil {
-			return nil, err
-		}
-	}
-	if err := sourceRows.Err(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return nil, fmt.Errorf("read GeoPackage layer %q: %w", layer.TableName, err)
 	}
 	if err := flush(); err != nil {
@@ -359,31 +250,6 @@ func importGeoPackageLayer(
 		return nil, err
 	}
 	return result, nil
-}
-
-func geoPackageColumns(ctx context.Context, source *sql.DB, tableName string) (out []geoPackageColumn, err error) {
-	rows, err := source.QueryContext(ctx, `SELECT name, type, pk FROM pragma_table_info(?) ORDER BY cid`, tableName)
-	if err != nil {
-		return nil, fmt.Errorf("read GeoPackage layer %q columns: %w", tableName, err)
-	}
-	defer errutil.Close(rows, &err, "close GeoPackage column rows")
-	var columns []geoPackageColumn
-	for rows.Next() {
-		var column geoPackageColumn
-		var pk int
-		if err := rows.Scan(&column.Name, &column.DeclaredType, &pk); err != nil {
-			return nil, fmt.Errorf("scan GeoPackage layer %q columns: %w", tableName, err)
-		}
-		column.PrimaryKey = pk > 0
-		columns = append(columns, column)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read GeoPackage layer %q columns: %w", tableName, err)
-	}
-	if len(columns) == 0 {
-		return nil, fmt.Errorf("GeoPackage layer %q has no columns", tableName)
-	}
-	return columns, nil
 }
 
 func uniqueSanitizedColumnNames(names []string) []string {
@@ -453,8 +319,8 @@ func geoPackageGeometryMode(requested string, srid int64) (string, storage.ColTy
 	}
 }
 
-// values come from scanning into *any, which gives each []byte its own copy.
-// The output can own those BLOBs even when the input slots are reused.
+// Source values may be reused on the next scan. Keep only the converted
+// attributes and their owned BLOBs.
 func convertGeoPackageRow(values []any, columnTypes []storage.ColType, geometryIndex int, layer GeoPackageLayer, mode string) ([]any, error) {
 	row := make([]any, len(values))
 	for i, value := range values {
@@ -601,8 +467,4 @@ func importGeoPackageMetadata(ctx context.Context, db *storage.DB, tenant, table
 	metadataOpts := *opts
 	result := &ImportResult{Encoding: "utf-8", Errors: make([]string, 0), ColumnNames: []string{"name", "value"}, ColumnTypes: []storage.ColType{storage.TextType, storage.TextType}}
 	return insertTypedRows(ctx, db, tenant, tableName, result.ColumnNames, result.ColumnTypes, rows, &metadataOpts, result)
-}
-
-func quoteSQLiteIdentifier(identifier string) string {
-	return `"` + strings.ReplaceAll(identifier, `"`, `""`) + `"`
 }

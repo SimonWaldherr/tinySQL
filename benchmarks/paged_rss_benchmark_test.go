@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/internal/engine/search"
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -45,6 +46,7 @@ func rssProbe() ([packedDimensions]float64, float64) {
 // Build both artifacts outside the measured process. Refuse to reuse a
 // directory since a partial build could otherwise leave stale tables.
 func TestPreparePagedRSS(t *testing.T) {
+	sqlitetest.Require(t)
 	dir := rssDir(t)
 	checkRSS(t, os.Mkdir(dir, 0700))
 	builder, err := storage.OpenPagedArtifactBuilder(filepath.Join(dir, "paged"), 8<<20, 0)

@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/google/uuid"
 )
 
 func TestSQLiteBackend_BasicCRUD(t *testing.T) {
+	sqlitetest.Require(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.sqlite")
 	b, err := NewSQLiteBackend(path)
@@ -66,6 +68,7 @@ func TestSQLiteBackend_BasicCRUD(t *testing.T) {
 }
 
 func BenchmarkSQLiteTableFile(b *testing.B) {
+	sqlitetest.Require(b)
 	const rowCount = 8192
 	backend, err := NewSQLiteBackend(filepath.Join(b.TempDir(), "rows.sqlite"))
 	if err != nil {
@@ -96,6 +99,7 @@ func BenchmarkSQLiteTableFile(b *testing.B) {
 }
 
 func TestSQLiteBackend_RowBatchBoundaries(t *testing.T) {
+	sqlitetest.Require(t)
 	backend, err := NewSQLiteBackend(filepath.Join(t.TempDir(), "rows.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -133,6 +137,7 @@ func TestSQLiteBackend_RowBatchBoundaries(t *testing.T) {
 // the whole point of ModeSQLite over a JSON/GOB blob — by reopening the raw
 // file with a second connection and querying it directly.
 func TestSQLiteBackend_NativeColumnTypes(t *testing.T) {
+	sqlitetest.Require(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "native.sqlite")
 	b, err := NewSQLiteBackend(path)
@@ -203,6 +208,7 @@ func TestSQLiteBackend_NativeColumnTypes(t *testing.T) {
 // equivalent (Decimal, UUID, JSON, Vector) round-trip through the
 // JSON-encoded-text fallback path.
 func TestSQLiteBackend_ExoticTypes(t *testing.T) {
+	sqlitetest.Require(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "exotic.sqlite")
 	b, err := NewSQLiteBackend(path)
@@ -256,6 +262,7 @@ func TestSQLiteBackend_ExoticTypes(t *testing.T) {
 // TestSQLiteBackend_MultiTenant verifies two tenants can each have a
 // same-named table without colliding in the underlying SQL table namespace.
 func TestSQLiteBackend_MultiTenant(t *testing.T) {
+	sqlitetest.Require(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "multi.sqlite")
 	b, err := NewSQLiteBackend(path)
@@ -291,6 +298,7 @@ func TestSQLiteBackend_MultiTenant(t *testing.T) {
 
 // TestSQLiteBackend_ReadOnly verifies SetReadOnly rejects mutations.
 func TestSQLiteBackend_ReadOnly(t *testing.T) {
+	sqlitetest.Require(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "ro.sqlite")
 	b, err := NewSQLiteBackend(path)
@@ -315,6 +323,7 @@ func TestSQLiteBackend_ReadOnly(t *testing.T) {
 // TestSQLiteBackend_OpenDBRoundTrip exercises ModeSQLite through the public
 // OpenDB entry point, including a close+reopen cycle.
 func TestSQLiteBackend_OpenDBRoundTrip(t *testing.T) {
+	sqlitetest.Require(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "opendb.sqlite")
 

@@ -14,13 +14,14 @@ import (
 	"testing"
 
 	"github.com/SimonWaldherr/tinySQL/importer"
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/tiles"
-	_ "modernc.org/sqlite"
 )
 
 // Optional real-file check. Compare both public readers against the original
 // tiles view instead of treating one of the new paths as the reference.
 func TestMBTilesArchiveParity(t *testing.T) {
+	sqlitetest.Require(t)
 	path := os.Getenv("TINYSQL_MBTILES_FIXTURE")
 	if path == "" {
 		t.Skip("set TINYSQL_MBTILES_FIXTURE to a finalized MBTiles archive")
@@ -78,6 +79,7 @@ func TestMBTilesArchiveParity(t *testing.T) {
 }
 
 func TestMBTilesSource(t *testing.T) {
+	sqlitetest.Require(t)
 	for _, kind := range []string{"INTEGER PRIMARY KEY", "TEXT UNIQUE"} {
 		t.Run(kind, func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), "Küste #1.mbtiles")
@@ -140,6 +142,7 @@ func TestMBTilesSource(t *testing.T) {
 }
 
 func TestMBTilesFlatAndWAL(t *testing.T) {
+	sqlitetest.Require(t)
 	path := filepath.Join(t.TempDir(), "flat.mbtiles")
 	if err := createFixture(path); err != nil {
 		t.Fatal(err)
@@ -170,6 +173,7 @@ func TestMBTilesFlatAndWAL(t *testing.T) {
 }
 
 func TestMBTilesBrokenReference(t *testing.T) {
+	sqlitetest.Require(t)
 	for _, edit := range []string{"", "INSERT INTO images VALUES(1,X'FF'),(1,X'AA')"} {
 		path := filepath.Join(t.TempDir(), "broken.mbtiles")
 		db, err := sql.Open("sqlite", path)
@@ -207,6 +211,7 @@ func TestMBTilesBrokenReference(t *testing.T) {
 
 // All paths look up the same XYZ coordinate in an existing archive.
 func BenchmarkMBTilesReuse(b *testing.B) {
+	sqlitetest.Require(b)
 	path := os.Getenv("TINYSQL_MBTILES_FIXTURE")
 	if path == "" {
 		b.Skip("set TINYSQL_MBTILES_FIXTURE")
@@ -256,6 +261,7 @@ func BenchmarkMBTilesReuse(b *testing.B) {
 }
 
 func TestNativeLayouts(t *testing.T) {
+	sqlitetest.Require(t)
 	for _, tc := range []struct{ name, ddl, insert string }{
 		{"flat", "CREATE TABLE tiles(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_data BLOB);CREATE UNIQUE INDEX xyz ON tiles(zoom_level,tile_column,tile_row);", "INSERT INTO tiles VALUES(3,2,1,?)"},
 		{"normalized", "CREATE TABLE map (\n zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_id TEXT); CREATE UNIQUE INDEX xyz ON map(zoom_level,tile_column,tile_row);CREATE TABLE images(tile_data BLOB,tile_id TEXT); CREATE UNIQUE INDEX ids ON images(tile_id);INSERT INTO map VALUES(3,2,1,'key');", "INSERT INTO images VALUES(?,'key')"},

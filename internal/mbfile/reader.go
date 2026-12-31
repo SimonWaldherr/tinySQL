@@ -2,121 +2,62 @@ package mbfile
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 )
 
-var errUnsupported = errors.New("mbtiles: unsupported layout, use sqliteimport for other schemas")
-
 type Reader struct {
-	mu                        sync.Mutex
-	f                         *file
-	coords, rows, images, ids uint32
-	flat                      bool
-	metadata                  map[string]string
+	mu       sync.Mutex
+	db       *Database
+	tiles    *tilePlan
+	metadata map[string]string
 }
 
-// Open accepts only known physical column orders and binary ascending keys.
-// SQL text is matched against a whitelist, never executed.
+// Open plans exact TMS lookups over a flat or normalized MBTiles archive.
 func Open(ctx context.Context, path string) (*Reader, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	f, err := openFile(path)
+	db, err := OpenDatabase(ctx, path)
 	if err != nil {
 		return nil, err
 	}
-	r := &Reader{f: f, metadata: make(map[string]string)}
-	if err = r.schema(ctx); err != nil {
-		_ = f.Close()
+	tiles, err := db.plan()
+	if err != nil {
+		_ = db.Close()
 		return nil, err
+	}
+	r := &Reader{db: db, tiles: tiles, metadata: map[string]string{}}
+	if db.HasTable("metadata") {
+		err = r.loadMetadata(ctx)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
 	return r, nil
 }
 
-func (r *Reader) schema(ctx context.Context) error {
-	var meta uint32
-	var direct, ipk bool
-	const xyz = "zoom_level integer,tile_column integer,tile_row integer,"
-	const keys = "(zoom_level,tile_column,tile_row)"
-	err := r.f.scan(ctx, 1, func(row record) error {
-		kind, name, table := string(row[0].b), strings.ToLower(string(row[1].b)), strings.ToLower(string(row[2].b))
-		if kind != "table" && kind != "index" {
-			return nil
-		}
-		if row[3].kind != 'i' || row[3].i < 0 || row[3].i > int64(r.f.pages) {
-			return errCorrupt
-		}
-		root := uint32(row[3].i)
-		sql := strings.Join(strings.Fields(strings.ToLower(string(row[4].b))), " ")
-		sql = strings.NewReplacer(" (", "(", ", ", ",", " )", ")", " not null", "").Replace(sql)
-		sql = strings.ReplaceAll(sql, "( ", "(")
-		if kind == "index" {
-			prefix := "create unique index " + name + " on " + table
-			if sql == prefix+keys && (table == "map" || table == "tiles") {
-				r.coords = root
-			}
-			if sql == prefix+"(tile_id)" && table == "images" {
-				r.ids = root
-			}
-			return nil
-		}
-		switch name {
-		case "metadata":
-			if sql != "create table metadata(name text,value text)" && sql != "create table metadata(name text primary key,value text)" {
-				return errUnsupported
-			}
-			meta = root
-		case "map", "tiles":
-			if r.rows != 0 || direct {
-				return errUnsupported
-			}
-			switch sql {
-			case "create table map(" + xyz + "tile_id integer,primary key" + keys + ") without rowid":
-				direct = true
-				r.coords = root
-			case "create table map(" + xyz + "tile_id text)":
-				r.rows = root
-			case "create table tiles(" + xyz + "tile_data blob)":
-				r.flat = true
-				r.rows = root
-			default:
-				return errUnsupported
-			}
-		case "images":
-			switch sql {
-			case "create table images(tile_data blob,tile_id integer primary key)":
-				ipk = true
-			case "create table images(tile_data blob,tile_id text)":
-			default:
-				return errUnsupported
-			}
-			r.images = root
-		}
-		return nil
-	})
+func (r *Reader) loadMetadata(ctx context.Context) error {
+	t, err := r.db.table("metadata")
 	if err != nil {
 		return err
 	}
-	if r.coords == 0 || (!direct && r.rows == 0) || (!r.flat && (r.images == 0 || ipk != direct || (!ipk && r.ids == 0))) {
+	name, val := t.field("name"), t.field("value")
+	if name < 0 || val < 0 {
 		return errUnsupported
 	}
-	if meta == 0 {
-		return nil
-	}
 	budget := 4 << 20
-	return r.f.scan(ctx, meta, func(row record) error {
-		budget -= len(row[0].b) + len(row[1].b) + 64
-		if budget < 0 || row[0].kind != 't' || row[1].kind != 't' {
+	return t.scan(ctx, r.db.f, prefixFilter{}, func(row record) error {
+		k, v := row[name], row[val]
+		budget -= len(k.b) + len(v.b) + 64
+		if budget < 0 || k.kind != 't' || v.kind != 't' {
 			return errCorrupt
 		}
-		k := string(row[0].b)
-		if _, ok := r.metadata[k]; ok {
+		if _, ok := r.metadata[string(k.b)]; ok {
 			return errCorrupt
 		}
-		r.metadata[k] = string(row[1].b)
+		r.metadata[string(k.b)] = string(v.b)
 		return nil
 	})
 }
@@ -124,18 +65,18 @@ func (r *Reader) schema(ctx context.Context) error {
 func (r *Reader) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.f == nil {
+	if r.db == nil {
 		return nil
 	}
-	err := r.f.Close()
-	r.f = nil
+	err := r.db.Close()
+	r.db = nil
 	return err
 }
 
 func (r *Reader) Metadata(ctx context.Context, key string) (string, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.f == nil {
+	if r.db == nil {
 		return "", false, os.ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
@@ -148,59 +89,274 @@ func (r *Reader) Metadata(ctx context.Context, key string) (string, bool, error)
 func (r *Reader) LookupTile(ctx context.Context, z, x, y int) ([]byte, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.f == nil {
+	if r.db == nil {
 		return nil, false, os.ErrClosed
 	}
-	a, b, c := integer(int64(z)), integer(int64(x)), integer(int64(y))
-	row, ok, err := r.f.find(ctx, r.coords, true, 4, a, b, c)
+	p := r.tiles
+	defer clear(p.coords.row)
+	if p.images != nil {
+		defer clear(p.images.row)
+	}
+	row, ok, err := p.coords.lookup(ctx, r.db.f, integer(int64(z)), integer(int64(x)), integer(int64(y)))
 	if err != nil || !ok {
 		return nil, false, err
 	}
-	if r.rows != 0 {
-		if row[3].kind != 'i' {
-			return nil, false, errCorrupt
-		}
-		row, ok, err = r.f.find(ctx, r.rows, false, 4, row[3])
-		if err != nil {
-			return nil, false, err
-		}
-		if !ok || row[0].kind != 'i' || row[1].kind != 'i' || row[2].kind != 'i' || row[0].i != a.i || row[1].i != b.i || row[2].i != c.i {
-			return nil, false, errCorrupt
+	data, err := p.tile(ctx, r.db.f, row)
+	return data, err == nil, err
+}
+
+type tilePlan struct {
+	coords, images *access
+	field, data    int
+}
+
+func (db *Database) plan() (*tilePlan, error) {
+	name, payload := "tiles", "tile_data"
+	if !db.HasTable(name) {
+		if db.HasTable("tiles_with_hash") {
+			name = "tiles_with_hash"
+		} else if db.HasTable("map") && db.HasTable("images") {
+			name, payload = "map", "tile_id"
+		} else {
+			return nil, errUnsupported
 		}
 	}
-	data := row[3]
-	if !r.flat {
-		id := row[3]
-		if r.rows != 0 {
-			if id.kind != 't' {
-				return nil, false, errCorrupt
-			}
-			idx, found, e := r.f.find(ctx, r.ids, true, 2, id)
-			if e != nil {
-				return nil, false, e
-			}
-			if !found {
-				return nil, false, errCorrupt
-			}
-			id = idx[1]
+	coords, err := db.access(name, "zoom_level", "tile_column", "tile_row")
+	if err != nil {
+		return nil, err
+	}
+	p := &tilePlan{coords: coords, field: coords.table.field(payload)}
+	if p.field < 0 {
+		return nil, errUnsupported
+	}
+	if payload == "tile_id" {
+		p.images, err = db.access("images", "tile_id")
+		if err != nil {
+			return nil, err
 		}
-		if id.kind != 'i' {
-			return nil, false, errCorrupt
+		p.data = p.images.table.field("tile_data")
+		if p.data < 0 {
+			return nil, errUnsupported
 		}
-		image, found, e := r.f.find(ctx, r.images, false, 2, id)
-		if e != nil {
-			return nil, false, e
+	}
+	return p, nil
+}
+
+func (p *tilePlan) tile(ctx context.Context, f *file, row record) ([]byte, error) {
+	data := row[p.field]
+	if p.images != nil {
+		image, ok, err := p.images.lookup(ctx, f, data)
+		if err != nil {
+			return nil, err
 		}
-		if !found || r.rows != 0 && (image[1].kind != 't' || string(image[1].b) != string(row[3].b)) {
-			return nil, false, errCorrupt
+		if !ok {
+			return nil, errCorrupt
 		}
-		data = image[0]
+		data = image[p.data]
 	}
 	if data.kind != 'b' || len(data.b) == 0 {
+		return nil, errCorrupt
+	}
+	return data.bytes(), nil
+}
+
+// ScanTiles visits TMS tiles in storage order, filtering optional zooms
+// before resolving image IDs. Returned payloads belong to the caller.
+func ScanTiles(ctx context.Context, db *Database, zooms []int, visit func(z, x, y int, data []byte) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p, err := db.plan()
+	if err != nil {
+		return err
+	}
+	if p.images != nil && p.images.root == 0 {
+		return fmt.Errorf("%w: scanning normalized MBTiles requires an image ID key", errUnsupported)
+	}
+	f := db.newCursor()
+	var filter prefixFilter
+	if len(zooms) > 0 {
+		z := p.coords.fields[0]
+		filter = prefixFilter{length: z + 1, skip: func(row record) bool {
+			return row[z].kind == 'i' && !slices.Contains(zooms, int(row[z].i))
+		}}
+	}
+	return p.coords.table.scan(ctx, f, filter, func(row record) error {
+		var xyz [3]int
+		for i, idx := range p.coords.fields {
+			v := row[idx]
+			if v.kind != 'i' || int64(int(v.i)) != v.i {
+				return errCorrupt
+			}
+			xyz[i] = int(v.i)
+		}
+		if len(zooms) > 0 && !slices.Contains(zooms, xyz[0]) {
+			return nil
+		}
+		data, err := p.tile(ctx, f, row)
+		if err != nil {
+			return err
+		}
+		return visit(xyz[0], xyz[1], xyz[2], data)
+	})
+}
+
+// access resolves a unique key through the primary B-tree, a secondary
+// index with a rowid suffix, or a duplicate-checking linear scan.
+type access struct {
+	table  *table
+	fields []int
+	root   uint32
+	order  [3]int
+	desc   uint8
+	row    record
+}
+
+func (db *Database) access(name string, keys ...string) (*access, error) {
+	t, err := db.table(name)
+	if err != nil {
+		return nil, err
+	}
+	a := &access{table: t, row: make(record, len(t.cols))}
+	for _, k := range keys {
+		i := t.field(k)
+		if i < 0 {
+			return nil, errUnsupported
+		}
+		a.fields = append(a.fields, i)
+	}
+	if len(keys) == 1 && t.alias == a.fields[0] {
+		a.root = t.root
+		return a, nil
+	}
+	use := func(key constraint, root uint32) bool {
+		if len(keys) != len(key.names) || key.nonBinary {
+			return false
+		}
+		for i, k := range key.names {
+			pos := t.column(k)
+			if pos < 0 || t.nonBinary[pos] {
+				return false
+			}
+			j := slices.Index(a.fields, t.field(k))
+			if j < 0 || slices.Contains(a.order[:i], j) {
+				return false
+			}
+			a.order[i] = j
+		}
+		a.root, a.desc = root, key.desc
+		return true
+	}
+	indexes := db.indexes[name]
+	ordinal := 0
+	for _, key := range t.constraints {
+		if key.primary && t.alias >= 0 {
+			continue
+		}
+		if t.withoutRowID {
+			if key.primary && use(key, t.root) {
+				return a, nil
+			}
+			continue
+		}
+		ordinal++
+		expected := fmt.Sprintf("sqlite_autoindex_%s_%d", t.name, ordinal)
+		for _, idx := range indexes {
+			if idx.sql == "" && strings.EqualFold(expected, idx.name) && use(key, idx.root) {
+				return a, nil
+			}
+		}
+	}
+	if !t.withoutRowID {
+		for _, idx := range indexes {
+			if idx.sql == "" {
+				continue
+			}
+			q, err := tokens(idx.sql)
+			if err != nil || len(q) < 7 || !strings.EqualFold(q[1], "unique") || !strings.EqualFold(q[2], "index") {
+				continue
+			}
+			parts, tail, err := terms(q[6:])
+			// A partial index cannot answer a general point lookup.
+			if err != nil || len(tail) != 0 {
+				continue
+			}
+			key, err := keyColumns(parts)
+			if err == nil && use(key, idx.root) {
+				return a, nil
+			}
+		}
+	}
+	return a, nil
+}
+
+func (a *access) matches(row record, keys []value) (bool, error) {
+	for i, v := range keys {
+		n, err := compare(row[a.fields[i]], v)
+		if err != nil || n != 0 {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (a *access) lookup(ctx context.Context, f *file, keys ...value) (record, bool, error) {
+	t := a.table
+	if a.root == 0 {
+		found := false
+		filter := prefixFilter{length: slices.Max(a.fields) + 1, skip: func(row record) bool {
+			match, err := a.matches(row, keys)
+			return err == nil && !match
+		}}
+		err := t.scan(ctx, f, filter, func(row record) error {
+			match, err := a.matches(row, keys)
+			if err != nil || !match {
+				return err
+			}
+			if found {
+				return errCorrupt
+			}
+			copy(a.row, row)
+			found = true
+			return nil
+		})
+		return a.row, found, err
+	}
+
+	var ordered [3]value
+	for i := range keys {
+		ordered[i] = keys[a.order[i]]
+	}
+	search := ordered[:len(keys)]
+	if a.root != t.root {
+		var idx [4]value
+		n, ok, err := f.find(ctx, a.root, true, idx[:], a.desc, search...)
+		if err != nil || !ok {
+			return nil, false, err
+		}
+		if n != len(keys)+1 || idx[n-1].kind != 'i' {
+			return nil, false, errCorrupt
+		}
+		search = idx[n-1 : n]
+	}
+	if !t.withoutRowID && search[0].kind != 'i' {
 		return nil, false, errCorrupt
 	}
-	if data.owned {
-		return data.b[:len(data.b):len(data.b)], true, nil
+	n, ok, err := f.find(ctx, t.root, t.withoutRowID, a.row, a.desc, search...)
+	if err != nil {
+		return nil, false, err
 	}
-	return append([]byte(nil), data.b...), true, nil
+	if !ok {
+		if a.root != t.root {
+			return nil, false, errCorrupt
+		}
+		return nil, false, nil
+	}
+	if err = t.finish(a.row, search[0].i, n); err != nil {
+		return nil, false, err
+	}
+	if match, err := a.matches(a.row, keys); err != nil || !match {
+		return nil, false, errCorrupt
+	}
+	return a.row, true, nil
 }

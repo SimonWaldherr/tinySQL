@@ -4,11 +4,9 @@ package storage
 
 import "fmt"
 
-// NewSQLiteBackend reports that ModeSQLite requires the sqliteimport build
-// tag, mirroring internal/importer/mbtiles_unsupported.go's fallback for the
-// same underlying dependency (modernc.org/sqlite).
+// NewSQLiteBackend requires the sqliteimport tag and a registered SQLite driver.
 func NewSQLiteBackend(path string) (*SQLiteBackend, error) {
-	return nil, fmt.Errorf("ModeSQLite requires the sqliteimport build tag")
+	return nil, fmt.Errorf("ModeSQLite requires the sqliteimport build tag and a registered SQLite driver")
 }
 
 // SQLiteBackend is an opaque placeholder without the sqliteimport build tag:

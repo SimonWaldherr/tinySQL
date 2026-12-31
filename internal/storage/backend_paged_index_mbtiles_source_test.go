@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"testing"
 
-	_ "modernc.org/sqlite"
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 )
 
 // TestPagedIndexMBTilesSourceSample is an opt-in integration test for a real
@@ -23,8 +23,9 @@ import (
 //
 // TINYSQL_MBTILES_PATH=/path/to/bayern.mbtiles \
 // TINYSQL_MBTILES_ROWS=10240 \
-// go test ./internal/storage -run TestPagedIndexMBTilesSourceSample -count=1
+// scripts/with-sqlite.sh go test -tags=sqlitecompare ./internal/storage -run TestPagedIndexMBTilesSourceSample -count=1
 func TestPagedIndexMBTilesSourceSample(t *testing.T) {
+	sqlitetest.Require(t)
 	sourcePath := os.Getenv("TINYSQL_MBTILES_PATH")
 	if sourcePath == "" {
 		t.Skip("set TINYSQL_MBTILES_PATH to run against a real MBTiles source")

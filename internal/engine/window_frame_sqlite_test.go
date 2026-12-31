@@ -7,11 +7,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
-	_ "modernc.org/sqlite"
 )
 
 func TestWindowFramesAgreeWithSQLite(t *testing.T) {
+	sqlitetest.Require(t)
 	db := storage.NewDB()
 	defer db.Close()
 	reference, err := sql.Open("sqlite", ":memory:")

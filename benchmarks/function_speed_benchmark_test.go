@@ -36,11 +36,11 @@ package benchmarks
 //
 // Run with:
 //
-//	go test ./benchmarks/ -run='^$' -bench='FuncSpeed' -benchtime=200ms -timeout=30m
+//	scripts/with-sqlite.sh go test -tags=sqlitecompare ./benchmarks/ -run='^$' -bench='FuncSpeed' -benchtime=200ms -timeout=30m
 //
 // To compare against SQLite specifically:
 //
-//	go test ./benchmarks/ -run='^$' -bench='FuncSpeed' -benchtime=200ms -timeout=30m | grep -E 'FuncSpeed|PASS|ok'
+//	scripts/with-sqlite.sh go test -tags=sqlitecompare ./benchmarks/ -run='^$' -bench='FuncSpeed' -benchtime=200ms -timeout=30m | grep -E 'FuncSpeed|PASS|ok'
 // ═══════════════════════════════════════════════════════════════════════════
 
 import (
@@ -48,6 +48,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 )
 
 type fnCase struct {
@@ -325,14 +327,17 @@ func runFuncBenchmark(b *testing.B, db *sql.DB, expr string) {
 // BenchmarkFuncSpeed is the per-function comparison described in the file
 // header. Sub-benchmark names are Benchmark FuncSpeed/<category>/<name>/
 // {tinySQL,SQLite}, so `-bench='FuncSpeed/numeric'` (etc.) narrows to one
-// category and `go test -bench=FuncSpeed -benchmem | benchstat` (grouping by
+// category and `scripts/with-sqlite.sh go test -tags=sqlitecompare ./benchmarks -bench=FuncSpeed -benchmem | benchstat` (grouping by
 // the shared <category>/<name> prefix) compares engines directly.
 func BenchmarkFuncSpeed(b *testing.B) {
 	tiny := openParity(b, "tinysql", "mem://?tenant=default")
 	funcBenchSeed(b, tiny, "tinysql")
 
-	lite := openParity(b, "sqlite", ":memory:")
-	funcBenchSeed(b, lite, "sqlite")
+	var lite *sql.DB
+	if sqlitetest.Available() {
+		lite = openParity(b, "sqlite", ":memory:")
+		funcBenchSeed(b, lite, "sqlite")
+	}
 
 	for _, fc := range funcCases() {
 		fc := fc
@@ -342,6 +347,7 @@ func BenchmarkFuncSpeed(b *testing.B) {
 			})
 			if fc.sqliteExpr != "" {
 				b.Run("SQLite", func(b *testing.B) {
+					sqlitetest.Require(b)
 					runFuncBenchmark(b, lite, fc.sqliteExpr)
 				})
 			}

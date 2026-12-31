@@ -42,7 +42,7 @@ Set `WASM_OPTIMIZE=false` to skip Binaryen optimisation. Always distribute
 - generated SQL helpers for CRS, WMS axis order, OGC TileMatrix, WKB/EWKB, and
   GeoPackageBinary.
 
-The browser build excludes the path-based sqliteimport GeoPackage and MBTiles
+The browser build excludes the path-based GeoPackage and MBTiles
 reader. See the [geospatial standards guide](../../docs/geospatial-standards.md)
 for supported formats and profiles.
 

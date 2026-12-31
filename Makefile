@@ -199,7 +199,7 @@ build-query-files-wasm:
 build-gh-pages-demo:
 	@echo "$(GREEN)Building gh-pages demo (incremental)...$(NC)"
 	@$(QUERY_FILES_WASM_SCRIPT) --if-needed --build-only
-	@$(GO) run -tags=sqliteimport ./cmd/mbtilesdemo
+	@scripts/with-sqlite.sh $(GO) run -tags=sqliteimport ./cmd/mbtilesdemo
 	@$(MAKE) --no-print-directory check-gh-pages-demo
 	@echo "$(GREEN)✓ gh-pages demo artifacts ready$(NC)"
 
@@ -304,6 +304,19 @@ test-ci:
 	$(MAKE) --no-print-directory test-query-files-wasm GO_TEST_FLAGS='-race -count=1'
 	$(MAKE) --no-print-directory test-server GO_TEST_FLAGS='-race -count=1'
 	$(GO) tool cover -func=$(COVERPROFILE)
+
+.PHONY: test-sqlite check-sqlite-deps
+
+## check-sqlite-deps: Ensure the root module stays independent of the SQLite driver
+check-sqlite-deps:
+	@if grep -E 'modernc[.]org/' go.mod go.sum; then exit 1; fi
+	@set -e; deps="$$(GOWORK=off $(GO) list -deps -test -tags=sqliteimport ./...)"; \
+		if printf '%s\n' "$$deps" | grep '^modernc[.]org/'; then exit 1; fi
+
+## test-sqlite: Exercise SQLite adapters, differential tests and native archive parity
+test-sqlite: check-sqlite-deps
+	cd benchmarks/sqlite && $(GO) test -tags=sqliteimport $(GO_TEST_FLAGS) ./...
+	scripts/with-sqlite.sh $(GO) test -timeout 30m -tags=sqliteimport,sqlitecompare $(GO_TEST_FLAGS) ./...
 
 ## test-sql-compat: Test GORM, sqlx and Squirrel against tinySQL
 test-sql-compat: test-gorm test-sqlpackages
@@ -530,7 +543,7 @@ verify-ci: fmt-check tinygo-deps modules-tidy-check vulncheck vet build-check te
 	@echo "$(GREEN)✓ CI verification passed$(NC)"
 
 ## ci: Run the complete standard-Go CI matrix
-ci: fmt-check docs-check modules-tidy-check modules-verify build-check wasm-check vet test-semantics test-ci bench-stream-guard
+ci: fmt-check docs-check modules-tidy-check modules-verify build-check wasm-check vet test-semantics test-ci test-sqlite bench-stream-guard
 	@echo "$(GREEN)✓ Standard-Go CI verification passed$(NC)"
 
 ## clean: Remove build artifacts

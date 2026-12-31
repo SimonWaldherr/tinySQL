@@ -46,9 +46,11 @@ tile, found, err := reader.Lookup(ctx, tiles.Key{Z: 12, X: 2184, Y: 1381})
 | Artifact description | `Info` | Deep-copied semantic information, without pager internals. |
 
 `tiles.Reader` is the serving contract. `ValidateArtifact` and `OpenArtifact`
-use only the published artifact on supported native targets; only
-`ImportMBTiles` needs the optional `sqliteimport` build tag. The reader CLI and
-server are therefore tested SQLite-free, while the builder retains the tag.
+use only the published artifact on supported native targets.
+`tiles.ImportMBTiles` needs the `sqliteimport` build tag and a
+[registered SQLite driver](../../../docs/dependencies.md#optional-sqlite-driver).
+The builder CLI already registers the driver. The reader CLI and server run
+without SQLite.
 
 For a native producer implementing `tiles.Source`, call
 `tiles.ImportTiles(ctx, source, "region.ttiles", opts)`. The default is

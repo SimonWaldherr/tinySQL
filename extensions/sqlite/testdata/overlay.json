@@ -1,0 +1,5 @@
+{
+  "Replace": {
+    "internal/storage/enable_sqlite.go": "extensions/sqlite/testdata/enable.go"
+  }
+}

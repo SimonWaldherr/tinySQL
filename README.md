@@ -95,8 +95,10 @@ and the [language bindings guide](docs/language-bindings.md).
 Find more runnable examples in the [demo index](demos/README.md) and more
 tools in the [command index](cmd/README.md).
 
-SQLite, GeoPackage, and MBTiles need the `sqliteimport` build tag; Shapefile
-needs `shapefile`. The Shapefile importer accepts `.shp` files and ZIP archives
+Native builds read MBTiles and GeoPackage files directly. SQLite storage,
+MBTiles export and tile artifact creation use the
+[optional SQLite driver](docs/dependencies.md#optional-sqlite-driver).
+The `shapefile` build tag enables the Shapefile importer for `.shp` files and ZIP archives
 with an optional `.dbf` sidecar and imports XY coordinates from Z and M shapes.
 The minimal [browser](cmd/wasm_browser/README.md) and [Node](cmd/wasm_node/README.md)
 builds use only tinySQL and the Go standard library. Select the full profile

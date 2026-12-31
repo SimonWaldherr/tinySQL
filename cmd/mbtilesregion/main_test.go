@@ -10,10 +10,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	_ "modernc.org/sqlite"
-
 	tinysql "github.com/SimonWaldherr/tinySQL"
 	"github.com/SimonWaldherr/tinySQL/internal/importer"
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -25,6 +24,7 @@ import (
 // BLOB regardless of whether it decodes as PNG or protobuf.
 func seedVectorMBTiles(t *testing.T, path string) map[string][]byte {
 	t.Helper()
+	sqlitetest.Require(t)
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)

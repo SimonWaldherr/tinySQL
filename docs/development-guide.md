@@ -163,7 +163,9 @@ GOOS=js GOARCH=wasm go list -tags=tinysql_minimal -deps ./cmd/wasm_browser
 
 The public `tiles` package uses `internal/tileartifact` directly. Keep
 the general file importer and its YAML, TOML and text codecs outside
-this path. The optional SQLite driver is selected with `-tags=sqliteimport`.
+this path. Run `make test-sqlite` to include the [optional SQLite
+driver](dependencies.md#optional-sqlite-driver) in differential tests.
+Use `make check-sqlite-deps` to verify the root module in isolation.
 The browser and Node entry points use the SQL engine directly. The public
 Go API provides Argon2id passphrase derivation. Storage accepts the derived
 key, so the engine and WASM commands can omit Argon2 and BLAKE2b.

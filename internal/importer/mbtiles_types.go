@@ -2,7 +2,7 @@ package importer
 
 // MBTiles option and result types.
 //
-// These live outside the sqliteimport-gated files so callers can name them (and
+// These live outside the platform-specific files so callers can name them (and
 // build) on every target, including TinyGo/WASM where the SQLite driver is
 // unavailable and the operations themselves return an error.
 

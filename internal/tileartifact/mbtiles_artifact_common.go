@@ -22,7 +22,7 @@ const mbtilesArtifactFormatVersion = 1
 // ErrMBTilesArtifactSQLiteUnavailable reports that importing an MBTiles SQLite
 // source needs the optional SQLite importer build tag. Opening an already
 // published tinySQL artifact does not need SQLite on supported native targets.
-var ErrMBTilesArtifactSQLiteUnavailable = errors.New("MBTiles import requires a build with -tags=sqliteimport")
+var ErrMBTilesArtifactSQLiteUnavailable = errors.New("MBTiles artifact import requires -tags=sqliteimport and a registered SQLite driver")
 
 var ErrTileArtifactImportUnavailable = errors.New("tile artifact import requires a native builder")
 

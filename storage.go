@@ -212,6 +212,11 @@ const (
 	// text tool.
 	ModeJSON StorageMode = storage.ModeJSON
 
+	// ModeSQLite persists tables in a SQLite file. Build with sqliteimport
+	// and import github.com/SimonWaldherr/tinySQL/extensions/sqlite for its
+	// side effect to register the optional database/sql driver.
+	ModeSQLite StorageMode = storage.ModeSQLite
+
 	// ModeIndex keeps table schemas in RAM while row data resides on disk.
 	// Rows are loaded on demand with aggressive eviction. Memory usage is
 	// proportional to schema size, not data size.
@@ -234,6 +239,7 @@ const (
 //	ModeMemory  – All data in RAM. Fast. Save on Close if Path is set.
 //	ModeWAL     – All data in RAM + Write-Ahead Log for crash recovery.
 //	ModeDisk    – Per-table files on disk, lazy-loaded into RAM.
+//	ModeSQLite  – SQLite database file with the optional SQLite driver.
 //	ModeIndex   – Schemas in RAM, rows on disk with small LRU cache.
 //	ModePagedIndex – On-disk B+Trees with a bounded page cache.
 //	ModeHybrid  – Disk-backed with configurable LRU memory limit.

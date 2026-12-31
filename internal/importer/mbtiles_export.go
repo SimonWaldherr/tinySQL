@@ -5,7 +5,7 @@ package importer
 // Export a tinySQL tileset back to a real .mbtiles file.
 //
 // MBTiles is a SQLite database with a prescribed schema, so the output is written
-// through the same driver the importer reads with. That matters more than it
+// through a registered SQLite driver. That matters more than it
 // might seem: the point of exporting is that the result works with tooling that
 // knows nothing about tinySQL (tileserver-gl, mbutil, QGIS, Felt, ...), and the
 // only way to guarantee that is to produce a genuine SQLite file with the
@@ -20,9 +20,8 @@ import (
 	"os"
 	"strings"
 
-	_ "modernc.org/sqlite"
-
 	"github.com/SimonWaldherr/tinySQL/internal/errutil"
+	"github.com/SimonWaldherr/tinySQL/internal/sqliteconn"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -82,7 +81,7 @@ func ExportMBTiles(
 		return nil, err
 	}
 
-	dst, err := sql.Open("sqlite", filePath)
+	dst, err := sqliteconn.Open(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("export mbtiles: create %s: %w", filePath, err)
 	}

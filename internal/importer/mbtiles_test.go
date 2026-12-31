@@ -13,12 +13,12 @@ import (
 	"path/filepath"
 	"testing"
 
-	_ "modernc.org/sqlite"
-
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
 func TestImportMBTiles(t *testing.T) {
+	sqlitetest.Require(t)
 	ctx := context.Background()
 	fn := filepath.Join(t.TempDir(), "test.mbtiles")
 

@@ -11,9 +11,8 @@ import (
 	"testing"
 	"time"
 
-	_ "modernc.org/sqlite"
-
 	"github.com/SimonWaldherr/tinySQL/internal/importer"
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -34,7 +33,7 @@ import (
 //
 // Run, for example:
 //
-//	go test ./benchmarks -run '^$' -bench BenchmarkPagedIndexMBTilesImport -benchmem -benchtime=1x
+//	scripts/with-sqlite.sh go test -tags=sqliteimport,sqlitecompare ./benchmarks -run '^$' -bench BenchmarkPagedIndexMBTilesImport -benchmem -benchtime=1x
 func BenchmarkPagedIndexMBTilesImportAppendRows(b *testing.B) {
 	benchmarkPagedIndexMBTilesImport(b, true)
 }
@@ -44,6 +43,7 @@ func BenchmarkPagedIndexMBTilesImportSaveTableRebuild(b *testing.B) {
 }
 
 func benchmarkPagedIndexMBTilesImport(b *testing.B, useAppendRows bool) {
+	sqlitetest.Require(b)
 	const rows = 50_000
 	const batchSize = 1000
 

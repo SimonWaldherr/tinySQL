@@ -24,7 +24,6 @@ import (
 	"testing"
 
 	_ "github.com/SimonWaldherr/tinySQL/driver"
-	_ "modernc.org/sqlite"
 )
 
 const (

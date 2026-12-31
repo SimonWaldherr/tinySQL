@@ -21,9 +21,11 @@ standard.
    engine APIs.
 4. **Make ambiguity explicit.** Multi-layer packages require a layer choice;
    unknown WMS 1.3 axis order can be supplied explicitly as `xy` or `yx`.
-5. **Keep heavy capabilities optional.** SQLite-container access is behind the
-   `sqliteimport` build profile; scalar GeoPackageBinary, CRS, WKB, WMS, and
-   TileMatrix functions remain dependency-free.
+5. **Keep heavy capabilities optional.** The native reader scans finalized
+   MBTiles and GeoPackage tables directly. SQLite views outside the supported
+   MBTiles layouts require the [optional driver](dependencies.md#optional-sqlite-driver).
+   Scalar GeoPackageBinary, CRS, WKB, WMS and TileMatrix functions remain
+   dependency-free.
 
 ## Implemented standards
 

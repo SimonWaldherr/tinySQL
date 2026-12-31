@@ -8,8 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	_ "modernc.org/sqlite"
-
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -18,6 +17,7 @@ import (
 // tiles at zoom 1 (TMS rows 0 and 1) and one metadata row.
 func newTestMBTilesFile(t *testing.T) string {
 	t.Helper()
+	sqlitetest.Require(t)
 	fn := filepath.Join(t.TempDir(), "test.mbtiles")
 	src, err := sql.Open("sqlite", fn)
 	if err != nil {
@@ -104,6 +104,7 @@ func TestMBTilesMetadataTableFunc(t *testing.T) {
 }
 
 func TestMBTilesMetadataNoMetadataTable(t *testing.T) {
+	sqlitetest.Require(t)
 	db := storage.NewDB()
 	fn := filepath.Join(t.TempDir(), "tilesonly.mbtiles")
 	src, err := sql.Open("sqlite", fn)

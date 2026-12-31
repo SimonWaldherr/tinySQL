@@ -204,7 +204,7 @@ and only creates an index when its host explicitly applies a recommendation.
 See [columnar execution](../../docs/columnar-execution.md) and [automatic
 indexes](../../docs/automatic-indexes.md) for the public APIs and guardrails.
 
-Path-based GeoPackage and MBTiles import need a native sqliteimport build and
+Path-based GeoPackage and MBTiles import need a native build and
 are therefore unavailable in this browser app. SQL-level binary inspection
 helpers remain available. See the [geospatial standards guide](../../docs/geospatial-standards.md)
 for supported profiles and formats.
@@ -216,7 +216,7 @@ a small GeoJSON editing panel. The generated tiles are non-geographic visual
 data; regenerate its MBTiles file and browser snapshot with:
 
 ```bash
-go run -tags=sqliteimport ./cmd/mbtilesdemo
+scripts/with-sqlite.sh go run -tags=sqliteimport ./cmd/mbtilesdemo
 ```
 
 tiles-demo-bavaria.html is the separate MapLibre page for its published

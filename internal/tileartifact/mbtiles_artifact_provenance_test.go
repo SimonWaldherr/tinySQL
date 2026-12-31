@@ -9,10 +9,11 @@ import (
 	"path/filepath"
 	"testing"
 
-	_ "modernc.org/sqlite"
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 )
 
 func TestMBTilesArtifactPreservesChecksummedProvenance(t *testing.T) {
+	sqlitetest.Require(t)
 	source := filepath.Join(t.TempDir(), "source.mbtiles")
 	db, err := sql.Open("sqlite", source)
 	if err != nil {
@@ -52,6 +53,7 @@ func TestMBTilesArtifactPreservesChecksummedProvenance(t *testing.T) {
 }
 
 func TestMBTilesArtifactRejectsNonJSONProvenanceBeforePublishing(t *testing.T) {
+	sqlitetest.Require(t)
 	source := filepath.Join(t.TempDir(), "source.mbtiles")
 	db, err := sql.Open("sqlite", source)
 	if err != nil {

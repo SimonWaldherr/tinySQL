@@ -12,10 +12,11 @@ import (
 	"testing"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 )
 
 func TestSparseNormalizedTileRange(t *testing.T) {
+	sqlitetest.Require(t)
 	source := filepath.Join(t.TempDir(), "sparse.mbtiles")
 	db, err := sql.Open("sqlite", source)
 	if err != nil {
@@ -119,6 +120,7 @@ func TestSparseNormalizedTileRange(t *testing.T) {
 }
 
 func BenchmarkSparseTileRangeSQLite(b *testing.B) {
+	sqlitetest.Require(b)
 	payload := bytes.Repeat([]byte{123}, 900)
 	fixture := sparseTileRangeBenchmarkFixture(payload)
 	db, err := sql.Open("sqlite", filepath.Join(b.TempDir(), "sparse.mbtiles"))
@@ -185,6 +187,7 @@ const (
 
 func normalizedTileBenchmarkFixture(b *testing.B) (string, [][]byte) {
 	b.Helper()
+	sqlitetest.Require(b)
 	source := filepath.Join(b.TempDir(), "normalized.mbtiles")
 	db, err := sql.Open("sqlite", source)
 	if err != nil {

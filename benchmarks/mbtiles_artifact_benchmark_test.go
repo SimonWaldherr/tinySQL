@@ -13,8 +13,7 @@ import (
 	"testing"
 	"time"
 
-	_ "modernc.org/sqlite"
-
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/tileartifact"
 )
 
@@ -43,6 +42,7 @@ func BenchmarkMBTilesNormalizedSourceImport(b *testing.B) {
 }
 
 func benchmarkMBTilesNormalizedSourceImport(b *testing.B, indexedMap bool) {
+	sqlitetest.Require(b)
 	source := filepath.Join(b.TempDir(), "normalized.mbtiles")
 	src, err := sql.Open("sqlite", source)
 	if err != nil {
@@ -98,6 +98,7 @@ func benchmarkMBTilesNormalizedSourceImport(b *testing.B, indexedMap bool) {
 }
 
 func benchmarkMBTilesArtifactAgainstSQLite(b *testing.B, tileCount int, addXYIndex bool) {
+	sqlitetest.Require(b)
 	source := filepath.Join(b.TempDir(), "source.mbtiles")
 	buildValidArtifactBenchmarkSource(b, source, tileCount)
 	if addXYIndex {
@@ -195,9 +196,10 @@ func benchmarkMBTilesArtifactAgainstSQLite(b *testing.B, tileCount int, addXYInd
 // TINySQL_MBtiles_SOURCE=/private/tmp/dach-optimized.mbtiles \
 // TINySQL_MBtiles_ARTIFACT=/private/tmp/dach.dataset.tinysql \
 //
-//	go test -tags=sqliteimport ./benchmarks -run '^$' \
+//	scripts/with-sqlite.sh go test -tags=sqliteimport,sqlitecompare ./benchmarks -run '^$' \
 //	  -bench '^BenchmarkMBTilesArtifactDesktopFixtureAccess$' -benchmem -count=5
 func BenchmarkMBTilesArtifactDesktopFixtureAccess(b *testing.B) {
+	sqlitetest.Require(b)
 	source := os.Getenv("TINySQL_MBtiles_SOURCE")
 	artifact := os.Getenv("TINySQL_MBtiles_ARTIFACT")
 	if source == "" || artifact == "" {

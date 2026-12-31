@@ -5,9 +5,12 @@ package storage
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 )
 
 func TestSQLiteCloseReportsCheckpointFailure(t *testing.T) {
+	sqlitetest.Require(t)
 	backend, err := NewSQLiteBackend(filepath.Join(t.TempDir(), "db.sqlite"))
 	if err != nil {
 		t.Fatal(err)

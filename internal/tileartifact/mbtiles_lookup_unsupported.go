@@ -1,4 +1,4 @@
-//go:build !sqliteimport || js || wasm || baremetal
+//go:build js || wasm || baremetal
 
 package tileartifact
 
@@ -7,7 +7,7 @@ import (
 	"fmt"
 )
 
-// LookupMBTilesTile reports that MBTiles lookup requires the sqliteimport build tag.
+// LookupMBTilesTile reports that MBTiles lookup is unavailable on this target.
 func LookupMBTilesTile(ctx context.Context, filePath string, z, x, y int) ([]byte, bool, error) {
-	return nil, false, fmt.Errorf("MBTiles/SQLite lookup requires the sqliteimport build tag")
+	return nil, false, fmt.Errorf("MBTiles/SQLite lookup is unavailable on this target")
 }

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage/pager"
 )
 
@@ -140,6 +141,7 @@ func BenchmarkFlatMBTilesToNormalizedArtifact(b *testing.B) {
 
 func seedFlatMBTiles(tb testing.TB, fixture tileRangeFixture) string {
 	tb.Helper()
+	sqlitetest.Require(tb)
 	path := filepath.Join(tb.TempDir(), "source.mbtiles")
 	db, err := sql.Open("sqlite", path)
 	if err != nil {

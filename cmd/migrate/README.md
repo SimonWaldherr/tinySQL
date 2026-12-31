@@ -17,7 +17,7 @@ cd cmd/migrate
 go build -o ../../bin/migrate .
 go test ./...
 
-# GeoPackage and MBTiles file import
+# Use the registered SQLite driver for GeoPackage and MBTiles views
 go build -tags=sqliteimport -o ../../bin/migrate .
 ```
 
@@ -79,7 +79,7 @@ may skip up to 100 invalid rows; use -verbose to inspect warnings or
 | TOML | .toml | Import a table or array of tables and export `[[rows]]` without NULLs |
 | XML | .xml | Structured importer |
 | GIS | .geojson, .topojson, .kml, .osm | GeoJSON, topology, KML, and OSM XML |
-| GeoPackage / MBTiles | .gpkg, .gpkx, .geopackage, .mbtiles | Requires sqliteimport |
+| GeoPackage / MBTiles | .gpkg, .gpkx, .geopackage, .mbtiles | Native reader by default |
 | Shapefile | .shp, .zip | Requires the shapefile build tag |
 | Routing graph | .rg, .routinggraph, .graph.json | Node/edge graph interchange |
 

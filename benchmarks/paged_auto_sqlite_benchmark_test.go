@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 )
 
 // BenchmarkPagedAutoSQLite compares read-only database/sql queries over
@@ -18,7 +20,10 @@ func BenchmarkPagedAutoSQLite(b *testing.B) {
 		count = 1_000_000
 	}
 	dir := buildWideTable(b, count, true)
-	path := buildSQLiteWideTable(b, count)
+	var path string
+	if sqlitetest.Available() {
+		path = buildSQLiteWideTable(b, count)
+	}
 	tiny := "file:" + dir + "?mode=paged_index&read_only=1&max_memory_bytes=4MiB"
 	for _, tc := range []pagedReadCase{
 		{"top", "SELECT id, score FROM features WHERE tile = ? ORDER BY score DESC, id DESC LIMIT 10 OFFSET 4", 10, 1},

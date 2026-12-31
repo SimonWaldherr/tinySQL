@@ -9,8 +9,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
-	_ "modernc.org/sqlite"
 )
 
 func TestWindowMetricTotalsMatchScalar(t *testing.T) {
@@ -112,6 +112,7 @@ func TestWindowRealTotalsChooseExactPrefix(t *testing.T) {
 }
 
 func TestWindowMetricCountsAgreeWithSQLite(t *testing.T) {
+	sqlitetest.Require(t)
 	db := storage.NewDB()
 	t.Cleanup(func() { _ = db.Close() })
 	ref, err := sql.Open("sqlite", ":memory:")

@@ -176,11 +176,14 @@ go test ./internal/engine -run '^$' -bench '^BenchmarkDocumentFields$' -count=5 
 | KML (`.kml`) | Import | — | Placemarks, ExtendedData, and common geometries. |
 | OpenStreetMap XML (`.osm`, `.osm.xml`) | Import | — | Nodes and ways. |
 | Shapefile (`.shp`, `.zip`) | Import | — | `shapefile` build tag. ZIP archives carry the Shapefile and optional DBF attributes. |
-| GeoPackage (`.gpkg`, `.gpkx`, `.geopackage`) | Inspect and import | — | `sqliteimport` build tag. Choose a feature layer and geometry mode. |
-| MBTiles (`.mbtiles`) | Open in place or import | Export | `sqliteimport` build tag. The importer can also build a read-only tinySQL tile artifact. |
+| GeoPackage (`.gpkg`, `.gpkx`, `.geopackage`) | Inspect and import | — | Native reader. Choose a feature layer and geometry mode. |
+| MBTiles (`.mbtiles`) | Open in place or import | Export | Native reader. Export and tile artifact creation require the optional SQLite driver. |
 | Routing graphs | Import | — | JSON, JSONL/NDJSON, and CSV via `ImportRoutingGraph`. `.rg` and extensions such as `.graph.json` select it in `ImportFile`. |
 
-The `sqliteimport` paths require a native build. For geometry encodings and
+Use finalized UTF-8 files on native platforms. See the [SQLite driver
+guide](dependencies.md#optional-sqlite-driver) for build instructions and
+[MBTiles layouts](tiles-routing-serving.md#read-an-existing-mbtiles-file)
+for index requirements. For geometry encodings and
 coordinate-system rules, see the [geospatial standards guide](geospatial-standards.md).
 
 ## Databases and snapshots
@@ -192,7 +195,7 @@ coordinate-system rules, see the [geospatial standards guide](geospatial-standar
 | JSON table files (`.json`, `.json.gz`) | `json` | Individual table files and catalog metadata in a storage directory. |
 | WAL logs and checkpoints | `wal`, `advanced_wal` | Continuous log files with GOB checkpoints. Advanced WAL supports gzip checkpoints. |
 | Paged files (`tinysql.pages`) | `paged_index` | B+Tree-backed tables and indexes with a page-image WAL. Supports an opt-in compact integer encoding for new databases. |
-| SQLite (`.sqlite`) | `sqlite` | `sqliteimport` build tag. SQLite tables written by this backend are directly readable by SQLite tools. tinySQL uses its metadata table to open them. |
+| SQLite (`.sqlite`) | `sqlite` | Optional SQLite driver. SQLite tables written by this backend are directly readable by SQLite tools. tinySQL uses its metadata table to open them. |
 | Analytical table snapshots (`.tsnap`) | `tinystore.Write`, `tinystore.Read` | Column-oriented storage for `TEXT`, `INT`, and `FLOAT` data. |
 
 On a cold read, the directory backend checks the tenant and table name in
@@ -314,8 +317,8 @@ GOMAXPROCS=1 go test ./internal/exporter -run '^$' -bench '^BenchmarkManifest(Fi
 GOMAXPROCS=1 go test ./internal/exporter -run '^$' -bench '^BenchmarkGeometryExports$/^geojson$' -benchmem -benchtime=200ms -count=5
 
 GOMAXPROCS=2 go test ./internal/importer -run '^$' -bench '^Benchmark(ImportStructuredFormats|FuzzyImportCSV|JSONImport|ImportXLSXWithMedia)$' -benchmem -count=4 -benchtime=250ms
-GOMAXPROCS=2 go test -tags 'sqliteimport,shapefile' ./internal/importer -run '^$' -bench '^BenchmarkImport(KML|GeospatialStreams|SQLiteGeospatial)$' -benchmem -count=3 -benchtime=250ms
-GOMAXPROCS=2 go test -tags sqliteimport ./internal/storage -run '^$' -bench '^Benchmark(SQLiteTableFile|JSONTableFile)$' -benchmem -count=4 -benchtime=250ms
+GOMAXPROCS=2 scripts/with-sqlite.sh go test -tags 'sqliteimport,shapefile' ./internal/importer -run '^$' -bench '^BenchmarkImport(KML|GeospatialStreams|SQLiteGeospatial)$' -benchmem -count=3 -benchtime=250ms
+GOMAXPROCS=2 scripts/with-sqlite.sh go test -tags sqliteimport ./internal/storage -run '^$' -bench '^Benchmark(SQLiteTableFile|JSONTableFile)$' -benchmem -count=4 -benchtime=250ms
 GOMAXPROCS=2 go test ./internal/storage -run '^$' -bench '^BenchmarkOpenWALCheckpoint$/^AdvancedWALGzip$' -benchmem -count=3 -benchtime=250ms
 GOMAXPROCS=2 go test ./tinystore -run '^$' -bench '^BenchmarkSnapshotNullableNumeric$' -benchmem -count=4 -benchtime=250ms
 GOMAXPROCS=2 go test ./internal/exporter -run '^$' -bench '^Benchmark(StreamingExports|BinaryExports|AliasedExports|GeometryExports|ManifestFingerprint)$' -benchmem -count=4 -benchtime=250ms

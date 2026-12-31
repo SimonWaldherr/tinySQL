@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 )
 
 // TestMBTilesArtifactDesktopFixture is opt-in so ordinary CI never depends on
@@ -24,8 +24,9 @@ import (
 //
 // TINySQL_MBtiles_SOURCE=/path/to/bayern-shortbread-1.0.mbtiles \
 // TINySQL_MBtiles_ARTIFACT=/private/tmp/bayern.dataset.tinysql \
-// go test -tags=sqliteimport ./internal/tileartifact -run TestMBTilesArtifactDesktopFixture -count=1 -v
+// scripts/with-sqlite.sh go test -tags=sqliteimport,sqlitecompare ./internal/tileartifact -run TestMBTilesArtifactDesktopFixture -count=1 -v
 func TestMBTilesArtifactDesktopFixture(t *testing.T) {
+	sqlitetest.Require(t)
 	source := os.Getenv("TINySQL_MBtiles_SOURCE")
 	target := os.Getenv("TINySQL_MBtiles_ARTIFACT")
 	if source == "" || target == "" {
@@ -64,6 +65,7 @@ func TestMBTilesArtifactDesktopFixture(t *testing.T) {
 // produced TINySQL_MBtiles_ARTIFACT and is intentionally opt-in because it
 // performs one indexed lookup per source tile.
 func TestMBTilesArtifactDesktopFixtureParity(t *testing.T) {
+	sqlitetest.Require(t)
 	source := os.Getenv("TINySQL_MBtiles_SOURCE")
 	target := os.Getenv("TINySQL_MBtiles_ARTIFACT")
 	if source == "" || target == "" {
@@ -132,6 +134,7 @@ func TestMBTilesArtifactDesktopFixtureParity(t *testing.T) {
 // while this test concentrates on concurrent opens, exact TMS point lookups,
 // and contiguous ranges.
 func TestMBTilesArtifactDesktopFixtureReaders(t *testing.T) {
+	sqlitetest.Require(t)
 	source, target := desktopFixturePaths(t)
 	src, err := sql.Open("sqlite", "file:"+source+"?mode=ro&immutable=1")
 	if err != nil {
@@ -192,6 +195,7 @@ func TestMBTilesArtifactDesktopFixtureReaders(t *testing.T) {
 // point-lookup gate. It compares the same randomized TMS corpus against the
 // source SQLite database and the already validated artifact.
 func TestMBTilesArtifactDesktopFixtureP95Gate(t *testing.T) {
+	sqlitetest.Require(t)
 	source, target := desktopFixturePaths(t)
 	src, err := sql.Open("sqlite", "file:"+source+"?mode=ro&immutable=1")
 	if err != nil {

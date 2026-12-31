@@ -7,30 +7,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
-	"os"
 
-	_ "modernc.org/sqlite"
+	"github.com/SimonWaldherr/tinySQL/internal/errutil"
+	"github.com/SimonWaldherr/tinySQL/internal/sqliteconn"
 )
-
-// An immutable SQLite handle ignores the WAL. Only accept completed snapshots.
-func openSQLiteSource(path string) (*sql.DB, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Size() == 0 {
-		return nil, errors.New("expected a nonempty MBTiles file")
-	}
-	if wal, err := os.Stat(path + "-wal"); err == nil {
-		if wal.Size() > 0 {
-			return nil, errors.New("MBTiles source has a nonempty WAL, checkpoint it before opening")
-		}
-	} else if !os.IsNotExist(err) {
-		return nil, err
-	}
-	return sql.Open("sqlite", "file:"+url.PathEscape(path)+"?mode=ro&immutable=1&_pragma=trusted_schema(0)")
-}
 
 // SQLiteSource keeps a single immutable handle for exact TMS reads.
 type SQLiteSource struct {
@@ -40,7 +20,7 @@ type SQLiteSource struct {
 }
 
 func OpenSQLiteSource(ctx context.Context, path string) (*SQLiteSource, error) {
-	db, err := openSQLiteSource(path)
+	db, err := sqliteconn.OpenArchive(path)
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +42,7 @@ func OpenSQLiteSource(ctx context.Context, path string) (*SQLiteSource, error) {
 		query = `SELECT i.tile_data FROM map m LEFT JOIN images i ON i.tile_id=m.tile_id
  WHERE m.zoom_level=? AND m.tile_column=? AND m.tile_row=? LIMIT 2`
 	}
-	// modernc may defer preparing the SQL until the first execution.
+	// The driver may defer preparing the SQL until the first execution.
 	if _, err := db.ExecContext(ctx, "EXPLAIN "+query, 0, 0, 0); err != nil {
 		return fail(err)
 	}
@@ -90,7 +70,7 @@ func (s *SQLiteSource) Metadata(ctx context.Context, name string) (string, bool,
 	return v, err == nil, err
 }
 
-func (s *SQLiteSource) LookupTile(ctx context.Context, z, x, y int) ([]byte, bool, error) {
+func (s *SQLiteSource) LookupTile(ctx context.Context, z, x, y int) (data []byte, found bool, err error) {
 	if err := validateTileCoordinate(z, x, y); err != nil {
 		return nil, false, err
 	}
@@ -98,11 +78,10 @@ func (s *SQLiteSource) LookupTile(ctx context.Context, z, x, y int) ([]byte, boo
 	if err != nil {
 		return nil, false, err
 	}
-	defer rows.Close()
+	defer errutil.Close(rows, &err, "close MBTiles lookup rows")
 	if !rows.Next() {
 		return nil, false, rows.Err()
 	}
-	var data []byte
 	if err := rows.Scan(&data); err != nil {
 		return nil, false, err
 	}

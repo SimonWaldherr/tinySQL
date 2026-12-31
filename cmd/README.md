@@ -82,13 +82,13 @@ go run ./cmd/<name> --help
 ```
 
 `fsql`, `migrate`, `studio`, and the WebAssembly applications have their own
-build workflows; follow their command README. Optional file importers use build
-tags:
+build workflows. Follow their command README. Native builds read MBTiles
+and GeoPackage directly. These commands enable additional features.
 
 ```bash
-go build -tags=sqliteimport ./... # SQLite, OGC GeoPackage, and MBTiles
+scripts/with-sqlite.sh go build -tags=sqliteimport ./... # SQLite storage and export
 go build -tags=shapefile ./...    # ESRI Shapefile and Shapefile ZIP
-go build -tags=sqliteimport,shapefile ./...
+scripts/with-sqlite.sh go build -tags=sqliteimport,shapefile ./...
 ```
 
 Use `go test ./...` from the repository root for the main suite. See the

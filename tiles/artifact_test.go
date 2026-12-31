@@ -11,11 +11,12 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/tiles"
-	_ "modernc.org/sqlite"
 )
 
 func TestPublicArtifactReaderContract(t *testing.T) {
+	sqlitetest.Require(t)
 	ctx := context.Background()
 	source := filepath.Join(t.TempDir(), "source.mbtiles")
 	if err := createFixture(source); err != nil {
@@ -172,6 +173,7 @@ func (s fixtureTileSource) ScanTiles(ctx context.Context, visit func(tiles.Tile)
 }
 
 func TestPublicReaderParallelAcrossRestarts(t *testing.T) {
+	sqlitetest.Require(t)
 	ctx := context.Background()
 	source := filepath.Join(t.TempDir(), "source.mbtiles")
 	if err := createFixture(source); err != nil {
@@ -222,6 +224,7 @@ func TestPublicReaderParallelAcrossRestarts(t *testing.T) {
 }
 
 func BenchmarkPublicReaderLookup(b *testing.B) {
+	sqlitetest.Require(b)
 	ctx := context.Background()
 	source := filepath.Join(b.TempDir(), "source.mbtiles")
 	if err := createFixture(source); err != nil {
@@ -248,6 +251,7 @@ func BenchmarkPublicReaderLookup(b *testing.B) {
 }
 
 func BenchmarkPublicReaderLookupFunc(b *testing.B) {
+	sqlitetest.Require(b)
 	ctx := context.Background()
 	source := filepath.Join(b.TempDir(), "source.mbtiles")
 	if err := createFixture(source); err != nil {
@@ -302,6 +306,7 @@ func createFixture(path string) error {
 }
 
 func TestIndexedReaderNormalized(t *testing.T) {
+	sqlitetest.Require(t)
 	ctx := t.Context()
 	dir := t.TempDir()
 	source, artifact := filepath.Join(dir, "source.mbtiles"), filepath.Join(dir, "tiles.ttiles")

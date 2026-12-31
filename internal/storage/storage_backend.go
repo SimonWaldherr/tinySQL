@@ -74,11 +74,8 @@ const (
 	// pages instead of decoding a complete table file.
 	ModePagedIndex
 
-	// ModeSQLite stores every table as a native table in a real SQLite
-	// database file (via the pure-Go modernc.org/sqlite driver), so the
-	// resulting file is directly readable by any SQLite tool — sqlite3,
-	// DB Browser for SQLite, etc. Requires the sqliteimport build tag; see
-	// backend_sqlite_unsupported.go for the error returned without it.
+	// ModeSQLite stores tables in a SQLite file readable by external tools.
+	// Build with sqliteimport and register the SQLite driver in the application.
 	ModeSQLite
 )
 

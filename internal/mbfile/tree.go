@@ -58,35 +58,60 @@ func (t node) cell(i int) (uint32, []byte, error) {
 	return be.Uint32(b), b[4:], nil
 }
 
-func (f *file) row(ctx context.Context, b []byte, cols int) (int64, record, error) {
+// readRecord decodes a table leaf or index cell into reusable scratch space.
+// When the requested prefix fits locally, defer reading overflow pages
+// until the caller knows the key matches or the zoom level is wanted.
+func (f *file) readRecord(ctx context.Context, b []byte, index bool, dst record, prefix int) (int64, int, bool, error) {
 	size, b, err := number(b)
 	if err != nil {
-		return 0, record{}, err
+		return 0, 0, false, err
 	}
-	id, b, err := number(b)
-	if err != nil {
-		return 0, record{}, err
-	}
-	raw, err := f.payload(ctx, b, size, false)
-	if err != nil {
-		return 0, record{}, err
-	}
-	r, err := decode(raw, cols)
-	if size > uint64(f.size-35) {
-		for i := range r {
-			r[i].owned = true
+	var id uint64
+	if !index {
+		id, b, err = number(b)
+		if err != nil {
+			return 0, 0, false, err
 		}
 	}
-	return int64(id), r, err
+	raw, overflow, err := f.localPayload(b, size, index)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if overflow != 0 {
+		if prefix > 0 && prefix <= len(dst) {
+			if n, e := decode(raw, dst[:prefix], false, true); e == nil && n == prefix {
+				return int64(id), n, true, nil
+			}
+		}
+		raw, err = f.overflow(ctx, raw, overflow, size)
+		if err != nil {
+			return 0, 0, false, err
+		}
+	}
+	n, err := decode(raw, dst, overflow != 0, false)
+	return int64(id), n, false, err
+}
+
+func compare(a, b value) (int, error) {
+	if a.kind != b.kind {
+		return 0, errCorrupt
+	}
+	switch a.kind {
+	case 'i':
+		return cmp.Compare(a.i, b.i), nil
+	case 't', 'b':
+		return bytes.Compare(a.b, b.b), nil
+	}
+	return 0, errCorrupt
 }
 
 // Index interior cells contain real records. Table interior keys only
 // bound the left subtree, inclusive of the separator rowid.
-func (f *file) find(ctx context.Context, id uint32, index bool, cols int, key ...value) (record, bool, error) {
+func (f *file) find(ctx context.Context, id uint32, index bool, dst record, desc uint8, key ...value) (int, bool, error) {
 	for depth := 0; depth < 32; depth++ {
 		t, err := f.node(ctx, id, index)
 		if err != nil {
-			return record{}, false, err
+			return 0, false, err
 		}
 		next := t.right
 		lo, hi := 0, t.count
@@ -94,54 +119,51 @@ func (f *file) find(ctx context.Context, id uint32, index bool, cols int, key ..
 			mid := (lo + hi) / 2
 			left, b, err := t.cell(mid)
 			if err != nil {
-				return record{}, false, err
+				return 0, false, err
 			}
 			var order int
 			if index {
-				size, b, err := number(b)
+				_, n, partial, err := f.readRecord(ctx, b, true, dst, len(key))
 				if err != nil {
-					return record{}, false, err
+					return 0, false, err
 				}
-				raw, err := f.payload(ctx, b, size, true)
-				if err != nil {
-					return record{}, false, err
-				}
-				r, err := decode(raw, cols)
-				if err != nil {
-					return record{}, false, err
+				if n < len(key) {
+					return 0, false, errCorrupt
 				}
 				for j, k := range key {
-					if k.kind != r[j].kind {
-						return record{}, false, errCorrupt
-					}
-					if k.kind == 'i' {
-						order = cmp.Compare(r[j].i, k.i)
-					} else {
-						order = bytes.Compare(r[j].b, k.b)
+					order, err = compare(dst[j], k)
+					if err != nil {
+						return 0, false, err
 					}
 					if order != 0 {
+						if desc&(1<<j) != 0 {
+							order = -order
+						}
 						break
 					}
 				}
 				if order == 0 {
-					return r, true, nil
+					if partial {
+						_, n, _, err = f.readRecord(ctx, b, true, dst, 0)
+					}
+					return n, err == nil, err
 				}
 			} else {
 				tail := b
 				if !t.interior {
 					_, tail, err = number(b)
 					if err != nil {
-						return record{}, false, err
+						return 0, false, err
 					}
 				}
 				v, _, err := number(tail)
 				if err != nil {
-					return record{}, false, err
+					return 0, false, err
 				}
 				order = cmp.Compare(int64(v), key[0].i)
 				if order == 0 && !t.interior {
-					_, r, err := f.row(ctx, b, cols)
-					return r, err == nil, err
+					_, n, _, err := f.readRecord(ctx, b, false, dst, 0)
+					return n, err == nil, err
 				}
 			}
 			if order < 0 {
@@ -152,52 +174,82 @@ func (f *file) find(ctx context.Context, id uint32, index bool, cols int, key ..
 			}
 		}
 		if !t.interior {
-			return record{}, false, nil
+			return 0, false, nil
 		}
 		id = next
 	}
-	return record{}, false, errCorrupt
+	return 0, false, errCorrupt
 }
 
-// Only the schema and the small metadata table are scanned.
-func (f *file) scan(ctx context.Context, root uint32, visit func(record) error) error {
-	seen := make(map[uint32]bool)
+type prefixFilter struct {
+	length int
+	skip   func(record) bool
+}
+
+// walk scans the B-tree in key order. Bound malformed graphs by both the
+// current path and file size without a visited map proportional to the file.
+func (f *file) walk(ctx context.Context, root uint32, index bool, dst record, filter prefixFilter, visit func(int64, int) error) error {
+	var path [32]uint32
+	leftPages := f.pages
+	var prior int64
+	first := true
 	var walk func(uint32, int) error
 	walk = func(id uint32, depth int) error {
-		if depth >= 32 || seen[id] || len(seen) >= 4096 {
+		if depth >= len(path) || leftPages == 0 {
 			return errCorrupt
 		}
-		seen[id] = true
-		t, err := f.node(ctx, id, false)
+		for _, p := range path[:depth] {
+			if p == id {
+				return errCorrupt
+			}
+		}
+		path[depth] = id
+		leftPages--
+		t, err := f.node(ctx, id, index)
 		if err != nil {
 			return err
 		}
 		for i := 0; i < t.count; i++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			left, b, err := t.cell(i)
 			if err != nil {
 				return err
 			}
 			if t.interior {
-				err = walk(left, depth+1)
-			} else {
-				cols := 2
-				if root == 1 {
-					cols = 5
+				if err = walk(left, depth+1); err != nil {
+					return err
 				}
-				_, r, e := f.row(ctx, b, cols)
-				if e != nil {
-					return e
+				if !index {
+					continue
 				}
-				err = visit(r)
 			}
+			rowid, n, partial, err := f.readRecord(ctx, b, index, dst, filter.length)
 			if err != nil {
+				return err
+			}
+			if !index && !first && rowid <= prior {
+				return errCorrupt
+			}
+			prior, first = rowid, false
+			if partial {
+				if filter.skip(dst[:n]) {
+					continue
+				}
+				_, n, _, err = f.readRecord(ctx, b, index, dst, 0)
+				if err != nil {
+					return err
+				}
+			}
+			if err = visit(rowid, n); err != nil {
 				return err
 			}
 		}
 		if t.interior {
 			return walk(t.right, depth+1)
 		}
-		return nil
+		return ctx.Err()
 	}
 	return walk(root, 0)
 }

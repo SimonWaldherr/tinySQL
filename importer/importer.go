@@ -178,7 +178,7 @@ const (
 )
 
 // ImportMBTilesArtifact builds and atomically publishes a validated
-// dataset.tinysql directory. It is available with the sqliteimport build tag.
+// dataset.tinysql directory. Requires sqliteimport and a registered SQLite driver.
 func ImportMBTilesArtifact(ctx context.Context, sourcePath, artifactPath string, opts *MBTilesArtifactOptions) (*MBTilesArtifactResult, error) {
 	return tileartifact.ImportMBTilesArtifact(ctx, sourcePath, artifactPath, opts)
 }
@@ -201,7 +201,7 @@ func OpenMBTilesReader(ctx context.Context, artifactPath string, maxMemoryBytes 
 
 // ExportMBTiles writes a tinySQL tileset to filePath as a spec-compliant MBTiles
 // (SQLite) database, so the result is usable by any MBTiles-aware tool.
-// Requires the sqliteimport build tag.
+// Requires the sqliteimport build tag and a registered SQLite driver.
 func ExportMBTiles(ctx context.Context, db *tinysql.DB, tenant, filePath string, opts *ExportMBTilesOptions) (*ExportMBTilesResult, error) {
 	return ii.ExportMBTiles(ctx, db, tenant, filePath, opts)
 }
@@ -209,16 +209,13 @@ func ExportMBTiles(ctx context.Context, db *tinysql.DB, tenant, filePath string,
 // OpenMBTiles exposes an existing .mbtiles file as queryable tinySQL tables
 // without copying the whole tileset. Use OpenMBTilesOptions.Zooms and
 // WithoutTileData to work with a tileset larger than memory.
-// Requires the sqliteimport build tag.
+// Native builds use the built-in SQLite file reader by default.
 func OpenMBTiles(ctx context.Context, db *tinysql.DB, tenant, filePath string, opts *OpenMBTilesOptions) (*OpenMBTilesResult, error) {
 	return ii.OpenMBTiles(ctx, db, tenant, filePath, opts)
 }
 
-// LookupMBTilesTile reads one tile's raw bytes directly from filePath's own
-// SQLite storage -- an indexed point query, not a zoom-range scan -- given
-// z/x/y in the ordinary XYZ/Slippy-map convention. found is false with a nil
-// error when the tileset does not cover that tile. Requires the sqliteimport
-// build tag.
+// LookupMBTilesTile reads a tile using XYZ coordinates. It reports found=false
+// and a nil error for missing tiles. For repeated reads, reuse tiles.OpenMBTiles.
 func LookupMBTilesTile(ctx context.Context, filePath string, z, x, y int) (data []byte, found bool, err error) {
 	return tileartifact.LookupMBTilesTile(ctx, filePath, z, x, y)
 }

@@ -6,6 +6,8 @@ import (
 	"math"
 	"strings"
 	"testing"
+
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 )
 
 // Both engines use database/sql, one connection, in-memory storage and the same
@@ -20,6 +22,9 @@ var ftsParityEngines = []ftsParityEngine{
 
 func ftsParityOpen(tb testing.TB, e ftsParityEngine) *sql.DB {
 	tb.Helper()
+	if e.driver == "sqlite" {
+		sqlitetest.Require(tb)
+	}
 	db, err := sql.Open(e.driver, e.dsn)
 	if err != nil {
 		tb.Fatal(err)

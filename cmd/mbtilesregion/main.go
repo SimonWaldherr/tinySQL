@@ -1,4 +1,4 @@
-//go:build sqliteimport && !js && !wasm && !baremetal
+//go:build !js && !wasm && !baremetal
 
 // Command mbtilesregion imports a real, already-built .mbtiles tileset (a
 // vector tileset produced by tippecanoe, or any other spec-compliant
@@ -13,7 +13,7 @@
 //
 // Run:
 //
-//	go run -tags=sqliteimport ./cmd/mbtilesregion \
+//	go run ./cmd/mbtilesregion \
 //	    -in dingolfing-landau.mbtiles \
 //	    -out artifacts/ \
 //	    -table tiles

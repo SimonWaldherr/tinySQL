@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
+
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 )
 
 // TestDriverModeSQLitePersistsAndReopens exercises mode=sqlite end-to-end
@@ -14,6 +16,7 @@ import (
 // TestDriverModeJSONPersistsAndReopens above for the equivalent ModeJSON
 // test this mirrors.
 func TestDriverModeSQLitePersistsAndReopens(t *testing.T) {
+	sqlitetest.Require(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "db.sqlite")
 	dsn := "file:" + path + "?tenant=default&mode=sqlite"
@@ -64,6 +67,7 @@ func TestDriverModeSQLitePersistsAndReopens(t *testing.T) {
 }
 
 func TestAutoIncrementSQLiteBackend(t *testing.T) {
+	sqlitetest.Require(t)
 	dsn := "file:" + filepath.Join(t.TempDir(), "items.db") + "?tenant=default&mode=sqlite"
 	db := openSequenceDB(t, dsn)
 	sequenceExec(t, db, "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT)")

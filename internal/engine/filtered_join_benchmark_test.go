@@ -7,14 +7,15 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
-	_ "modernc.org/sqlite"
 )
 
 // Both engines receive identical records, including a unique tick within
 // each tenant so SQLite and tinySQL have a total ordering for each page.
 func filteredJoinFixture(tb testing.TB, n int) (*storage.DB, *sql.DB) {
 	tb.Helper()
+	sqlitetest.Require(tb)
 	db := storage.NewDB()
 	tb.Cleanup(func() { _ = db.Close() })
 	sqlite, err := sql.Open("sqlite", ":memory:")

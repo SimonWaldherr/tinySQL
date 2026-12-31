@@ -1,6 +1,5 @@
 // MBTiles SQL functions use the importer for metadata and bulk reads and
-// the tile artifact package for individual lookups. Both provide stubs
-// when the SQLite driver is unavailable.
+// the tile artifact package for individual lookups. Both use native readers by default.
 package engine
 
 import (
@@ -145,6 +144,7 @@ func (f *MBTilesTilesTableFunc) Execute(ctx context.Context, args []Expr, env Ex
 		ctx = mbtilesCtx(env)
 	}
 	tempDB := storage.NewDB()
+	defer func() { _ = tempDB.Close() }()
 	opts := &importer.OpenMBTilesOptions{
 		TilesTable:    "tiles",
 		MetadataTable: "tiles_metadata",
@@ -199,27 +199,15 @@ func (f *MBTilesMetadataTableFunc) Execute(ctx context.Context, args []Expr, env
 	if ctx == nil {
 		ctx = mbtilesCtx(env)
 	}
-	tempDB := storage.NewDB()
-	opts := &importer.OpenMBTilesOptions{
-		TilesTable:      "tiles",
-		MetadataTable:   "tiles_metadata",
-		WithoutTileData: true,
-		// Metadata is always read in full by OpenMBTiles regardless of tile
-		// filtering; MaxTiles just keeps this call from also paying for a
-		// tile scan it does not need any part of.
-		MaxTiles: 1,
-	}
-	if _, err := importer.OpenMBTiles(ctx, tempDB, "default", path, opts); err != nil {
+	metadata, err := importer.ReadMBTilesMetadata(ctx, path)
+	if err != nil {
 		return nil, fmt.Errorf("MBTILES_METADATA: %w", err)
 	}
-
-	table, err := tempDB.Get("default", opts.MetadataTable)
-	if err != nil {
-		// No metadata table is a legitimate, empty-result case (a tiles-only
-		// file is still a valid, servable tileset), not a fault.
-		return &ResultSet{Cols: []string{"name", "value"}, Rows: nil}, nil
+	rows := make([]Row, 0, len(metadata))
+	for _, item := range metadata {
+		rows = append(rows, Row{"name": item[0], "value": item[1]})
 	}
-	return tableToResultSet(table), nil
+	return &ResultSet{Cols: []string{"name", "value"}, Rows: rows}, nil
 }
 
 func init() {

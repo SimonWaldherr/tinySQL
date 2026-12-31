@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
-	_ "modernc.org/sqlite"
 )
 
 // This file extends BenchmarkPagedIndexMBTilesAccess (paged_index_mbtiles_benchmark_test.go)
@@ -128,6 +128,7 @@ func buildFixedSizeMBTilesArtifact(b *testing.B, dir string, rows, size int) {
 // side of a size-class comparison is built the same way as the tinySQL side.
 func buildFixedSizeSQLiteMBTilesArtifact(b *testing.B, path string, rows, size int) string {
 	b.Helper()
+	sqlitetest.Require(b)
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		b.Fatal(err)

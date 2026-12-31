@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -221,6 +222,7 @@ func writePagedProfiles(b *testing.B, dir string, keys []string) {
 
 func writeSQLiteProfiles(b *testing.B, path string, keys []string) {
 	b.Helper()
+	sqlitetest.Require(b)
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		b.Fatal(err)

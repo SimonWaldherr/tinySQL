@@ -15,8 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	_ "modernc.org/sqlite"
-
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -28,6 +27,7 @@ type gpkgFixtureLayer struct {
 
 func createGeoPackageFixture(t testing.TB, layers ...gpkgFixtureLayer) string {
 	t.Helper()
+	sqlitetest.Require(t)
 	path := filepath.Join(t.TempDir(), "fixture.gpkg")
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -84,6 +84,7 @@ func createGeoPackageFixture(t testing.TB, layers ...gpkgFixtureLayer) string {
 }
 
 func BenchmarkImportSQLiteGeospatial(b *testing.B) {
+	sqlitetest.Require(b)
 	const points = 4096
 	b.Run("GeoPackageNative", func(b *testing.B) {
 		path := createGeoPackageFixture(b, gpkgFixtureLayer{name: "places", srid: 4326, x: 11.5, y: 48.25})

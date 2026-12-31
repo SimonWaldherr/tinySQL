@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	_ "modernc.org/sqlite"
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 )
 
 type sqliteDiffCell struct {
@@ -329,6 +329,7 @@ func TestSQLiteDifferentialInsertRowsAffected(t *testing.T) {
 
 func sqliteDiffOpenPair(t *testing.T) (*sql.DB, *sql.DB) {
 	t.Helper()
+	sqlitetest.Require(t)
 	tiny, err := sql.Open("tinysql", "mem://?tenant=sqlite_differential")
 	if err != nil {
 		t.Fatalf("open tinySQL: %v", err)

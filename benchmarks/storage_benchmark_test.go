@@ -9,10 +9,9 @@ import (
 	"testing"
 
 	tinysql "github.com/SimonWaldherr/tinySQL"
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 	"github.com/SimonWaldherr/tinySQL/internal/storage/pager"
-
-	_ "modernc.org/sqlite"
 )
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -197,6 +196,7 @@ func openTinyPage(b *testing.B) backendOps {
 
 func openSQLite(b *testing.B) backendOps {
 	b.Helper()
+	sqlitetest.Require(b)
 	dir := tmpDir(b)
 	dbPath := filepath.Join(dir, "bench.sqlite3")
 
@@ -458,6 +458,7 @@ func openPagePointQuery(b *testing.B) pointQueryOps {
 
 func openSQLitePointQuery(b *testing.B) pointQueryOps {
 	b.Helper()
+	sqlitetest.Require(b)
 	dir := tmpDir(b)
 	dbPath := filepath.Join(dir, "bench.sqlite3")
 	db, err := sql.Open("sqlite", dbPath)

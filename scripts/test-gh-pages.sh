@@ -48,7 +48,7 @@ expect_failure() {
 cat > "$TMP/fake-go" <<'GO'
 #!/usr/bin/env bash
 set -euo pipefail
-[ "$*" = 'run -tags=sqliteimport ./cmd/mbtilesdemo' ]
+[ "$*" = 'run -overlay=extensions/sqlite/testdata/overlay.json -tags=sqliteimport ./cmd/mbtilesdemo' ]
 echo generated >> "$PAGES_TEST_LOG"
 [ ! -e "$PAGES_TEST_FAIL" ]
 GO

@@ -107,7 +107,7 @@ access, commit flushes, checkpoint cadence, and compression through the
 | Cold tables loaded on demand | `disk` stores one GOB file per table. `json` uses inspectable JSON files. |
 | Keep a working set of tables in a bounded cache | Use `index` or `hybrid`. A cache miss can still decode a whole table. See [cache residency](#bounded-modeindexhybrid-residency). |
 | Publish a read-mostly artifact larger than RAM | `paged_index` uses a page cache. See [indexed ranges and exact vector scans](memory-optimization.md#queries-larger-than-memory). |
-| Open the data from SQLite tools | `sqlite` produces a SQLite database and requires the `sqliteimport` build tag. |
+| Open the data from SQLite tools | `sqlite` produces a SQLite database and requires the [optional driver](dependencies.md#optional-sqlite-driver). |
 
 ### Storage I/O profiles
 
@@ -313,7 +313,7 @@ go test ./internal/storage -run '^TestCompactSnapshotSizeAndRoundTrip$' -v
 | `ModeIndex` | `index` | Schema and bounded table cache | One durable file per table | Many tables with a small hot subset | A cold access can decode an entire table |
 | `ModeHybrid` | `hybrid` | Bounded (`max_memory_bytes`) | One durable file per table | Mixed/unpredictable workloads bigger than you want fully resident | LRU eviction — a working set that thrashes the budget re-decodes often |
 | `ModePagedIndex` | `paged_index` | Bounded page cache | Durable paged files | Read-mostly data far larger than RAM, including tile artifacts | Indexed seeks, eligible numeric ranges and flat vector scans avoid loading the full table |
-| `ModeSQLite` | `sqlite` | Tables loaded on demand | Durable `.sqlite` file | Interop with other SQLite tooling | Requires the `sqliteimport` build tag and stores some types as JSON text |
+| `ModeSQLite` | `sqlite` | Tables loaded on demand | Durable `.sqlite` file | Interop with other SQLite tooling | Requires the SQLite driver and stores some types as JSON text |
 
 See [storage-mode benchmarks](./cpu-storage-mode-performance.md#snapshot-reopen-and-cache-admission)
 for measured snapshot, reopen, and cache-miss costs.
@@ -481,8 +481,8 @@ db, err := tsql.OpenDB(tsql.StorageConfig{
 })
 ```
 
-SQLite mode example (build with `-tags=sqliteimport`; `Path` is a file, not a
-directory):
+For SQLite mode, [register the driver](dependencies.md#optional-sqlite-driver)
+and build with `-tags=sqliteimport`. Set `Path` to a file.
 
 ```go
 db, err := tsql.OpenDB(tsql.StorageConfig{

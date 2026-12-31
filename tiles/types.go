@@ -22,7 +22,7 @@ const APIVersion = 1
 // ErrSQLiteImportUnavailable is returned by ImportMBTiles in builds that omit
 // tinySQL's optional sqliteimport build tag. Opening and serving an already
 // published artifact does not link SQLite on supported native targets.
-var ErrSQLiteImportUnavailable = errors.New("tiles: MBTiles import requires a build with -tags=sqliteimport")
+var ErrSQLiteImportUnavailable = errors.New("tiles: MBTiles artifact import requires -tags=sqliteimport and a registered SQLite driver")
 
 // ErrArtifactReaderUnavailable is returned on targets that do not support the
 // native paged-artifact reader. Browser/WASM applications use tinyTiles'

@@ -9,9 +9,12 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 )
 
 func TestMBTilesArtifactBatchConversions(t *testing.T) {
+	sqlitetest.Require(t)
 	for _, normalizedSource := range []bool{false, true} {
 		for _, schema := range []MBTilesArtifactSchema{MBTilesSchemaFlat, MBTilesSchemaNormalized} {
 			t.Run(fmt.Sprintf("normalized=%t/to=%s", normalizedSource, schema), func(t *testing.T) {
@@ -74,6 +77,7 @@ func TestMBTilesArtifactBatchConversions(t *testing.T) {
 }
 
 func TestQueryFlatArtifactTilesPreservesOrderAndPayload(t *testing.T) {
+	sqlitetest.Require(t)
 	const columns = "zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_data BLOB"
 	for _, tt := range []struct {
 		name string
@@ -125,6 +129,7 @@ func TestQueryFlatArtifactTilesPreservesOrderAndPayload(t *testing.T) {
 }
 
 func TestQueryNormalizedArtifactTilesPreservesJoinMultiplicity(t *testing.T) {
+	sqlitetest.Require(t)
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -163,6 +168,7 @@ func TestQueryNormalizedArtifactTilesPreservesJoinMultiplicity(t *testing.T) {
 }
 
 func TestFlattenedMBTilesResourceEstimateCountsSharedPayloads(t *testing.T) {
+	sqlitetest.Require(t)
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		t.Fatal(err)

@@ -64,7 +64,7 @@ jobs:
 
       - name: Import through tinySQL and build the browser snapshot
         run: |
-          go run -tags=sqliteimport ./cmd/mbtilesregion \
+          go run ./cmd/mbtilesregion \
             -in build/bavaria/dingolfing-landau.mbtiles \
             -out build/bavaria/artifacts \
             -table tiles

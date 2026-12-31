@@ -11,8 +11,8 @@ SQLite-style CLI for tinySQL: REPL, inline SQL, piped scripts,
 ```bash
 go build -o tinysql ./cmd/tinysql
 
-# Adds local SQLite, OGC GeoPackage, and MBTiles file support.
-go build -tags=sqliteimport -o tinysql ./cmd/tinysql
+# Add the optional SQLite storage backend.
+scripts/with-sqlite.sh go build -tags=sqliteimport -o tinysql ./cmd/tinysql
 ```
 
 ## Usage
@@ -232,8 +232,8 @@ SELECT WMS_BBOX(11, 48, 12, 49, 'EPSG:4326', '1.3.0'),
        TILE_MATRIX_BBOX(100000, 500000, 10, 256, 256, 2, 3, 'topLeft');
 ```
 
-`.import features.gpkg features` imports a single-layer OGC GeoPackage in a
-`sqliteimport` build. Use the public Go importer when a package has multiple
+`.import features.gpkg features` imports a single-layer OGC GeoPackage in the
+default native build. Use the public Go importer when a package has multiple
 feature layers and select one with `GeoPackageLayer`. Projected geometry is
 kept as GeoPackageBinary by default instead of being mislabeled as GeoJSON.
 See the [standards guide](../../docs/geospatial-standards.md) for supported

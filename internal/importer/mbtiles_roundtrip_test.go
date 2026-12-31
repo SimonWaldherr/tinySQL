@@ -18,8 +18,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	_ "modernc.org/sqlite"
-
+	"github.com/SimonWaldherr/tinySQL/internal/sqlitetest"
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
 
@@ -27,6 +26,7 @@ import (
 // levels, distinct tile payloads, and metadata.
 func seedMBTiles(t *testing.T, path string, zooms []int) map[string][]byte {
 	t.Helper()
+	sqlitetest.Require(t)
 	src, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
@@ -190,6 +190,7 @@ func TestMBTilesExportRefusesExistingFile(t *testing.T) {
 // holding XYZ rows must be written as TMS, because that is what the
 // specification stores and what every consumer expects.
 func TestMBTilesExportFlipsXYZRows(t *testing.T) {
+	sqlitetest.Require(t)
 	ctx := context.Background()
 	db := storage.NewDB()
 	// Build a tileset by hand with XYZ rows: zoom 1, XYZ row 0 is the north.
