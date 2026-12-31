@@ -58,10 +58,11 @@ func (a *access) scanZooms(ctx context.Context, f *file, zooms []int, filter pre
 		return err
 	}
 	// Preserve rowid order for callers that stop at MaxTiles.
-	slices.Sort(ids)
+	slices.Sort(ids.list)
 	var cursor rowidCursor
-	for i, id := range ids {
-		if i > 0 && id == ids[i-1] {
+	for i := range ids.count {
+		id := ids.at(i)
+		if i > 0 && id == ids.at(i-1) {
 			return errCorrupt
 		}
 		n, ok, err := cursor.find(ctx, f, t.root, id, a.row)
@@ -83,25 +84,63 @@ func (a *access) scanZooms(ctx context.Context, f *file, zooms []int, filter pre
 
 var errDenseZoom = errors.New("mbtiles: prefer sequential scan")
 
+// Clustered and regularly interleaved zooms need only a starting rowid
+// and a stride. Materialize the bounded list on the first irregular gap.
+type zoomIDs struct {
+	first, last, step int64
+	count             int
+	list              []int64
+}
+
+func (ids *zoomIDs) add(id int64) {
+	switch {
+	case ids.list != nil:
+		ids.list = append(ids.list, id)
+	case ids.count == 0:
+		ids.first = id
+	case ids.count == 1 && id != ids.first:
+		ids.step = id - ids.first
+	// Check direction as well as the difference to exclude signed wraparound.
+	case id == ids.last || id-ids.last != ids.step || (id > ids.last) != (ids.last > ids.first):
+		ids.list = make([]int64, ids.count+1)
+		for i := range ids.count {
+			ids.list[i] = ids.first + int64(i)*ids.step
+		}
+		ids.list[ids.count] = id
+	}
+	ids.last = id
+	ids.count++
+}
+
+func (ids *zoomIDs) at(i int) int64 {
+	if ids.list != nil {
+		return ids.list[i]
+	}
+	if ids.last < ids.first {
+		i = ids.count - 1 - i
+	}
+	return ids.first + int64(i)*ids.step
+}
+
 // Bound the rowid buffer independently of archive size. Small files switch
 // to streaming sooner because a random probe may cost a whole page read.
-func (a *access) zoomRowIDs(ctx context.Context, f *file, ranges []keyBounds) ([]int64, error) {
+func (a *access) zoomRowIDs(ctx context.Context, f *file, ranges []keyBounds) (zoomIDs, error) {
 	limit := int(min(32<<10, max(64, f.pages/2)))
-	var ids []int64
+	var ids zoomIDs
 	var key [4]value
 	collect := func(_ int64, n int) error {
 		if n != len(key) || key[0].kind != 'i' || key[3].kind != 'i' {
 			return errCorrupt
 		}
-		if len(ids) == limit {
+		if ids.count == limit {
 			return errDenseZoom
 		}
-		ids = append(ids, key[3].i)
+		ids.add(key[3].i)
 		return nil
 	}
 	for _, span := range ranges {
 		if err := f.walk(ctx, a.root, true, key[:], prefixFilter{bounds: &span}, collect); err != nil {
-			return nil, err
+			return zoomIDs{}, err
 		}
 	}
 	return ids, nil

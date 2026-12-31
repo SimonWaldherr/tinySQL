@@ -158,7 +158,13 @@ func (f *file) find(ctx context.Context, id uint32, index bool, dst record, desc
 // bound the left subtree, inclusive of the separator rowid.
 func (f *file) seek(ctx context.Context, id uint32, index bool, dst record, desc uint8, cursor *rowidCursor, key ...value) (int, bool, error) {
 	for depth := 0; depth < 32; depth++ {
-		t, err := f.node(ctx, id, index)
+		var t node
+		var err error
+		if cursor != nil {
+			t, err = f.walkNode(ctx, id, index, depth)
+		} else {
+			t, err = f.node(ctx, id, index)
+		}
 		if err != nil {
 			return 0, false, err
 		}
@@ -229,8 +235,8 @@ func (f *file) seek(ctx context.Context, id uint32, index bool, dst record, desc
 // Streaming cursors never keep a page-backed field after visiting a row.
 // One buffer per level keeps parents alive across child visits and prevents
 // a full scan from displacing the pages used for nested index probes.
-func (f *file) walkNode(ctx context.Context, id uint32, index bool, buf *[]byte) (node, error) {
-	if !f.streaming {
+func (f *file) walkNode(ctx context.Context, id uint32, index bool, depth int) (node, error) {
+	if f.scanPath == nil {
 		return f.node(ctx, id, index)
 	}
 	if err := ctx.Err(); err != nil {
@@ -239,13 +245,20 @@ func (f *file) walkNode(ctx context.Context, id uint32, index bool, buf *[]byte)
 	if id == 0 || id > f.pages {
 		return node{}, errCorrupt
 	}
-	if *buf == nil {
-		*buf = make([]byte, f.size)
+	// The index walk finishes before sorted table probes start. Both
+	// phases can reuse the same buffers, keeping only the latest page at each depth.
+	slot := &f.scanPath[depth]
+	if slot.id != id {
+		if slot.data == nil {
+			slot.data = make([]byte, f.size)
+		}
+		slot.id = 0
+		if _, err := f.ReadAt(slot.data, int64(id-1)*int64(f.size)); err != nil {
+			return node{}, err
+		}
+		slot.id = id
 	}
-	if _, err := f.ReadAt(*buf, int64(id-1)*int64(f.size)); err != nil {
-		return node{}, err
-	}
-	return decodeNode(*buf, id, index)
+	return decodeNode(slot.data, id, index)
 }
 
 type prefixFilter struct {
@@ -295,7 +308,6 @@ func (f *file) boundary(ctx context.Context, t node, dst record, key int64, desc
 // current path and file size without a visited map proportional to the file.
 func (f *file) walk(ctx context.Context, root uint32, index bool, dst record, filter prefixFilter, visit func(int64, int) error) error {
 	var path [32]uint32
-	var buffers [len(path)][]byte
 	leftPages := f.pages
 	var prior int64
 	first := true
@@ -311,7 +323,7 @@ func (f *file) walk(ctx context.Context, root uint32, index bool, dst record, fi
 		}
 		path[depth] = id
 		leftPages--
-		t, err := f.walkNode(ctx, id, index, &buffers[depth])
+		t, err := f.walkNode(ctx, id, index, depth)
 		if err != nil {
 			return err
 		}

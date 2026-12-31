@@ -41,10 +41,13 @@ the payload buffer on the next row. Retained tiles always own their bytes.
 For fast overview queries, use a unique coordinate key starting with
 `zoom_level`. On `WITHOUT ROWID` tables the native reader seeks to each
 requested range and skips unrelated subtrees. For a separate coordinate
-index, the reader gathers up to 32,768 row IDs, sorts them into storage
-order and fetches the matching tiles. The cutoff is lower on small files.
-Dense selections and keys starting with another column use a sequential
-scan. Duplicate or out-of-order zoom arguments leave result order unchanged.
+index, the reader fetches matching rows in storage order. A constant stride
+between successive row IDs (including descending IDs) needs only a few
+integers. Irregular gaps trigger a sorted list. The index walk and table
+lookups reuse one page buffer per tree level. The reader switches to a
+sequential scan above 32,768 matches, or sooner on small files.
+Keys starting with another column also use a sequential scan. Duplicate
+or out-of-order zoom arguments leave result order unchanged.
 
 `MBTILES_TILES` builds the SQL result directly from the archive and
 materializes up to 200,000 matching tiles. Pass a zoom range to restrict
@@ -102,6 +105,58 @@ same SHA-256 hashes. Fixture creation and database opening are untimed.
 cd benchmarks/sqlite
 go test -run '^$' -bench '^BenchmarkMBTiles(Zoom|HashScan)$' -benchmem -count=3
 ```
+
+### Measure secondary index memory
+
+Run each reader in its own process to measure peak resident memory, including
+the runtime and linked driver. The fixture has 10,506,496 tiles with 96-byte
+payloads. Zoom 4 is contiguous in reverse order, zoom 6 has permuted keys
+and zoom 7 occupies every 641st row in the main part of the archive.
+The timer starts after one warm-up scan. Compare the counts, byte totals
+and coordinate checksums across readers. For Linux, replace `time -l` with
+`time -v` and read the maximum RSS in KiB. macOS reports bytes.
+
+```sh
+# From benchmarks/sqlite
+dir=$(mktemp -d)
+export MBTILES_BENCH_PATH="$dir/tiles.mbtiles" GOMAXPROCS=2
+sqlite3 "$MBTILES_BENCH_PATH" < zoomrss/fixture.sql
+go build -o "$dir/native" ./zoomrss
+go build -tags sqlite -o "$dir/sqlite" ./zoomrss
+for reader in native sqlite; do
+  for zoom in 4 6 7; do
+    case "$zoom" in
+      4) n=3000 ;;
+      6) n=150 ;;
+      7) n=20 ;;
+    esac
+    /usr/bin/time -l "$dir/$reader" -zoom "$zoom" -n "$n" "$MBTILES_BENCH_PATH"
+  done
+done
+go test -bench BenchmarkZoom -benchmem -benchtime=10x ./zoomrss
+go test -tags sqlite -bench BenchmarkZoom -benchmem -benchtime=10x ./zoomrss
+```
+
+The Go benchmarks report cumulative heap allocation per scan. A page may
+be reclaimed during a scan, so allocated bytes can exceed peak RSS.
+
+On an Apple M2 Max with Go 1.27.5, the median of three fresh processes
+per reader gave the following warm scan times and peak RSS. The SQLite
+build uses a prepared statement through `database/sql` and the optional
+Go SQLite driver. Both readers return owned bytes. The baseline is
+`ff44513` with the same benchmark harness.
+
+| Zoom | Tiles | Previous time / MiB | Native time / MiB | SQLite time / MiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 256 | 39.4 µs / 11.53 | 34.9 µs / 9.67 | 176.2 µs / 12.91 |
+| 6 | 4,096 | 590 µs / 9.28 | 550 µs / 9.30 | 3,230 µs / 13.20 |
+| 7 | 16,384 | 26.38 ms / 9.72 | 19.90 ms / 9.27 | 31.07 ms / 15.67 |
+
+Zoom 7 allocated 1.52 MiB per scan, down from 72.30 MiB, versus 3.38 MiB
+for SQLite. Zoom 6 roughly halved cumulative allocation while peak RSS
+remained effectively unchanged. The small synthetic payloads emphasize
+index traversal and page reuse. Large raster payloads can shift the cost
+toward copying and overflow reads.
 
 ## Run the tile server
 

@@ -22,7 +22,7 @@ type file struct {
 	window []byte
 	// Non-nil only on cursors that lend a record until the next read.
 	recordBuf []byte
-	streaming bool // full scans may recycle pages after visiting their records
+	scanPath  *[32]page // private to a streaming cursor
 	*os.File
 	size                       int
 	pages                      uint32
@@ -96,6 +96,9 @@ func (f *file) get(ctx context.Context, id uint32) ([]byte, error) {
 	}
 	if id == 0 || id > f.pages {
 		return nil, errCorrupt
+	}
+	if f.cache == nil {
+		f.cache = make([]page, min(f.pages, 128))
 	}
 	slot := &f.cache[id%uint32(len(f.cache))]
 	if slot.id != id {

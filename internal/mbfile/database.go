@@ -121,14 +121,12 @@ func (db *Database) Columns(name string) ([]Column, error) {
 func (db *Database) newCursor(lookupImages bool) *file {
 	f := *db.f
 	f.window = nil // Never share mutable overflow scratch between cursors.
-	f.streaming = true
-	// Scans keep only their active B-tree path. Reserve the full random
-	// page cache for nested image lookups in normalized tile archives.
-	slots := len(db.f.cache)
-	if !lookupImages {
-		slots = min(slots, 128)
+	f.scanPath = new([32]page)
+	// Flat scans only need a random page cache if a payload overflows.
+	f.cache = nil
+	if lookupImages {
+		f.cache = make([]page, len(db.f.cache))
 	}
-	f.cache = make([]page, slots)
 	return &f
 }
 

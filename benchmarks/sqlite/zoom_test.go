@@ -166,3 +166,40 @@ func TestZoomScanOrder(t *testing.T) {
 		})
 	}
 }
+
+// Keep page-backed and overflow payloads past the end of the scan. Rowids
+// cross zero and the coordinate index visits them in a different order.
+func TestSecondaryZoomOwnedTiles(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "owned.mbtiles")
+	db, err := sql.Open("sqlite", path)
+	check(t, err)
+	_, err = db.Exec(`PRAGMA page_size=512;
+ CREATE TABLE tiles(zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER,
+ tile_data BLOB, UNIQUE(zoom_level,tile_column,tile_row))`)
+	check(t, err)
+	var want []string
+	for i := range 48 {
+		data := fmt.Sprintf("%0*d", 220+(i%3)*400, i+1)
+		_, err = db.Exec("INSERT INTO tiles(rowid,zoom_level,tile_column,tile_row,tile_data) VALUES(?,6,?,0,?)", i-24, i*17%48, []byte(data))
+		check(t, err)
+		want = append(want, data)
+	}
+	check(t, db.Close())
+	reader, err := mbfile.OpenDatabase(ctx, path)
+	check(t, err)
+	defer reader.Close()
+	var got [][]byte
+	check(t, mbfile.ScanTiles(ctx, reader, []int{6}, func(z, x, y int, data []byte) error {
+		got = append(got, data)
+		return nil
+	}))
+	if len(got) != len(want) {
+		t.Fatalf("got %d tiles, want %d", len(got), len(want))
+	}
+	for i, data := range got {
+		if string(data) != want[i] {
+			t.Fatalf("wrong payload at position %d", i)
+		}
+	}
+}
