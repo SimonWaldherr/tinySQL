@@ -118,10 +118,17 @@ func (db *Database) Columns(name string) ([]Column, error) {
 	return t.cols, nil
 }
 
-func (db *Database) newCursor() *file {
+func (db *Database) newCursor(lookupImages bool) *file {
 	f := *db.f
 	f.window = nil // Never share mutable overflow scratch between cursors.
-	f.cache = make([]page, len(db.f.cache))
+	f.streaming = true
+	// Scans keep only their active B-tree path. Reserve the full random
+	// page cache for nested image lookups in normalized tile archives.
+	slots := len(db.f.cache)
+	if !lookupImages {
+		slots = min(slots, 128)
+	}
+	f.cache = make([]page, slots)
 	return &f
 }
 
@@ -157,7 +164,7 @@ func (db *Database) Scan(ctx context.Context, name string, visit func([]any) err
 		return err
 	}
 	out := make([]any, len(t.cols))
-	return t.scan(ctx, db.newCursor(), prefixFilter{}, func(row record) error {
+	return t.scan(ctx, db.newCursor(false), prefixFilter{}, func(row record) error {
 		for i, v := range row {
 			col := t.order[i]
 			if v.kind == 'i' && t.real[col] {

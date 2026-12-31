@@ -1,6 +1,7 @@
 package gpkg
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"testing"
@@ -30,6 +31,11 @@ func TestParseGeometryXYEnvelope(t *testing.T) {
 	}
 	if len(g.WKB) != 5 || g.WKB[0] != 1 {
 		t.Fatalf("WKB = %x", g.WKB)
+	}
+	header, err := ParseGeometryHeader(data)
+	if err != nil || header.SRID != g.SRID || header.HeaderLen != g.HeaderLen || !bytes.Equal(header.WKB, g.WKB) ||
+		header.BBox != nil || header.Envelope != nil {
+		t.Fatalf("header = %#v, error = %v", header, err)
 	}
 }
 
@@ -91,6 +97,9 @@ func TestParseGeometryValidatesEveryEnvelopeOrdinate(t *testing.T) {
 			data = append(data, 1) // non-empty payload; header validation runs first
 			if _, err := ParseGeometry(data); err == nil {
 				t.Fatalf("ParseGeometry accepted invalid envelope %v", tc.values)
+			}
+			if _, err := ParseGeometryHeader(data); err == nil {
+				t.Fatalf("ParseGeometryHeader accepted invalid envelope %v", tc.values)
 			}
 		})
 	}

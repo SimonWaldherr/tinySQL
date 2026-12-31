@@ -177,3 +177,75 @@ func FuzzSchema(f *testing.F) {
 		_, _ = parseTable(schema{sql: sql})
 	})
 }
+
+// A zoom-0 query must stay on the leftmost path. The rightmost child
+// contains only zoom-4 tiles, including ordinary cells without overflow.
+func TestZoomSkipsUnselectedSubtree(t *testing.T) {
+	ctx := t.Context()
+	const fixture = "testdata/flat.mbtiles"
+	db, err := OpenDatabase(ctx, fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if len(db.f.cache) > int(db.f.pages) {
+		t.Fatal("cache allocated for more pages than the file contains")
+	}
+	plan, err := db.plan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := db.f.node(ctx, plan.coords.root, true)
+	if err != nil || !root.interior {
+		t.Fatalf("want an interior page: %v", err)
+	}
+	raw, err := os.ReadFile(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[int(root.right-1)*db.f.size] = 0
+	path := t.TempDir() + "/missing-page.mbtiles"
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	broken, err := OpenDatabase(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broken.Close()
+	n := 0
+	visit := func(_, _, _ int, _ []byte) error {
+		n++
+		return nil
+	}
+	if err := ScanTiles(ctx, broken, []int{0}, visit); err != nil || n != 1 {
+		t.Fatalf("zoom 0 returned %d rows: %v", n, err)
+	}
+	if err := ScanTiles(ctx, broken, []int{4}, visit); !errors.Is(err, errCorrupt) {
+		t.Fatalf("zoom 4 failed to report the broken page: %v", err)
+	}
+}
+
+func TestScanRetainsPageBackedValues(t *testing.T) {
+	db, err := OpenDatabase(t.Context(), "testdata/flat.mbtiles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var tiles [99][]byte
+	err = db.Scan(t.Context(), "tiles", func(row []any) error {
+		if row[3] == int64(4) && row[4] == "x,y" {
+			idx := row[2].(int64)*10 + row[1].(int64)
+			tiles[idx] = row[0].([]byte)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, data := range tiles {
+		if string(data) != fmt.Sprintf("%04d", i) {
+			t.Fatalf("tile %d changed after scanning later pages: %x", i, data)
+		}
+	}
+}

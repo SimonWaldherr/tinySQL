@@ -29,6 +29,16 @@ type Geometry struct {
 
 // ParseGeometry validates and splits an OGC GeoPackageBinary geometry.
 func ParseGeometry(data []byte) (Geometry, error) {
+	return parseGeometry(data, true)
+}
+
+// ParseGeometryHeader validates the header and returns the borrowed WKB
+// payload. Envelope and BBox stay nil even when bounds were present.
+func ParseGeometryHeader(data []byte) (Geometry, error) {
+	return parseGeometry(data, false)
+}
+
+func parseGeometry(data []byte, keepBounds bool) (Geometry, error) {
 	if len(data) < fixedHeaderSize {
 		return Geometry{}, fmt.Errorf("GeoPackageBinary: input is %d bytes, need at least %d", len(data), fixedHeaderSize)
 	}
@@ -75,20 +85,24 @@ func ParseGeometry(data []byte) (Geometry, error) {
 		HeaderLen: headerLen,
 	}
 	if envelopeDoubles > 0 {
-		g.Envelope = make([]float64, envelopeDoubles)
-		for i := range g.Envelope {
+		var scratch [8]float64
+		bounds := scratch[:envelopeDoubles]
+		for i := range bounds {
 			bits := order.Uint64(data[fixedHeaderSize+i*8:])
-			g.Envelope[i] = math.Float64frombits(bits)
+			bounds[i] = math.Float64frombits(bits)
 		}
-		if !finiteEnvelope(g.Envelope) {
+		if !finiteEnvelope(bounds) {
 			return Geometry{}, fmt.Errorf("GeoPackageBinary: non-empty geometry has a non-finite envelope")
 		}
-		for i := 0; i < len(g.Envelope); i += 2 {
-			if g.Envelope[i] > g.Envelope[i+1] {
+		for i := 0; i < len(bounds); i += 2 {
+			if bounds[i] > bounds[i+1] {
 				return Geometry{}, fmt.Errorf("GeoPackageBinary: envelope minimum exceeds maximum for ordinate pair %d", i/2+1)
 			}
 		}
-		g.BBox = []float64{g.Envelope[0], g.Envelope[2], g.Envelope[1], g.Envelope[3]}
+		if keepBounds {
+			g.Envelope = append([]float64(nil), bounds...)
+			g.BBox = []float64{bounds[0], bounds[2], bounds[1], bounds[3]}
+		}
 	}
 	g.WKB = data[headerLen:]
 	if !g.Empty && len(g.WKB) == 0 {

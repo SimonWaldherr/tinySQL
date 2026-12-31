@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"strconv"
 )
 
 const (
@@ -28,25 +29,71 @@ type WKBResult struct {
 // Z is preserved and M is consumed but dropped because GeoJSON has no measure
 // ordinate.
 func DecodeWKB(data []byte) (WKBResult, error) {
-	if len(data) > maxWKBBytes {
-		return WKBResult{}, fmt.Errorf("WKB input is %d bytes, exceeding the %d byte limit", len(data), maxWKBBytes)
-	}
-	reader := &wkbReader{data: data}
-	geometry, err := reader.readGeometry(0)
+	reader := wkbReader{data: data, tree: true}
+	geometry, err := reader.parse()
 	if err != nil {
 		return WKBResult{}, err
 	}
-	if reader.pos != len(reader.data) {
-		return WKBResult{}, reader.errorf("%d trailing byte(s) after geometry", len(reader.data)-reader.pos)
+	return WKBResult{Geometry: geometry.object(), SRIDs: reader.srids}, nil
+}
+
+// WKBInfo describes a fully validated WKB geometry. HasSRID covers nested
+// headers too. GeoJSON is present only when requested.
+type WKBInfo struct {
+	Type    string
+	HasSRID bool
+	GeoJSON []byte
+}
+
+// InspectWKB walks the same parser as DecodeWKB without allocating a tree of
+// coordinate slices. Binary imports need only validation and the type. Text
+// imports can emit GeoJSON directly during the same traversal.
+func InspectWKB(data []byte, asGeoJSON bool) (WKBInfo, error) {
+	reader := wkbReader{data: data}
+	if asGeoJSON {
+		reader.json = make([]byte, 0, min(len(data)+48, 64<<10))
 	}
-	return WKBResult{Geometry: geometry, SRIDs: reader.srids}, nil
+	geometry, err := reader.parse()
+	if err != nil {
+		return WKBInfo{}, err
+	}
+	return WKBInfo{Type: geometry.name, HasSRID: reader.hasSRID, GeoJSON: reader.json}, nil
 }
 
 type wkbReader struct {
-	data  []byte
-	pos   int
-	order binary.ByteOrder
-	srids []uint32
+	data    []byte
+	pos     int
+	order   binary.ByteOrder
+	tree    bool
+	hasSRID bool
+	srids   []uint32
+	json    []byte
+}
+
+type wkbGeometry struct {
+	name   string
+	values []any
+}
+
+func (g wkbGeometry) object() map[string]any {
+	if g.name == "GeometryCollection" {
+		return map[string]any{"type": g.name, "geometries": g.values}
+	}
+	return map[string]any{"type": g.name, "coordinates": g.values}
+}
+
+func (reader *wkbReader) parse() (wkbGeometry, error) {
+	if len(reader.data) > maxWKBBytes {
+		return wkbGeometry{}, fmt.Errorf("WKB input is %d bytes, exceeding the %d byte limit", len(reader.data), maxWKBBytes)
+	}
+	g, err := reader.readGeometry(0, true)
+	if err != nil {
+		return wkbGeometry{}, err
+	}
+	if reader.pos != len(reader.data) {
+		return wkbGeometry{}, reader.errorf("%d trailing byte(s) after geometry", len(reader.data)-reader.pos)
+	}
+	return g, nil
 }
 
 func (reader *wkbReader) errorf(format string, args ...any) error {
@@ -83,13 +130,13 @@ func (reader *wkbReader) readFloat64() (float64, error) {
 	return value, nil
 }
 
-func (reader *wkbReader) readGeometry(depth int) (map[string]any, error) {
+func (reader *wkbReader) readGeometry(depth int, object bool) (wkbGeometry, error) {
 	if depth > maxWKBDepth {
-		return nil, reader.errorf("GeometryCollection nested more than %d deep", maxWKBDepth)
+		return wkbGeometry{}, reader.errorf("GeometryCollection nested more than %d deep", maxWKBDepth)
 	}
 	marker, err := reader.readByte()
 	if err != nil {
-		return nil, err
+		return wkbGeometry{}, err
 	}
 	switch marker {
 	case 0:
@@ -97,11 +144,11 @@ func (reader *wkbReader) readGeometry(depth int) (map[string]any, error) {
 	case 1:
 		reader.order = binary.LittleEndian
 	default:
-		return nil, reader.errorf("invalid byte order marker 0x%02x", marker)
+		return wkbGeometry{}, reader.errorf("invalid byte order marker 0x%02x", marker)
 	}
 	rawType, err := reader.readUint32()
 	if err != nil {
-		return nil, err
+		return wkbGeometry{}, err
 	}
 	hasZ := rawType&ewkbZFlag != 0
 	hasM := rawType&ewkbMFlag != 0
@@ -117,72 +164,100 @@ func (reader *wkbReader) readGeometry(depth int) (map[string]any, error) {
 	if rawType&ewkbSRIDFlag != 0 {
 		srid, err := reader.readUint32()
 		if err != nil {
-			return nil, err
+			return wkbGeometry{}, err
 		}
-		reader.srids = append(reader.srids, srid)
+		reader.hasSRID = true
+		if reader.tree {
+			reader.srids = append(reader.srids, srid)
+		}
+	}
+	names := [...]string{"", "Point", "LineString", "Polygon", "MultiPoint", "MultiLineString", "MultiPolygon", "GeometryCollection"}
+	if baseCode == 0 || baseCode >= uint32(len(names)) {
+		return wkbGeometry{}, reader.errorf("unsupported WKB geometry type code %d", baseCode)
+	}
+	g := wkbGeometry{name: names[baseCode]}
+	if reader.json != nil && object {
+		if baseCode == 7 {
+			reader.json = append(reader.json, `{"geometries":`...)
+		} else {
+			reader.json = append(reader.json, `{"coordinates":`...)
+		}
 	}
 
 	switch baseCode {
 	case 1:
-		position, err := reader.readPosition(hasZ, hasM)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"type": "Point", "coordinates": position}, nil
+		g.values, err = reader.readPosition(hasZ, hasM)
 	case 2:
-		positions, err := reader.readPositionList(hasZ, hasM)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"type": "LineString", "coordinates": positions}, nil
+		g.values, err = reader.readPositionList(hasZ, hasM)
 	case 3:
-		rings, err := reader.readPositionListList(hasZ, hasM)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"type": "Polygon", "coordinates": rings}, nil
-	case 4:
-		return reader.readCollectionCoordinates("MultiPoint", "Point", depth)
-	case 5:
-		return reader.readCollectionCoordinates("MultiLineString", "LineString", depth)
-	case 6:
-		return reader.readCollectionCoordinates("MultiPolygon", "Polygon", depth)
-	case 7:
-		count, err := reader.readGeometryCount()
-		if err != nil {
-			return nil, err
-		}
-		geometries := make([]any, 0, count)
-		for i := uint32(0); i < count; i++ {
-			child, err := reader.readGeometry(depth + 1)
-			if err != nil {
-				return nil, err
-			}
-			geometries = append(geometries, child)
-		}
-		return map[string]any{"type": "GeometryCollection", "geometries": geometries}, nil
+		g.values, err = reader.readPositionListList(hasZ, hasM)
 	default:
-		return nil, reader.errorf("unsupported WKB geometry type code %d", baseCode)
+		// Multi-geometries contain only their members' coordinates. A
+		// GeometryCollection contains complete geometry objects instead.
+		childType := ""
+		if baseCode != 7 {
+			childType = names[baseCode-3]
+		}
+		g.values, err = reader.readCollection(g.name, childType, depth)
 	}
+	if err != nil {
+		return wkbGeometry{}, err
+	}
+	if reader.json != nil && object {
+		reader.json = append(reader.json, `,"type":"`...)
+		reader.json = append(reader.json, g.name...)
+		reader.json = append(reader.json, '"', '}')
+	}
+	return g, nil
 }
 
-func (reader *wkbReader) readCollectionCoordinates(name, childType string, depth int) (map[string]any, error) {
+func (reader *wkbReader) readCollection(name, childType string, depth int) ([]any, error) {
 	count, err := reader.readGeometryCount()
 	if err != nil {
 		return nil, err
 	}
-	coordinates := make([]any, 0, count)
+	values := reader.startArray(count)
 	for i := uint32(0); i < count; i++ {
-		child, err := reader.readGeometry(depth + 1)
+		reader.separator(i)
+		child, err := reader.readGeometry(depth+1, childType == "")
 		if err != nil {
 			return nil, err
 		}
-		if actual, _ := child["type"].(string); actual != childType {
-			return nil, reader.errorf("%s member must be a %s, got %s", name, childType, actual)
+		if childType != "" && child.name != childType {
+			return nil, reader.errorf("%s member must be a %s, got %s", name, childType, child.name)
 		}
-		coordinates = append(coordinates, child["coordinates"])
+		if reader.tree {
+			if childType == "" {
+				values[i] = child.object()
+			} else {
+				values[i] = child.values
+			}
+		}
 	}
-	return map[string]any{"type": name, "coordinates": coordinates}, nil
+	reader.endArray()
+	return values, nil
+}
+
+func (reader *wkbReader) startArray(n uint32) []any {
+	if reader.tree {
+		return make([]any, n)
+	}
+	if reader.json != nil {
+		reader.json = append(reader.json, '[')
+	}
+	return nil
+}
+
+func (reader *wkbReader) separator(i uint32) {
+	if reader.json != nil && i != 0 {
+		reader.json = append(reader.json, ',')
+	}
+}
+
+func (reader *wkbReader) endArray() {
+	if reader.json != nil {
+		reader.json = append(reader.json, ']')
+	}
 }
 
 func (reader *wkbReader) readGeometryCount() (uint32, error) {
@@ -197,27 +272,30 @@ func (reader *wkbReader) readGeometryCount() (uint32, error) {
 }
 
 func (reader *wkbReader) readPosition(hasZ, hasM bool) ([]any, error) {
-	x, err := reader.readFloat64()
-	if err != nil {
-		return nil, err
-	}
-	y, err := reader.readFloat64()
-	if err != nil {
-		return nil, err
-	}
-	position := []any{x, y}
+	n := uint32(2)
 	if hasZ {
-		z, err := reader.readFloat64()
+		n++
+	}
+	position := reader.startArray(n)
+	for i := uint32(0); i < n; i++ {
+		v, err := reader.readFloat64()
 		if err != nil {
 			return nil, err
 		}
-		position = append(position, z)
+		if reader.tree {
+			position[i] = v
+		} else if reader.json != nil {
+			reader.separator(i)
+			// readFloat64 already rejected non-finite ordinates.
+			reader.json, _ = AppendGeoJSONFloat(reader.json, v)
+		}
 	}
 	if hasM {
 		if _, err := reader.readFloat64(); err != nil {
 			return nil, err
 		}
 	}
+	reader.endArray()
 	return position, nil
 }
 
@@ -236,14 +314,18 @@ func (reader *wkbReader) readPositionList(hasZ, hasM bool) ([]any, error) {
 	if uint64(count) > uint64(len(reader.data)-reader.pos)/uint64(bytesPerPosition) {
 		return nil, reader.errorf("position count %d exceeds remaining input", count)
 	}
-	positions := make([]any, 0, count)
+	positions := reader.startArray(count)
 	for i := uint32(0); i < count; i++ {
+		reader.separator(i)
 		position, err := reader.readPosition(hasZ, hasM)
 		if err != nil {
 			return nil, err
 		}
-		positions = append(positions, position)
+		if reader.tree {
+			positions[i] = position
+		}
 	}
+	reader.endArray()
 	return positions, nil
 }
 
@@ -255,13 +337,39 @@ func (reader *wkbReader) readPositionListList(hasZ, hasM bool) ([]any, error) {
 	if uint64(count) > uint64(len(reader.data)-reader.pos)/4 {
 		return nil, reader.errorf("ring count %d exceeds remaining input", count)
 	}
-	lists := make([]any, 0, count)
+	lists := reader.startArray(count)
 	for i := uint32(0); i < count; i++ {
+		reader.separator(i)
 		positions, err := reader.readPositionList(hasZ, hasM)
 		if err != nil {
 			return nil, err
 		}
-		lists = append(lists, positions)
+		if reader.tree {
+			lists[i] = positions
+		}
 	}
+	reader.endArray()
 	return lists, nil
+}
+
+// AppendGeoJSONFloat formats f with the shortest
+// round-tripping digits, in plain notation except below 1e-6 and from 1e21,
+// where it switches to exponent form with the exponent's leading zero removed.
+func AppendGeoJSONFloat(dst []byte, f float64) ([]byte, bool) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return dst, false
+	}
+	format := byte('f')
+	if abs := math.Abs(f); abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		format = 'e'
+	}
+	dst = strconv.AppendFloat(dst, f, format, -1, 64)
+	if format == 'e' {
+		// clean up e-09 to e-9
+		if n := len(dst); n >= 4 && dst[n-4] == 'e' && dst[n-3] == '-' && dst[n-2] == '0' {
+			dst[n-2] = dst[n-1]
+			dst = dst[:n-1]
+		}
+	}
+	return dst, true
 }

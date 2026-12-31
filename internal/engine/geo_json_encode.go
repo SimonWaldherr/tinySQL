@@ -11,9 +11,10 @@ package engine
 
 import (
 	"encoding/json"
-	"math"
 	"sort"
 	"strconv"
+
+	"github.com/SimonWaldherr/tinySQL/internal/geoencoding"
 )
 
 // marshalGeoJSON is json.Marshal for geometry result values.
@@ -144,24 +145,6 @@ func appendGeoJSONString(dst []byte, s string) ([]byte, bool) {
 	return append(dst, '"'), true
 }
 
-// appendGeoJSONFloat formats f the way encoding/json does: the shortest
-// round-tripping digits, in plain notation except below 1e-6 and from 1e21,
-// where it switches to exponent form with the exponent's leading zero removed.
 func appendGeoJSONFloat(dst []byte, f float64) ([]byte, bool) {
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return dst, false // json.Marshal reports the error
-	}
-	format := byte('f')
-	if abs := math.Abs(f); abs != 0 && (abs < 1e-6 || abs >= 1e21) {
-		format = 'e'
-	}
-	dst = strconv.AppendFloat(dst, f, format, -1, 64)
-	if format == 'e' {
-		// clean up e-09 to e-9
-		if n := len(dst); n >= 4 && dst[n-4] == 'e' && dst[n-3] == '-' && dst[n-2] == '0' {
-			dst[n-2] = dst[n-1]
-			dst = dst[:n-1]
-		}
-	}
-	return dst, true
+	return geoencoding.AppendGeoJSONFloat(dst, f)
 }

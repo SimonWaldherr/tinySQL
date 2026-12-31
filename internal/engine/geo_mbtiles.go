@@ -4,11 +4,11 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"math"
 
 	"github.com/SimonWaldherr/tinySQL/internal/importer"
-	"github.com/SimonWaldherr/tinySQL/internal/storage"
 	"github.com/SimonWaldherr/tinySQL/internal/tileartifact"
 )
 
@@ -143,27 +143,31 @@ func (f *MBTilesTilesTableFunc) Execute(ctx context.Context, args []Expr, env Ex
 	if ctx == nil {
 		ctx = mbtilesCtx(env)
 	}
-	tempDB := storage.NewDB()
-	defer func() { _ = tempDB.Close() }()
-	opts := &importer.OpenMBTilesOptions{
-		TilesTable:    "tiles",
-		MetadataTable: "tiles_metadata",
-		MaxTiles:      mbtilesTVFMaxTiles,
-		Zooms:         zooms,
-	}
-	result, err := importer.OpenMBTiles(ctx, tempDB, "default", path, opts)
-	if err != nil {
-		return nil, fmt.Errorf("MBTILES_TILES: %w", err)
-	}
-	if result.Truncated {
-		return nil, fmt.Errorf("MBTILES_TILES: result exceeds %d tiles; narrow the range with MBTILES_TILES(file_path, min_zoom, max_zoom)", mbtilesTVFMaxTiles)
-	}
+	return mbtilesTileRows(ctx, path, zooms, mbtilesTVFMaxTiles)
+}
 
-	table, err := tempDB.Get("default", opts.TilesTable)
+// Assemble the result directly from the archive. Enforce the limit on the
+// first excess matching tile so an exact-size result remains valid.
+func mbtilesTileRows(ctx context.Context, path string, zooms []int, limit int) (*ResultSet, error) {
+	rows := make([]Row, 0)
+	err := importer.ScanMBTiles(ctx, path, zooms, func(z, x, y int, data []byte) error {
+		if len(rows) >= limit {
+			return fmt.Errorf("result exceeds %d tiles; narrow the range with MBTILES_TILES(file_path, min_zoom, max_zoom)", limit)
+		}
+		sum := sha256.Sum256(data)
+		rows = append(rows, Row{
+			"zoom_level": z, "tile_column": x, "tile_row": y,
+			"tile_size": len(data), "tile_sha256": digestHex(sum[:]), "tile_data": data,
+		})
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("MBTILES_TILES: %w", err)
 	}
-	return tableToResultSet(table), nil
+	return &ResultSet{
+		Cols: []string{"zoom_level", "tile_column", "tile_row", "tile_size", "tile_sha256", "tile_data"},
+		Rows: rows,
+	}, nil
 }
 
 func init() {
@@ -212,25 +216,4 @@ func (f *MBTilesMetadataTableFunc) Execute(ctx context.Context, args []Expr, env
 
 func init() {
 	RegisterTableFunc(&MBTilesMetadataTableFunc{})
-}
-
-// tableToResultSet projects every row of table into a ResultSet, the same
-// column-by-name conversion GeoSearchTableFunc (geo_search.go) does for its
-// own table scan.
-func tableToResultSet(table *storage.Table) *ResultSet {
-	cols := make([]string, 0, len(table.Cols))
-	for _, c := range table.Cols {
-		cols = append(cols, c.Name)
-	}
-	rows := make([]Row, 0, len(table.Rows))
-	for _, r := range table.Rows {
-		out := make(Row, len(table.Cols))
-		for ci, c := range table.Cols {
-			if ci < len(r) {
-				out[c.Name] = r[ci]
-			}
-		}
-		rows = append(rows, out)
-	}
-	return &ResultSet{Cols: cols, Rows: rows}
 }

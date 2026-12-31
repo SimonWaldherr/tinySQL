@@ -29,10 +29,11 @@ func (f *file) readOverflow(ctx context.Context, id uint32, dst []byte) error {
 			dst = dst[copy(dst, p[4:]):]
 			continue
 		}
-		if cap(f.window) < overflowWindow {
-			f.window = make([]byte, overflowWindow)
+		size := pages * f.size
+		if cap(f.window) < size {
+			f.window = make([]byte, min(overflowWindow, max(size, 2*cap(f.window))))
 		}
-		buf := f.window[:pages*f.size]
+		buf := f.window[:size]
 		if _, err := f.ReadAt(buf, int64(id-1)*int64(f.size)); err != nil {
 			return err
 		}

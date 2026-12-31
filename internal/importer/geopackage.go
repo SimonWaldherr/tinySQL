@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -322,34 +323,29 @@ func geoPackageGeometryMode(requested string, srid int64) (string, storage.ColTy
 // Source values may be reused on the next scan. Keep only the converted
 // attributes and their owned BLOBs.
 func convertGeoPackageRow(values []any, columnTypes []storage.ColType, geometryIndex int, layer GeoPackageLayer, mode string) ([]any, error) {
-	row := make([]any, len(values))
+	geometry, err := convertGeoPackageGeometry(values[geometryIndex], layer, mode)
+	if err != nil {
+		return nil, err
+	}
+
+	// Copy the row once, retaining the already boxed IDs and owned BLOBs.
+	row := slices.Clone(values)
+	row[geometryIndex] = geometry
 	for i, value := range values {
 		if i == geometryIndex {
-			converted, err := convertGeoPackageGeometry(value, layer, mode)
-			if err != nil {
-				return nil, err
-			}
-			row[i] = converted
 			continue
 		}
 		switch value := value.(type) {
 		case []byte:
 			if columnTypes[i] == storage.TextType {
 				row[i] = string(value)
-			} else {
-				if len(value) == 0 {
-					value = nil
-				}
-				row[i] = value
+			} else if len(value) == 0 {
+				row[i] = []byte(nil)
 			}
 		case int64:
 			if columnTypes[i] == storage.BoolType {
 				row[i] = value != 0
-			} else {
-				row[i] = value
 			}
-		default:
-			row[i] = value
 		}
 	}
 	return row, nil
@@ -363,32 +359,31 @@ func convertGeoPackageGeometry(value any, layer GeoPackageLayer, mode string) (a
 	if !ok {
 		return nil, fmt.Errorf("geometry column %q is %T, want GeoPackageBinary BLOB", layer.GeometryColumn, value)
 	}
-	geometry, err := gpkg.ParseGeometry(body)
+	geometry, err := gpkg.ParseGeometryHeader(body)
 	if err != nil {
 		return nil, err
 	}
 	if int64(geometry.SRID) != layer.SRID {
 		return nil, fmt.Errorf("geometry SRID %d does not match gpkg_geometry_columns SRID %d", geometry.SRID, layer.SRID)
 	}
-	var decoded geoencoding.WKBResult
+	var decoded geoencoding.WKBInfo
 	if !geometry.Empty && !geometry.Extended {
-		decoded, err = geoencoding.DecodeWKB(geometry.WKB)
+		decoded, err = geoencoding.InspectWKB(geometry.WKB, mode == "geojson")
 		if err != nil {
 			return nil, err
 		}
 		// Requirement 19 embeds OGC WKB. EWKB SRID flags are not part of that
 		// encoding and could contradict the authoritative GeoPackage header.
-		if len(decoded.SRIDs) != 0 {
+		if decoded.HasSRID {
 			return nil, fmt.Errorf("GeoPackage geometry contains an EWKB SRID; use standard OGC WKB and the GeoPackage header SRS")
 		}
-		actualType, _ := decoded.Geometry["type"].(string)
-		if !geoPackageGeometryTypeMatches(layer.GeometryType, actualType) {
-			return nil, fmt.Errorf("geometry type %s does not match gpkg_geometry_columns type %s", actualType, layer.GeometryType)
+		if !geoPackageGeometryTypeMatches(layer.GeometryType, decoded.Type) {
+			return nil, fmt.Errorf("geometry type %s does not match gpkg_geometry_columns type %s", decoded.Type, layer.GeometryType)
 		}
 	}
 	switch mode {
 	case "gpkg":
-		return body, nil
+		return value, nil
 	case "wkb":
 		if len(geometry.WKB) == 0 {
 			return []byte(nil), nil
@@ -401,25 +396,23 @@ func convertGeoPackageGeometry(value any, layer GeoPackageLayer, mode string) (a
 		if geometry.Extended {
 			return nil, fmt.Errorf("extended GeoPackage geometry cannot be converted to GeoJSON")
 		}
-		encoded, err := json.Marshal(decoded.Geometry)
-		if err != nil {
-			return nil, fmt.Errorf("encode GeoJSON geometry: %w", err)
-		}
-		return json.RawMessage(encoded), nil
+		return json.RawMessage(decoded.GeoJSON), nil
 	default:
 		return nil, fmt.Errorf("unsupported internal geometry mode %q", mode)
 	}
 }
 
 func geoPackageGeometryTypeMatches(declared, actual string) bool {
-	declared = strings.ToUpper(strings.TrimSpace(declared))
-	actual = strings.ToUpper(strings.TrimSpace(actual))
+	declared = strings.TrimSpace(declared)
+	actual = strings.TrimSpace(actual)
+	if strings.EqualFold(declared, actual) {
+		return true
+	}
+	declared = strings.ToUpper(declared)
 	if declared == "GEOMETRY" {
 		return actual != ""
 	}
-	if declared == actual {
-		return true
-	}
+	actual = strings.ToUpper(actual)
 	// GeoPackage's geometry hierarchy permits these core WKB types in the
 	// corresponding abstract SQL/MM-compatible catalog types.
 	switch declared {

@@ -33,8 +33,28 @@ descending keys, composite primary keys and `WITHOUT ROWID` tables.
 The native reader accepts UTF-8 archives with standard page headers.
 It limits each record to 32 MiB and preloads up to 4 MiB of metadata.
 `importer.OpenMBTiles` restricts the rows copied into tinySQL with
-`Zooms` and `MaxTiles`. `WithoutTileData` retains sizes and hashes.
+`Zooms` and `MaxTiles`. Use `WithoutTileData` to keep sizes and hashes.
+The importer hashes each tile while its bytes are available and can reuse
+the payload buffer on the next row. Retained tiles always own their bytes.
 `MBTILES_METADATA` reads metadata without visiting tile payloads.
+
+For fast overview queries, use a unique coordinate key starting with
+`zoom_level`. On `WITHOUT ROWID` tables the native reader seeks to each
+requested range and skips unrelated subtrees. For a separate coordinate
+index, the reader gathers up to 32,768 row IDs, sorts them into storage
+order and fetches the matching tiles. The cutoff is lower on small files.
+Dense selections and keys starting with another column use a sequential
+scan. Duplicate or out-of-order zoom arguments leave result order unchanged.
+
+`MBTILES_TILES` builds the SQL result directly from the archive and
+materializes up to 200,000 matching tiles. Pass a zoom range to restrict
+both the scan and the result size.
+
+```sql
+SELECT zoom_level, COUNT(*) AS tiles, SUM(tile_size) AS bytes
+FROM MBTILES_TILES('region.mbtiles', 0, 5)
+GROUP BY zoom_level ORDER BY zoom_level;
+```
 
 For other layouts, register the [optional SQLite driver](dependencies.md#optional-sqlite-driver)
 and build with `-tags=sqliteimport`. `OpenNativeMBTiles` always selects
@@ -70,6 +90,17 @@ benchmark repeated reads of a single tile, run from the module root
 ```sh
 TINYSQL_MBTILES_FIXTURE=/path/to/region.mbtiles scripts/with-sqlite.sh go test -tags=sqliteimport ./tiles \
   -run '^TestMBTilesArchiveParity$' -bench '^BenchmarkMBTilesReuse$' -benchmem -count=1
+```
+
+The following benchmarks generate their own archives. `MBTilesZoom` reads
+256 zoom-4 tiles from 1,049,857 records, measuring the native reader and
+a prepared SQLite query through `database/sql`. Both return owned payloads.
+`MBTilesHashScan` compares owned and borrowed PNG data while computing the
+same SHA-256 hashes. Fixture creation and database opening are untimed.
+
+```sh
+cd benchmarks/sqlite
+go test -run '^$' -bench '^BenchmarkMBTiles(Zoom|HashScan)$' -benchmem -count=3
 ```
 
 ## Run the tile server

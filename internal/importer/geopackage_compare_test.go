@@ -106,3 +106,35 @@ func TestGeoPackageReaderParity(t *testing.T) {
 		}
 	}
 }
+
+// Generate the archive with SQLite, then measure the built-in reader alone.
+// Each iteration includes opening the file, validating all geometries and
+// loading the feature and metadata tables into a fresh in-memory database.
+func BenchmarkNativeGeoPackageImport(b *testing.B) {
+	const rows = 4096
+	path := benchmarkGeoPackagePoints(b, rows)
+	for _, mode := range []string{"gpkg", "geojson"} {
+		b.Run(mode, func(b *testing.B) {
+			ctx := b.Context()
+			opts := &ImportOptions{BatchSize: 1000, CreateTable: true, GeoPackageGeometryMode: mode}
+			b.ReportAllocs()
+			for b.Loop() {
+				source, err := openNativeGeoPackage(ctx, path)
+				if err != nil {
+					b.Fatal(err)
+				}
+				info, err := inspectGeoPackageDB(ctx, source)
+				if err != nil {
+					b.Fatal(err)
+				}
+				db := storage.NewDB()
+				result, err := importGeoPackageLayer(ctx, db, "default", "places", source, info, info.Layers[0], opts)
+				_ = source.Close()
+				_ = db.Close()
+				if err != nil || result.RowsInserted != rows {
+					b.Fatalf("import: %+v, %v", result, err)
+				}
+			}
+		})
+	}
+}

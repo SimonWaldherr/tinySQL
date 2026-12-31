@@ -110,8 +110,22 @@ mode. SRS identifiers `0` and `-1` retain their GeoPackage meaning as
 undefined geographic and Cartesian systems; neither is interpreted as WGS84.
 For standard GeoPackageBinary rows, the importer rejects EWKB SRID flags and
 checks that the decoded geometry is assignable to the catalog geometry type.
-In tolerant mode such rows are reported and skipped; `StrictTypes: true`
-aborts immediately.
+In tolerant mode invalid rows are reported and skipped. With
+`StrictTypes: true` the import aborts immediately.
+
+For large feature layers, `gpkg` and `wkb` validate standard coordinates
+without allocating a second geometry tree. The `geojson` mode writes each
+geometry directly into a JSON buffer during validation. All three paths
+check nested geometry types, SRID flags, coordinate counts and finite
+ordinates. Use `BatchSize` to bound the number of rows awaiting insertion.
+
+To measure a native import of 4,096 points with 512-byte attributes, run
+the following command. The optional driver generates the test archive
+before timing starts.
+
+```sh
+scripts/with-sqlite.sh go test -tags=sqliteimport,sqlitecompare -run '^$' -bench '^BenchmarkNativeGeoPackageImport$' -benchmem ./internal/importer
+```
 
 ## Priorities for further interoperability
 

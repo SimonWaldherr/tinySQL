@@ -102,7 +102,7 @@ func (r *Reader) LookupTile(ctx context.Context, z, x, y int) ([]byte, bool, err
 		return nil, false, err
 	}
 	data, err := p.tile(ctx, r.db.f, row)
-	return data, err == nil, err
+	return data.bytes(), err == nil, err
 }
 
 type tilePlan struct {
@@ -142,27 +142,37 @@ func (db *Database) plan() (*tilePlan, error) {
 	return p, nil
 }
 
-func (p *tilePlan) tile(ctx context.Context, f *file, row record) ([]byte, error) {
+func (p *tilePlan) tile(ctx context.Context, f *file, row record) (value, error) {
 	data := row[p.field]
 	if p.images != nil {
 		image, ok, err := p.images.lookup(ctx, f, data)
 		if err != nil {
-			return nil, err
+			return value{}, err
 		}
 		if !ok {
-			return nil, errCorrupt
+			return value{}, errCorrupt
 		}
 		data = image[p.data]
 	}
 	if data.kind != 'b' || len(data.b) == 0 {
-		return nil, errCorrupt
+		return value{}, errCorrupt
 	}
-	return data.bytes(), nil
+	return data, nil
 }
 
 // ScanTiles visits TMS tiles in storage order, filtering optional zooms
 // before resolving image IDs. Returned payloads belong to the caller.
 func ScanTiles(ctx context.Context, db *Database, zooms []int, visit func(z, x, y int, data []byte) error) error {
+	return scanTiles(ctx, db, zooms, false, visit)
+}
+
+// ScanTilesBorrowed lends each payload until visit returns. The callback
+// must neither modify the bytes nor retain them after it returns.
+func ScanTilesBorrowed(ctx context.Context, db *Database, zooms []int, visit func(z, x, y int, data []byte) error) error {
+	return scanTiles(ctx, db, zooms, true, visit)
+}
+
+func scanTiles(ctx context.Context, db *Database, zooms []int, borrow bool, visit func(z, x, y int, data []byte) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -173,7 +183,17 @@ func ScanTiles(ctx context.Context, db *Database, zooms []int, visit func(z, x, 
 	if p.images != nil && p.images.root == 0 {
 		return fmt.Errorf("%w: scanning normalized MBTiles requires an image ID key", errUnsupported)
 	}
-	f := db.newCursor()
+	f := db.newCursor(p.images != nil)
+	lookup := f
+	if borrow {
+		f.recordBuf = []byte{}
+		if p.images != nil {
+			// The map key may point into an overflow record. Share cached
+			// pages but give the nested image lookup its own record buffer.
+			images := *f
+			lookup = &images
+		}
+	}
 	var filter prefixFilter
 	if len(zooms) > 0 {
 		z := p.coords.fields[0]
@@ -181,7 +201,7 @@ func ScanTiles(ctx context.Context, db *Database, zooms []int, visit func(z, x, 
 			return row[z].kind == 'i' && !slices.Contains(zooms, int(row[z].i))
 		}}
 	}
-	return p.coords.table.scan(ctx, f, filter, func(row record) error {
+	return p.coords.scanZooms(ctx, f, zooms, filter, func(row record) error {
 		var xyz [3]int
 		for i, idx := range p.coords.fields {
 			v := row[idx]
@@ -193,11 +213,14 @@ func ScanTiles(ctx context.Context, db *Database, zooms []int, visit func(z, x, 
 		if len(zooms) > 0 && !slices.Contains(zooms, xyz[0]) {
 			return nil
 		}
-		data, err := p.tile(ctx, f, row)
+		data, err := p.tile(ctx, lookup, row)
 		if err != nil {
 			return err
 		}
-		return visit(xyz[0], xyz[1], xyz[2], data)
+		if borrow {
+			return visit(xyz[0], xyz[1], xyz[2], data.b)
+		}
+		return visit(xyz[0], xyz[1], xyz[2], data.bytes())
 	})
 }
 

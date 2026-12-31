@@ -18,6 +18,10 @@ func (f *file) node(ctx context.Context, id uint32, index bool) (node, error) {
 	if err != nil {
 		return node{}, err
 	}
+	return decodeNode(p, id, index)
+}
+
+func decodeNode(p []byte, id uint32, index bool) (node, error) {
 	h := p
 	if id == 1 {
 		h = p[100:]
@@ -88,7 +92,7 @@ func (f *file) readRecord(ctx context.Context, b []byte, index bool, dst record,
 			return 0, 0, false, err
 		}
 	}
-	n, err := decode(raw, dst, overflow != 0, false)
+	n, err := decode(raw, dst, overflow != 0 && f.recordBuf == nil, false)
 	return int64(id), n, false, err
 }
 
@@ -105,9 +109,54 @@ func compare(a, b value) (int, error) {
 	return 0, errCorrupt
 }
 
+// A rowidCursor belongs to one table. Sorted index hits often occupy
+// adjacent cells, so check the next cell before descending from the root.
+type rowidCursor struct {
+	leaf node
+	next int
+}
+
+func (c *rowidCursor) find(ctx context.Context, f *file, root uint32, key int64, dst record) (int, bool, error) {
+	if c != nil && c.next < c.leaf.count {
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
+		_, b, err := c.leaf.cell(c.next)
+		if err != nil {
+			return 0, false, err
+		}
+		id, err := c.leaf.rowid(b)
+		if err != nil {
+			return 0, false, err
+		}
+		if id == key {
+			c.next++
+			_, n, _, err := f.readRecord(ctx, b, false, dst, 0)
+			return n, err == nil, err
+		}
+	}
+	return f.seek(ctx, root, false, dst, 0, c, integer(key))
+}
+
+func (t node) rowid(b []byte) (int64, error) {
+	if !t.interior {
+		_, tail, err := number(b)
+		if err != nil {
+			return 0, err
+		}
+		b = tail
+	}
+	v, _, err := number(b)
+	return int64(v), err
+}
+
+func (f *file) find(ctx context.Context, id uint32, index bool, dst record, desc uint8, key ...value) (int, bool, error) {
+	return f.seek(ctx, id, index, dst, desc, nil, key...)
+}
+
 // Index interior cells contain real records. Table interior keys only
 // bound the left subtree, inclusive of the separator rowid.
-func (f *file) find(ctx context.Context, id uint32, index bool, dst record, desc uint8, key ...value) (int, bool, error) {
+func (f *file) seek(ctx context.Context, id uint32, index bool, dst record, desc uint8, cursor *rowidCursor, key ...value) (int, bool, error) {
 	for depth := 0; depth < 32; depth++ {
 		t, err := f.node(ctx, id, index)
 		if err != nil {
@@ -149,19 +198,15 @@ func (f *file) find(ctx context.Context, id uint32, index bool, dst record, desc
 					return n, err == nil, err
 				}
 			} else {
-				tail := b
-				if !t.interior {
-					_, tail, err = number(b)
-					if err != nil {
-						return 0, false, err
-					}
-				}
-				v, _, err := number(tail)
+				v, err := t.rowid(b)
 				if err != nil {
 					return 0, false, err
 				}
-				order = cmp.Compare(int64(v), key[0].i)
+				order = cmp.Compare(v, key[0].i)
 				if order == 0 && !t.interior {
+					if cursor != nil {
+						cursor.leaf, cursor.next = t, mid+1
+					}
 					_, n, _, err := f.readRecord(ctx, b, false, dst, 0)
 					return n, err == nil, err
 				}
@@ -181,20 +226,81 @@ func (f *file) find(ctx context.Context, id uint32, index bool, dst record, desc
 	return 0, false, errCorrupt
 }
 
+// Streaming cursors never keep a page-backed field after visiting a row.
+// One buffer per level keeps parents alive across child visits and prevents
+// a full scan from displacing the pages used for nested index probes.
+func (f *file) walkNode(ctx context.Context, id uint32, index bool, buf *[]byte) (node, error) {
+	if !f.streaming {
+		return f.node(ctx, id, index)
+	}
+	if err := ctx.Err(); err != nil {
+		return node{}, err
+	}
+	if id == 0 || id > f.pages {
+		return node{}, errCorrupt
+	}
+	if *buf == nil {
+		*buf = make([]byte, f.size)
+	}
+	if _, err := f.ReadAt(*buf, int64(id-1)*int64(f.size)); err != nil {
+		return node{}, err
+	}
+	return decodeNode(*buf, id, index)
+}
+
 type prefixFilter struct {
 	length int
 	skip   func(record) bool
+	bounds *keyBounds
+}
+
+// keyBounds describes an inclusive interval for the leading integer key
+// of an index B-tree. Both ends are in physical traversal order.
+type keyBounds struct {
+	first, last int64
+	desc        bool
+}
+
+// boundary finds the first cell at or past a lower bound, or strictly
+// past an upper bound. Only the leading field is needed for either search.
+func (f *file) boundary(ctx context.Context, t node, dst record, key int64, desc, upper bool) (int, error) {
+	lo, hi := 0, t.count
+	for lo < hi {
+		mid := (lo + hi) / 2
+		_, b, err := t.cell(mid)
+		if err != nil {
+			return 0, err
+		}
+		_, n, _, err := f.readRecord(ctx, b, true, dst, 1)
+		if err != nil {
+			return 0, err
+		}
+		if n == 0 || dst[0].kind != 'i' {
+			return 0, errCorrupt
+		}
+		order := cmp.Compare(dst[0].i, key)
+		if desc {
+			order = -order
+		}
+		if order < 0 || (upper && order == 0) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo, nil
 }
 
 // walk scans the B-tree in key order. Bound malformed graphs by both the
 // current path and file size without a visited map proportional to the file.
 func (f *file) walk(ctx context.Context, root uint32, index bool, dst record, filter prefixFilter, visit func(int64, int) error) error {
 	var path [32]uint32
+	var buffers [len(path)][]byte
 	leftPages := f.pages
 	var prior int64
 	first := true
-	var walk func(uint32, int) error
-	walk = func(id uint32, depth int) error {
+	var walk func(uint32, int, bool, bool) error
+	walk = func(id uint32, depth int, lower, upper bool) error {
 		if depth >= len(path) || leftPages == 0 {
 			return errCorrupt
 		}
@@ -205,11 +311,29 @@ func (f *file) walk(ctx context.Context, root uint32, index bool, dst record, fi
 		}
 		path[depth] = id
 		leftPages--
-		t, err := f.node(ctx, id, index)
+		t, err := f.walkNode(ctx, id, index, &buffers[depth])
 		if err != nil {
 			return err
 		}
-		for i := 0; i < t.count; i++ {
+		// Split only the two boundary paths. Interior cells carry real
+		// index entries, and all children between the cuts qualify in full.
+		start, end := 0, t.count
+		if lower {
+			start, err = f.boundary(ctx, t, dst, filter.bounds.first, filter.bounds.desc, false)
+			if err != nil {
+				return err
+			}
+		}
+		if upper {
+			end, err = f.boundary(ctx, t, dst, filter.bounds.last, filter.bounds.desc, true)
+			if err != nil {
+				return err
+			}
+		}
+		if start > end {
+			return errCorrupt
+		}
+		for i := start; i < end; i++ {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -218,7 +342,7 @@ func (f *file) walk(ctx context.Context, root uint32, index bool, dst record, fi
 				return err
 			}
 			if t.interior {
-				if err = walk(left, depth+1); err != nil {
+				if err = walk(left, depth+1, lower && i == start, false); err != nil {
 					return err
 				}
 				if !index {
@@ -247,9 +371,19 @@ func (f *file) walk(ctx context.Context, root uint32, index bool, dst record, fi
 			}
 		}
 		if t.interior {
-			return walk(t.right, depth+1)
+			// The first excluded separator still owns the last candidate
+			// child on its left, including when no separator matched.
+			right := t.right
+			if end < t.count {
+				right, _, err = t.cell(end)
+				if err != nil {
+					return err
+				}
+			}
+			return walk(right, depth+1, lower && start == end, upper)
 		}
 		return ctx.Err()
 	}
-	return walk(root, 0)
+	bounded := index && filter.bounds != nil
+	return walk(root, 0, bounded, bounded)
 }

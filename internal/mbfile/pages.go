@@ -20,6 +20,9 @@ type page struct {
 
 type file struct {
 	window []byte
+	// Non-nil only on cursors that lend a record until the next read.
+	recordBuf []byte
+	streaming bool // full scans may recycle pages after visiting their records
 	*os.File
 	size                       int
 	pages                      uint32
@@ -79,7 +82,12 @@ func openFile(path string) (*file, error) {
 		_ = f.Close()
 		return nil, errCorrupt
 	}
-	return &file{File: f, size: size, pages: count, applicationID: int32(be.Uint32(h[68:])), userVersion: int32(be.Uint32(h[60:])), cache: make([]page, (4<<20)/size)}, nil
+	// A small archive never needs more cache slots than it has pages.
+	slots := min(count, uint32((4<<20)/size))
+	return &file{
+		File: f, size: size, pages: count, cache: make([]page, slots),
+		applicationID: int32(be.Uint32(h[68:])), userVersion: int32(be.Uint32(h[60:])),
+	}, nil
 }
 
 func (f *file) get(ctx context.Context, id uint32) ([]byte, error) {
@@ -147,7 +155,17 @@ func (f *file) localPayload(b []byte, n uint64, index bool) ([]byte, uint32, err
 }
 
 func (f *file) overflow(ctx context.Context, local []byte, id uint32, n uint64) ([]byte, error) {
-	data := make([]byte, n)
+	// Bound retained scratch even if an archive contains a very large tile.
+	const reuseLimit = 1 << 20
+	var data []byte
+	if f.recordBuf != nil && n <= reuseLimit {
+		if cap(f.recordBuf) < int(n) {
+			f.recordBuf = make([]byte, min(reuseLimit, max(int(n), 2*cap(f.recordBuf))))
+		}
+		data = f.recordBuf[:n]
+	} else {
+		data = make([]byte, n)
+	}
 	pos := copy(data, local)
 	if err := f.readOverflow(ctx, id, data[pos:]); err != nil {
 		return nil, err

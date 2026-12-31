@@ -21,7 +21,10 @@ func openNativeMBTiles(ctx context.Context, path string) (mbtilesInput, error) {
 	return nativeMBTiles{db}, nil
 }
 
-func (src nativeMBTiles) scan(ctx context.Context, zooms []int, _ bool, visit func(int, int, int, []byte) error) error {
+func (src nativeMBTiles) scan(ctx context.Context, zooms []int, borrow bool, visit func(int, int, int, []byte) error) error {
+	if borrow {
+		return mbfile.ScanTilesBorrowed(ctx, src.Database, zooms, visit)
+	}
 	return mbfile.ScanTiles(ctx, src.Database, zooms, visit)
 }
 

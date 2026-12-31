@@ -83,22 +83,28 @@ func createGeoPackageFixture(t testing.TB, layers ...gpkgFixtureLayer) string {
 	return path
 }
 
+func benchmarkGeoPackagePoints(b *testing.B, points int) string {
+	b.Helper()
+	path := createGeoPackageFixture(b, gpkgFixtureLayer{name: "places", srid: 4326, x: 11.5, y: 48.25})
+	source, err := sql.Open("sqlite", path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	_, err = source.Exec(`ALTER TABLE places ADD COLUMN data BLOB;
+		WITH RECURSIVE ids(id) AS (VALUES(2) UNION ALL SELECT id+1 FROM ids WHERE id < ?)
+		INSERT INTO places (fid,name,active,geom,data) SELECT id,'place',1,(SELECT geom FROM places WHERE fid=1),zeroblob(512) FROM ids`, points)
+	closeErr := source.Close()
+	if err != nil || closeErr != nil {
+		b.Fatalf("seed GeoPackage: %v, close: %v", err, closeErr)
+	}
+	return path
+}
+
 func BenchmarkImportSQLiteGeospatial(b *testing.B) {
 	sqlitetest.Require(b)
 	const points = 4096
 	b.Run("GeoPackageNative", func(b *testing.B) {
-		path := createGeoPackageFixture(b, gpkgFixtureLayer{name: "places", srid: 4326, x: 11.5, y: 48.25})
-		source, err := sql.Open("sqlite", path)
-		if err != nil {
-			b.Fatal(err)
-		}
-		_, err = source.Exec(`ALTER TABLE places ADD COLUMN data BLOB;
-			WITH RECURSIVE ids(id) AS (VALUES(2) UNION ALL SELECT id+1 FROM ids WHERE id < ?)
-			INSERT INTO places (fid,name,active,geom,data) SELECT id,'place',1,(SELECT geom FROM places WHERE fid=1),zeroblob(512) FROM ids`, points)
-		closeErr := source.Close()
-		if err != nil || closeErr != nil {
-			b.Fatalf("seed GeoPackage: %v, close: %v", err, closeErr)
-		}
+		path := benchmarkGeoPackagePoints(b, points)
 		b.ReportAllocs()
 		for b.Loop() {
 			db := storage.NewDB()
