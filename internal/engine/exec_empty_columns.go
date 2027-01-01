@@ -44,8 +44,8 @@ func selectProjectionColumns(env ExecEnv, s *Select, schemaOnly bool) ([]string,
 			}
 			for _, name := range names {
 				name = strings.ToLower(name)
-				if dot := strings.LastIndex(name, "."); dot >= 0 {
-					name = name[dot+1:]
+				if _, base, ok := strings.CutLast(name, "."); ok {
+					name = base
 				}
 				if !seen[name] {
 					seen[name] = true

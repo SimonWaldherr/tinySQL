@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -120,7 +121,19 @@ func gisDestination(b *testing.B, engine, path string, indexed bool) (func([][]a
 
 // BenchmarkGISResidentIndex isolates SQL CREATE INDEX from loading the rows.
 // Peak RSS still includes the table, statement execution and Go runtime.
-func BenchmarkGISResidentIndex(b *testing.B) {
+func BenchmarkGISResidentIndex(b *testing.B) { benchmarkGISResidentIndex(b, false) }
+
+// Shift alternate strips by their width to leave half the grid empty.
+func BenchmarkGISResidentSparseIndex(b *testing.B) { benchmarkGISResidentIndex(b, true) }
+
+func benchmarkGISResidentIndex(b *testing.B, sparse bool) {
+	y := func(id int) int {
+		if sparse && id/1000%2 != 0 {
+			return id%1000 + 1000
+		}
+		return id % 1000
+	}
+
 	for _, e := range []struct{ name, dsn string }{
 		{"tinysql", "mem://?tenant=default"}, {"sqlite", ":memory:"},
 	} {
@@ -130,6 +143,7 @@ func BenchmarkGISResidentIndex(b *testing.B) {
 			}
 			db := openParity(b, e.name, e.dsn)
 			mustExec(b, db, "CREATE TABLE points (z INT, x INT, y INT, id INT)")
+			loadStart := time.Now()
 			tx, err := db.Begin()
 			checkRSS(b, err)
 			defer tx.Rollback()
@@ -137,17 +151,19 @@ func BenchmarkGISResidentIndex(b *testing.B) {
 			checkRSS(b, err)
 			for i := range rssRows {
 				id := i * 73 % rssRows
-				if _, err := stmt.Exec(id/1000, id%1000, id); err != nil {
+				if _, err := stmt.Exec(id/1000, y(id), id); err != nil {
 					b.Fatal(err)
 				}
 			}
 			checkRSS(b, stmt.Close())
 			checkRSS(b, tx.Commit())
+			loadTime := time.Since(loadStart)
 			loadPeak := benchmarkPeakRSSBytes()
 			b.ReportAllocs()
 			b.ResetTimer()
 			mustExec(b, db, "CREATE UNIQUE INDEX coords ON points(z,x,y)")
 			b.StopTimer()
+			b.ReportMetric(float64(loadTime)/float64(time.Millisecond), "load-ms")
 			if loadPeak > 0 {
 				b.ReportMetric(float64(loadPeak)/(1<<20), "load-MiB")
 			}
@@ -161,7 +177,7 @@ func BenchmarkGISResidentIndex(b *testing.B) {
 			runtime.ReadMemStats(&stats)
 			b.ReportMetric(float64(stats.HeapAlloc)/(1<<20), "live-Go-MiB")
 			var got int
-			checkRSS(b, db.QueryRow("SELECT id FROM points WHERE z=14 AND x=771 AND y=301").Scan(&got))
+			checkRSS(b, db.QueryRow("SELECT id FROM points WHERE z=14 AND x=771 AND y=?", y(771301)).Scan(&got))
 			if got != 771301 {
 				b.Fatalf("got id %d", got)
 			}

@@ -273,9 +273,7 @@ func processAggregateQuery(env ExecEnv, s *Select, filtered []Row) ([]Row, []str
 					src := rows[0]
 					for col, v := range src {
 						putVal(out, col, v)
-						if strings.Contains(col, ".") {
-							last := strings.LastIndex(col, ".")
-							base := col[last+1:]
+						if _, base, ok := strings.CutLast(col, "."); ok {
 							if _, hasUnqualified := src[base]; !hasUnqualified {
 								putVal(out, base, v)
 							}
@@ -718,9 +716,7 @@ func processNonAggregateQuery(env ExecEnv, s *Select, filtered []Row) ([]Row, []
 					starCols := starCols[:0]
 					for col, v := range r {
 						putVal(out, col, v)
-						if strings.Contains(col, ".") {
-							last := strings.LastIndex(col, ".")
-							base := col[last+1:]
+						if _, base, ok := strings.CutLast(col, "."); ok {
 							if _, hasUnqualified := r[base]; !hasUnqualified {
 								putVal(out, base, v)
 							}

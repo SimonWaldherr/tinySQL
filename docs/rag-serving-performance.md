@@ -16,6 +16,39 @@ An exact search can check metadata while scanning rows. An explicit list of
 allowed IDs with a compatible unique index can skip unrelated pages.
 Budget for page reads and the largest stored row when sizing a deployment.
 
+## Document processing
+
+`TEXT_WORD_COUNT` and `FTS_WORD_COUNT` count whitespace-separated words
+without building a word list. Word-based `TEXT_CHUNKS` keeps a single
+window of words and copies the overlap into the next window. Result rows
+still occupy memory proportional to the output, including repeated text.
+
+`FTS_SNIPPET` keeps up to half the requested token count before the first
+hit. It stops when the snippet is full. A miss scans the document once
+and reads the opening window again. Matching still includes stemming
+and wildcard processing.
+
+The table reports median time and allocated bytes per call across three
+runs on an Apple M2 Max with Go 1.27.5. Allocated bytes measure Go heap
+traffic, not process RSS. The baseline is `e84f2c8` with the same benchmark.
+The input repeats four lowercase words 25,000 times. Snippet tests add a
+final unique word and use a 20-word window.
+
+| Operation | Baseline | Iterator | Bytes before | Bytes after |
+| --- | ---: | ---: | ---: | ---: |
+| Count 100,000 words | 1.007 ms | 0.660 ms | 1,605,643 | 8 |
+| 100-word chunks, overlap 20 | 2.049 ms | 2.010 ms | 2,823,168 | 1,219,329 |
+| Snippet, second word | 977 µs | 0.865 µs | 1,606,154 | 680 |
+| Snippet, missing word | 2.737 ms | 2.657 ms | 1,605,898 | 424 |
+| Snippet, last word | 2.776 ms | 2.704 ms | 1,605,899 | 424 |
+
+The early-hit timing depends on the hit position. Small timing differences
+for chunks and late or missing hits can fall within run-to-run variation.
+
+```sh
+go test ./internal/engine -run '^$' -bench '^BenchmarkDocumentText$' -benchmem -benchtime=250ms -count=3 -cpu=2
+```
+
 ## Cache identity across databases
 
 Vector-column, IVF, HNSW, context-index, and optional result-cache keys include

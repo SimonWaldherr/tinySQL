@@ -138,3 +138,17 @@ func TestInsertSelectCursorPreservesSourceValues(t *testing.T) {
 		t.Fatal("empty result")
 	}
 }
+
+func TestInsertHeaderGrowth(t *testing.T) {
+	for _, n := range []int{4095, 4096, 5000, 6144, 8191, 8192} {
+		rows := make([][]any, n)
+		rows[0], rows[n-1] = []any{"first"}, []any{"last"}
+		grown := appendInsertHeader(rows, []any{"new"})
+		if len(grown) != n+1 || grown[0][0] != "first" || grown[n-1][0] != "last" || grown[n][0] != "new" {
+			t.Fatalf("lost rows growing from %d", n)
+		}
+		if n >= 4096 && cap(grown) > n+n/2 {
+			t.Fatalf("excess capacity %d after %d rows", cap(grown), n)
+		}
+	}
+}

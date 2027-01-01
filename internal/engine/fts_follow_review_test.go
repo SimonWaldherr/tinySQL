@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
@@ -187,17 +188,24 @@ func TestFTSFollowAcrossAFoldedChangeLog(t *testing.T) {
 }
 
 func TestFTSRunWorkersReraisesAPanicOnTheCaller(t *testing.T) {
-	var recovered any
-	func() {
-		defer func() { recovered = recover() }()
-		var n atomic.Int32
+	synctest.Test(t, func(t *testing.T) {
+		var started, finished atomic.Int32
+		defer func() {
+			if recovered := recover(); recovered != "worker failure" {
+				t.Fatalf("recovered %v", recovered)
+			}
+			if n := finished.Load(); n != 3 {
+				t.Fatalf("panic propagated after only %d of 3 peers finished", n)
+			}
+		}()
 		ftsRunWorkers(4, func() {
-			if n.Add(1) == 1 {
+			if started.Add(1) == 1 {
 				panic("worker failure")
 			}
+			// Virtual time advances only when all remaining workers and
+			// the caller are blocked. The panic must wait for these peers.
+			time.Sleep(time.Second)
+			finished.Add(1)
 		})
-	}()
-	if recovered != "worker failure" {
-		t.Fatalf("recovered %v", recovered)
-	}
+	})
 }

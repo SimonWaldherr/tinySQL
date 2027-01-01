@@ -254,9 +254,7 @@ func ftsRunWorkers(workers int, fn func()) {
 		didPanic bool
 	)
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			defer func() {
 				if r := recover(); r != nil {
 					mu.Lock()
@@ -267,7 +265,7 @@ func ftsRunWorkers(workers int, fn func()) {
 				}
 			}()
 			fn()
-		}()
+		})
 	}
 	wg.Wait()
 	if didPanic {

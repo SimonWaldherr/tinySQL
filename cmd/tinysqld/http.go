@@ -548,8 +548,7 @@ func jobResponse(job *tinysql.CatalogJob) map[string]any {
 
 func sqlErrorResponse(err error) sqlResponse {
 	resp := sqlResponse{Success: false, Error: err.Error()}
-	var stateErr *tinysql.SQLStateError
-	if errors.As(err, &stateErr) && stateErr.Unwrap() != nil {
+	if stateErr, ok := errors.AsType[*tinysql.SQLStateError](err); ok && stateErr.Unwrap() != nil {
 		resp.Error = stateErr.Unwrap().Error()
 	}
 	if state := tinysql.SQLState(err); state != "" {

@@ -292,54 +292,73 @@ func evalFTSSnippet(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 		return false
 	}
 
-	words := strings.Fields(ftsValueToString(textVal))
+	return ftsSnippetWindow(ftsValueToString(textVal), opts, isHighlighted), nil
+}
 
-	// Find first match index.
-	matchIdx := -1
-	for i, w := range words {
-		if isHighlighted(w) {
-			matchIdx = i
+// Keep the preceding half-window in a ring. Once we find a hit, those
+// words are known non-matches and can be copied without stemming again.
+func ftsSnippetWindow(text string, opts ftsSnippetOpts, matches func(string) bool) string {
+	half := opts.maxTokens / 2
+	history := make([]string, 0, min(half, 16))
+	oldest := 0
+	var sb strings.Builder
+	written := 0
+	write := func(word string, highlight bool) {
+		if written > 0 {
+			sb.WriteByte(' ')
+		}
+		if highlight {
+			sb.WriteString(opts.before)
+		}
+		sb.WriteString(word)
+		if highlight {
+			sb.WriteString(opts.after)
+		}
+		written++
+	}
+	for word := range strings.FieldsSeq(text) {
+		hit := matches(word)
+		if written == 0 {
+			if !hit {
+				if len(history) < half {
+					history = append(history, word)
+				} else if half > 0 {
+					history[oldest] = word
+					oldest++
+					if oldest == half {
+						oldest = 0
+					}
+				}
+				continue
+			}
+			// Preserve the existing ellipses even when the window fits exactly.
+			if len(history) == half {
+				sb.WriteString(opts.ellipsis)
+			}
+			for _, w := range history[oldest:] {
+				write(w, false)
+			}
+			for _, w := range history[:oldest] {
+				write(w, false)
+			}
+		}
+		write(word, hit)
+		if written == opts.maxTokens {
+			sb.WriteString(opts.ellipsis)
 			break
 		}
 	}
-
-	start, end := 0, len(words)
-	prefix, suffix := "", ""
-
-	if matchIdx >= 0 {
-		start = matchIdx - opts.maxTokens/2
-		if start < 0 {
-			start = 0
-		} else {
-			prefix = opts.ellipsis
-		}
-		end = start + opts.maxTokens
-		if end > len(words) {
-			end = len(words)
-		} else {
-			suffix = opts.ellipsis
-		}
-	} else if end > opts.maxTokens {
-		end = opts.maxTokens
-		suffix = opts.ellipsis
-	}
-
-	var sb strings.Builder
-	sb.WriteString(prefix)
-	for i, w := range words[start:end] {
-		if i > 0 {
-			sb.WriteString(" ")
-		}
-		if isHighlighted(w) {
-			sb.WriteString(opts.before)
-			sb.WriteString(w)
-			sb.WriteString(opts.after)
-		} else {
-			sb.WriteString(w)
+	if written == 0 {
+		// No hit. Replay only the leading window, without repeating matches.
+		for word := range strings.FieldsSeq(text) {
+			if written == opts.maxTokens {
+				sb.WriteString(opts.ellipsis)
+				break
+			}
+			write(word, false)
 		}
 	}
-	sb.WriteString(suffix)
-	return sb.String(), nil
+	return sb.String()
 }
 
 func ftsHighlightToken(node *ftsQueryNode, token string) bool {
@@ -1367,7 +1386,7 @@ func evalFTSWordCount(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 	if v == nil {
 		return 0, nil
 	}
-	return len(strings.Fields(ftsValueToString(v))), nil
+	return countWords(ftsValueToString(v)), nil
 }
 
 // ─────────────────────────── CONTAINS_ALL / CONTAINS_ANY / CONTAINS_SCORE ────

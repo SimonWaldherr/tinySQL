@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/bits"
 	"reflect"
 	"slices"
 	"sort"
@@ -620,7 +621,7 @@ func (rows *insertRowSource) appendInsertRow(env *ExecEnv, t *storage.Table, row
 		t.AutoIncrementLast = max(t.AutoIncrementLast, id)
 	}
 	rowID := len(t.Rows)
-	t.Rows = append(t.Rows, row)
+	t.Rows = appendInsertHeader(t.Rows, row)
 	if len(indexNames) != 0 {
 		if err := t.InsertSecondaryIndexRow(rowID, row, indexNames); err != nil {
 			return err
@@ -630,6 +631,24 @@ func (rows *insertRowSource) appendInsertRow(env *ExecEnv, t *storage.Table, row
 		return wal.logInsert(*env, rowID, row, t.Cols)
 	}
 	return nil
+}
+
+// Grow long streams of individual inserts in two steps per doubling.
+// Row headers contain three machine words. Repeatedly copying them can
+// cost more than the cells of a narrow table during a large import.
+func appendInsertHeader(rows [][]any, row []any) [][]any {
+	n := len(rows)
+	if n == cap(rows) && n >= 4096 && n <= math.MaxInt/2 {
+		base := 1 << (bits.Len(uint(n)) - 1)
+		next := base + base/2
+		if n >= next {
+			next = base * 2
+		}
+		grown := make([][]any, n, next)
+		copy(grown, rows)
+		rows = grown
+	}
+	return append(rows, row)
 }
 
 func (rows *insertRowSource) finishInsert(env ExecEnv, s *Insert, t *storage.Table, wal *walAuto, inserted, updated int, returningRows []Row, direct []returningColumn) (*ResultSet, error) {

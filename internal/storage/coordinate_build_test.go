@@ -196,3 +196,76 @@ func TestPackedIntegerWidths(t *testing.T) {
 		}
 	}
 }
+
+func TestDenseIntegerGrid(t *testing.T) {
+	table := NewTable("points", []Column{{Name: "z"}, {Name: "x"}, {Name: "y"}}, false)
+	const n = 4500
+	for i := range n {
+		j := i * 73 % n
+		table.Rows = append(table.Rows, []any{14, j/75 - 30, int64(math.MinInt64) + int64(j%75)})
+	}
+	cols := []string{"z", "x", "y"}
+	if err := table.CreateSecondaryIndex("coords", cols, true); err != nil {
+		t.Fatal(err)
+	}
+	idx := table.Indexes["coords"]
+	if idx.packed == nil || !idx.packed.dense || idx.packed.codes != nil || idx.packed.keys != nil {
+		t.Fatal("expected implicit keys")
+	}
+	snapshot := idx.borrow()
+	entries := idx.copyColdEntries()
+	for pos, entry := range entries {
+		id := entry.RowIDs[0]
+		key := CanonicalIndexKey(table.Rows[id])
+		if !bytes.Equal(entry.Key, key) || !slices.Equal(idx.lookup(key), []int{id}) || pos > 0 && bytes.Compare(entries[pos-1].Key, key) >= 0 {
+			t.Fatalf("invalid entry at %d", pos)
+		}
+	}
+	check := func(key []byte) {
+		t.Helper()
+		got, found := idx.coldSearch(key)
+		want, exact := slices.BinarySearchFunc(entries, key, func(e IndexEntry, k []byte) int { return bytes.Compare(e.Key, k) })
+		if got != want || found != exact {
+			t.Fatalf("key %x: got (%d,%t), want (%d,%t)", key, got, found, want, exact)
+		}
+	}
+	for _, values := range [][]any{{13}, {15}, {14, -31}, {14, 30}, {14, 4, 0}, {14, 4, 0.5}, {14, "text"}, {14, nil}} {
+		check(CanonicalIndexKey(values))
+	}
+	for _, pos := range []int{0, 137, n - 1} {
+		key := entries[pos].Key
+		for i := range len(key) {
+			check(key[:i])
+		}
+		check(append(key, 0xff))
+	}
+	for _, desc := range []bool{false, true} {
+		r := IntegerIndexRange{Index: idx, Prefix: []any{14, -30}, Min: math.MinInt64, Max: math.MinInt64 + 4}
+		ids, err := r.Page(t.Context(), desc, 1, 2)
+		if err != nil || len(ids) != 2 {
+			t.Fatalf("page %v: %v", ids, err)
+		}
+		for i, id := range ids {
+			pos := 1 + i
+			if desc {
+				pos = 3 - i
+			}
+			if id != entries[pos].RowIDs[0] {
+				t.Fatalf("wrong page %v", ids)
+			}
+		}
+	}
+	old := table.Rows[1]
+	table.Rows[1] = table.Rows[0]
+	if err := table.CreateSecondaryIndex("dup", cols, true); err == nil || table.Indexes["dup"] != nil {
+		t.Fatal("accepted duplicate in grid")
+	}
+	table.Rows[1] = old
+	updated := []any{14, 40, 0}
+	if err := table.UpdateSecondaryIndexRow(1, old, updated, []string{"coords"}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(snapshot.lookup(CanonicalIndexKey(old)), []int{1}) || len(idx.lookup(CanonicalIndexKey(old))) != 0 || !slices.Equal(idx.lookup(CanonicalIndexKey(updated)), []int{1}) {
+		t.Fatal("first write changed snapshot or failed to replace key")
+	}
+}

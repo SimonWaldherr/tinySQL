@@ -99,38 +99,41 @@ func (f *TextChunksTableFunc) Execute(ctx context.Context, args []Expr, env Exec
 	return &ResultSet{Cols: cols, Rows: rows}, nil
 }
 
-// textChunkByWords splits text into word-based chunks.
+// Keep only the current window. A full window is emitted when the next
+// word arrives, so an exact fit never produces an overlap-only tail.
 func textChunkByWords(text string, chunkSize, overlap int) []Row {
-	words := strings.Fields(text)
-	if len(words) == 0 {
-		return nil
-	}
-
-	step := chunkSize - overlap
-	if step <= 0 {
-		step = 1
-	}
-
 	var rows []Row
-	idx := 0
-	for start := 0; start < len(words); start += step {
-		end := start + chunkSize
-		if end > len(words) {
-			end = len(words)
-		}
-		chunk := strings.Join(words[start:end], " ")
+	start := 0
+	words := make([]string, 0, min(chunkSize, 128))
+	emit := func() {
 		rows = append(rows, Row{
-			"chunk_index": idx,
-			"chunk_text":  chunk,
+			"chunk_index": len(rows),
+			"chunk_text":  strings.Join(words, " "),
 			"start_pos":   start,
-			"end_pos":     end,
+			"end_pos":     start + len(words),
 		})
-		idx++
-		if end == len(words) {
-			break
+	}
+	for word := range strings.FieldsSeq(text) {
+		if len(words) == chunkSize {
+			emit()
+			step := max(1, chunkSize-overlap)
+			words = words[:copy(words, words[step:])]
+			start += step
 		}
+		words = append(words, word)
+	}
+	if len(words) > 0 {
+		emit()
 	}
 	return rows
+}
+
+func countWords(text string) int {
+	n := 0
+	for range strings.FieldsSeq(text) {
+		n++
+	}
+	return n
 }
 
 // textChunkByChars splits text into character-based chunks.
@@ -185,7 +188,7 @@ func evalTextWordCount(env ExecEnv, ex *FuncCall, row Row) (any, error) {
 	if v == nil {
 		return 0, nil
 	}
-	return len(strings.Fields(valueText(v))), nil
+	return countWords(valueText(v)), nil
 }
 
 // evalTextCharCount returns the number of Unicode code points in text.

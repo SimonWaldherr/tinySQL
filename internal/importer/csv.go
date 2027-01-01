@@ -283,8 +283,8 @@ func ImportCSV(
 // Only CSV syntax errors describe an individual bad record. Source errors,
 // cancellation and input limits must stop the stream and reach the caller.
 func isCSVRecordError(err error) bool {
-	var parseErr *csv.ParseError
-	return errors.As(err, &parseErr)
+	_, ok := errors.AsType[*csv.ParseError](err)
+	return ok
 }
 
 // prepareReader handles gzip detection and encoding normalization, returning an

@@ -21,6 +21,18 @@ Native Go builds also use `google/uuid` and platform-specific `x/sys`
 packages. The public Go API normally includes Argon2id and BLAKE2b from
 `x/crypto` for passphrase derivation.
 
+## Go features used by the engine
+
+The main module declares Go 1.27.3 and selects toolchain 1.27.5. These
+features need no external modules or experimental compiler options.
+
+| First stable release | Use in tinySQL |
+| --- | --- |
+| [Go 1.24](https://go.dev/doc/go1.24) | `strings.FieldsSeq` yields words on demand for [document processing](rag-serving-performance.md#document-processing). The benchmark uses `testing.B.Loop` to exclude input preparation. |
+| [Go 1.25](https://go.dev/doc/go1.25) | `sync.WaitGroup.Go` starts FTS index maintenance workers. A `testing/synctest` test uses virtual time to verify that the caller waits for peers before rethrowing a worker panic. |
+| [Go 1.26](https://go.dev/doc/go1.26) | `errors.AsType` extracts wrapped SQLSTATE and CSV parse errors. The Green Tea garbage collector is enabled by default in the standard toolchain. |
+| [Go 1.27](https://go.dev/doc/go1.27) | The generic method `packedIntegerIndex.buildCodes[T]` selects a fixed-width slice for integer keys. `strings.CutLast` separates qualified column names in grouped results and empty projections. |
+
 ## What changes in minimal WASM
 
 * The scripts for [Browser](../cmd/wasm_browser/README.md) and

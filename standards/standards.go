@@ -89,8 +89,7 @@ func WithSQLState(state string, err error) error {
 
 // SQLState returns the SQLSTATE attached to err, if present.
 func SQLState(err error) string {
-	var stateErr *SQLStateError
-	if errors.As(err, &stateErr) {
+	if stateErr, ok := errors.AsType[*SQLStateError](err); ok {
 		return stateErr.State
 	}
 	return ""
