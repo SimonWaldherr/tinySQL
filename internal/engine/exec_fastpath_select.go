@@ -15,12 +15,16 @@ import (
 )
 
 func executeSimpleSelectFastPath(env ExecEnv, s *Select, columns *ColumnarResultSet) (*ResultSet, bool, error) {
-	var planStorage simpleSelectPlan
-	ok, err := buildSimpleSelectPlanInto(&planStorage, env, s)
+	var plan *simpleSelectPlan
+	if p := env.driverPage; p != nil && columns == &p.Columns {
+		plan = &p.plan
+	} else {
+		plan = new(simpleSelectPlan)
+	}
+	ok, err := buildSimpleSelectPlanInto(plan, env, s)
 	if !ok || err != nil {
 		return nil, ok, err
 	}
-	plan := &planStorage
 	if s.Distinct {
 		// Ordered DISTINCT may sort only projected keys after deduplication.
 		// Non-projected ordering and colliding output names retain the general path.
@@ -957,7 +961,11 @@ func projectOrderedIndexPage(env ExecEnv, plan *simpleSelectPlan, sourceRows [][
 		}
 	}
 	if out != nil {
-		*out = newColumnarResult(plan.outputCols, len(ids))
+		if p := env.driverPage; p != nil && out == &p.Columns {
+			*out = p.project(plan.outputCols, len(ids))
+		} else {
+			*out = newColumnarResult(plan.outputCols, len(ids))
+		}
 		for _, id := range ids {
 			if err := appendColumnarRow(plan, sourceRows[id], out); err != nil {
 				return nil, true, err

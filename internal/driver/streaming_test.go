@@ -242,9 +242,17 @@ func TestDriverBlockingSelectSkipsResultStream(t *testing.T) {
 	check := func(t *testing.T, rawRows stdDriver.Rows, want [2]int64) {
 		t.Helper()
 		defer rawRows.Close()
-		result, ok := rawRows.(*rows)
-		if !ok || result.stream.Load() != nil {
-			t.Fatalf("blocking ORDER BY query returned streamed rows: %T", rawRows)
+		switch result := rawRows.(type) {
+		case *rows:
+			if result.stream.Load() != nil {
+				t.Fatal("blocking ORDER BY query returned a stream")
+			}
+		case *pageRows:
+			if result.page == nil || result.page.Columns.RowCount != len(want) {
+				t.Fatal("prepared page was not fully materialized")
+			}
+		default:
+			t.Fatalf("unexpected ORDER BY result: %T", rawRows)
 		}
 		var dest [1]stdDriver.Value
 		for i, id := range want {

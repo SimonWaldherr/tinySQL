@@ -36,6 +36,11 @@ type preparedInsertBlob struct {
 }
 
 func (s *stmt) CheckNamedValue(nv *driver.NamedValue) error {
+	// Bound literals already use int. Keep the caller's interface box
+	// instead of converting int to int64 here and back at bind time.
+	if _, ok := nv.Value.(int); ok && s.prepared != nil {
+		return nil
+	}
 	if blob, ok := nv.Value.([]byte); ok && nv.Name == "" && s.prepared != nil && s.prepared.argOrder == nil {
 		// Detach now so later parameter conversions cannot change this value.
 		// A positional BLOB is bound once, so the AST can take this copy.

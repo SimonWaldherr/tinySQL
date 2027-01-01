@@ -35,7 +35,7 @@ func executeStatementWithColumns(ctx context.Context, db *storage.DB, tenant str
 }
 
 func executeStatementWithColumnsAndProfile(ctx context.Context, db *storage.DB, tenant string, stmt Statement, columns *ColumnarResultSet, profile *queryProfile) (rs *ResultSet, err error) {
-	return executeStatementGuarded(ctx, db, tenant, stmt, columns, profile, nil, true, nil)
+	return executeStatementGuarded(ctx, db, tenant, stmt, columns, profile, nil, true, driverOutput{})
 }
 
 // ExecuteWithReadGuard also holds the database/sql driver's read lock. Flat
@@ -43,7 +43,7 @@ func executeStatementWithColumnsAndProfile(ctx context.Context, db *storage.DB, 
 func ExecuteWithReadGuard(ctx context.Context, db *storage.DB, tenant string, stmt Statement, guard *sync.RWMutex) (*ResultSet, error) {
 	guard.RLock()
 	defer guard.RUnlock()
-	return executeStatementGuarded(ctx, db, tenant, stmt, nil, nil, guard, false, nil)
+	return executeStatementGuarded(ctx, db, tenant, stmt, nil, nil, guard, false, driverOutput{})
 }
 
 // ExecuteColumnarWithReadGuard gives the SQL driver a positional result for
@@ -58,14 +58,14 @@ func QueryColumnarWithReadGuard(ctx context.Context, db *storage.DB, tenant stri
 	guard.RLock()
 	defer guard.RUnlock()
 	var columns ColumnarResultSet
-	rs, err := executeStatementGuarded(ctx, db, tenant, stmt, &columns, nil, guard, false, cursor)
+	rs, err := executeStatementGuarded(ctx, db, tenant, stmt, &columns, nil, guard, false, driverOutput{cursor: cursor})
 	if err != nil || rs != nil {
 		return rs, nil, err
 	}
 	return nil, &columns, nil
 }
 
-func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string, stmt Statement, columns *ColumnarResultSet, profile *queryProfile, guard *sync.RWMutex, transposeFallback bool, cursor **SequenceCursor) (rs *ResultSet, err error) {
+func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string, stmt Statement, columns *ColumnarResultSet, profile *queryProfile, guard *sync.RWMutex, transposeFallback bool, output driverOutput) (rs *ResultSet, err error) {
 	// ExecuteWithProfile starts the root as the collector's first stage.
 	const rootID = 1
 	var notifyTables []storage.TableRef
@@ -320,8 +320,9 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 			env.profile, env.profileParent = profile, runPhase.index+1
 		}
 	}
-	if cursor != nil && db.IsReadOnly() && !db.IsShadow() && db.AuditLog() == nil && !db.IsRBACEnabled() {
-		env.sequenceCursor = cursor
+	env.driverPage = output.page
+	if output.cursor != nil && db.IsReadOnly() && !db.IsShadow() && db.AuditLog() == nil && !db.IsRBACEnabled() {
+		env.sequenceCursor = output.cursor
 	}
 	var columnarHandled bool
 	if columns != nil {

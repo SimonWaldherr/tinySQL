@@ -99,6 +99,12 @@ func (c *conn) queryStatementWithExecution(ctx context.Context, st engine.Statem
 		var cursor *engine.SequenceCursor
 		var err error
 		if sel, ok := st.(*engine.Select); ok && prefersColumnarResult(sel) {
+			if exec != nil && sel.Limit != nil && engine.SelectForOrderedColumns(sel) {
+				result, err := c.queryPage(ctx, sel)
+				c.srv.releaseReader()
+				exec.release()
+				return result, err
+			}
 			rs, columns, err = engine.QueryColumnarWithReadGuard(ctx, c.currentDB(), c.tenant, sel, &c.srv.mu, &cursor)
 		} else {
 			rs, err = engine.ExecuteWithReadGuard(ctx, c.currentDB(), c.tenant, st, &c.srv.mu)

@@ -295,7 +295,10 @@ func nextColumnBounds(table *storage.Table, idx *storage.SecondaryIndex, colPos 
 }
 
 func sortedIndexNames(table *storage.Table) []string {
-	names := make([]string, 0, len(table.Indexes))
+	return appendIndexNames(make([]string, 0, len(table.Indexes)), table)
+}
+
+func appendIndexNames(names []string, table *storage.Table) []string {
 	for name := range table.Indexes {
 		names = append(names, name)
 	}

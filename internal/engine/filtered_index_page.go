@@ -91,7 +91,17 @@ func (w integerIndexWindow) visitMatches(ctx context.Context, table *storage.Tab
 				failure = fmt.Errorf("index %q returned invalid row id %d", w.Index.Name, id)
 				return false
 			}
-			if w.filter != nil {
+			if w.hasBounds {
+				b := w.bounds
+				row := table.Rows[id]
+				if b.column >= len(row) {
+					continue
+				}
+				n, ok := integerOperand(row[b.column])
+				if !ok || n < b.minimum || n > b.maximum {
+					continue
+				}
+			} else if w.filter != nil {
 				var match bool
 				match, failure = w.filter(table.Rows[id])
 				if failure != nil {

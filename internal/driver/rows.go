@@ -3,6 +3,7 @@
 package driver
 
 import (
+	"database/sql"
 	"database/sql/driver"
 	"fmt"
 	"io"
@@ -164,6 +165,43 @@ func (r *rows) copyRow(row engine.Row, cols []string, dest []driver.Value) error
 		}
 	}
 	return nil
+}
+
+func scanResultValue(ctx driver.ScanContext, dest, v any, column string) error {
+	switch n := v.(type) {
+	case []byte:
+		// Copy once into the caller's slice. An empty BLOB stays distinct
+		// from a SQL NULL. Scanner and RawBytes still get detached storage.
+		if d, ok := dest.(*[]byte); ok && d != nil {
+			*d = append([]byte{}, n...)
+			return nil
+		}
+	case int:
+		// Avoid boxing as int64 and converting back through decimal
+		// text when the destination already has the right type.
+		switch d := dest.(type) {
+		case *int:
+			if d != nil {
+				*d = n
+				return nil
+			}
+		case *int64:
+			if d != nil {
+				*d = int64(n)
+				return nil
+			}
+		}
+	case int64:
+		if d, ok := dest.(*int); ok && d != nil && int64(int(n)) == n {
+			*d = int(n)
+			return nil
+		}
+	}
+	value, err := driverResultValue(v, column)
+	if err != nil {
+		return err
+	}
+	return sql.ConvertAssign(ctx, dest, value)
 }
 
 func driverResultValue(v any, column string) (driver.Value, error) {

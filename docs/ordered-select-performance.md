@@ -55,17 +55,54 @@ GOMAXPROCS=2 go test ./internal/engine -run '^$' \
   -bench '^BenchmarkCoordinateIndexPage$' -benchmem -benchtime=300ms -count=3
 ```
 
-The separate `database/sql` benchmark varies both ranges, reuses a prepared
-statement and checks all 32 IDs. Both databases use an in-memory table and
-the same unique index definition on `(z, x, y)` with `id` stored outside the
-index. On the same host, tinySQL took 7.89 µs per page and allocated 2,816
-bytes on the Go heap. The optional SQLite driver (`modernc.org/sqlite`
-v1.64.0) took 29.04 µs and allocated 680 bytes. These figures exclude
-setup and describe this query shape only.
+### Prepared statements through database/sql
+
+For prepared ordered pages, the driver borrows a private execution plan
+and buffers for up to 64 row IDs and 128 projected cells across up to four
+columns. Larger pages can allocate additional storage. Closing the rows or
+reaching EOF releases the buffers. The driver clears references to bound
+values and the source table before returning the result. Call `Rows.Close`
+when stopping early.
+
+Go 1.27's `driver.RowsColumnScanner` lets the driver scan integer cells
+directly into `*int` and `*int64` and copy a BLOB once into `*[]byte`.
+Other conversions, including custom scanners, use `sql.ConvertAssign`.
+Single-row lookups use the same conversion path.
+
+The coordinate benchmark varies both ranges and verifies all 32 IDs.
+Both engines use 131,072 in-memory rows and a unique index on `(z, x, y)`
+with `id` stored outside the index. The second benchmark looks up a
+256-byte BLOB by text key among 4,096 entries, using tinySQL's key-value
+table and SQLite's `WITHOUT ROWID` table. Both workloads reuse a prepared
+statement.
+
+| Workload | Engine | Time/query | Go bytes/query | Go allocations/query | Peak RSS (MiB) |
+|---|---|---:|---:|---:|---:|
+| Coordinate page | tinySQL at `054a7ad` | 8.55 µs | 2,817 | 92 | 88.3 |
+| Coordinate page | tinySQL | 6.59 µs | 560 | 12 | 61.4 |
+| Coordinate page | SQLite | 29.38 µs | 680 | 16 | 33.2 |
+| Key lookup, hit | tinySQL at `054a7ad` | 1.12 µs | 968 | 14 | 26.0 |
+| Key lookup, hit | tinySQL | 0.99 µs | 672 | 11 | 25.4 |
+| Key lookup, hit | SQLite | 1.53 µs | 1,096 | 19 | 25.0 |
+
+Medians of five runs per case on an Apple M2 Max, macOS arm64, Go 1.27.5,
+`GOMAXPROCS=2`, with the optional SQLite driver `modernc.org/sqlite`
+v1.64.0. Time and allocation counts cover query execution and scanning.
+Each RSS sample covers a fresh benchmark process, including the Go runtime,
+data loading and index construction. SQLite used less peak resident memory
+in both cases. Run the same commands at each revision to compare.
 
 ```sh
-GOMAXPROCS=2 scripts/with-sqlite.sh go test -tags sqlitecompare ./benchmarks \
-  -run '^$' -bench '^BenchmarkParityCoordinatePage$' -benchmem -benchtime=500ms -count=3
+scripts/with-sqlite.sh go test -tags sqlitecompare -c -o /tmp/tinysql-parity ./benchmarks
+export GOMAXPROCS=2
+for i in 1 2 3 4 5; do
+  for engine in tinySQL SQLite; do
+    /usr/bin/time -l /tmp/tinysql-parity -test.run '^$' -test.benchmem \
+      -test.bench "^BenchmarkParityCoordinatePage$/^${engine}$" -test.benchtime=20000x
+    /usr/bin/time -l /tmp/tinysql-parity -test.run '^$' -test.benchmem \
+      -test.bench "^BenchmarkParityKeyValueLookup$/^${engine}$/^hit$" -test.benchtime=100000x
+  done
+done
 ```
 
 ## Large tables in physical integer order

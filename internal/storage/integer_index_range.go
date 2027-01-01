@@ -77,10 +77,18 @@ func (idx *SecondaryIndex) visitBefore(end []byte, visit func([]byte, []int, boo
 // Page skips whole postings before copying row IDs. Only a partially
 // skipped, unsorted legacy posting may need a temporary sorted prefix.
 func (r IntegerIndexRange) Page(ctx context.Context, desc bool, offset, limit int) ([]int, error) {
+	return r.PageInto(ctx, desc, offset, limit, nil)
+}
+
+// PageInto reuses caller-owned row ID storage for a single page.
+func (r IntegerIndexRange) PageInto(ctx context.Context, desc bool, offset, limit int, dst []int) ([]int, error) {
 	if offset < 0 || limit <= 0 {
 		return nil, ErrIndexRangeUnsupported
 	}
-	out := make([]int, 0, min(limit, 64))
+	out := dst[:0]
+	if out == nil {
+		out = make([]int, 0, min(limit, 64))
+	}
 	err := r.Visit(ctx, desc, func(ids []int, sorted bool) bool {
 		if offset >= len(ids) {
 			offset -= len(ids)

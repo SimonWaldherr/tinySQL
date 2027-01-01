@@ -12,9 +12,11 @@ import (
 // predicates while visiting candidate rows, before consuming OFFSET.
 type integerIndexWindow struct {
 	storage.IntegerIndexRange
-	column  int
-	bounded bool
-	filter  func([]any) (bool, error)
+	column    int
+	bounded   bool
+	bounds    integerBounds
+	hasBounds bool
+	filter    func([]any) (bool, error)
 }
 
 type integerWindowMode uint8
@@ -26,10 +28,15 @@ const (
 )
 
 func findIntegerIndexWindow(table *storage.Table, columns map[string]int, where Expr, column int, mode integerWindowMode, trailing ...int) (integerIndexWindow, bool) {
+	return integerIndexWindowFor(table, columns, where, column, mode, trailing, nil)
+}
+
+func integerIndexWindowFor(table *storage.Table, columns map[string]int, where Expr, column int, mode integerWindowMode, trailing []int, prefix []any) (integerIndexWindow, bool) {
 	if len(table.Indexes) == 0 {
 		return integerIndexWindow{}, false
 	}
-	for _, name := range sortedIndexNames(table) {
+	var names [8]string
+	for _, name := range appendIndexNames(names[:0], table) {
 		idx := table.Indexes[name]
 		if idx == nil || len(idx.Columns) <= len(trailing) {
 			continue
@@ -45,8 +52,14 @@ func findIntegerIndexWindow(table *storage.Table, columns map[string]int, where 
 		if !matchesIntegerSuffix(table, idx.Columns[first+1:], trailing) {
 			continue
 		}
+		if first > cap(prefix) {
+			prefix = make([]any, first)
+		} else {
+			prefix = prefix[:first]
+			clear(prefix)
+		}
 		w := integerIndexWindow{
-			IntegerIndexRange: storage.IntegerIndexRange{Index: idx, Prefix: make([]any, first), Min: math.MinInt64, Max: math.MaxInt64},
+			IntegerIndexRange: storage.IntegerIndexRange{Index: idx, Prefix: prefix, Min: math.MinInt64, Max: math.MaxInt64},
 			column:            pos,
 		}
 		var residual Expr
@@ -75,9 +88,14 @@ func findIntegerIndexWindow(table *storage.Table, columns map[string]int, where 
 			if !safePagePredicate(columns, numericColumnProfileFor(table), where) {
 				continue
 			}
-			w.filter = buildRawFilter(columns, residual)
-			if w.filter == nil {
-				continue
+			// A second coordinate range can be tested directly after
+			// safePagePredicate verified its physical integer type.
+			w.bounds, w.hasBounds = bindIntegerBounds(residual, columns)
+			if !w.hasBounds {
+				w.filter = buildRawFilter(columns, residual)
+				if w.filter == nil {
+					continue
+				}
 			}
 		}
 		return w, true
@@ -209,13 +227,19 @@ func (w integerIndexWindow) describe(plan *simpleSelectPlan) {
 	plan.filterFullyCovered = true
 }
 
-func selectIntegerIndexPage(ctx context.Context, plan *simpleSelectPlan) (bool, error) {
+func selectIntegerIndexPage(ctx context.Context, plan *simpleSelectPlan, page *DriverPage) (bool, error) {
 	for _, item := range plan.orderBy[1:] {
 		if item.Desc != plan.orderBy[0].Desc {
 			return false, nil
 		}
 	}
-	window, ok := findIntegerIndexWindow(plan.table, plan.colIndex, plan.where, plan.orderCols[0], windowPage, plan.orderCols[1:]...)
+	var prefix []any
+	var rows []int
+	if page != nil && plan == &page.plan {
+		prefix = page.prefix[:0]
+		rows = page.ids[:0]
+	}
+	window, ok := integerIndexWindowFor(plan.table, plan.colIndex, plan.where, plan.orderCols[0], windowPage, plan.orderCols[1:], prefix)
 	if !ok {
 		return false, nil
 	}
@@ -223,11 +247,13 @@ func selectIntegerIndexPage(ctx context.Context, plan *simpleSelectPlan) (bool, 
 	if plan.offset != nil {
 		offset = max(*plan.offset, 0)
 	}
-	var rows []int
 	var err error
 	limit, desc := *plan.limit, plan.orderBy[0].Desc
-	if window.filter != nil {
-		rows = make([]int, 0, min(limit, 64))
+	filtered := window.hasBounds || window.filter != nil
+	if filtered {
+		if rows == nil {
+			rows = make([]int, 0, min(limit, 64))
+		}
 		err = window.visitMatches(ctx, plan.table, desc, func(id int) (bool, error) {
 			if offset > 0 {
 				offset--
@@ -237,18 +263,23 @@ func selectIntegerIndexPage(ctx context.Context, plan *simpleSelectPlan) (bool, 
 			return len(rows) < limit, nil
 		})
 	} else {
-		rows, err = window.Page(ctx, desc, offset, limit)
+		rows, err = window.PageInto(ctx, desc, offset, limit, rows)
 	}
 	if err != nil {
 		return false, err
 	}
-	window.describe(plan)
+	if page != nil && plan == &page.plan {
+		plan.indexName = window.Index.Name
+		plan.filterFullyCovered = true
+	} else {
+		window.describe(plan)
+	}
 	plan.scanType = "INDEX RANGE PAGE"
 	plan.orderedIndexPage = true
 	plan.rowIDs = rows
 	plan.offset = nil // The index consumed it on this execution's private copy.
-	plan.residualFilter = window.filter != nil
-	plan.coveringIndex = window.filter == nil && projectionsCoveredByIndex(plan.projs, window.Index, plan.table)
+	plan.residualFilter = filtered
+	plan.coveringIndex = !filtered && projectionsCoveredByIndex(plan.projs, window.Index, plan.table)
 	plan.estimatedRows = len(rows)
 	return true, nil
 }

@@ -188,7 +188,7 @@ func buildLoadedSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Sel
 		return true, nil
 	}
 	if !s.Distinct && len(s.DistinctOn) == 0 && len(plan.orderCols) > 0 && plan.limit != nil && *plan.limit > 0 {
-		if used, err := selectIntegerIndexPage(env.ctx, plan); used || err != nil {
+		if used, err := selectIntegerIndexPage(env.ctx, plan, env.driverPage); used || err != nil {
 			return true, err
 		}
 	}
