@@ -15,12 +15,13 @@ import (
 // order. A complete grid needs no separate keys, sparse keys stay in
 // table order so the sort only moves row IDs.
 type packedIntegerIndex struct {
-	keys   []byte
-	ids    []int
-	width  int
-	dense  bool
-	fields []integerField
-	codes  interface{ at(int) uint64 }
+	keys     []byte
+	ids      []int
+	width    int
+	dense    bool
+	occupied gridBitmap
+	fields   []integerField
+	codes    interface{ at(int) uint64 }
 }
 
 // Bias signed values into canonical unsigned order before subtraction.
@@ -39,10 +40,21 @@ type integerCodes[T integerCode] []T
 
 func (c integerCodes[T]) at(i int) uint64 { return uint64(c[i]) }
 
-// A dense grid is sorted by construction. Each field advances by one
-// after all combinations of columns to its right have been exhausted.
+func (p *packedIntegerIndex) isGrid() bool {
+	return p != nil && (p.dense || p.occupied != nil)
+}
+
 func (p *packedIntegerIndex) entryKeyInto(dst []byte, pos int) []byte {
-	if !p.dense {
+	if p.occupied != nil {
+		pos = p.occupied.slot(pos)
+	}
+	return p.slotKeyInto(dst, pos)
+}
+
+// Each field advances by one after all combinations of columns to its
+// right have been exhausted. Missing cells still occupy a grid slot.
+func (p *packedIntegerIndex) slotKeyInto(dst []byte, pos int) []byte {
+	if !p.isGrid() {
 		return p.keyInto(dst, p.ids[pos])
 	}
 	for _, f := range p.fields {
@@ -104,8 +116,8 @@ func (idx *SecondaryIndex) mutableCopy() *SkipList {
 		last[i] = list.head
 	}
 	var buf [128]byte
-	for i, id := range p.ids {
-		list.appendBuildNode(&last, newSinglePostingNode(p.entryKeyInto(buf[:0], i), id, randomSkipListLevel()), 1)
+	for i, slot := range p.orderedSlots {
+		list.appendBuildNode(&last, newSinglePostingNode(p.slotKeyInto(buf[:0], slot), p.ids[i], randomSkipListLevel()), 1)
 	}
 	return list
 }
@@ -119,8 +131,8 @@ func (idx *SecondaryIndex) copyColdEntries() []IndexEntry {
 	out := make([]IndexEntry, len(p.ids))
 	ids := slices.Clone(p.ids)
 	keys := make([]byte, len(ids)*p.width)
-	for i := range ids {
-		key := p.entryKeyInto(keys[:0:p.width], i)
+	for i, slot := range p.orderedSlots {
+		key := p.slotKeyInto(keys[:0:p.width], slot)
 		if p.keys != nil {
 			copy(keys, key)
 		}
@@ -166,8 +178,12 @@ func (t *Table) buildIntegerEntries(idx *SecondaryIndex, positions []int) (*pack
 	}
 	width := len(positions) * numericComponentLen
 	p := &packedIntegerIndex{width: width, fields: fields, ids: make([]int, len(t.Rows))}
-	if p.completeGrid() {
+	// A bitmap plus one rank per word uses roughly one byte per row
+	// at 25% occupancy. Retain the offset representation for wider gaps.
+	if size := p.gridSize(); size == len(t.Rows) {
 		return p.buildGrid(t.Rows, positions, idx.Name)
+	} else if size > len(t.Rows) {
+		return p.buildBitmapGrid(t.Rows, positions, idx.Name, size)
 	}
 	switch {
 	case total <= 8:
@@ -200,7 +216,7 @@ func (t *Table) buildIntegerEntries(idx *SecondaryIndex, positions []int) (*pack
 // representation. The caller holds idx.mu for the duration of the search.
 func (idx *SecondaryIndex) coldSearch(key []byte) (int, bool) {
 	if p := idx.packed; p != nil {
-		if p.dense {
+		if p.isGrid() {
 			return p.searchGrid(key)
 		}
 		return slices.BinarySearchFunc(p.ids, key, p.compareKey)
@@ -232,28 +248,34 @@ func (p *packedIntegerIndex) buildCodes[T integerCode](rows [][]any, positions [
 
 // Check the Cartesian product before allocating anything based on the
 // coordinate ranges. Even a single column may span the full int64 domain.
-func (p *packedIntegerIndex) completeGrid() bool {
+func (p *packedIntegerIndex) gridSize() int {
+	limit := min(len(p.ids), math.MaxInt/4) * 4
 	size := 1
 	for i := len(p.fields) - 1; i >= 0; i-- {
 		f := &p.fields[i]
 		delta := f.high - f.base
-		if delta >= uint64(len(p.ids)/size) {
-			return false
+		if delta >= uint64(limit/size) {
+			return 0
 		}
 		f.stride = size
 		size *= int(delta) + 1
 	}
-	return size == len(p.ids)
+	return size
+}
+
+func (p *packedIntegerIndex) gridPosition(row []any, positions []int) int {
+	pos := 0
+	for i, col := range positions {
+		f := p.fields[i]
+		_, v := numericIndexValue(row[col])
+		pos += int(v-f.base) * f.stride
+	}
+	return pos
 }
 
 func (p *packedIntegerIndex) buildGrid(rows [][]any, positions []int, name string) (*packedIntegerIndex, error) {
 	for id, row := range rows {
-		pos := 0
-		for i, col := range positions {
-			f := p.fields[i]
-			_, v := numericIndexValue(row[col])
-			pos += int(v-f.base) * f.stride
-		}
+		pos := p.gridPosition(row, positions)
 		if p.ids[pos] != 0 {
 			return nil, fmt.Errorf("unique index %q: duplicate key", name)
 		}
@@ -273,7 +295,11 @@ func (p *packedIntegerIndex) searchGrid(key []byte) (int, bool) {
 	rest := key
 	for _, f := range p.fields {
 		if len(rest) == 0 {
-			return pos, false
+			return p.gridRank(pos, false)
+		}
+		if len(rest) == 1 && rest[0] == 0xff {
+			// Inclusive upper endpoint followed by any suffix.
+			return p.gridRank(pos+(int(f.high-f.base)+1)*f.stride, false)
 		}
 		if !validNumericKey(rest) || rest[0] != canonicalIndexIntTag {
 			// Preserve canonical byte ordering for other SQL types and
@@ -285,16 +311,16 @@ func (p *packedIntegerIndex) searchGrid(key []byte) (int, bool) {
 		}
 		v := binary.BigEndian.Uint64(rest[5:numericComponentLen])
 		if v < f.base {
-			return pos, false
+			return p.gridRank(pos, false)
 		}
 		if v > f.high {
-			return pos + (int(f.high-f.base)+1)*f.stride, false
+			return p.gridRank(pos+(int(f.high-f.base)+1)*f.stride, false)
 		}
 		pos += int(v-f.base) * f.stride
 		rest = rest[numericComponentLen:]
 	}
 	if len(rest) > 0 {
-		return pos + 1, false
+		return p.gridRank(pos+1, false)
 	}
-	return pos, true
+	return p.gridRank(pos, true)
 }

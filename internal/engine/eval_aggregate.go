@@ -325,6 +325,13 @@ func evalGroupConcat(env ExecEnv, ex *FuncCall, rows []Row) (any, error) {
 	}
 	var seen distinctCountSet
 	var buf strings.Builder
+	write := func(v any) {
+		if text, ok := v.(string); ok {
+			buf.WriteString(text)
+			return
+		}
+		_, _ = fmt.Fprint(&buf, v)
+	}
 	have := false
 	for _, row := range rows {
 		if err := checkCtx(env.ctx); err != nil {
@@ -346,12 +353,12 @@ func evalGroupConcat(env ExecEnv, ex *FuncCall, rows []Row) (any, error) {
 					return nil, err
 				}
 				if !isNull(sep) {
-					buf.WriteString(fmt.Sprint(sep))
+					write(sep)
 				}
 			}
 		}
 		have = true
-		buf.WriteString(fmt.Sprint(v))
+		write(v)
 	}
 	if !have {
 		return nil, nil

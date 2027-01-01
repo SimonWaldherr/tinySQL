@@ -18,6 +18,10 @@ type IntegerIndexRange struct {
 // Visit walks the non-NULL keys in [Min, Max]. Posting slices are borrowed
 // under the DB content lock. Keep table order within a key in either direction.
 func (r IntegerIndexRange) Visit(ctx context.Context, desc bool, fn func(ids []int, sorted bool) bool) error {
+	return r.visit(ctx, desc, nil, fn)
+}
+
+func (r IntegerIndexRange) visit(ctx context.Context, desc bool, offset *int, fn func(ids []int, sorted bool) bool) error {
 	if r.Index == nil || len(r.Prefix) >= len(r.Index.Columns) {
 		return ErrIndexRangeUnsupported
 	}
@@ -27,13 +31,16 @@ func (r IntegerIndexRange) Visit(ctx context.Context, desc bool, fn func(ids []i
 	if err := ctx.Err(); err != nil || r.Min > r.Max {
 		return err
 	}
+	// Both endpoints of an immutable grid are insertion ranks. Skip
+	// directly to the requested page without reconstructing any keys.
+	r.Index.mu.RLock()
+	p := r.Index.packed
+	r.Index.mu.RUnlock()
+	if p.isGrid() {
+		return r.visitGrid(ctx, p, desc, offset, fn)
+	}
 	var loBuf, hiBuf [128]byte
-	prefix := canonicalIndexKeyInto(loBuf[:0], r.Prefix)
-	lo := AppendCanonicalIndexInt(prefix, r.Min)
-	// All canonical component tags sort before 0xff. Include every suffix
-	// of the upper endpoint without incrementing a possible MaxInt64.
-	hi := AppendCanonicalIndexInt(append(hiBuf[:0], prefix...), r.Max)
-	hi = append(hi, 0xff)
+	lo, hi := r.bounds(loBuf[:0], hiBuf[:0])
 	keys := 0
 	var err error
 	visit := func(key []byte, ids []int, sorted bool) bool {
@@ -54,6 +61,54 @@ func (r IntegerIndexRange) Visit(ctx context.Context, desc bool, fn func(ids []i
 		r.Index.visitRange(lo, visit)
 	}
 	return err
+}
+
+func (r IntegerIndexRange) bounds(loBuf, hiBuf []byte) ([]byte, []byte) {
+	prefix := canonicalIndexKeyInto(loBuf, r.Prefix)
+	lo := AppendCanonicalIndexInt(prefix, r.Min)
+	// All canonical component tags sort before 0xff. Include every suffix
+	// of the upper endpoint without incrementing a possible MaxInt64.
+	hi := AppendCanonicalIndexInt(append(hiBuf, prefix...), r.Max)
+	hi = append(hi, 0xff)
+	return lo, hi
+}
+
+// Keep the endpoint buffers local to the immutable index path. The
+// general index visitor can cause its key arguments to escape.
+func (r IntegerIndexRange) visitGrid(ctx context.Context, p *packedIntegerIndex, desc bool, offset *int, fn func([]int, bool) bool) error {
+	var loBuf, hiBuf [128]byte
+	lo, hi := r.bounds(loBuf[:0], hiBuf[:0])
+	first, _ := p.searchGrid(lo)
+	end, _ := p.searchGrid(hi)
+	if offset != nil {
+		if *offset >= end-first {
+			return nil
+		}
+		if desc {
+			end -= *offset
+		} else {
+			first += *offset
+		}
+		*offset = 0
+	}
+	for n := 0; first < end; n++ {
+		if n&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		i := first
+		if desc {
+			end--
+			i = end
+		} else {
+			first++
+		}
+		if !fn(p.ids[i:i+1:i+1], true) {
+			break
+		}
+	}
+	return nil
 }
 
 func (idx *SecondaryIndex) visitBefore(end []byte, visit func([]byte, []int, bool) bool) {
@@ -89,7 +144,7 @@ func (r IntegerIndexRange) PageInto(ctx context.Context, desc bool, offset, limi
 	if out == nil {
 		out = make([]int, 0, min(limit, 64))
 	}
-	err := r.Visit(ctx, desc, func(ids []int, sorted bool) bool {
+	err := r.visit(ctx, desc, &offset, func(ids []int, sorted bool) bool {
 		if offset >= len(ids) {
 			offset -= len(ids)
 			return true

@@ -38,12 +38,13 @@ type upsertAssign struct {
 	excludedCol int // used only when every assignment is a direct excluded reference
 }
 
-func prepareInsertOnConflict(env ExecEnv, s *Insert, t *storage.Table, prep *preparedOnConflict, compactUpsert bool) (*preparedOnConflict, *triggerListRunner, *triggerListRunner, error) {
+func prepareInsertOnConflict(env ExecEnv, s *Insert, t *storage.Table, compactUpsert bool) (*preparedOnConflict, *triggerListRunner, *triggerListRunner, error) {
 	if s.OnConflict == nil {
 		return nil, nil, nil, nil
 	}
 	// Resolve every target before the first write, even if an earlier clause
 	// will catch all conflicts for the current batch.
+	prep := new(preparedOnConflict)
 	current := prep
 	for clause := s.OnConflict; clause != nil; clause = clause.Next {
 		if err := current.prepare(t, clause); err != nil {

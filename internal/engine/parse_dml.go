@@ -7,7 +7,8 @@ func (p *Parser) parseInsert() (Statement, error) {
 	ignore := p.cur.Typ == tKeyword && p.cur.Val == "OR"
 	if ignore {
 		p.next()
-		if !p.contextualWord(p.cur, "IGNORE") && !(p.cur.Typ == tKeyword && p.cur.Val == "IGNORE") {
+		keyword := p.cur.Typ == tKeyword && p.cur.Val == "IGNORE"
+		if !keyword && !p.contextualWord(p.cur, "IGNORE") {
 			return nil, p.errf("expected IGNORE after OR")
 		}
 		p.next()

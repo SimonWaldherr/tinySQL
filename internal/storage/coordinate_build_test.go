@@ -100,7 +100,7 @@ func checkIntegerIndexBuild(t *testing.T, wide bool) {
 	const n = 4096
 	table := NewTable("points", []Column{{Name: "z"}, {Name: "x"}, {Name: "y"}}, false)
 	for i := range n {
-		table.Rows = append(table.Rows, []any{14, int64(i % 2), i * 73 % n})
+		table.Rows = append(table.Rows, []any{14, int64(i % 2), 3 * (i * 73 % n)})
 	}
 	if wide {
 		table.Rows[0][2] = int64(math.MinInt64)

@@ -300,11 +300,17 @@ holds one row ID. A collision fails the build as a duplicate key. The
 index stores no per-row key and needs no comparison sort. A point lookup
 uses the same arithmetic. This also works for negative coordinates.
 
-Sparse grids use offsets from each column minimum. Constant columns take
+When at least one quarter of the grid is occupied, missing cells use a
+bitmap with one count per 64 cells. The count gives the number of row IDs
+in preceding words. Counting the set bits below a cell within its word
+gives its exact position in the sorted ID array. No comparison sort is
+needed. Both grid layouts can use these positions to skip an OFFSET in
+either direction for integer range pages. Snapshots share the arrays,
+and the first indexed write builds a private mutable index.
+
+Grids below 25% occupancy use offsets from each column minimum. Constant columns take
 zero bits. The combined width selects an 8-, 16-, 32- or 64-bit unsigned
-Go slice. Wider keys retain the canonical byte representation. Snapshots
-share the immutable arrays until the first indexed write builds a private
-mutable index.
+Go slice. Wider keys retain the canonical byte representation.
 
 After 4,096 rows, individual inserts grow the row header array in two
 steps per doubling. This reduces copying and the number of obsolete
@@ -312,32 +318,48 @@ arrays waiting for collection. Stopping just after a growth step can
 leave up to 50% extra header capacity relative to the row count.
 The cell storage itself is unchanged.
 
+#### Resident index measurements
+
 Both resident benchmarks load one million permuted coordinates using a
 prepared single-row insert in one transaction. The dense case fills a
 1,000 by 1,000 grid. The sparse case shifts alternate strips by 1,000
 to leave half the grid empty. Each cell below is the median of three
-fresh processes on the same host with the settings above. The baseline
-uses the previous row growth and index code from `e84f2c8` with the same
-benchmark harness. Load time includes preparing the insert and committing.
-The index column times `CREATE UNIQUE INDEX coords ON points(z,x,y)`.
+fresh processes on the same host with the settings above. Load time
+includes preparing the insert and committing. The index column times
+`CREATE UNIQUE INDEX coords ON points(z,x,y)`.
+
+The dense measurements compare the original sorted codes to direct
+addressing. The sparse measurements are a later run comparing the
+bitmap and lazy UPSERT preparation with the immediately preceding code.
+Compare within each grid shape because the two runs use different builds.
 
 | Grid | Engine | Load | Index | Load peak RSS | Overall peak RSS |
 |---|---|---:|---:|---:|---:|
-| Dense | tinySQL baseline | 854.3 ms | 93.9 ms | 190.5 MiB | 190.7 MiB |
-| Dense | tinySQL | 842.4 ms | 15.4 ms | 168.1 MiB | 175.9 MiB |
+| Dense | tinySQL `e84f2c8` | 854.3 ms | 93.9 ms | 190.5 MiB | 190.7 MiB |
+| Dense | tinySQL `4520079` | 842.4 ms | 15.4 ms | 168.1 MiB | 175.9 MiB |
 | Dense | SQLite | 621.8 ms | 693.9 ms | 47.5 MiB | 71.5 MiB |
-| Sparse | tinySQL baseline | 847.4 ms | 93.8 ms | 193.1 MiB | 193.3 MiB |
-| Sparse | tinySQL | 842.4 ms | 95.5 ms | 181.8 MiB | 184.4 MiB |
-| Sparse | SQLite | 626.6 ms | 695.0 ms | 47.4 MiB | 71.8 MiB |
+| Sparse | tinySQL `51ffff2` | 1,062 ms | 104.9 ms | 213.6 MiB | 213.9 MiB |
+| Sparse | tinySQL with bitmap | 929.1 ms | 27.3 ms | 171.6 MiB | 179.8 MiB |
+| Sparse | SQLite | 687.2 ms | 744.6 ms | 47.7 MiB | 72.1 MiB |
 
-On arm64 the dense index now needs only the 8-byte row ID per point.
-Index build allocations fell from 11.5 to 7.6 MiB. The sparse index
-still needs a 4-byte code per point. After a forced GC, tinySQL's live
-Go heap fell from 112.2 to 107.8 MiB for the dense grid and from 112.5
-to 111.9 MiB for the sparse grid. Use RSS for cross-engine comparisons
-because the Go heap omits SQLite's native allocations. SQLite used less
-RAM and loaded faster in both cases. The large drop in index time
-depends on complete coverage of the grid.
+On arm64 the dense index needs an 8-byte row ID per point. At half
+occupancy the bitmap and counts add about half a byte per row. In the
+sparse run, index build allocations fell from 11.5 to 8.1 MiB and the
+live Go heap after GC fell from 111.9 to 108.5 MiB. Ordinary INSERTs
+now skip allocating UPSERT state, so the load improves before indexing
+starts. Use RSS for cross-engine comparisons because the Go heap omits
+SQLite's native allocations. SQLite loaded faster and used less RAM.
+
+`BenchmarkGridPage` measures only the storage layer. It reads 20 row IDs
+in descending order after skipping 90,000 of 100,000 matches on a
+half-full grid. The median fell from 1.87 ms to 164 ns over three runs
+with a reused output buffer. This excludes SQL parsing and row retrieval.
+
+```sh
+go test ./internal/storage -run '^$' -bench '^BenchmarkGridPage$' -benchmem -cpu=2 -benchtime=250ms -count=3
+```
+
+#### Reproducing the database benchmarks
 
 The file benchmark builds a fresh database of one million rows with four
 integer columns. Both engines have an 8 KiB page size and a 6 MiB page

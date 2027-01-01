@@ -690,14 +690,6 @@ func (idx *SecondaryIndex) lookup(key []byte) []int {
 	return rowIDs
 }
 
-func (t *Table) indexKey(columns []string, row []any) ([]byte, error) {
-	return t.indexKeyInto(nil, columns, row)
-}
-
-func (t *Table) indexKeyInto(key []byte, columns []string, row []any) ([]byte, error) {
-	return t.secondaryKey(key, &SecondaryIndex{Columns: columns}, row, false)
-}
-
 // An absent key means the row lies outside the predicate. NULL components
 // participate in normal seeks but never conflict with a UNIQUE constraint.
 func (t *Table) secondaryKey(key []byte, idx *SecondaryIndex, row []any, conflict bool) ([]byte, error) {
