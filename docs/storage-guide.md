@@ -243,6 +243,94 @@ file. Savings depend on the share of small and medium integers in the rows.
 go test ./internal/storage -run '^TestPagedIndexCompactIntegerFileSize$' -v
 ```
 
+### Importing large coordinate tables
+
+For a new file, define the unique index on the empty table and use
+[the private paged writer](tiles-routing-serving.md#streaming-a-private-paged-projection).
+For example, stream a `(z, x, y)` tile index in strips with increasing
+`(z, x)`. The rows within one strip can arrive in any order. Keep batches
+small enough for the keys, row values and payloads to fit in memory.
+
+- `AppendRowsFast` resolves the indexed columns once per batch. A database
+  keeps at most one idle key buffer, capped at the smaller of 512 KiB and
+  one sixteenth of its memory budget. Larger batches use temporary space.
+- Each unique index checks for duplicate keys before writing. Ordered keys
+  need no permutation. Otherwise the writer sorts row positions, keeping
+  payloads in input order. If the smallest key exceeds the previous maximum,
+  the writer can fill leaves sequentially. Overlapping batches still check
+  the existing tree for conflicts.
+- During a private build, the pager writes completed pages in runs and
+  reuses clean frames. Sealed overflow chains use a separate write buffer.
+  These early writes are safe only for disposable builds. Publish after a
+  successful close and validation. Ordinary WAL transactions retain their
+  existing recovery rules.
+
+For an already resident table, `CREATE UNIQUE INDEX` on at least three
+integer columns and 4,096 or more rows builds the sorted entries directly
+when every indexed value is an `int` or `int64`. Point and range reads use
+these entries. The first index mutation builds the mutable skip list, so
+allow for additional memory and latency on that write. For continuing
+writes, consider creating the index before the load.
+
+The Go implementation uses `atomic.Pointer` to lend the encoding buffer
+to one append at a time. `slices.Grow` reserves capacity for the batch,
+`clear` removes encoded values and slice references before reuse, and
+`slices.SortFunc` orders positions by canonical key. Three-index slice
+expressions cap each view at the end of its key or row ID, so appending
+cannot overwrite the next entry.
+
+#### Measuring imports and index builds
+
+Medians of three runs in separate processes on an Apple M2 Max, macOS
+arm64, Go 1.27.5, `GOMAXPROCS=2`, SQLite via `modernc.org/sqlite` v1.64.0.
+The baseline is `730da89` with the same benchmark. The file tests measure
+the two bulk-loading APIs end to end. Times varied under system load.
+One ordered tinySQL build took 4.30 s, the other two took 214–215 ms.
+
+| One million coordinates | Baseline time / peak RSS | tinySQL time / peak RSS | SQLite time / peak RSS |
+|---|---:|---:|---:|
+| File, no index | 127 ms / 31.3 MiB | 122 ms / 21.6 MiB | 313 ms / 31.4 MiB |
+| File, ordered unique index | 249 ms / 32.1 MiB | 215 ms / 22.1 MiB | 635 ms / 31.8 MiB |
+| File, shuffled strips, unique index | 1,162 ms / 32.9 MiB | 295 ms / 22.2 MiB | 1,013 ms / 31.4 MiB |
+| Resident table, separate SQL index build | 398 ms / 280.4 MiB | 222 ms / 261.5 MiB | 723 ms / 71.8 MiB |
+
+SQLite used less RAM in the resident test. Before index creation the
+processes had already peaked at 199.2 MiB for tinySQL and 47.6 MiB for
+SQLite. During index creation tinySQL allocated 91.6 MiB on the Go heap
+in 7,834 allocations, down from 143.4 MiB in about 2.5 million allocations.
+These cumulative allocations and the peak resident set measure different
+things. RSS includes the runtime and memory outside the Go heap.
+
+The file benchmark builds a fresh database of one million rows with four
+integer columns. Both engines have an 8 KiB page size and a 6 MiB page
+cache ceiling. tinySQL streams batches of 1,000 through `AppendRowsFast`.
+SQLite uses one transaction with a prepared 100-row insert, journaling
+disabled for the disposable file and full synchronization at commit.
+The timed interval includes opening, loading, maintaining the index and
+closing. Each run then reopens the file and checks the row count and sample
+indexed lookups. The shuffled case permutes `y` within each strip of 1,000
+rows. It does not measure globally random updates.
+
+The resident benchmark uses `database/sql` and identical prepared inserts
+for both engines. It permutes IDs across the whole table, then times just
+`CREATE UNIQUE INDEX coords ON points(z,x,y)`. Peak RSS includes the load.
+Run each case in a fresh process because the operating system reports a
+lifetime high-water mark. The optional SQLite driver is only needed for
+the comparison.
+
+```sh
+scripts/with-sqlite.sh go test -tags sqlitecompare -c -o /tmp/gis-build ./benchmarks
+export GOMAXPROCS=2
+for engine in tinysql sqlite; do
+  for input in plain ordered shuffled; do
+    /tmp/gis-build -test.run '^$' -test.benchtime=1x -test.benchmem \
+      -test.bench "^BenchmarkGISArtifactBuild$/^${input}$/^${engine}$"
+  done
+  /tmp/gis-build -test.run '^$' -test.benchtime=1x -test.benchmem \
+    -test.bench "^BenchmarkGISResidentIndex$/^${engine}$"
+done
+```
+
 ### Online snapshots and backups
 
 `SaveToFile`, `SaveToWriter`, and `SaveToBytes` capture tables and catalog as

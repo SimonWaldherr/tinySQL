@@ -229,3 +229,58 @@ func BenchmarkArtifactCheckpointRetainedPages(b *testing.B) {
 	}
 	b.ReportMetric(float64(retainedBytes)/float64(b.N), "cache-B/op")
 }
+
+func TestArtifactOrderedLeafWorkingSet(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ordered.pages")
+	p, err := OpenPager(PagerConfig{DBPath: path, MaxCachePages: 1024, ArtifactBuild: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	tx, err := p.BeginTx()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := newOrderedTreeBuilder(p, tx)
+	defer tree.releaseLeaf()
+	run := p.writeRunBytes() / p.pageSize
+	// Include both inline leaves and overflow chains. The record header
+	// pushes quarter-page values above the default inline threshold.
+	payloads := [2][]byte{bytes.Repeat([]byte{9}, p.pageSize/8), bytes.Repeat([]byte{7}, p.pageSize/4)}
+	count := run * 32
+	for i := range count {
+		if err := tree.append(RowKey(int64(i)), payloads[i%2]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tree.finish(); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.CacheStats().CachedPages; got > 2*run+8 {
+		t.Fatalf("retained %d pages for runs of %d", got, run)
+	}
+	root := tree.tree.Root()
+	if err := p.CommitTx(tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenPager(PagerConfig{DBPath: path, ReadOnly: true, MaxCachePages: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	index := NewBTree(reader, root)
+	for i := range count {
+		found, err := index.GetValue(RowKey(int64(i)), func(got []byte) error {
+			if !bytes.Equal(got, payloads[i%2]) {
+				t.Fatalf("bad payload at row %d", i)
+			}
+			return nil
+		})
+		if err != nil || !found {
+			t.Fatalf("row %d: found=%t err=%v", i, found, err)
+		}
+	}
+}

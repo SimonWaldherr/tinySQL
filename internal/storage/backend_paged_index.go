@@ -27,6 +27,10 @@ import (
 // their GOB compatibility, while published `paged_index` artifacts have an
 // explicit format boundary and can be opened safely read-only.
 type PagedIndexBackend struct {
+	// At most one idle encoding buffer per database. Concurrent appends
+	// own separate scratch until the pager has consumed their keys.
+	appendScratch atomic.Pointer[appendKeyBuffer]
+
 	page             *pager.PageBackend
 	path             string
 	memoryLimitBytes int64
@@ -401,7 +405,11 @@ func (b *PagedIndexBackend) Sync() error {
 	return b.page.Sync()
 }
 
-func (b *PagedIndexBackend) Close() error              { return b.page.Close() }
+func (b *PagedIndexBackend) Close() error {
+	b.appendScratch.Store(nil)
+	return b.page.Close()
+}
+
 func (b *PagedIndexBackend) Mode() StorageMode         { return ModePagedIndex }
 func (b *PagedIndexBackend) SetReadOnly(readOnly bool) { b.readOnly.Store(readOnly) }
 func (b *PagedIndexBackend) IsReadOnly() bool          { return b != nil && b.readOnly.Load() }

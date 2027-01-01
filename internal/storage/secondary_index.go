@@ -76,6 +76,8 @@ func (idx *SecondaryIndex) hydrateForWrite() *SkipList {
 	defer idx.mu.Unlock()
 	if idx.fast == nil {
 		idx.fast = newSkipListFromEntries(idx.Entries)
+		// The mutable list owns its keys. Drop the now stale build image.
+		idx.Entries = nil
 	} else if idx.shared {
 		base := idx.fast
 		// Every other index that referenced the list has since taken its own
@@ -217,17 +219,25 @@ func (t *Table) CreateSecondaryIndex(name string, columns []string, unique bool)
 	if _, exists := t.Indexes[key]; exists {
 		return fmt.Errorf("index %q already exists", name)
 	}
-	for _, col := range columns {
-		if _, err := t.ColIndex(col); err != nil {
+	positions := make([]int, len(columns))
+	for i, col := range columns {
+		pos, err := t.ColIndex(col)
+		if err != nil {
 			return err
 		}
+		positions[i] = pos
 	}
 	idx := &SecondaryIndex{Name: name, Columns: append([]string(nil), columns...), Unique: unique}
-	fast, err := t.buildSecondaryIndex(idx)
+	var err error
+	if unique && len(positions) >= 3 && len(t.Rows) >= 4096 {
+		idx.Entries, err = t.buildIntegerEntries(idx, positions)
+	}
+	if idx.Entries == nil && err == nil {
+		idx.fast, err = t.buildSecondaryIndexAt(idx, positions)
+	}
 	if err != nil {
 		return err
 	}
-	idx.fast = fast
 	// Publish only the successfully built index; existing indexes are untouched.
 	t.Indexes[key] = idx
 	return nil
@@ -915,6 +925,57 @@ func (t *Table) buildSecondaryIndex(idx *SecondaryIndex) (*SkipList, error) {
 		}
 		positions[i] = pos
 	}
+	return t.buildSecondaryIndexAt(idx, positions)
+}
+
+// Wide unique integer keys have exactly one locator each. Build the sorted
+// representation used by persisted indexes directly, without a skip-list
+// tower per row. The first subsequent write hydrates the mutable index.
+// Validate all cells before allocating to keep the generic fallback cheap.
+func (t *Table) buildIntegerEntries(idx *SecondaryIndex, positions []int) ([]IndexEntry, error) {
+	const blockSize = 256
+	for _, row := range t.Rows {
+		if len(row) < len(positions) {
+			return nil, nil
+		}
+		for _, pos := range positions {
+			if pos >= len(row) {
+				return nil, nil
+			}
+			switch row[pos].(type) {
+			case int, int64:
+			default:
+				return nil, nil
+			}
+		}
+	}
+	width := len(positions) * numericComponentLen
+	entries := make([]IndexEntry, len(t.Rows))
+	for start := 0; start < len(entries); start += blockSize {
+		n := min(blockSize, len(entries)-start)
+		keys := make([]byte, n*width)
+		ids := make([]int, n)
+		for j := range n {
+			i := start + j
+			key := keys[:0:width]
+			for _, pos := range positions {
+				key = appendCanonicalIndexValue(key, t.Rows[i][pos])
+			}
+			ids[j] = i
+			entries[i] = IndexEntry{Key: key, RowIDs: ids[j : j+1 : j+1]}
+			keys = keys[width:]
+		}
+	}
+	slices.SortFunc(entries, func(a, b IndexEntry) int { return bytes.Compare(a.Key, b.Key) })
+	for i := 1; i < len(entries); i++ {
+		if bytes.Equal(entries[i-1].Key, entries[i].Key) {
+			return nil, fmt.Errorf("unique index %q: duplicate key", idx.Name)
+		}
+	}
+	return entries, nil
+}
+
+func (t *Table) buildSecondaryIndexAt(idx *SecondaryIndex, positions []int) (*SkipList, error) {
 	fast := NewSkipList()
 	var last [skipListMaxLevel]*skipListNode
 	for i := range last {

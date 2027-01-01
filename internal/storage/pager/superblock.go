@@ -84,7 +84,15 @@ type Superblock struct {
 // The buffer must be at least PageSize bytes. The common PageHeader is set
 // (Type=Superblock, ID=0) and the CRC computed.
 func MarshalSuperblock(sb *Superblock, pageSize int) []byte {
-	buf := NewPage(pageSize, PageTypeSuperblock, 0)
+	buf := make([]byte, pageSize)
+	marshalSuperblockInto(sb, buf)
+	SetPageCRC(buf)
+	return buf
+}
+
+// marshalSuperblockInto expects a zeroed page. The caller seals its CRC.
+func marshalSuperblockInto(sb *Superblock, buf []byte) {
+	MarshalHeader(&PageHeader{Type: PageTypeSuperblock}, buf)
 
 	// Magic bytes
 	copy(buf[sbMagicOff:sbMagicOff+8], SuperblockMagic)
@@ -99,9 +107,6 @@ func MarshalSuperblock(sb *Superblock, pageSize int) []byte {
 	binary.LittleEndian.PutUint64(buf[sbCheckpointLSNOff:], uint64(sb.CheckpointLSN))
 	binary.LittleEndian.PutUint64(buf[sbNextTxIDOff:], uint64(sb.NextTxID))
 	binary.LittleEndian.PutUint32(buf[sbNextPageIDOff:], uint32(sb.NextPageID))
-
-	SetPageCRC(buf)
-	return buf
 }
 
 // UnmarshalSuperblock decodes page 0 from buf. It validates magic bytes,

@@ -960,13 +960,41 @@ func (p *Pager) AllocPage() (PageID, []byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	return p.allocPageLocked(p.pool.maxPages)
+}
+
+// allocOrderedLeaf keeps a sequential build from filling the entire cache
+// with leaves that will never be read again. Only unpublished artifacts
+// can write out a run before commit. WAL transactions keep all dirty pages.
+func (p *Pager) allocOrderedLeaf() (PageID, []byte, error) {
+	if p.wal != nil || p.readOnly {
+		id, buf := p.AllocPage()
+		return id, buf, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	run := min(p.pool.maxPages, p.writeRunBytes()/p.pageSize)
+	p.pool.mu.Lock()
+	full := len(p.pool.dirty) >= run
+	p.pool.mu.Unlock()
+	if full {
+		if err := p.flushArtifactOverflow(); err != nil {
+			return InvalidPageID, nil, err
+		}
+		if err := p.flushDirtyPages(); err != nil {
+			return InvalidPageID, nil, err
+		}
+	}
+	// Leave room for the previous run and the hot paths of both trees.
+	id, buf := p.allocPageLocked(min(2*run, p.pool.maxPages))
+	return id, buf, nil
+}
+
+func (p *Pager) allocPageLocked(reuseAt int) (PageID, []byte) {
 	pid := p.allocPageID()
 	p.pool.mu.Lock()
 	var frame *PageFrame
-	// An artifact builder can use the clean, unpinned frame it would evict
-	// for this allocation. Batches that already exceed the cache still use
-	// the normal admission path.
-	if p.wal == nil && len(p.pool.pages) == p.pool.maxPages {
+	if p.wal == nil && len(p.pool.pages) >= reuseAt {
 		frame = p.pool.evictOne()
 	}
 	if frame == nil {
@@ -1072,7 +1100,14 @@ func (p *Pager) Checkpoint() error {
 
 	// Update superblock.
 	p.sb.CheckpointLSN = lsn
-	sbBuf := MarshalSuperblock(p.sb, p.pageSize)
+	// The previous run has been written synchronously. Reuse its first
+	// page for the superblock. writePageRaw seals the CRC.
+	if cap(p.checkpointBuf) < p.pageSize {
+		p.checkpointBuf = make([]byte, p.pageSize)
+	}
+	sbBuf := p.checkpointBuf[:p.pageSize]
+	clear(sbBuf)
+	marshalSuperblockInto(p.sb, sbBuf)
 	if err := p.writePageRaw(0, sbBuf); err != nil {
 		return fmt.Errorf("checkpoint superblock: %w", err)
 	}

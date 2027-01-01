@@ -23,6 +23,7 @@ type BTree struct {
 	overflowThresh      int // preferred maximum encoded inline leaf record footprint
 	packRightEdge       bool
 	appendLeaf          PageID // last leaf written by an exclusive sequential builder
+	streamOverflow      bool   // ordered private build, no page cache for sealed overflow chains
 	compactOverflowTail bool
 	usedOverflowTail    bool
 }
@@ -323,20 +324,10 @@ func (bt *BTree) findLeafWithReadAhead(key []byte, window *pageReadWindow) (Page
 	}
 }
 
-// strictAppendLeaf locates the rightmost leaf after proving the keys
-// are distinct and beyond the current maximum.
-// The caller holds the backend write lock through verification and insertion.
-func (bt *BTree) strictAppendLeaf(keys [][]byte) (PageID, error) {
-	if len(keys) == 0 || len(keys[0]) == 0 {
-		return InvalidPageID, nil
-	}
-	for i := 1; i < len(keys); i++ {
-		if bytes.Compare(keys[i-1], keys[i]) >= 0 {
-			return InvalidPageID, nil
-		}
-	}
-
-	id, buf, err := bt.findLeafPinned(keys[0])
+// appendLeafAfter checks the smallest key of a sorted, distinct batch.
+// The backend holds its write lock through verification and insertion.
+func (bt *BTree) appendLeafAfter(first []byte) (PageID, error) {
+	id, buf, err := bt.findLeafPinned(first)
 	if err != nil {
 		return InvalidPageID, err
 	}
@@ -344,7 +335,7 @@ func (bt *BTree) strictAppendLeaf(keys [][]byte) (PageID, error) {
 	leaf := WrapBTreePage(buf)
 	slots := leaf.slotCount()
 	if leaf.NextLeaf() == InvalidPageID &&
-		(slots == 0 || bytes.Compare(leaf.leafKeyAt(slots-1), keys[0]) < 0) {
+		(slots == 0 || bytes.Compare(leaf.leafKeyAt(slots-1), first) < 0) {
 		return id, nil
 	}
 	return InvalidPageID, nil
@@ -1093,7 +1084,7 @@ leaves:
 // hold that one-page-behind state. The final page has no successor, so it's
 // written once after the loop exits instead of inside it.
 func (bt *BTree) writeOverflow(txID TxID, data []byte) (PageID, error) {
-	if bt.compactOverflowTail {
+	if bt.streamOverflow || bt.compactOverflowTail {
 		return bt.pager.writeArtifactOverflow(data)
 	}
 	cap := OverflowCapacity(bt.pager.pageSize)

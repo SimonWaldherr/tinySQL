@@ -538,12 +538,12 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 	// page is changed. BTree.Insert is an upsert primitive, so silently letting
 	// it see a duplicate would overwrite an existing locator and make an import
 	// appear successful while losing a tile.
-	var leafBuf [4]PageID
-	appendLeaves := leafBuf[:0]
-	if len(entry.Indexes) <= cap(appendLeaves) {
-		appendLeaves = appendLeaves[:len(entry.Indexes)]
+	var local [4]uniqueBatch
+	batches := local[:0]
+	if len(entry.Indexes) <= cap(batches) {
+		batches = batches[:len(entry.Indexes)]
 	} else {
-		appendLeaves = make([]PageID, len(entry.Indexes))
+		batches = make([]uniqueBatch, len(entry.Indexes))
 	}
 	for i, index := range entry.Indexes {
 		if !index.Unique {
@@ -554,36 +554,10 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 			continue
 		}
 		idxTree := NewBTree(pb.pager, index.RootPageID)
-		if len(keys) == len(newRows) {
-			leaf, err := idxTree.strictAppendLeaf(keys)
-			if err != nil {
-				_ = pb.pager.AbortTx(txID)
-				return 0, fmt.Errorf("check index %s: %w", index.Name, err)
-			}
-			if leaf != InvalidPageID {
-				appendLeaves[i] = leaf
-				continue
-			}
-		}
-		seen := make(map[string]struct{}, len(keys))
-		for i, key := range keys {
-			if i >= len(newRows) || len(key) == 0 {
-				continue
-			}
-			if _, exists := seen[string(key)]; exists {
-				_ = pb.pager.AbortTx(txID)
-				return 0, fmt.Errorf("append index %s row %d: duplicate key within batch", index.Name, i)
-			}
-			seen[string(key)] = struct{}{}
-			found, lookupErr := idxTree.GetValue(key, func([]byte) error { return nil })
-			if lookupErr != nil {
-				_ = pb.pager.AbortTx(txID)
-				return 0, fmt.Errorf("check index %s row %d: %w", index.Name, i, lookupErr)
-			}
-			if found {
-				_ = pb.pager.AbortTx(txID)
-				return 0, fmt.Errorf("append index %s row %d: duplicate key", index.Name, i)
-			}
+		keys = keys[:min(len(keys), len(newRows))]
+		if err := batches[i].check(idxTree, index.Name, keys); err != nil {
+			_ = pb.pager.AbortTx(txID)
+			return 0, err
 		}
 	}
 	if err := pb.appendTableRows(bt, txID, firstRowID, newRows); err != nil {
@@ -600,11 +574,11 @@ func (pb *PageBackend) AppendRows(tenant, name string, newRows [][]any, newIndex
 			continue
 		}
 		idxTree := NewBTree(pb.pager, idx.RootPageID)
-		idxTree.appendLeaf = appendLeaves[idxPos]
+		idxTree.appendLeaf = batches[idxPos].leaf
 		idxTree.packRightEdge = idxTree.appendLeaf != InvalidPageID
 		keys = keys[:min(len(keys), len(newRows))]
 		if idx.Unique {
-			err = pb.appendIndexRows(idxTree, txID, firstRowID, keys)
+			err = pb.appendIndexRows(idxTree, txID, firstRowID, keys, batches[idxPos])
 		} else {
 			err = pb.appendPostingLists(idxTree, txID, firstRowID, keys)
 			for _, key := range keys {
@@ -697,17 +671,80 @@ func (pb *PageBackend) appendTableRows(tree *BTree, txID TxID, firstRowID int64,
 	return nil
 }
 
-// appendPostingLists updates each distinct key once per batch. Physical
-// positions break ties so the appended locators stay in table order.
-func (pb *PageBackend) appendPostingLists(tree *BTree, txID TxID, firstRowID int64, keys [][]byte) error {
+// uniqueBatch keeps the table in input order. For an unordered batch
+// only the permutation of row positions needs sorting, never the keys
+// or payloads. A nil order means every position is already in key order.
+type uniqueBatch struct {
+	leaf  PageID
+	order []int
+}
+
+func (b *uniqueBatch) check(tree *BTree, name string, keys [][]byte) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	first := keys[0]
+	// A strictly increasing run needs neither an order slice nor a
+	// second duplicate check. Sparse batches leave empty keys out.
+	ordered := len(first) != 0
+	for i := 1; ordered && i < len(keys); i++ {
+		ordered = bytes.Compare(keys[i-1], keys[i]) < 0
+	}
+	if !ordered {
+		b.order = sortedKeyPositions(keys)
+		if len(b.order) == 0 {
+			return nil
+		}
+		first = keys[b.order[0]]
+		for i := 1; i < len(b.order); i++ {
+			prev, pos := b.order[i-1], b.order[i]
+			if bytes.Equal(keys[prev], keys[pos]) {
+				return fmt.Errorf("append index %s row %d: duplicate key within batch", name, pos)
+			}
+		}
+	}
+	leaf, err := tree.appendLeafAfter(first)
+	if err != nil {
+		return fmt.Errorf("check index %s: %w", name, err)
+	}
+	b.leaf = leaf
+	if leaf != InvalidPageID {
+		return nil
+	}
+	// An overlapping strip can contain keys already on disk.
+	for i := range b.count(keys) {
+		pos := b.position(i)
+		found, err := tree.GetValue(keys[pos], func([]byte) error { return nil })
+		if err != nil {
+			return fmt.Errorf("check index %s row %d: %w", name, pos, err)
+		}
+		if found {
+			return fmt.Errorf("append index %s row %d: duplicate key", name, pos)
+		}
+	}
+	return nil
+}
+
+func (b uniqueBatch) count(keys [][]byte) int {
+	if b.order != nil {
+		return len(b.order)
+	}
+	return len(keys)
+}
+
+func (b uniqueBatch) position(i int) int {
+	if b.order != nil {
+		return b.order[i]
+	}
+	return i
+}
+
+func sortedKeyPositions(keys [][]byte) []int {
 	order := make([]int, 0, len(keys))
 	for i, key := range keys {
 		if len(key) != 0 {
 			order = append(order, i)
 		}
-	}
-	if len(order) == 0 {
-		return nil
 	}
 	slices.SortFunc(order, func(a, b int) int {
 		if d := bytes.Compare(keys[a], keys[b]); d != 0 {
@@ -715,6 +752,16 @@ func (pb *PageBackend) appendPostingLists(tree *BTree, txID TxID, firstRowID int
 		}
 		return a - b
 	})
+	return order
+}
+
+// appendPostingLists updates each distinct key once per batch. Physical
+// positions break ties so the appended locators stay in table order.
+func (pb *PageBackend) appendPostingLists(tree *BTree, txID TxID, firstRowID int64, keys [][]byte) error {
+	order := sortedKeyPositions(keys)
+	if len(order) == 0 {
+		return nil
+	}
 	var builder *orderedTreeBuilder
 	if pb.config.ArtifactBuild {
 		var err error
@@ -775,11 +822,11 @@ func (pb *PageBackend) appendPostingLists(tree *BTree, txID TxID, firstRowID int
 	return nil
 }
 
-func (pb *PageBackend) appendIndexRows(tree *BTree, txID TxID, firstRowID int64, keys [][]byte) error {
+func (pb *PageBackend) appendIndexRows(tree *BTree, txID TxID, firstRowID int64, keys [][]byte, batch uniqueBatch) error {
 	var builder *orderedTreeBuilder
-	if pb.config.ArtifactBuild && tree.appendLeaf != InvalidPageID && len(keys) > 0 {
+	if pb.config.ArtifactBuild && tree.appendLeaf != InvalidPageID && batch.count(keys) > 0 {
 		var err error
-		builder, err = resumeOrderedTreeBuilder(tree, txID, tree.appendLeaf, keys[0])
+		builder, err = resumeOrderedTreeBuilder(tree, txID, tree.appendLeaf, keys[batch.position(0)])
 		if err != nil {
 			return err
 		}
@@ -789,10 +836,9 @@ func (pb *PageBackend) appendIndexRows(tree *BTree, txID TxID, firstRowID int64,
 	}
 	var locator [12]byte
 	binary.BigEndian.PutUint32(locator[:4], 1)
-	for i, key := range keys {
-		if len(key) == 0 {
-			continue
-		}
+	for j := range batch.count(keys) {
+		i := batch.position(j)
+		key := keys[i]
 		binary.BigEndian.PutUint64(locator[4:], uint64(firstRowID+int64(i)))
 		var err error
 		if builder != nil {

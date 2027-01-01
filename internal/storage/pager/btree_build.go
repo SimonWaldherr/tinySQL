@@ -14,7 +14,9 @@ type orderedTreeBuilder struct {
 
 func newOrderedTreeBuilder(p *Pager, txID TxID) *orderedTreeBuilder {
 	id, buf := p.AllocPage()
-	return &orderedTreeBuilder{tree: NewBTree(p, id), txID: txID, leafID: id, leaf: InitBTreePage(buf, id, true)}
+	tree := NewBTree(p, id)
+	tree.streamOverflow = p.wal == nil
+	return &orderedTreeBuilder{tree: tree, txID: txID, leafID: id, leaf: InitBTreePage(buf, id, true)}
 }
 
 // resumeOrderedTreeBuilder reuses an existing leaf in a private artifact.
@@ -35,6 +37,7 @@ func resumeOrderedTreeBuilder(tree *BTree, txID TxID, leafID PageID, firstKey []
 		tree.pager.UnpinPage(leafID)
 		return nil, nil
 	}
+	tree.streamOverflow = tree.pager.wal == nil
 	return &orderedTreeBuilder{tree: tree, txID: txID, leafID: leafID, leaf: leaf}, nil
 }
 
@@ -59,7 +62,10 @@ func (b *orderedTreeBuilder) advanceLeaf(firstKey []byte) error {
 	}
 	leftID := b.leafID
 	p := b.tree.pager
-	rightID, rightBuf := p.AllocPage()
+	rightID, rightBuf, err := p.allocOrderedLeaf()
+	if err != nil {
+		return err
+	}
 	right := InitBTreePage(rightBuf, rightID, true)
 	right.SetPrevLeaf(leftID)
 	b.leaf.SetNextLeaf(rightID)

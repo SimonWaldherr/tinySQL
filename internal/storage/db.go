@@ -14,9 +14,7 @@ package storage
 
 import (
 	"errors"
-	"fmt"
 	"os"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -726,32 +724,17 @@ func (db *DB) AppendRowsFast(tenant, tableName string, newRows [][]any) (ok bool
 	if meta == nil {
 		return false, nil
 	}
-	newIndexKeys := make(map[string][][]byte, len(meta.Indexes))
-	for _, idx := range meta.Indexes {
-		// Record offsets while the buffer grows, then expose keys backed by
-		// the final allocation. The pager consumes them synchronously.
-		ends := make([]int, len(newRows))
-		var encoded []byte
-		for i, row := range newRows {
-			var kErr error
-			encoded, kErr = meta.indexKeyInto(encoded, idx.Columns, row)
-			if kErr != nil {
-				return true, fmt.Errorf("index %q: %w", idx.Name, kErr)
-			}
-			ends[i] = len(encoded)
-			if i == 0 {
-				// Estimate from the first key with a bounded reservation for
-				// batches containing unusually large or uneven text keys.
-				encoded = slices.Grow(encoded, min(len(newRows)-1, 4096)*min(len(encoded), 64))
-			}
+	var newIndexKeys map[string][][]byte
+	if len(meta.Indexes) != 0 {
+		buf := backend.appendScratch.Swap(nil)
+		if buf == nil {
+			buf = new(appendKeyBuffer)
 		}
-		keys := make([][]byte, len(newRows))
-		start := 0
-		for i, end := range ends {
-			keys[i] = encoded[start:end:end]
-			start = end
+		defer buf.release(backend)
+		newIndexKeys, err = buf.encode(meta, newRows)
+		if err != nil {
+			return true, err
 		}
-		newIndexKeys[idx.Name] = keys
 	}
 	if _, err := backend.AppendRows(tenant, tableName, newRows, newIndexKeys); err != nil {
 		return true, err
