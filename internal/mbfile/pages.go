@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"math"
 	"os"
 	"sync/atomic"
@@ -26,13 +27,19 @@ type pageCache []struct {
 	candidate atomic.Uint32
 }
 
+type pageSource interface {
+	io.ReaderAt
+	io.Closer
+}
+
 type file struct {
+	points pointIndex
 	window []byte
 	probe  *[]byte // private scratch for a single B-tree descent
 	// Non-nil only on cursors that lend a record until the next read.
 	recordBuf []byte
 	scanPath  *[32]page // private to a streaming cursor
-	*os.File
+	pageSource
 	size                       int
 	pages                      uint32
 	cache                      pageCache
@@ -94,22 +101,23 @@ func openFile(path string) (*file, error) {
 	// A small archive never needs more cache slots than it has pages.
 	slots := min(count, uint32((4<<20)/size))
 	return &file{
-		File: f, size: size, pages: count, cache: make(pageCache, slots),
+		pageSource: f, size: size, pages: count, cache: make(pageCache, slots),
 		applicationID: int32(be.Uint32(h[68:])), userVersion: int32(be.Uint32(h[60:])),
 	}, nil
 }
 
-func (f *file) get(ctx context.Context, id uint32, scratch *[]byte) ([]byte, error) {
+// get reports whether the page borrows mutable cursor storage.
+func (f *file) get(ctx context.Context, id uint32, scratch *[]byte) ([]byte, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if id == 0 || id > f.pages {
-		return nil, errCorrupt
+		return nil, false, errCorrupt
 	}
 	slot := &f.cache[id%uint32(len(f.cache))]
 	p := slot.current.Load()
 	if p != nil && p.id == id {
-		return p.data, nil
+		return p.data, false, nil
 	}
 	// One-off lookups in large tables should not evict popular pages.
 	// On a collision, promote a page on its second miss in this slot.
@@ -117,7 +125,9 @@ func (f *file) get(ctx context.Context, id uint32, scratch *[]byte) ([]byte, err
 	var b []byte
 	transient := scratch != nil && p != nil && slot.candidate.Load() != id
 	if transient {
-		if cap(*scratch) < f.size {
+		// A point probe may transfer its buffer to the index. Do not
+		// pin a larger page borrowed from another reader in the pool.
+		if cap(*scratch) < f.size || (f.points != nil && scratch == f.probe && cap(*scratch) > f.size) {
 			*scratch = make([]byte, f.size)
 		}
 		b = (*scratch)[:f.size]
@@ -125,7 +135,7 @@ func (f *file) get(ctx context.Context, id uint32, scratch *[]byte) ([]byte, err
 		b = make([]byte, f.size)
 	}
 	if _, err := f.ReadAt(b, int64(id-1)*int64(f.size)); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if transient {
 		slot.candidate.Store(id)
@@ -133,7 +143,7 @@ func (f *file) get(ctx context.Context, id uint32, scratch *[]byte) ([]byte, err
 		slot.current.Store(&page{id, b})
 		slot.candidate.Store(0)
 	}
-	return b, nil
+	return b, transient, nil
 }
 
 func number(b []byte) (uint64, []byte, error) {

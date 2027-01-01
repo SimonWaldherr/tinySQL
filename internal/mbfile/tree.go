@@ -14,11 +14,33 @@ type node struct {
 }
 
 func (f *file) node(ctx context.Context, id uint32, index bool, scratch *[]byte) (node, error) {
-	p, err := f.get(ctx, id, scratch)
+	var set *indexSet
+	if len(f.points) > 0 && scratch != nil {
+		if err := ctx.Err(); err != nil {
+			return node{}, err
+		}
+		set = f.points.set(id)
+		if e := set.lookup(id); e != nil {
+			if e.tree.index != index {
+				return node{}, errCorrupt
+			}
+			return e.tree, nil
+		}
+	}
+	p, borrowed, err := f.get(ctx, id, scratch)
 	if err != nil {
 		return node{}, err
 	}
-	return decodeNode(p, id, index)
+	n, err := decodeNode(p, id, index)
+	if err == nil && set != nil && (index || n.interior) {
+		// A transient page must leave the scratch pool before publication.
+		// General-cache pages are already immutable.
+		if borrowed {
+			*scratch = nil
+		}
+		set.store(id, n)
+	}
+	return n, err
 }
 
 func decodeNode(p []byte, id uint32, index bool) (node, error) {

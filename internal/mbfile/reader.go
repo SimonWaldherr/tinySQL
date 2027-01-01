@@ -15,6 +15,7 @@ type Reader struct {
 	db       *Database
 	tiles    *tilePlan
 	metadata map[string]string
+	points   pointIndex
 }
 
 // Open plans exact TMS lookups over a flat or normalized MBTiles archive.
@@ -29,6 +30,12 @@ func Open(ctx context.Context, path string) (*Reader, error) {
 		return nil, err
 	}
 	r := &Reader{db: db, tiles: tiles, metadata: map[string]string{}}
+	// Only the normalized integer-key plan separates index records
+	// from image payloads. Scans keep their private cursor path.
+	if tiles.images != nil && tiles.coords.table.withoutRowID &&
+		tiles.coords.root != 0 && tiles.images.table.alias == tiles.images.fields[0] {
+		r.points = makePointIndex(db.f.pages, db.f.size)
+	}
 	if db.HasTable("metadata") {
 		err = r.loadMetadata(ctx)
 		if err != nil {
@@ -73,6 +80,7 @@ func (r *Reader) Close() error {
 	r.db = nil
 	r.tiles = nil
 	r.metadata = nil
+	r.points = nil
 	return err
 }
 
@@ -110,6 +118,7 @@ func (r *Reader) LookupTile(ctx context.Context, z, x, y int) ([]byte, bool, err
 	}
 	p := r.tiles
 	f := *r.db.f
+	f.points = r.points
 	buf := lookupBuffers.Get().(*lookupScratch)
 	f.window = buf.window
 	f.probe = &buf.coords

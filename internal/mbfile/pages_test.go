@@ -51,7 +51,7 @@ func TestPageAdmission(t *testing.T) {
 	f.cache = make(pageCache, 1)
 	var scratch []byte
 	get := func(id uint32) []byte {
-		data, err := f.get(t.Context(), id, &scratch)
+		data, _, err := f.get(t.Context(), id, &scratch)
 		if err != nil {
 			t.Fatal(err)
 		}

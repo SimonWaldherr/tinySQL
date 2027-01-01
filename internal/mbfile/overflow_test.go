@@ -38,7 +38,7 @@ func TestOverflowWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer src.Close()
-	f := file{File: src, size: size, pages: 146, cache: make(pageCache, 32)}
+	f := file{pageSource: src, size: size, pages: 146, cache: make(pageCache, 32)}
 	got := make([]byte, len(want)-11)
 	if err := f.readOverflow(t.Context(), 2, got); err != nil || !bytes.Equal(got, want[:len(got)]) {
 		t.Fatalf("fragmented chain: %v", err)

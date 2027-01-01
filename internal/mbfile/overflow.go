@@ -8,6 +8,12 @@ const overflowWindow = 64 << 10
 
 func (f *file) readOverflow(ctx context.Context, id uint32, dst []byte) error {
 	step := f.size - 4
+	limit := overflowWindow
+	// Large normalized tiles often occupy several adjacent runs.
+	// Stop reading ahead in large chunks after the first discontinuity.
+	if len(f.points) > 0 {
+		limit = 256 << 10
+	}
 	sequential := true
 	for len(dst) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -16,7 +22,7 @@ func (f *file) readOverflow(ctx context.Context, id uint32, dst []byte) error {
 		if id < 2 || id > f.pages {
 			return errCorrupt
 		}
-		pages := int(min(uint32((len(dst)+step-1)/step), uint32(overflowWindow/f.size), f.pages-id+1))
+		pages := int(min(uint32((len(dst)+step-1)/step), uint32(limit/f.size), f.pages-id+1))
 		// After a jump, follow one link at a time until adjacency resumes.
 		if !sequential {
 			pages = 1
@@ -24,7 +30,7 @@ func (f *file) readOverflow(ctx context.Context, id uint32, dst []byte) error {
 		// Streaming scans already own a window. Keep their overflow chains
 		// out of the shared random-access cache.
 		if pages == 1 && f.scanPath == nil {
-			p, err := f.get(ctx, id, &f.window)
+			p, _, err := f.get(ctx, id, &f.window)
 			if err != nil {
 				return err
 			}
@@ -36,7 +42,7 @@ func (f *file) readOverflow(ctx context.Context, id uint32, dst []byte) error {
 		}
 		size := pages * f.size
 		if cap(f.window) < size {
-			f.window = make([]byte, min(overflowWindow, max(size, 2*cap(f.window))))
+			f.window = make([]byte, min(limit, max(size, 2*cap(f.window))))
 		}
 		buf := f.window[:size]
 		if _, err := f.ReadAt(buf, int64(id-1)*int64(f.size)); err != nil {
@@ -48,6 +54,7 @@ func (f *file) readOverflow(ctx context.Context, id uint32, dst []byte) error {
 			sequential = next == id+1
 			id = next
 			if !sequential {
+				limit = overflowWindow
 				break
 			}
 			buf = buf[f.size:]

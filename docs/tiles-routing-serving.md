@@ -19,8 +19,9 @@ The OSM routing implementation and its supported scope are documented in
 ## Read an existing MBTiles file
 
 Default native builds read MBTiles directly in Go without a SQLite driver.
-`tiles.OpenMBTiles` follows the on-disk B-trees with a lazy 4 MiB page cache
-per reader. The reader locates columns by name and accepts extra columns,
+`tiles.OpenMBTiles` follows the on-disk B-trees with a lazy 4 MiB general
+page cache and a size-dependent index cache for large normalized
+archives. The reader locates columns by name and accepts extra columns,
 descending keys, composite primary keys and `WITHOUT ROWID` tables.
 
 - Flat `tiles` and `tiles_with_hash` store `zoom_level`, `tile_column`,
@@ -97,12 +98,42 @@ across request goroutines. `Lookup`, `LookupXYZ` and `Metadata` can run
 concurrently. `Close` waits for active lookups. The optional SQLite adapter
 uses one connection per handle.
 
-The native reader shares a read-only query plan and up to 4 MiB of cached
+The native reader shares a read-only query plan and up to 4 MiB of general
 page data per open archive. On a cache collision, a point lookup first reads
 the new page into private scratch. A repeat miss for that page in the same
 slot can promote it into the cache. This protects frequently reused pages
 during scattered reads. Allow additional memory for each active lookup's
 coordinate page, optional image page, overflow window and returned bytes.
+
+For a normalized archive with an indexed `WITHOUT ROWID` coordinate table
+and an integer rowid alias for the image ID, point lookups also share
+decoded coordinate pages and internal image nodes. This cache starts at
+16,384 archive pages and holds at most one page per 256 file pages, up to
+24 MiB of page data plus bookkeeping. Entries fill on demand. A full
+16-slot set replaces entries in rotation. Image leaves stay in the general
+cache. Scans do not populate the additional index.
+
+These point lookups read adjacent overflow pages in windows of up to
+256 KiB. After a nonadjacent link, the reader follows the chain one page
+at a time until adjacency resumes and limits subsequent windows to 64 KiB.
+Other reads keep the 64 KiB limit. Fragmentation can increase read-ahead.
+Pooled windows can outlive a lookup.
+
+To measure the tradeoff, set `MBTILES_BENCH_PATH` to an absolute path
+to a finalized archive matching that layout and run the following command
+from the repository root.
+
+```sh
+go test ./internal/mbfile -run '^$' -bench '^BenchmarkPointIndex$' -benchtime=1x -benchmem
+```
+
+The `fresh` case opens a reader for every pass. The `reused` case reads
+the batch once before timing and keeps the handle open across subsequent
+passes. Both modes use the same deterministic
+sample of up to 16,000 random coordinates and up to 16,000 entries at
+zooms 5 through 10 in index order. The `general` control disables both the
+extra cache and larger windows. The `reads/pass` and `bytes/pass` metrics
+count file requests after opening. The OS may satisfy them from memory.
 
 ```go
 reader, err := tiles.OpenMBTiles(ctx, path)
