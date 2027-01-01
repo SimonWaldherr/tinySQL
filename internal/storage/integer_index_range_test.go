@@ -84,3 +84,29 @@ func TestIntegerIndexRangeReverseAfterUpdates(t *testing.T) {
 		t.Fatalf("cancel after %d calls: %v", calls, err)
 	}
 }
+
+func TestIntegerIndexRangeIncludesUpperSuffixes(t *testing.T) {
+	idx := &SecondaryIndex{Columns: []string{"layer", "x", "y"}}
+	for i, x := range []int64{math.MinInt64, -1, 0, math.MaxInt64} {
+		for j, y := range []int64{math.MinInt64, 0, math.MaxInt64} {
+			key := CanonicalIndexKey([]any{"a", x, y})
+			idx.Entries = append(idx.Entries, IndexEntry{Key: key, RowIDs: []int{3*i + j}})
+		}
+	}
+	idx.Entries = append(idx.Entries, IndexEntry{Key: CanonicalIndexKey([]any{"b", 0, 0}), RowIDs: []int{12}})
+	r := IntegerIndexRange{Index: idx, Prefix: []any{"a"}, Min: -1, Max: math.MaxInt64}
+	for _, mode := range []string{"cold", "live"} {
+		if mode == "live" {
+			idx.hydrate()
+		}
+		for desc, want := range map[bool][]int{
+			false: {3, 4, 5, 6, 7, 8, 9, 10, 11},
+			true:  {11, 10, 9, 8, 7, 6, 5, 4, 3},
+		} {
+			got, err := r.Page(t.Context(), desc, 0, 20)
+			if err != nil || !slices.Equal(got, want) {
+				t.Fatalf("%s desc=%t: %v, %v, want %v", mode, desc, got, err, want)
+			}
+		}
+	}
+}

@@ -87,7 +87,10 @@ func buildSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Select) (
 				plan.orderedIndexPage = true
 			} else if r, found := selectRangeIndexWithBounds(metadata, colIndex, s.Where, pagedSQLRangeBounds); found {
 				source.setRange(plan, r)
-				plan.orderedIndexPage = pagedRangeInOrder(plan, r)
+				if pagedRangeLeadsOrder(plan, r) {
+					plan.orderedIndexPage = r.index.Unique && len(r.prefix)+1 == len(r.index.Columns) && len(plan.orderCols) == 1
+					source.orderedPrefix = !plan.orderedIndexPage && plan.limit != nil && pagedPagePredicateSafe(plan, r, plan.where)
+				}
 			} else {
 				plan.scanType = "PAGED TABLE SCAN"
 			}
@@ -184,7 +187,7 @@ func buildLoadedSimpleSelectPlanInto(plan *simpleSelectPlan, env ExecEnv, s *Sel
 		plan.estimatedRows = len(keyRows)
 		return true, nil
 	}
-	if !s.Distinct && len(s.DistinctOn) == 0 && len(plan.orderCols) == 1 && plan.limit != nil && *plan.limit > 0 {
+	if !s.Distinct && len(s.DistinctOn) == 0 && len(plan.orderCols) > 0 && plan.limit != nil && *plan.limit > 0 {
 		if used, err := selectIntegerIndexPage(env.ctx, plan); used || err != nil {
 			return true, err
 		}
@@ -237,6 +240,11 @@ func selectSimplePlanIndexRows(ctx context.Context, plan *simpleSelectPlan, wher
 		}
 	}
 	idx, values, residual := selectSecondaryIndex(table, plan.colIndex, where)
+	// A complete unique key has at most one candidate. A different
+	// index with an equally long prefix and a range can span many rows.
+	if idx != nil && idx.Unique && len(values) == len(idx.Columns) {
+		return seekSimplePlanSecondaryIndex(plan, idx, values, residual)
+	}
 	rangePlan, haveRange := selectRangeIndex(table, plan.colIndex, where)
 	// A range plan is preferred only when it matches at least as many equality
 	// columns as the equality-only plan would. Then it is the same key prefix plus

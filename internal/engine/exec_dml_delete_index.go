@@ -45,7 +45,7 @@ const deleteIndexMaxValues = 4096
 // scan. The caller has already established that where is a simple raw predicate
 // and that no trigger or foreign key can observe the rows.
 func deleteCandidateRows(t *storage.Table, colIndex map[string]int, where Expr) ([]int, bool) {
-	if where == nil || len(t.Indexes) == 0 || len(t.Rows) == 0 || !deletePredicateCannotFail(t, colIndex, where) {
+	if where == nil || len(t.Indexes) == 0 || len(t.Rows) == 0 || !schemaPredicateCannotFail(t, colIndex, where) {
 		return nil, false
 	}
 	terms := make(map[int][]string)
@@ -157,12 +157,12 @@ func dmlColumn(t *storage.Table, colIndex map[string]int, e Expr) (int, bool) {
 	return pos, true
 }
 
-// deleteComparisonCannotFail reports whether "cell op v" cannot fail for a cell of
+// schemaComparisonCannotFail reports whether "cell op v" cannot fail for a cell of
 // col: a non-NULL literal of the column's own kind. Text is compared for equality
 // only (a plain TEXT column carries TEXT affinity, whose cells are strings, NULL
 // or, by SQLite rule, BLOBs that an ordering comparison would reject); numbers
 // only in natively typed columns, whose cells are coerced to the column type.
-func deleteComparisonCannotFail(col storage.Column, op string, v any) bool {
+func schemaComparisonCannotFail(col storage.Column, op string, v any) bool {
 	if col.StrictJSON {
 		return false
 	}
@@ -202,13 +202,14 @@ func dmlTextColumn(col storage.Column) bool {
 		(col.Affinity == storage.AffinityDefault || col.Affinity == storage.AffinityText)
 }
 
-// deletePredicateCannotFail implements condition 2 above.
-func deletePredicateCannotFail(t *storage.Table, colIndex map[string]int, e Expr) bool {
+// schemaPredicateCannotFail checks whether skipping rows can hide evaluation
+// errors. Both indexed deletes and early termination of paged reads need it.
+func schemaPredicateCannotFail(t *storage.Table, colIndex map[string]int, e Expr) bool {
 	switch ex := e.(type) {
 	case *Binary:
 		switch {
 		case ex.Op == "AND" || ex.Op == "OR":
-			return deletePredicateCannotFail(t, colIndex, ex.Left) && deletePredicateCannotFail(t, colIndex, ex.Right)
+			return schemaPredicateCannotFail(t, colIndex, ex.Left) && schemaPredicateCannotFail(t, colIndex, ex.Right)
 		case isComparisonOp(ex.Op):
 			pos, ok := dmlColumn(t, colIndex, ex.Left)
 			lit, isLit := ex.Right.(*Literal)
@@ -216,11 +217,11 @@ func deletePredicateCannotFail(t *storage.Table, colIndex map[string]int, e Expr
 				pos, ok = dmlColumn(t, colIndex, ex.Right)
 				lit, isLit = ex.Left.(*Literal)
 			}
-			return ok && isLit && deleteComparisonCannotFail(t.Cols[pos], ex.Op, lit.Val)
+			return ok && isLit && schemaComparisonCannotFail(t.Cols[pos], ex.Op, lit.Val)
 		}
 		return false
 	case *Unary:
-		return ex.Op == "NOT" && deletePredicateCannotFail(t, colIndex, ex.Expr)
+		return ex.Op == "NOT" && schemaPredicateCannotFail(t, colIndex, ex.Expr)
 	case *IsNull:
 		_, ok := dmlColumn(t, colIndex, ex.Expr)
 		return ok
@@ -231,7 +232,7 @@ func deletePredicateCannotFail(t *storage.Table, colIndex map[string]int, e Expr
 		}
 		for _, v := range ex.Values {
 			lit, isLit := v.(*Literal)
-			if !isLit || !deleteComparisonCannotFail(t.Cols[pos], "=", lit.Val) {
+			if !isLit || !schemaComparisonCannotFail(t.Cols[pos], "=", lit.Val) {
 				return false
 			}
 		}

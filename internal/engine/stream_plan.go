@@ -36,6 +36,10 @@ type pagedSimpleSelectSource struct {
 	next        *storage.IndexNextBounds
 	keyList     *pagedKeyList
 	sequence    *sequencePage
+
+	// The range key supplies the first ORDER BY term. Finish the group
+	// containing the last page row before stopping the cursor.
+	orderedPrefix bool
 }
 
 // buildStreamingSimpleSelectPlanInto is the direct-stream counterpart of

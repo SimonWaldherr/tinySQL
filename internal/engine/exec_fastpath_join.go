@@ -30,11 +30,9 @@ func executeSimpleJoinFastPath(env ExecEnv, s *Select, columns *ColumnarResultSe
 		if !plan.rankedFiltersSafe() {
 			return nil, false, nil
 		}
-		if key := plan.rankedOrder[0]; len(plan.rankedOrder) == 1 && key.side == 0 {
-			if window, ok := findIntegerIndexWindow(plan.left, plan.leftIndex, plan.leftWhere, key.column, windowPage); ok {
-				result, err := executeIndexJoinPage(env, s, plan, window, columns)
-				return result, true, err
-			}
+		if window, ok := plan.orderedLeftWindow(); ok {
+			result, err := executeIndexJoinPage(env, s, plan, window, columns)
+			return result, true, err
 		}
 	}
 	probe, err := plan.probeRows(env.ctx, s.Where)

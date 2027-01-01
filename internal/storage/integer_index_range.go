@@ -7,9 +7,9 @@ import (
 	"sort"
 )
 
-// IntegerIndexRange covers an exact equality prefix and the final integer
-// column of a secondary index. The engine verifies the column types and
-// excludes residual predicates before using the postings directly.
+// IntegerIndexRange covers an exact equality prefix and the next integer
+// component. Additional components retain index order within each integer.
+// The engine verifies that this order matches the requested SQL order.
 type IntegerIndexRange struct {
 	Index    *SecondaryIndex
 	Prefix   []any
@@ -19,7 +19,7 @@ type IntegerIndexRange struct {
 // Visit walks the non-NULL keys in [Min, Max]. Posting slices are borrowed
 // under the DB content lock. Keep table order within a key in either direction.
 func (r IntegerIndexRange) Visit(ctx context.Context, desc bool, fn func(ids []int, sorted bool) bool) error {
-	if r.Index == nil || len(r.Prefix)+1 != len(r.Index.Columns) {
+	if r.Index == nil || len(r.Prefix) >= len(r.Index.Columns) {
 		return ErrIndexRangeUnsupported
 	}
 	if ctx == nil {
@@ -31,9 +31,10 @@ func (r IntegerIndexRange) Visit(ctx context.Context, desc bool, fn func(ids []i
 	var loBuf, hiBuf [128]byte
 	prefix := canonicalIndexKeyInto(loBuf[:0], r.Prefix)
 	lo := AppendCanonicalIndexInt(prefix, r.Min)
-	// Appending a byte produces an exclusive upper key even at MaxInt64.
+	// All canonical component tags sort before 0xff. Include every suffix
+	// of the upper endpoint without incrementing a possible MaxInt64.
 	hi := AppendCanonicalIndexInt(append(hiBuf[:0], prefix...), r.Max)
-	hi = append(hi, 0)
+	hi = append(hi, 0xff)
 	keys := 0
 	var err error
 	visit := func(key []byte, ids []int, sorted bool) bool {

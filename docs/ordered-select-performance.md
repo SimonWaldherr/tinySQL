@@ -4,6 +4,70 @@ Single-table `ORDER BY` over stored columns can reuse their physical order or
 sort unboxed keys. Each path preserves SQL ordering and uses the generic
 comparators for values it cannot handle.
 
+## Small pages from a composite index
+
+Put columns tested for equality first, followed by the columns used for
+ordering. For example, an index on `(z, x, y)` can serve a rectangle of
+tiles in coordinate order.
+
+```sql
+CREATE UNIQUE INDEX coordinates ON tiles (z, x, y);
+
+SELECT id FROM tiles
+WHERE z = 12 AND x BETWEEN 32 AND 223 AND y BETWEEN 64 AND 447
+ORDER BY x, y LIMIT 32 OFFSET 7;
+```
+
+For resident tables, tinySQL seeks to the first qualifying `x` key, tests
+the remaining filters, skips seven matches and returns the next 32. It can
+also walk backwards for `ORDER BY x DESC, y DESC`. Equal keys retain table
+order in both directions. The integer sort columns must match the complete
+index suffix. Mixed directions, nullable trailing keys and incompatible
+stored types use the regular sort. An eligible inner join can take the same
+path when all sort keys come from the left input. Its offset counts matching
+pairs, including duplicate matches on the right.
+
+On a read-only `paged_index` database, a two-sided integer range can supply
+the first ascending sort key. Once enough rows qualify, tinySQL finishes
+the current group of equal keys to settle ties before ending the scan.
+This also works for `ORDER BY x, y DESC`. The cost depends on group size.
+Predicates that could raise an error on a skipped row keep the full scan.
+
+### Coordinate page benchmark
+
+`BenchmarkCoordinateIndexPage` reuses a parsed statement on 131,072 rows
+with shuffled physical order. The rectangle contains 73,728 matches.
+Each run warms the query before timing. The paged cases use a 64 KiB
+backend cache budget and can benefit from the OS file cache. The table
+shows medians from three alternating runs on an Apple M2 Max with Go
+1.27.5. The baseline uses the same benchmark with commit `0b1ab57`.
+
+| Page of 32 rows | Baseline | Ordered index page | Go allocations in bytes per query, before → after |
+|---|---:|---:|---:|
+| In memory, both ascending | 6.54 ms | 7.78 µs | 3,233,367 → 11,997 |
+| In memory, both descending | 6.59 ms | 8.25 µs | 3,233,368 → 11,997 |
+| In memory, join with one matching style | 3.60 ms | 8.70 µs | 11,488 → 11,456 |
+| Paged, both ascending | 25.25 ms | 0.66 ms | 358,288 → 39,568 |
+| Paged, second key descending | 24.93 ms | 0.71 ms | 358,288 → 39,568 |
+
+```sh
+GOMAXPROCS=2 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkCoordinateIndexPage$' -benchmem -benchtime=300ms -count=3
+```
+
+The separate `database/sql` benchmark varies both ranges, reuses a prepared
+statement and checks all 32 IDs. Both databases use an in-memory table and
+the same unique index definition on `(z, x, y)` with `id` stored outside the
+index. On the same host, tinySQL took 7.89 µs per page and allocated 2,816
+bytes on the Go heap. The optional SQLite driver (`modernc.org/sqlite`
+v1.64.0) took 29.04 µs and allocated 680 bytes. These figures exclude
+setup and describe this query shape only.
+
+```sh
+GOMAXPROCS=2 scripts/with-sqlite.sh go test -tags sqlitecompare ./benchmarks \
+  -run '^$' -bench '^BenchmarkParityCoordinatePage$' -benchmem -benchtime=500ms -count=3
+```
+
 ## Large tables in physical integer order
 
 For an unfiltered `ORDER BY` on one stored `INT` or `INT64` column, tables
@@ -80,8 +144,9 @@ into one byte string whose lexicographic order equals the generic comparison:
 Sorting then compares bytes. Every column must hold one value family: integers,
 floats or strings. NaN, mixed families and other types decline.
 
-"Bounded" here means a page that keeps at most 90% of the candidates. Those
-pages keep the generic heap. Encoding every candidate costs more than the heap
+"Bounded" here means a page that keeps at most 90% of the candidates. When
+an ordered index cannot supply the page, these queries keep the generic heap.
+Encoding every candidate costs more than the heap
 comparisons it saves when only a few candidates are retained. Encoding all rows
 for `LIMIT 20` made that query about 1.7 times slower during development, so
 those pages decline to the generic path.

@@ -25,30 +25,50 @@ const (
 	windowNonNullAggregate
 )
 
-func findIntegerIndexWindow(table *storage.Table, columns map[string]int, where Expr, column int, mode integerWindowMode) (integerIndexWindow, bool) {
+func findIntegerIndexWindow(table *storage.Table, columns map[string]int, where Expr, column int, mode integerWindowMode, trailing ...int) (integerIndexWindow, bool) {
 	if len(table.Indexes) == 0 {
 		return integerIndexWindow{}, false
 	}
 	for _, name := range sortedIndexNames(table) {
 		idx := table.Indexes[name]
-		if idx == nil || len(idx.Columns) == 0 {
+		if idx == nil || len(idx.Columns) <= len(trailing) {
 			continue
 		}
-		last := len(idx.Columns) - 1
-		pos, err := table.ColIndex(idx.Columns[last])
+		first := len(idx.Columns) - len(trailing) - 1
+		pos, err := table.ColIndex(idx.Columns[first])
 		if err != nil || column >= 0 && column != pos ||
 			(table.Cols[pos].Type != storage.IntType && table.Cols[pos].Type != storage.Int64Type) {
 			continue
 		}
+		// An unrequested suffix would reorder ties that must retain table
+		// order. Require every remaining component in the requested order.
+		if !matchesIntegerSuffix(table, idx.Columns[first+1:], trailing) {
+			continue
+		}
 		w := integerIndexWindow{
-			IntegerIndexRange: storage.IntegerIndexRange{Index: idx, Prefix: make([]any, last), Min: math.MinInt64, Max: math.MaxInt64},
+			IntegerIndexRange: storage.IntegerIndexRange{Index: idx, Prefix: make([]any, first), Min: math.MinInt64, Max: math.MaxInt64},
 			column:            pos,
 		}
 		var residual Expr
 		if where != nil {
 			residual = w.bind(where, columns, table)
 		}
-		if residual != nil && mode != windowPage || !w.complete(table, mode == windowNonNullAggregate) {
+		if residual != nil && mode != windowPage {
+			continue
+		}
+		if len(trailing) > 0 && residual != nil {
+			// A sort-only index can be far more expensive than a point
+			// lookup followed by a small sort. Leave such probes alone.
+			if !w.bounded && first == 0 {
+				continue
+			}
+			if len(table.Indexes) > 1 || w.Min == w.Max {
+				if key, values, _ := selectSecondaryIndex(table, columns, where); key != nil && key.Unique && len(values) == len(key.Columns) {
+					continue
+				}
+			}
+		}
+		if !w.complete(table, mode == windowNonNullAggregate, trailing) {
 			continue
 		}
 		if residual != nil {
@@ -63,6 +83,16 @@ func findIntegerIndexWindow(table *storage.Table, columns map[string]int, where 
 		return w, true
 	}
 	return integerIndexWindow{}, false
+}
+
+func matchesIntegerSuffix(table *storage.Table, names []string, positions []int) bool {
+	for i, name := range names {
+		pos, err := table.ColIndex(name)
+		if err != nil || pos != positions[i] || (table.Cols[pos].Type != storage.IntType && table.Cols[pos].Type != storage.Int64Type) {
+			return false
+		}
+	}
+	return true
 }
 
 // bind returns only the terms the index cannot prove. Preserve whole OR
@@ -88,6 +118,14 @@ func (w *integerIndexWindow) bind(expr Expr, columns map[string]int, table *stor
 			pos, value, found := literalEqualityTerm(b, columns)
 			if !found || value == nil {
 				return expr
+			}
+			if pos == w.column {
+				if n, ok := integerOperand(value); ok {
+					w.bounded = true
+					w.Min = max(w.Min, n)
+					w.Max = min(w.Max, n)
+					return nil
+				}
 			}
 			for i, prev := range w.Prefix {
 				if strings.EqualFold(w.Index.Columns[i], table.Cols[pos].Name) {
@@ -117,8 +155,8 @@ func (w *integerIndexWindow) bind(expr Expr, columns map[string]int, table *stor
 
 // Physical values can differ from the declared schema. Check the same
 // versioned profile used by numeric seeks, including NULLs for an unbounded
-// ORDER BY. A comparison on the final column already excludes NULL keys.
-func (w integerIndexWindow) complete(table *storage.Table, allowNulls bool) bool {
+// ORDER BY. A comparison on the range column already excludes NULL keys.
+func (w integerIndexWindow) complete(table *storage.Table, allowNulls bool, trailing []int) bool {
 	for _, value := range w.Prefix {
 		if value == nil {
 			return false
@@ -131,6 +169,13 @@ func (w integerIndexWindow) complete(table *storage.Table, allowNulls bool) bool
 	}
 	if !p.only(w.column, allowed) {
 		return false
+	}
+	// Only the first sort key is bounded by the walk. A NULL or another
+	// encoding in a later key needs the generic SQL comparator.
+	for _, pos := range trailing {
+		if !p.only(pos, indexInteger) {
+			return false
+		}
 	}
 	for i, value := range w.Prefix {
 		pos, err := table.ColIndex(w.Index.Columns[i])
@@ -165,7 +210,12 @@ func (w integerIndexWindow) describe(plan *simpleSelectPlan) {
 }
 
 func selectIntegerIndexPage(ctx context.Context, plan *simpleSelectPlan) (bool, error) {
-	window, ok := findIntegerIndexWindow(plan.table, plan.colIndex, plan.where, plan.orderCols[0], windowPage)
+	for _, item := range plan.orderBy[1:] {
+		if item.Desc != plan.orderBy[0].Desc {
+			return false, nil
+		}
+	}
+	window, ok := findIntegerIndexWindow(plan.table, plan.colIndex, plan.where, plan.orderCols[0], windowPage, plan.orderCols[1:]...)
 	if !ok {
 		return false, nil
 	}

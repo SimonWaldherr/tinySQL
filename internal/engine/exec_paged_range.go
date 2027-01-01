@@ -43,10 +43,8 @@ func readPagedSelect(env ExecEnv, plan *simpleSelectPlan) error {
 
 // Both endpoints must lie in the same integer block. A one-sided scan
 // can also reach real or text keys on a column with integer affinity.
-// Non-unique keys need physical tie breaks.
-func pagedRangeInOrder(plan *simpleSelectPlan, r *rangeIndexPlan) bool {
-	if r.lo.Absent || r.hi.Absent || !r.index.Unique || len(r.prefix)+1 != len(r.index.Columns) ||
-		len(plan.orderCols) != 1 || plan.orderBy[0].Desc {
+func pagedRangeLeadsOrder(plan *simpleSelectPlan, r *rangeIndexPlan) bool {
+	if r.lo.Absent || r.hi.Absent || len(plan.orderCols) == 0 || plan.orderBy[0].Desc {
 		return false
 	}
 	pos, err := plan.table.ColIndex(r.index.Columns[len(r.prefix)])
@@ -55,6 +53,29 @@ func pagedRangeInOrder(plan *simpleSelectPlan, r *rangeIndexPlan) bool {
 	}
 	real, ok := pagedStreamRangeKind(plan.table.Cols[pos])
 	return ok && !real
+}
+
+// A shorter scan must not hide an error in a later row. The range endpoints
+// prove the integer encoding of the leading sort column, even with SQLite
+// affinity. Equality prefix components are fixed by their encoded keys.
+func pagedPagePredicateSafe(plan *simpleSelectPlan, r *rangeIndexPlan, expr Expr) bool {
+	if b, ok := expr.(*Binary); ok {
+		if b.Op == "AND" {
+			return pagedPagePredicateSafe(plan, r, b.Left) && pagedPagePredicateSafe(plan, r, b.Right)
+		}
+		if pos, v, found := literalEqualityTerm(b, plan.colIndex); found && isComparisonOp(b.Op) {
+			if pos == plan.orderCols[0] && isIntegerSQLValue(v) {
+				return true
+			}
+			for i, value := range r.prefix {
+				col, err := plan.table.ColIndex(r.index.Columns[i])
+				if err == nil && pos == col && b.Op == "=" && storage.CanonicalIndexValueEqual(value, v) {
+					return true
+				}
+			}
+		}
+	}
+	return schemaPredicateCannotFail(plan.table, plan.colIndex, expr)
 }
 
 // A bounded sort needs only keys and row IDs until the page is known.
@@ -132,7 +153,7 @@ func readInOrderPage(env ExecEnv, backend *storage.PagedIndexBackend, plan *simp
 		return backend.ScanProjectedRows(env.ctx, source.tenant, source.table, columns, visit)
 	}
 	first := boundedLimitRows(plan.limit, plan.offset, pagedRangeBatchSize)
-	return walkPagedIndex(env, source, first, func(ids []int64) (bool, error) {
+	return walkPagedIndex(env, source, first, func(_ *storage.PagedRowCursor, ids []int64) (bool, error) {
 		if cap(plan.rows) == 0 {
 			plan.rows = slices.Grow(plan.rows, len(ids))
 		}
@@ -225,7 +246,12 @@ func readRankedPage(env ExecEnv, backend *storage.PagedIndexBackend, plan *simpl
 }
 
 func scanPagedCandidates(env ExecEnv, backend *storage.PagedIndexBackend, source *pagedSimpleSelectSource, columns []bool, top *orderedRawRowHeap, keep int, visit func(int, []any) (bool, error)) error {
-	return walkPagedIndex(env, source, pagedRangeBatchSize, func(ids []int64) (bool, error) {
+	first := pagedRangeBatchSize
+	ordered := source.orderedPrefix
+	if ordered {
+		first = min(first, keep)
+	}
+	return walkPagedIndex(env, source, first, func(cursor *storage.PagedRowCursor, ids []int64) (bool, error) {
 		// Adjacent locators can share a leaf. Without ORDER BY a later
 		// physical position cannot displace an earlier page.
 		slices.Sort(ids)
@@ -236,11 +262,20 @@ func scanPagedCandidates(env ExecEnv, backend *storage.PagedIndexBackend, source
 		if len(ids) == 0 {
 			return true, nil
 		}
-		return true, backend.VisitProjectedRows(env.ctx, source.tenant, source.table, ids, columns, visit)
+		if err := backend.VisitProjectedRows(env.ctx, source.tenant, source.table, ids, columns, visit); err != nil {
+			return false, err
+		}
+		// Once the heap is full, later groups cannot improve the page.
+		// Finish this group for secondary sort terms and physical ties.
+		if ordered && len(top.items) == keep {
+			cursor.FinishIntegerGroup(source.prefixBytes)
+			ordered = false
+		}
+		return true, nil
 	})
 }
 
-func walkPagedIndex(env ExecEnv, source *pagedSimpleSelectSource, first int, visit func([]int64) (bool, error)) error {
+func walkPagedIndex(env ExecEnv, source *pagedSimpleSelectSource, first int, visit func(*storage.PagedRowCursor, []int64) (bool, error)) error {
 	cursor, err := source.openCursor(env.db)
 	if err != nil {
 		return err
@@ -256,7 +291,7 @@ func walkPagedIndex(env ExecEnv, source *pagedSimpleSelectSource, first int, vis
 			return err
 		}
 		if len(ids) != 0 {
-			if more, err := visit(ids); err != nil || !more {
+			if more, err := visit(cursor, ids); err != nil || !more {
 				return err
 			}
 		}

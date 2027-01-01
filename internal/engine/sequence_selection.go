@@ -94,7 +94,7 @@ func selectSequenceCursor(env ExecEnv, plan *simpleSelectPlan) (*SequenceCursor,
 		page.count++
 		return true, nil
 	}
-	err := walkPagedIndex(env, source, pagedRangeBatchSize, func(ids []int64) (bool, error) {
+	err := walkPagedIndex(env, source, pagedRangeBatchSize, func(_ *storage.PagedRowCursor, ids []int64) (bool, error) {
 		slices.Sort(ids)
 		return true, backend.VisitProjectedRows(env.ctx, source.tenant, source.table, ids, columns, visit)
 	})

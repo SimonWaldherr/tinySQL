@@ -233,6 +233,22 @@ func executeRankedJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, probe j
 	return projectRankedJoinPage(env, plan, columns, page.sources, page.items[start:])
 }
 
+func (p *simpleJoinPlan) orderedLeftWindow() (integerIndexWindow, bool) {
+	first := p.rankedOrder[0]
+	if first.side != 0 || len(p.left.Indexes) == 0 {
+		return integerIndexWindow{}, false
+	}
+	var buf [4]int
+	trailing := buf[:0]
+	for _, key := range p.rankedOrder[1:] {
+		if key.side != 0 || key.desc != first.desc {
+			return integerIndexWindow{}, false
+		}
+		trailing = append(trailing, key.column)
+	}
+	return findIntegerIndexWindow(p.left, p.leftIndex, p.leftWhere, first.column, windowPage, trailing...)
+}
+
 // An ordered left index supplies the final ordering. Apply OFFSET and LIMIT
 // to matching pairs, including each duplicate on the right, not to probes.
 func executeIndexJoinPage(env ExecEnv, s *Select, plan *simpleJoinPlan, window integerIndexWindow, columns *ColumnarResultSet) (*ResultSet, error) {

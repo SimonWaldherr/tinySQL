@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -166,6 +167,25 @@ func (c *PagedRowCursor) NextRowIDs(dst []int64) ([]int64, error) {
 	}
 	c.resumeKey, c.resumeSkip, c.done = nextKey, nextSkip, done
 	return ids, nil
+}
+
+// FinishIntegerGroup keeps all remaining postings tied on the current range
+// component, including any suffix keys. A filtered batch may resume on the
+// next unvisited key, in which case this conservatively keeps that group too.
+func (c *PagedRowCursor) FinishIntegerGroup(prefixBytes int) {
+	if c.done || prefixBytes < 0 || prefixBytes >= len(c.resumeKey) {
+		return
+	}
+	value, _, ok := ReadCanonicalIndexInt(c.resumeKey[prefixBytes:])
+	// Legacy tables without a unique index can project integers as
+	// float64. Beyond this interval distinct keys can tie in SQL order.
+	if !ok || value <= -1<<53 || value >= 1<<53 {
+		return
+	}
+	end := append(bytes.Clone(c.resumeKey[:prefixBytes+numericComponentLen]), 0xff)
+	if len(c.interval.EndKey) == 0 || bytes.Compare(end, c.interval.EndKey) < 0 {
+		c.interval.EndKey = end
+	}
 }
 
 // NextBatch returns up to limit decoded rows and advances the cursor. A
