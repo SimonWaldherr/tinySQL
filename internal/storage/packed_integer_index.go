@@ -187,13 +187,13 @@ func (t *Table) buildIntegerEntries(idx *SecondaryIndex, positions []int) (*pack
 	}
 	switch {
 	case total <= 8:
-		return p.buildCodes[uint8](t.Rows, positions, idx.Name)
+		return buildIntegerCodes[uint8](p, t.Rows, positions, idx.Name)
 	case total <= 16:
-		return p.buildCodes[uint16](t.Rows, positions, idx.Name)
+		return buildIntegerCodes[uint16](p, t.Rows, positions, idx.Name)
 	case total <= 32:
-		return p.buildCodes[uint32](t.Rows, positions, idx.Name)
+		return buildIntegerCodes[uint32](p, t.Rows, positions, idx.Name)
 	case total <= 64:
-		return p.buildCodes[uint64](t.Rows, positions, idx.Name)
+		return buildIntegerCodes[uint64](p, t.Rows, positions, idx.Name)
 	}
 	p.fields = nil
 	p.keys = make([]byte, 0, len(t.Rows)*width)
@@ -224,7 +224,8 @@ func (idx *SecondaryIndex) coldSearch(key []byte) (int, bool) {
 	return slices.BinarySearchFunc(idx.Entries, key, func(e IndexEntry, target []byte) int { return bytes.Compare(e.Key, target) })
 }
 
-func (p *packedIntegerIndex) buildCodes[T integerCode](rows [][]any, positions []int, name string) (*packedIntegerIndex, error) {
+// TinyGo 0.45 panics compiling the interface assignment in a generic method.
+func buildIntegerCodes[T integerCode](p *packedIntegerIndex, rows [][]any, positions []int, name string) (*packedIntegerIndex, error) {
 	codes := make(integerCodes[T], len(rows))
 	for i, row := range rows {
 		var code uint64

@@ -21,12 +21,12 @@ const (
 // results cross the boundary in bounded JSON batches. Values whose JSON
 // semantics differ use ValueOf without disabling batching for adjacent rows.
 func QueryResult(columns []string, rows [][]any, errMsg string, count int, elapsedNs int64) any {
-	end := 0
+	end, hint := 0, 0
 	if len(rows) > resultBatchRows || (len(rows) >= 32 && utf8.ValidString(errMsg) && validColumns(columns)) {
-		end = jsonBatchEnd(rows, 0)
+		end, hint = jsonBatchEnd(rows, 0)
 	}
 	if end != 0 && end == len(rows) {
-		data := appendJSONResult(columns, rows, errMsg, count, elapsedNs)
+		data := appendJSONResult(hint, columns, rows, errMsg, count, elapsedNs)
 		return js.Global().Get("JSON").Call("parse", string(data))
 	}
 	var cols any
@@ -50,6 +50,9 @@ func QueryResult(columns []string, rows [][]any, errMsg string, count int, elaps
 		var data []byte
 		for start := 0; start < len(rows); {
 			if end > start {
+				if cap(data) == 0 {
+					data = make([]byte, 0, hint)
+				}
 				data = appendJSONRows(data[:0], rows[start:end])
 				batch := jsonObject.Call("parse", string(data))
 				push.Call("apply", output, batch)
@@ -58,7 +61,7 @@ func QueryResult(columns []string, rows [][]any, errMsg string, count int, elaps
 				output.SetIndex(start, js.ValueOf(rows[start]))
 				start++
 			}
-			end = jsonBatchEnd(rows, start)
+			end, hint = jsonBatchEnd(rows, start)
 		}
 		result["rows"] = output
 	} else if rows != nil {
@@ -71,8 +74,8 @@ func QueryResult(columns []string, rows [][]any, errMsg string, count int, elaps
 	return result
 }
 
-func appendJSONResult(columns []string, rows [][]any, errMsg string, count int, elapsedNs int64) []byte {
-	data := append([]byte(nil), `{"columns":`...)
+func appendJSONResult(hint int, columns []string, rows [][]any, errMsg string, count int, elapsedNs int64) []byte {
+	data := append(make([]byte, 0, hint+64), `{"columns":`...)
 	if columns == nil {
 		data = append(data, "null"...)
 	} else {
@@ -187,46 +190,52 @@ func validColumns(columns []string) bool {
 
 // jsonBatchEnd bounds the worst-case encoded size, including JSON escaping.
 // It returns start if the first row needs the direct conversion path.
-func jsonBatchEnd(rows [][]any, start int) int {
+func jsonBatchEnd(rows [][]any, start int) (end, hint int) {
 	bytes := 2 // outer brackets
-	end := start
+	end, hint = start, 2
 	for ; end < len(rows) && end-start < resultBatchRows; end++ {
 		row := rows[end]
 		if row == nil {
 			break
 		}
+		estimate := 3
 		size := 3 // row brackets and separator
 		for _, value := range row {
+			// Reserve typical scalar space separately from the conservative limit.
+			typical := 6
 			cellBytes := 32 // numeric scalars, booleans, null and separator
 			switch v := value.(type) {
 			case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 			case string:
 				if !utf8.ValidString(v) {
-					return end
+					return end, hint
 				}
 				// Check before multiplying: a very large string cannot overflow
 				// the estimate on wasm's 32-bit int.
 				if len(v) > resultBatchBytes/6 {
-					return end
+					return end, hint
 				}
+				typical = len(v) + 3
 				cellBytes = 6*len(v) + 3
 			case float64:
 				if math.IsNaN(v) || math.IsInf(v, 0) || (v == 0 && math.Signbit(v)) {
-					return end
+					return end, hint
 				}
 			default:
 				// In particular float32 JSON formatting can round differently from
 				// ValueOf's float64 conversion, so it must keep the direct path.
-				return end
+				return end, hint
 			}
+			estimate += typical
 			size += cellBytes
 			if size > resultBatchBytes-bytes {
-				return end
+				return end, hint
 			}
 		}
+		hint += estimate
 		bytes += size
 	}
-	return end
+	return end, hint
 }
 
 // MakeRows allocates one cell backing store rather than one per row. Capping
