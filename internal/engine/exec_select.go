@@ -71,7 +71,10 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 	// an active CTE; otherwise recursive and chained CTEs are treated as
 	// missing physical tables.
 	referencesCTE := selectReferencesCTE(cteEnv, s)
-	if env.applyOuter == nil && !referencesCTE {
+	// Typed sort paths assume binary ordering. Keep explicit collations on
+	// the common comparator, including pages, joins and grouped results.
+	genericOrder := hasNoCaseOrder(s.OrderBy)
+	if env.applyOuter == nil && !referencesCTE && !genericOrder {
 		if s.Union != nil {
 			if rs, ok, err := executeOrderedUnionAllPage(cteEnv, s); ok || err != nil {
 				return rs, err
@@ -95,7 +98,7 @@ func executeSelectWithColumns(env ExecEnv, s *Select, columns *ColumnarResultSet
 		if rs, ok, err := executeSimpleSelectFastPath(cteEnv, s, columns); ok || err != nil {
 			return rs, err
 		}
-	} else if env.applyOuter == nil {
+	} else if env.applyOuter == nil && !genericOrder {
 		if rs, ok, err := executeCTEAggregateFastPath(cteEnv, s); ok || err != nil {
 			return rs, err
 		}

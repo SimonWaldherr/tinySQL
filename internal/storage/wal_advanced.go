@@ -994,6 +994,7 @@ func (w *AdvancedWAL) Recover(db *DB) (int, error) {
 			if dec.incompleteTail(start, err) && w.file != nil && w.nextLSN == w.checkpointWatermark+1 {
 				// Recovery runs before this writer has accepted records. Trim
 				// the incomplete frame so the next Gob stream is readable.
+				w.bytes.synced = false
 				if err := w.file.Truncate(start); err != nil {
 					return recovered, fmt.Errorf("truncate incomplete WAL tail: %w", err)
 				}
@@ -1255,7 +1256,7 @@ func (w *AdvancedWAL) flush() error {
 	if w.file == nil {
 		return nil
 	}
-	if err := syncWALFile(w.file, w.syncMode); err != nil {
+	if err := w.bytes.syncFile(w.file, w.syncMode); err != nil {
 		return err
 	}
 	return nil

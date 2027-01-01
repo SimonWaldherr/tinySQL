@@ -203,8 +203,9 @@ func (db *DB) Put(tn string, t *Table) error {
 		return fmt.Errorf("table %q already exists (tenant %q)", t.Name, tn)
 	}
 
-	// Persist to backend if configured.
-	if db.backend != nil {
+	// An uncommitted CREATE belongs to the shadow. Saving it through the
+	// shared backend would leak it after rollback and conflict with COMMIT.
+	if db.backend != nil && !db.IsShadow() {
 		if err := db.backend.SaveTable(tn, t); err != nil {
 			return fmt.Errorf("backend save %s/%s: %w", tn, t.Name, err)
 		}

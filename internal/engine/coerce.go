@@ -66,6 +66,15 @@ func coerceToTypeAllowNull(v any, t storage.ColType) (any, error) {
 		return coerceToVector(v)
 	case storage.GeometryType:
 		return coerceToGeometry(v)
+	case storage.DateTimeType:
+		// database/sql binds time.Time as RFC3339Nano. Restore typed DATETIME
+		// cells so callers can scan them into time.Time after a round trip.
+		if text, ok := v.(string); ok {
+			if stamp, err := time.Parse(time.RFC3339Nano, text); err == nil {
+				return stamp, nil
+			}
+		}
+		return v, nil
 	case storage.BlobType:
 		return coerceToBlob(v)
 	default:

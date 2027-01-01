@@ -275,6 +275,9 @@ func tableChecks(t *storage.Table) (*tableCheckPlan, error) {
 
 // validateCheckConstraints enforces SQL three-valued CHECK semantics on row:
 // TRUE and NULL (UNKNOWN) pass; FALSE fails with an error.
+type checkViolation string
+
+func (e checkViolation) Error() string { return "CHECK constraint failed: " + string(e) }
 func validateCheckConstraints(env ExecEnv, t *storage.Table, row []any) error {
 	if len(t.CheckConstraints) == 0 {
 		return nil
@@ -303,7 +306,7 @@ func validateCheckConstraints(env ExecEnv, t *storage.Table, row []any) error {
 			if label == "" {
 				label = ck.source
 			}
-			return fmt.Errorf("CHECK constraint failed: %s", label)
+			return checkViolation(label)
 		}
 	}
 	return nil

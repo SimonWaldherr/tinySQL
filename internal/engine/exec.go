@@ -127,6 +127,9 @@ func funcHandlerIndex() map[string]int32 {
 // to simplify expression evaluation and projection.
 type Row map[string]any
 
+// InsertCount reports the outer INSERT count for non-identity tables.
+func (r *ResultSet) InsertCount() int { return r.insertCount }
+
 // ResultSet holds the column order and the returned rows from a query.
 // Cols preserve the display order; Rows store values in a case-insensitive map.
 type ResultSet struct {
@@ -135,6 +138,8 @@ type ResultSet struct {
 	Insert *InsertResult `json:",omitempty"`
 	Cols   []string
 	Rows   []Row
+	// Non-identity INSERTs may skip rows without producing a LastInsertId.
+	insertCount int
 	// cteCacheable marks ResultSets materialized by a non-recursive CTE.
 	// They are immutable for the lifetime of one statement, so the converted
 	// row maps used by FROM/JOIN can safely be shared by repeated references.

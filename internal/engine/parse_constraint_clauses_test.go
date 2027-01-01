@@ -183,7 +183,7 @@ func TestUnsupportedTableLevelConstraintsAreRejected(t *testing.T) {
 		{`CREATE TABLE mc (a INT, b INT, PRIMARY KEY (a,c))`, "no such column"},
 		{`CREATE TABLE mc (a INT PRIMARY KEY, b INT, PRIMARY KEY (a,b))`, "multiple PRIMARY KEY"},
 		{`CREATE TABLE mc (a INT, b INT, PRIMARY KEY (b,a), PRIMARY KEY (a,b))`, "multiple PRIMARY KEY"},
-		{`CREATE TABLE mc (a INT, b INT, UNIQUE (a,b))`, "composite UNIQUE constraints are not supported"},
+		{`CREATE TABLE mc (a INT, b INT, UNIQUE (a,a))`, "duplicate UNIQUE column"},
 		{`CREATE TABLE mc (a INT, PRIMARY KEY (zz))`, "no such column"},
 		// PRIMARY KEY and UNIQUE cannot both be recorded on one column, so
 		// the conflict is reported instead of one silently replacing the other.

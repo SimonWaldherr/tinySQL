@@ -38,10 +38,13 @@ type IndexEntry struct {
 // lookup representation. Table mutations still require the caller's DB content
 // write lock; concurrent readers hold its read lock.
 type SecondaryIndex struct {
-	Name    string
-	Columns []string
-	Unique  bool
-	Entries []IndexEntry
+	Filter    IndexFilter
+	Predicate string
+	compiled  atomic.Pointer[IndexPredicate]
+	Name      string
+	Columns   []string
+	Unique    bool
+	Entries   []IndexEntry
 
 	mu     sync.RWMutex
 	fast   *SkipList
@@ -129,7 +132,7 @@ func (idx *SecondaryIndex) materialize() {
 func (idx *SecondaryIndex) clone() *SecondaryIndex {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	out := &SecondaryIndex{Name: idx.Name, Columns: append([]string(nil), idx.Columns...), Unique: idx.Unique}
+	out := &SecondaryIndex{Name: idx.Name, Columns: append([]string(nil), idx.Columns...), Filter: idx.Filter, Predicate: idx.Predicate, Unique: idx.Unique}
 	if idx.fast != nil {
 		out.fast = idx.fast.Clone()
 		return out
@@ -151,6 +154,7 @@ func (idx *SecondaryIndex) borrow() *SecondaryIndex {
 		return &SecondaryIndex{
 			Name:    idx.Name,
 			Columns: append([]string(nil), idx.Columns...),
+			Filter:  idx.Filter, Predicate: idx.Predicate,
 			Unique:  idx.Unique,
 			Entries: cloneIndexEntries(idx.Entries),
 			packed:  idx.packed,
@@ -161,9 +165,10 @@ func (idx *SecondaryIndex) borrow() *SecondaryIndex {
 		return &SecondaryIndex{
 			Name:    idx.Name,
 			Columns: append([]string(nil), idx.Columns...),
-			Unique:  idx.Unique,
-			fast:    list,
-			origin:  &indexOrigin{base: idx.fast, own: list, lender: idx, baseMutations: idx.fast.mutations},
+			Filter:  idx.Filter, Predicate: idx.Predicate,
+			Unique: idx.Unique,
+			fast:   list,
+			origin: &indexOrigin{base: idx.fast, own: list, lender: idx, baseMutations: idx.fast.mutations},
 		}
 	}
 	idx.shared = true
@@ -171,10 +176,11 @@ func (idx *SecondaryIndex) borrow() *SecondaryIndex {
 	return &SecondaryIndex{
 		Name:    idx.Name,
 		Columns: append([]string(nil), idx.Columns...),
-		Unique:  idx.Unique,
-		fast:    idx.fast,
-		shared:  true,
-		origin:  &indexOrigin{base: idx.fast},
+		Filter:  idx.Filter, Predicate: idx.Predicate,
+		Unique: idx.Unique,
+		fast:   idx.fast,
+		shared: true,
+		origin: &indexOrigin{base: idx.fast},
 	}
 }
 
@@ -217,6 +223,24 @@ func (idx *SecondaryIndex) visitRange(start []byte, visit func([]byte, []int, bo
 // CreateSecondaryIndex builds an index over both existing and future table
 // rows. Names are case-insensitive, matching SQL identifiers.
 func (t *Table) CreateSecondaryIndex(name string, columns []string, unique bool) error {
+	return t.CreateFilteredIndex(name, columns, unique, IndexAll, "")
+}
+
+// IndexFilter is stored alongside the keys across snapshots and transaction copies.
+type IndexFilter uint8
+
+const (
+	IndexAll IndexFilter = iota
+	IndexNotNull
+	IndexNonEmpty
+	IndexExpression
+)
+
+func (filter IndexFilter) Includes(v any) bool {
+	return filter == IndexAll || (v != nil && (filter == IndexNotNull || filter == IndexNonEmpty && v != ""))
+}
+
+func (t *Table) CreateFilteredIndex(name string, columns []string, unique bool, filter IndexFilter, predicate string) error {
 	if len(columns) == 0 {
 		return fmt.Errorf("index %q has no columns", name)
 	}
@@ -235,9 +259,9 @@ func (t *Table) CreateSecondaryIndex(name string, columns []string, unique bool)
 		}
 		positions[i] = pos
 	}
-	idx := &SecondaryIndex{Name: name, Columns: append([]string(nil), columns...), Unique: unique}
+	idx := &SecondaryIndex{Name: name, Columns: append([]string(nil), columns...), Unique: unique, Filter: filter, Predicate: predicate}
 	var err error
-	if unique && len(positions) >= 3 && len(t.Rows) >= 4096 {
+	if filter == IndexAll && unique && len(positions) >= 3 && len(t.Rows) >= 4096 {
 		idx.packed, err = t.buildIntegerEntries(idx, positions)
 	}
 	if idx.packed == nil && err == nil {
@@ -272,13 +296,16 @@ func (t *Table) CheckSecondaryIndexConstraints(row []any, skipRow int) error {
 			continue
 		}
 		var scratch [128]byte
-		key, err := t.indexKeyInto(scratch[:0], idx.Columns, row)
+		key, err := t.secondaryKey(scratch[:0], idx, row, true)
+		if key == nil && err == nil {
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("index %q: %w", idx.Name, err)
 		}
 		for _, existing := range idx.lookup(key) {
 			if existing != skipRow {
-				return fmt.Errorf("unique index %q: duplicate key", idx.Name)
+				return UniqueIndexViolation(fmt.Sprintf("unique index %q: duplicate key (%s.%s)", idx.Name, t.Name, strings.Join(idx.Columns, ", "+t.Name+".")))
 			}
 		}
 	}
@@ -323,7 +350,10 @@ func (t *Table) InsertSecondaryIndexRow(rowID int, row []any, names []string) er
 	for _, name := range names {
 		index := t.Indexes[name]
 		var scratch [128]byte
-		key, err := t.indexKeyInto(scratch[:0], index.Columns, row)
+		key, err := t.secondaryKey(scratch[:0], index, row, false)
+		if key == nil && err == nil {
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("index %q: %w", index.Name, err)
 		}
@@ -345,11 +375,11 @@ func (t *Table) UpdateSecondaryIndexRow(rowID int, before, after []any, names []
 	for _, name := range names {
 		index := t.Indexes[name]
 		var beforeScratch, afterScratch [128]byte
-		beforeKey, err := t.indexKeyInto(beforeScratch[:0], index.Columns, before)
+		beforeKey, err := t.secondaryKey(beforeScratch[:0], index, before, false)
 		if err != nil {
 			return fmt.Errorf("index %q: %w", index.Name, err)
 		}
-		afterKey, err := t.indexKeyInto(afterScratch[:0], index.Columns, after)
+		afterKey, err := t.secondaryKey(afterScratch[:0], index, after, false)
 		if err != nil {
 			return fmt.Errorf("index %q: %w", index.Name, err)
 		}
@@ -357,8 +387,12 @@ func (t *Table) UpdateSecondaryIndexRow(rowID int, before, after []any, names []
 			continue
 		}
 		fast := index.hydrateForWrite()
-		fast.Remove(beforeKey, rowID)
-		fast.Insert(afterKey, rowID)
+		if beforeKey != nil {
+			fast.Remove(beforeKey, rowID)
+		}
+		if afterKey != nil {
+			fast.Insert(afterKey, rowID)
+		}
 	}
 	return nil
 }
@@ -487,9 +521,10 @@ func (t *Table) SwapRemoveSecondaryIndexRow(deleteRowID int, deletedRow []any, l
 	if err != nil {
 		return err
 	}
-	for i, u := range delUpdates {
+	for _, u := range delUpdates {
 		u.index.hydrateForWrite().Remove(u.key, deleteRowID)
-		lu := lastUpdates[i]
+	}
+	for _, lu := range lastUpdates {
 		lu.index.hydrateForWrite().Remove(lu.key, lastRowID)
 		lu.index.hydrateForWrite().Insert(lu.key, deleteRowID)
 	}
@@ -534,7 +569,10 @@ func (t *Table) indexRowKeys(row []any, names []string) ([]secondaryIndexRowKey,
 	updates := make([]secondaryIndexRowKey, 0, len(names))
 	for _, name := range names {
 		index := t.Indexes[name]
-		key, err := t.indexKey(index.Columns, row)
+		key, err := t.secondaryKey(nil, index, row, false)
+		if key == nil && err == nil {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("index %q: %w", index.Name, err)
 		}
@@ -551,7 +589,7 @@ func (t *Table) FindSecondaryIndex(columns []string) *SecondaryIndex {
 		return nil
 	}
 	for _, idx := range t.Indexes {
-		if len(idx.Columns) < len(columns) {
+		if idx.Filter != IndexAll || len(idx.Columns) < len(columns) {
 			continue
 		}
 		match := true
@@ -657,16 +695,31 @@ func (t *Table) indexKey(columns []string, row []any) ([]byte, error) {
 }
 
 func (t *Table) indexKeyInto(key []byte, columns []string, row []any) ([]byte, error) {
+	return t.secondaryKey(key, &SecondaryIndex{Columns: columns}, row, false)
+}
+
+// An absent key means the row lies outside the predicate. NULL components
+// participate in normal seeks but never conflict with a UNIQUE constraint.
+func (t *Table) secondaryKey(key []byte, idx *SecondaryIndex, row []any, conflict bool) ([]byte, error) {
+	if idx.Filter == IndexExpression {
+		if ok, err := idx.MatchesPredicate(t, row); err != nil || !ok {
+			return nil, err
+		}
+	}
+	columns := idx.Columns
 	if len(row) < len(columns) {
 		return nil, fmt.Errorf("row has %d values for %d index columns", len(row), len(columns))
 	}
-	for _, column := range columns {
+	for i, column := range columns {
 		pos, err := t.ColIndex(column)
 		if err != nil {
 			return nil, err
 		}
 		if pos >= len(row) {
 			return nil, fmt.Errorf("row lacks indexed column %q", column)
+		}
+		if (i == 0 && idx.Filter != IndexExpression && !idx.Filter.Includes(row[pos])) || (conflict && row[pos] == nil) {
+			return nil, nil
 		}
 		key = appendCanonicalIndexValue(key, row[pos])
 	}
@@ -875,7 +928,7 @@ func materializeSecondaryIndexesForEncode(in map[string]*SecondaryIndex) map[str
 		} else {
 			entries = idx.copyColdEntries()
 		}
-		out[key] = &SecondaryIndex{Name: idx.Name, Columns: append([]string(nil), idx.Columns...), Unique: idx.Unique, Entries: entries}
+		out[key] = &SecondaryIndex{Name: idx.Name, Columns: append([]string(nil), idx.Columns...), Filter: idx.Filter, Predicate: idx.Predicate, Unique: idx.Unique, Entries: entries}
 		idx.mu.RUnlock()
 	}
 	return out
@@ -941,22 +994,45 @@ func (t *Table) buildSecondaryIndex(idx *SecondaryIndex) (*SkipList, error) {
 }
 
 func (t *Table) buildSecondaryIndexAt(idx *SecondaryIndex, positions []int) (*SkipList, error) {
+	var predicate *IndexPredicate
+	if idx.Filter == IndexExpression {
+		var err error
+		predicate, err = idx.CompiledPredicate(t)
+		if err != nil {
+			return nil, err
+		}
+	}
 	fast := NewSkipList()
 	var last [skipListMaxLevel]*skipListNode
 	for i := range last {
 		last[i] = fast.head
 	}
 	ordered := true
+rows:
 	for rowID, row := range t.Rows {
 		if len(row) < len(positions) {
 			return nil, fmt.Errorf("index %q row %d: row has %d values for %d index columns", idx.Name, rowID, len(row), len(positions))
 		}
 		var scratch [128]byte
 		key := scratch[:0]
+		unique := idx.Unique
+		if predicate != nil {
+			match, err := predicate.Test(row)
+			if err != nil {
+				return nil, fmt.Errorf("index %q row %d: %w", idx.Name, rowID, err)
+			}
+			if !match {
+				continue
+			}
+		}
 		for i, pos := range positions {
 			if pos >= len(row) {
 				return nil, fmt.Errorf("index %q row %d: row lacks indexed column %q", idx.Name, rowID, idx.Columns[i])
 			}
+			if i == 0 && idx.Filter != IndexExpression && !idx.Filter.Includes(row[pos]) {
+				continue rows
+			}
+			unique = unique && row[pos] != nil
 			key = appendCanonicalIndexValue(key, row[pos])
 		}
 		// Ordered input can link the new key at each tower's tail.
@@ -971,7 +1047,7 @@ func (t *Table) buildSecondaryIndexAt(idx *SecondaryIndex, positions []int) (*Sk
 				continue
 			}
 			if cmp == 0 {
-				if idx.Unique {
+				if unique {
 					return nil, fmt.Errorf("unique index %q: duplicate key", idx.Name)
 				}
 				previous.rowIDs = append(previous.rowIDs, rowID)
@@ -980,7 +1056,7 @@ func (t *Table) buildSecondaryIndexAt(idx *SecondaryIndex, positions []int) (*Sk
 			}
 			// A large, disordered coordinate index otherwise makes a random
 			// tower traversal per row. Only restart early in a bulk build.
-			if rowID < 64 && len(t.Rows) >= 4096 && len(positions) == 2 &&
+			if idx.Filter == IndexAll && rowID < 64 && len(t.Rows) >= 4096 && len(positions) == 2 &&
 				validNumericKey(key) && validNumericKey(key[numericComponentLen:]) {
 				if sorted, err := t.buildNumericPairs(idx, positions); sorted != nil || err != nil {
 					return sorted, err
@@ -988,7 +1064,7 @@ func (t *Table) buildSecondaryIndexAt(idx *SecondaryIndex, positions []int) (*Sk
 			}
 			ordered = false
 		}
-		if !fast.insert(key, rowID, idx.Unique) {
+		if !fast.insert(key, rowID, unique) {
 			return nil, fmt.Errorf("unique index %q: duplicate key", idx.Name)
 		}
 	}

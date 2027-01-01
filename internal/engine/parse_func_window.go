@@ -125,7 +125,7 @@ func (p *Parser) parseFuncCallWithName(name string) (Expr, error) {
 func (p *Parser) parseFuncSuffix(call *FuncCall) (Expr, error) {
 	if call.Distinct {
 		switch call.Name {
-		case "COUNT", "SUM", "AVG", "MIN", "MAX", "MEDIAN":
+		case "COUNT", "SUM", "AVG", "MIN", "MAX", "MEDIAN", "GROUP_CONCAT":
 		default:
 			return nil, p.errf("DISTINCT is not supported for %s", call.Name)
 		}

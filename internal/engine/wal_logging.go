@@ -13,17 +13,15 @@
 // about it, and DB.HealthCheck() still reported WALActive/AdvancedWALActive
 // as true.
 //
-// walAuto wraps each mutating statement in its own implicit, autocommitted
-// AdvancedWAL transaction (LogBegin before the row loop, LogCommit after)
-// and logs every row change as it happens. maybeLogToWALManager instead
-// diffs the statement's pre-execution snapshot against the now-mutated DB
-// and logs the resulting table-level changes to WALManager, mirroring what
-// internal/driver's commitTx/execStatement already do for driver-mediated
-// access. Both are complete no-ops — zero calls, zero overhead beyond a nil
-// check — when the corresponding WAL isn't attached.
+// Implicit AdvancedWAL transactions start with the first row change.
+// Basic WAL transactions record changes to table versions instead.
 package engine
 
-import "github.com/SimonWaldherr/tinySQL/internal/storage"
+import (
+	"strings"
+
+	"github.com/SimonWaldherr/tinySQL/internal/storage"
+)
 
 // walAuto tracks the AdvancedWAL transaction (if any) for one
 // INSERT/UPDATE/DELETE statement. Its zero value is inert: every method is a
@@ -133,12 +131,8 @@ func beginWALAuto(env ExecEnv, table string) (walAuto, error) {
 		if state.wal == nil {
 			return walAuto{}, nil
 		}
-		if err := state.begin(); err != nil {
-			return walAuto{}, err
-		}
 		return walAuto{
 			wal:            state.wal,
-			txID:           state.txID,
 			table:          table,
 			deferredCommit: true,
 		}, nil
@@ -160,35 +154,43 @@ func (a *walAuto) active() bool {
 
 // startRow marks the attempt before writing. A WAL I/O error may leave bytes
 // on disk even when logging did not return a successful LSN.
-func (a *walAuto) startRow(env ExecEnv) bool {
+func (a *walAuto) startRow(env ExecEnv) (bool, error) {
 	if !a.active() {
-		return false
+		return false, nil
 	}
-	if s := env.statementWAL; s != nil && s.ambient {
-		s.rowAttempted = true
+	if s := env.statementWAL; s != nil {
+		// Defer BEGIN until there is a record to write. An empty implicit
+		// transaction would otherwise force a durable COMMIT on a miss.
+		if err := s.begin(); err != nil {
+			return false, err
+		}
+		a.txID = s.txID
+		if s.ambient {
+			s.rowAttempted = true
+		}
 	}
-	return true
+	return true, nil
 }
 
 func (a *walAuto) logInsert(env ExecEnv, rowIdx int, row []any, cols []storage.Column) error {
-	if !a.startRow(env) {
-		return nil
+	if active, err := a.startRow(env); !active {
+		return err
 	}
 	_, err := a.wal.LogInsert(a.txID, env.tenant, a.table, int64(rowIdx), row, cols)
 	return err
 }
 
 func (a *walAuto) logUpdate(env ExecEnv, rowIdx int, before, after []any, cols []storage.Column) error {
-	if !a.startRow(env) {
-		return nil
+	if active, err := a.startRow(env); !active {
+		return err
 	}
 	_, err := a.wal.LogUpdate(a.txID, env.tenant, a.table, int64(rowIdx), before, after, cols)
 	return err
 }
 
 func (a *walAuto) logDelete(env ExecEnv, rowIdx int, before []any, cols []storage.Column) error {
-	if !a.startRow(env) {
-		return nil
+	if active, err := a.startRow(env); !active {
+		return err
 	}
 	_, err := a.wal.LogDelete(a.txID, env.tenant, a.table, int64(rowIdx), before, cols)
 	return err
@@ -207,35 +209,50 @@ func (a *walAuto) commit() error {
 	return err
 }
 
-// maybeLogToWALManager drives the basic WALManager (ModeWAL) for one
-// successfully completed mutating statement. before is the metadata-only
-// pre-execution image captured by executeStatement (see storage.DB.MetaSnapshot);
-// db is the now-mutated database. It is the single place where a statement
-// reaches WALManager: the SQL driver logs only whole transactions, and a
-// transaction shadow reports no StatementWAL at all, so no change is ever
-// written twice or written before it is committed.
-//
-// Diffing a metadata image rather than the statement's rollback snapshot is
-// what lets DDL be logged: CREATE/DROP TABLE take no rollback snapshot, but
-// they do change the set of tables and their versions.
-//
-// A no-op when no WALManager is this database's responsibility, when there is
-// no pre-image, or when the statement changed no table.
-func maybeLogToWALManager(db *storage.DB, before *storage.DB) error {
-	wal := db.StatementWAL()
-	if wal == nil || before == nil {
-		return nil
+// The same scope check that bounds statement rollback also bounds the
+// basic WAL diff. The content lock keeps the DML target stable. DDL,
+// triggers and cascades still need the complete directory pre-image.
+type basicWALSnapshot struct {
+	wal     *storage.WALManager
+	before  *storage.DB
+	table   *storage.Table
+	version int
+}
+
+func (s *basicWALSnapshot) capture(db *storage.DB, plan *dmlPlan) {
+	s.wal = db.StatementWAL()
+	if s.wal == nil {
+		return // Includes transaction shadows. The driver logs at commit.
 	}
-	changes := storage.CollectWALChanges(before, db)
+	if _, scoped := tableScopedSnapshotTarget(plan); scoped && plan.table != nil {
+		s.table, s.version = plan.table, plan.table.Version
+		return
+	}
+	s.before = db.MetaSnapshot()
+}
+
+func (s *basicWALSnapshot) logChanges(db *storage.DB, tenant string, stmt Statement) error {
+	var changes []storage.WALChange
+	if s.table == nil {
+		changes = storage.CollectWALChanges(s.before, db)
+	} else if s.table.Version != s.version {
+		changes = []storage.WALChange{{Tenant: strings.ToLower(tenant), Name: s.table.Name, Table: s.table}}
+	}
 	if len(changes) == 0 {
 		return nil
 	}
-	needCheckpoint, err := wal.LogTransaction(changes)
+	needCheckpoint, err := s.wal.LogTransaction(changes)
 	if err != nil {
 		return err
 	}
+	// A table image contains the keys but not the index catalog entry.
+	// Keep both together across a restart, even below the WAL size limit.
+	switch stmt.(type) {
+	case *CreateIndex, *DropIndex, *AlterTable, *DropTable:
+		needCheckpoint = true
+	}
 	if needCheckpoint {
-		return wal.Checkpoint(db)
+		return s.wal.Checkpoint(db)
 	}
 	return nil
 }

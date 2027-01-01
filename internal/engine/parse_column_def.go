@@ -164,10 +164,7 @@ func (p *Parser) applyTableLevelKeyConstraint(kind string, constraint storage.Co
 	}
 	cols := table.Cols
 	if len(names) > 1 {
-		if constraint == storage.Unique {
-			return p.errf("composite UNIQUE constraints are not supported: UNIQUE (%s); use CREATE UNIQUE INDEX", strings.Join(names, ", "))
-		}
-		if len(table.CompositePrimaryKey) != 0 {
+		if constraint == storage.PrimaryKey && len(table.CompositePrimaryKey) != 0 {
 			return p.errf("multiple PRIMARY KEY declarations")
 		}
 		positions := make(map[string]int, len(cols))
@@ -178,16 +175,22 @@ func (p *Parser) applyTableLevelKeyConstraint(kind string, constraint storage.Co
 			key := strings.ToLower(name)
 			pos, ok := positions[key]
 			if !ok {
-				return p.errf("PRIMARY KEY (%s): no such column in this table", name)
+				return p.errf("%s (%s): no such column in this table", kind, name)
 			}
 			if pos < 0 {
-				return p.errf("duplicate PRIMARY KEY column %q", name)
+				return p.errf("duplicate %s column %q", kind, name)
 			}
 			positions[key] = -1
-			cols[pos].NotNull = true
+			if constraint == storage.PrimaryKey {
+				cols[pos].NotNull = true
+			}
 			names[i] = cols[pos].Name
 		}
-		table.CompositePrimaryKey = names
+		if constraint == storage.Unique {
+			table.CompositeUnique = append(table.CompositeUnique, names)
+		} else {
+			table.CompositePrimaryKey = names
+		}
 		return nil
 	}
 	for i := range cols {
@@ -429,11 +432,15 @@ func (p *Parser) unsupportedColumnConstraint(colName string) error {
 	return p.errf("unsupported constraint on column %q", colName)
 }
 
-// parseColumnDefault accepts deterministic literal defaults. Dynamic defaults
-// (for example CURRENT_TIMESTAMP) intentionally remain unsupported until they
-// can be represented consistently in snapshots and read-only replicas.
+// Preserve the distinction between the clock and a quoted literal in snapshots.
 func (p *Parser) parseColumnDefault(col *storage.Column) error {
 	p.next() // DEFAULT
+	if p.contextualWord(p.cur, "CURRENT_TIMESTAMP") || p.cur.Typ == tKeyword && p.cur.Val == "CURRENT_TIMESTAMP" {
+		p.next()
+		col.HasDefault, col.DefaultTimestamp = true, true
+		col.DefaultValue = nil
+		return nil
+	}
 	expr, err := p.parseExpr()
 	if err != nil {
 		return err
@@ -443,6 +450,7 @@ func (p *Parser) parseColumnDefault(col *storage.Column) error {
 		return p.errf("DEFAULT for column %q must be a literal", col.Name)
 	}
 	col.HasDefault = true
+	col.DefaultTimestamp = false
 	col.DefaultValue = v
 	return nil
 }

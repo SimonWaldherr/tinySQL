@@ -339,7 +339,7 @@ func simpleTextPointIndex(table *storage.Table, colIndex map[string]int, where E
 		return nil, 0, nil
 	}
 	for _, idx := range table.Indexes {
-		if idx == nil || !idx.Unique || len(idx.Columns) != 1 {
+		if idx == nil || !idx.Filter.Includes(value) || !idx.Unique || len(idx.Columns) != 1 {
 			break
 		}
 		indexedPos, err := table.ColIndex(idx.Columns[0])
@@ -624,6 +624,13 @@ func selectSecondaryIndex(table *storage.Table, colIndex map[string]int, where E
 		if len(candidate) == 0 {
 			continue
 		}
+		if idx.Filter == storage.IndexExpression {
+			if !indexPredicateImplied(where, idx.Predicate) {
+				continue
+			}
+		} else if !idx.Filter.Includes(candidate[0]) {
+			continue
+		}
 		estimate := estimateSecondaryIndexRows(table, idx, len(candidate))
 		if chosen != nil && !preferSecondaryIndex(idx, len(candidate), estimate, chosen, len(values), bestEstimate) {
 			continue
@@ -638,7 +645,7 @@ func selectSecondaryIndex(table *storage.Table, colIndex map[string]int, where E
 	if table.Stats != nil && !table.Stats.Stale && len(table.Rows) > 0 && bestEstimate >= float64(len(table.Rows)) {
 		return nil, nil, false
 	}
-	return chosen, values, totalTerms != len(values)
+	return chosen, values, chosen.Filter == storage.IndexExpression || totalTerms != len(values)
 }
 
 // A nil candidate list means no applicable constraint. An indexed miss

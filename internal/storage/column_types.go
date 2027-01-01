@@ -310,12 +310,13 @@ type Column struct {
 	Affinity SQLiteAffinity
 	// NotNull and default metadata are independent of Constraint because SQL
 	// permits combinations such as "PRIMARY KEY NOT NULL DEFAULT 0".
-	NotNull      bool
-	HasDefault   bool
-	DefaultValue any
-	Constraint   ConstraintType
-	ForeignKey   *ForeignKeyRef // Only used if Constraint == ForeignKey
-	PointerTable string         // Target table for POINTER type
+	NotNull          bool
+	DefaultTimestamp bool
+	HasDefault       bool
+	DefaultValue     any
+	Constraint       ConstraintType
+	ForeignKey       *ForeignKeyRef // Only used if Constraint == ForeignKey
+	PointerTable     string         // Target table for POINTER type
 }
 
 // UUIDToBytes returns a copy of the UUID's 16-byte binary representation.

@@ -123,6 +123,11 @@ NOT IN, including a NULL left operand. Direct `IN (WITH ... SELECT ...)` also
 works. Results are cached only within an execution when the existing subquery
 cache proves it safe.
 
+Scalar, EXISTS and IN subqueries can reference qualified outer columns,
+including through nested SELECTs. Local aliases shadow outer aliases. Bare
+column names stay local. The executor evaluates correlated results for each
+binding and can still reuse independent results within the statement.
+
 AND/OR filters with a subquery fall back to the general evaluator. A simple
 sibling comparison no longer sends an unsupported IN, scalar or EXISTS
 subquery into the raw-row evaluator.
@@ -236,15 +241,19 @@ COMMIT;
   a changed table definition or a dropped and recreated table causes the
   driver to reject the rollback before emitting compensation. The
   transaction remains active. See [Advanced WAL compensation and recovery order](transaction-snapshot-performance.md#advanced-wal-compensation-and-recovery-order).
-- `RowsAffected` for an INSERT still counts the VALUES rows, so a skipped or
-  unchanged conflict is included in the count.
+- For INSERT, `database/sql` reports inserted and updated rows in
+  `RowsAffected`. A skipped conflict or a false update predicate contributes
+  zero. This also applies to tables without generated IDs.
+- [SQLite-compatible writes and migrations](sql-semantics.md#sqlite-compatible-writes-and-migrations)
+  describes the supported index predicates, schema batches and defaults.
 
 ## Important remaining gaps
 
 | Missing operation | Current boundary | Main implementation work |
 | --- | --- | --- |
-| Composite UNIQUE and FOREIGN KEY constraints | Use a separate composite unique index. | Table-level UNIQUE syntax, foreign-key matching and cascades. |
-| Partial indexes and generated columns | Not supported by the schema/parser | Persist predicates/expressions and maintain them on every mutation path. |
+| Composite FOREIGN KEY constraints | Single-column references only | Tuple matching and cascades. |
+| Partial indexes | [Deterministic row predicates](sql-semantics.md) can depend on non-key columns | No subqueries, parameters, user functions or paged_index support. |
+| Generated columns | Unsupported | Materialize the value in application code. |
 | WITH-prefixed UPDATE/DELETE and modifying CTE bodies | SELECT-based CTEs only | DML scope, execution order, RETURNING relations and atomic rollback. |
 
 These larger changes remain explicit gaps; accepting their syntax without

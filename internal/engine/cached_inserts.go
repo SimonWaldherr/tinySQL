@@ -132,9 +132,9 @@ func executeCachedInsert(env ExecEnv, s *Insert) (*ResultSet, error) {
 		row := arena.row(len(target.Cols))
 		if hasDefaults {
 			if defaults != nil {
-				err = applyInsertDefaults(row, target.Cols, defaults)
+				err = applyInsertDefaults(env, row, target.Cols, defaults)
 			} else {
-				err = applyColumnDefaults(row, target.Cols)
+				err = applyColumnDefaults(env, row, target.Cols)
 			}
 			if err != nil {
 				return nil, err

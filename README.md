@@ -124,8 +124,9 @@ internals, compatibility, and workload-specific benchmarks.
 - Use one writer process per database. [Server replicas](docs/cluster.md) are
   asynchronous; sharding, automatic failover, multi-primary writes, and
   distributed transactions are not supported.
-- Composite UNIQUE and FOREIGN KEY constraints, ATTACH/DETACH, VACUUM, partial indexes,
-  generated columns, and data-modifying CTE bodies are not supported. CHECK,
+- Composite FOREIGN KEY constraints, ATTACH/DETACH, VACUUM,
+  generated columns, and data-modifying CTE bodies are not supported. Composite UNIQUE,
+  partial indexes with deterministic row predicates, CHECK,
   `ON CONFLICT (target) DO UPDATE` and SAVEPOINT work, with the limits described
   in [SQL feature gaps](docs/sql-feature-gaps.md#constraints-upserts-and-savepoints).
 - Secondary indexes accelerate equality/prefix seeks and numeric ranges. Use

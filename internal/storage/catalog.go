@@ -323,6 +323,9 @@ type CatalogDependency struct {
 // index definitions for introspection, but the query planner does not consume
 // them yet.
 type CatalogIndex struct {
+	Filter     IndexFilter
+	Predicate  string
+	Directions string // A/D per key for schema reconstruction.
 	// Tenant scopes the index definition to one logical database tenant.
 	// Unlike views and functions, materialized secondary indexes belong to a
 	// physical tenant table, so catalog metadata must never be shared across
@@ -416,6 +419,9 @@ func (c *CatalogManager) RegisterTable(schema, name string, cols []Column) error
 		var defaultValue *string
 		if col.HasDefault {
 			v := catalogDefaultValue(col.DefaultValue)
+			if col.DefaultTimestamp {
+				v = "CURRENT_TIMESTAMP"
+			}
 			defaultValue = &v
 		}
 		catalogCols[i] = CatalogColumn{

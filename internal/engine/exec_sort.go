@@ -18,7 +18,7 @@ func applySortOrder(orderBy []OrderItem, outRows []Row) []Row {
 	if len(orderBy) == 0 || len(outRows) <= 1 {
 		return outRows
 	}
-	if len(orderBy) == 1 {
+	if len(orderBy) == 1 && !orderBy[0].NoCase {
 		return applySortOrderSingle(orderBy[0], outRows)
 	}
 	lcOrdCols := make([]string, len(orderBy))
@@ -144,8 +144,47 @@ func compareOrderedValueRowsStable(orderBy []OrderItem, a, b orderedValueRow) in
 	return a.idx - b.idx
 }
 
+func hasNoCaseOrder(order []OrderItem) bool {
+	for _, o := range order {
+		if o.NoCase {
+			return true
+		}
+	}
+	return false
+}
+
+// SQLite NOCASE folds ASCII only. Preserve all original output bytes.
+func compareNoCase(a, b string) int {
+	for i := 0; i < min(len(a), len(b)); i++ {
+		x, y := a[i], b[i]
+		if x >= 'A' && x <= 'Z' {
+			x += 'a' - 'A'
+		}
+		if y >= 'A' && y <= 'Z' {
+			y += 'a' - 'A'
+		}
+		if x != y {
+			return int(x) - int(y)
+		}
+	}
+	return len(a) - len(b)
+}
 func compareOrderedValueRows(orderBy []OrderItem, a, b orderedValueRow) int {
 	for i, oi := range orderBy {
+		if oi.NoCase {
+			left, lok := a.keys[i].(string)
+			right, rok := b.keys[i].(string)
+			if lok && rok {
+				cmp := compareNoCase(left, right)
+				if oi.Desc {
+					cmp = -cmp
+				}
+				if cmp != 0 {
+					return cmp
+				}
+				continue
+			}
+		}
 		cmp := compareOrderedValueNulls(a.keys[i], b.keys[i], oi.Desc, oi.Nulls)
 		if cmp != 0 {
 			return cmp
@@ -271,7 +310,7 @@ func applySortOrderWithLimit(orderBy []OrderItem, outRows []Row, limit, offset *
 	if len(orderBy) == 0 || len(outRows) <= 1 {
 		return outRows
 	}
-	if len(orderBy) == 1 {
+	if len(orderBy) == 1 && !orderBy[0].NoCase {
 		return applySortOrderWithLimitSingle(orderBy[0], outRows, limit, offset)
 	}
 	if limit != nil && *limit <= 0 {

@@ -55,6 +55,18 @@ func executeExplain(env ExecEnv, s *Explain) (*ResultSet, error) {
 	} else {
 		explainStatement(env, &rows, s.Statement)
 	}
+	if s.QueryPlan {
+		// Preserve tinySQL's plan details. The first step is the statement
+		// root, all other operations are its children in execution order.
+		for i, row := range rows {
+			parent := 1
+			if i == 0 {
+				parent = 0
+			}
+			rows[i] = Row{"id": i + 1, "parent": parent, "notused": 0, "detail": fmt.Sprintf("%s %s", row["operation"], row["detail"])}
+		}
+		return &ResultSet{Cols: []string{"id", "parent", "notused", "detail"}, Rows: rows}, nil
+	}
 	for i, row := range rows {
 		row["step"] = i + 1
 	}

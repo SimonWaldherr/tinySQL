@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
+	"strings"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -32,7 +33,7 @@ func isAggregate(e Expr) bool {
 
 func isAggregateName(name string) bool {
 	switch name {
-	case "COUNT", "SUM", "AVG", "MIN", "MAX", "MEDIAN", "VEC_AVG",
+	case "COUNT", "SUM", "AVG", "MIN", "MAX", "MEDIAN", "GROUP_CONCAT", "VEC_AVG",
 		"MIN_BY", "MAX_BY", "ARG_MIN", "ARG_MAX",
 		"GEO_DISSOLVE", "GEO_UNION_AGG", "ST_UNION", "GEO_BBOX_AGG", "GEO_CENTROID_AGG":
 		return true
@@ -57,6 +58,9 @@ func evalAggregate(env ExecEnv, e Expr, rows []Row) (any, error) {
 	case *InExpr, *BetweenExpr, *LikeExpr, *RegexpExpr:
 		return evalAggregatePredicate(env, e, rows)
 	case *SubqueryExpr, *ExistsExpr:
+		if len(rows) > 0 {
+			return evalExpr(env, e, rows[0])
+		}
 		return evalExpr(env, e, nil)
 	default:
 		if len(rows) == 0 {
@@ -101,6 +105,11 @@ func evalAggregatePredicate(env ExecEnv, e Expr, rows []Row) (any, error) {
 		copy.Expr, copy.Pattern = wrap(ex.Expr), wrap(ex.Pattern)
 		predicate = &copy
 	}
+	// A correlated IN subquery needs the group's binding even though the
+	// left operand has already been wrapped for aggregate evaluation.
+	if len(rows) > 0 {
+		return evalExpr(env, predicate, rows[0])
+	}
 	return evalExpr(env, predicate, nil)
 }
 
@@ -128,6 +137,8 @@ func evalAggregateFuncCall(env ExecEnv, ex *FuncCall, rows []Row) (any, error) {
 		return evalAggregateSumAvg(env, ex, rows)
 	case "MIN", "MAX":
 		return evalAggregateMinMax(env, ex, rows)
+	case "GROUP_CONCAT":
+		return evalGroupConcat(env, ex, rows)
 	case "MEDIAN":
 		return evalAggregateMedian(env, ex, rows)
 	case "MIN_BY", "ARG_MIN":
@@ -306,6 +317,46 @@ func evalAggregateMinMax(env ExecEnv, ex *FuncCall, rows []Row) (any, error) {
 		return nil, nil
 	}
 	return best, nil
+}
+
+func evalGroupConcat(env ExecEnv, ex *FuncCall, rows []Row) (any, error) {
+	if len(ex.Args) != 1 && (len(ex.Args) != 2 || ex.Distinct) {
+		return nil, fmt.Errorf("GROUP_CONCAT expects one value and an optional separator without DISTINCT")
+	}
+	var seen distinctCountSet
+	var buf strings.Builder
+	have := false
+	for _, row := range rows {
+		if err := checkCtx(env.ctx); err != nil {
+			return nil, err
+		}
+		v, err := evalExpr(env, ex.Args[0], row)
+		if err != nil {
+			return nil, err
+		}
+		if isNull(v) || ex.Distinct && !seen.add(v) {
+			continue
+		}
+		if have {
+			if len(ex.Args) == 1 {
+				buf.WriteByte(',')
+			} else {
+				sep, err := evalExpr(env, ex.Args[1], row)
+				if err != nil {
+					return nil, err
+				}
+				if !isNull(sep) {
+					buf.WriteString(fmt.Sprint(sep))
+				}
+			}
+		}
+		have = true
+		buf.WriteString(fmt.Sprint(v))
+	}
+	if !have {
+		return nil, nil
+	}
+	return buf.String(), nil
 }
 
 func evalAggregateMedian(env ExecEnv, ex *FuncCall, rows []Row) (any, error) {

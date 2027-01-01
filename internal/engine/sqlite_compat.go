@@ -107,7 +107,7 @@ func pragmaTableInfo(env ExecEnv, tableName string, includeHidden bool) *ResultS
 		}
 		var defaultValue any
 		if c.HasDefault {
-			defaultValue = sqliteDefaultSQL(c.DefaultValue)
+			defaultValue = sqliteColumnDefaultSQL(c)
 		}
 		row := Row{
 			"cid":        i,
@@ -171,7 +171,7 @@ func pragmaIndexList(env ExecEnv, tableName string) *ResultSet {
 			"name":    idx.Name,
 			"unique":  sqliteBoolInt(idx.Unique),
 			"origin":  "c", // SQLite's marker for CREATE INDEX.
-			"partial": 0,
+			"partial": sqliteBoolInt(idx.Filter != storage.IndexAll),
 		}
 	}
 	return &ResultSet{Cols: cols, Rows: rows}
@@ -407,6 +407,16 @@ func sqliteSchemaRows(env ExecEnv) []Row {
 			rows = append(rows, sqliteSchemaRow("table", schema, name, name, sqliteCreateTableSQL(schema, name, t)))
 		}
 	}
+	for _, idx := range catalog.GetIndexesForTenant(env.tenant) {
+		if env.db.IsRBACEnabled() {
+			user, ok := UserFromContext(env.ctx)
+			schema, table := splitObjectName(idx.Table)
+			if !ok || !catalog.HasPermission(user, storage.PermSelect, schema, table) {
+				continue
+			}
+		}
+		rows = append(rows, sqliteSchemaRow("index", idx.Schema, idx.Name, idx.Table, sqliteCreateIndexSQL(idx)))
+	}
 	for _, v := range views {
 		fullName := catalogDisplayName(v.Schema, v.Name)
 		rows = append(rows, sqliteSchemaRow("view", v.Schema, v.Name, v.Name, "CREATE VIEW "+sqliteIdent(fullName)+" AS "+v.SQLText))
@@ -463,6 +473,42 @@ func sqliteSchemaRow(typ, schema, name, tableName, sql string) Row {
 	}
 }
 
+func sqliteCreateIndexSQL(idx *storage.CatalogIndex) string {
+	var b strings.Builder
+	b.WriteString("CREATE ")
+	if idx.Unique {
+		b.WriteString("UNIQUE ")
+	}
+	b.WriteString("INDEX ")
+	writeSQLiteIdent(&b, idx.Name)
+	b.WriteString(" ON ")
+	writeSQLiteIdent(&b, idx.Table)
+	b.WriteByte('(')
+	for i, c := range idx.Columns {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		writeSQLiteIdent(&b, c)
+		if i < len(idx.Directions) && idx.Directions[i] == 'D' {
+			b.WriteString(" DESC")
+		}
+	}
+	b.WriteByte(')')
+	if idx.Filter == storage.IndexExpression {
+		b.WriteString(" WHERE ")
+		b.WriteString(idx.Predicate)
+	} else if idx.Filter != storage.IndexAll && len(idx.Columns) > 0 {
+		b.WriteString(" WHERE ")
+		writeSQLiteIdent(&b, idx.Columns[0])
+		if idx.Filter == storage.IndexNotNull {
+			b.WriteString(" IS NOT NULL")
+		} else {
+			b.WriteString(" != ''")
+		}
+	}
+	return b.String()
+}
+
 func sqliteCreateTableSQL(schema, name string, t *storage.Table) string {
 	// Build directly instead of allocating one intermediate string per column
 	// and a parts slice solely for strings.Join. sqlite_schema is commonly
@@ -506,8 +552,22 @@ func sqliteCreateTableSQL(schema, name string, t *storage.Table) string {
 		}
 		if c.HasDefault {
 			b.WriteString(" DEFAULT ")
-			b.WriteString(sqliteDefaultSQL(c.DefaultValue))
+			b.WriteString(sqliteColumnDefaultSQL(c))
 		}
+	}
+	for i := 0; i < len(t.Indexes); i++ {
+		idx := t.Indexes[fmt.Sprintf("%s%d", compositeUniquePrefix, i)]
+		if idx == nil {
+			break
+		}
+		b.WriteString(", UNIQUE (")
+		for j, col := range idx.Columns {
+			if j > 0 {
+				b.WriteString(", ")
+			}
+			writeSQLiteIdent(&b, col)
+		}
+		b.WriteByte(')')
 	}
 	if key := compositePrimaryKey(t); len(key) != 0 {
 		b.WriteString(", PRIMARY KEY (")
@@ -523,6 +583,12 @@ func sqliteCreateTableSQL(schema, name string, t *storage.Table) string {
 	return b.String()
 }
 
+func sqliteColumnDefaultSQL(c storage.Column) string {
+	if c.DefaultTimestamp {
+		return "CURRENT_TIMESTAMP"
+	}
+	return sqliteDefaultSQL(c.DefaultValue)
+}
 func sqliteDefaultSQL(v any) string {
 	switch x := v.(type) {
 	case nil:

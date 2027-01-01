@@ -342,6 +342,14 @@ func secondaryIndexNamesForUpdate(table *storage.Table, sets []simpleUpdateSet) 
 	names := make([]string, 0, len(table.Indexes))
 	for name, index := range table.Indexes {
 		touches := false
+		if index.Filter == storage.IndexExpression {
+			for _, set := range sets {
+				if index.PredicateUses(table, table.Cols[set.col].Name) {
+					touches = true
+					break
+				}
+			}
+		}
 		for _, column := range index.Columns {
 			col, err := table.ColIndex(column)
 			if err != nil {

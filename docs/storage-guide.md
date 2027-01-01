@@ -462,6 +462,19 @@ knobs, not alternative backends:
   the filesystem and hardware write cache, same distinction as SQLite's
   `synchronous` pragma (though the exact levels don't map 1:1 — see the
   driver's DSN option table above).
+  Each changed autocommit waits for its WAL flush. Checkpoint and close
+  reuse a successful flush only while the same log remains unchanged.
+  A write, rotation or failed sync requires a fresh barrier.
+  Advanced WAL starts an implicit transaction at the first row record,
+  so a missed DELETE produces no empty commit.
+  A single-row UPSERT with identical stored values can avoid logging
+  while preserving validation, matched counts and direct RETURNING.
+  Trigger, cascade, auto-increment and transaction-shadow paths retain
+  their normal handling, including conflict detection.
+  To measure real file-backed operations, run
+  `go test ./internal/driver -run '^$' -bench '^BenchmarkWALSingleWrite' -benchmem -benchtime=30x -count=3`.
+  Compare changed writes separately from repeated values and misses.
+  InsertWide includes 64 unrelated tables.
 - **`checkpoint_every` / `checkpoint_interval` / `checkpoint_max_bytes`** —
   how often a WAL mode folds its log into a fresh snapshot. Tuning, not a
   mode choice.

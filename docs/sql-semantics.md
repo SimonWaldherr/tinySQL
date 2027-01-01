@@ -31,8 +31,86 @@ INSERT INTO tiles VALUES (8, 120, 71, X'01')
 ```
 
 `PRAGMA table_info(tiles)` reports the one-based position of each key
-column in `pk`. Use `CREATE UNIQUE INDEX` for additional composite unique
-constraints. Generated IDs require a single integer key.
+column in `pk`. Use `UNIQUE(a,b)` in the table definition or create a
+separate unique index. A NULL in any component permits repeated tuples
+under UNIQUE. Generated IDs require a single integer key.
+
+## SQLite-compatible writes and migrations
+
+```sql
+CREATE TABLE events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant TEXT NOT NULL, token TEXT, external_id TEXT,
+    created DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(tenant, external_id)
+);
+CREATE UNIQUE INDEX retry_token ON events(token) WHERE token != '';
+INSERT INTO events(tenant,token) VALUES ('east','request-1')
+    ON CONFLICT(token) WHERE token != '' DO NOTHING;
+```
+
+- A partial index stores only rows where its predicate is TRUE. Both FALSE
+  and NULL exclude the row. Conditions can use any column in the same row,
+  comparisons, arithmetic, boolean operators, CASE, IS NULL, IN lists,
+  BETWEEN and LIKE. Supported scalar functions include LOWER, UPPER,
+  LENGTH, TRIM, ABS, NULLIF, IFNULL and COALESCE. Parameters, subqueries,
+  aggregates, window functions and nondeterministic calls are rejected.
+  Drop the index before renaming a column used in its predicate.
+- Use the same parsed predicate on an explicit conflict target. A leading
+  key equality can prove `IS NOT NULL`, `!= ''` or `<> ''` directly.
+  For other predicates, the planner looks for matching AND terms in the
+  query before using a partial index. An unproved match falls back to
+  other access paths. The `paged_index` format rejects partial indexes.
+  ASC and DESC in index definitions are metadata. Use ORDER BY for output.
+- `INSERT OR IGNORE` skips duplicate keys, failed CHECKs and required NULL
+  values. Type conversion and foreign key errors still fail the statement.
+  Use either OR IGNORE or ON CONFLICT in a statement. For an update-only
+  upsert use RETURNING to obtain the existing key.
+- `DEFAULT CURRENT_TIMESTAMP` uses the statement clock in UTC at second
+  precision. The quoted string stays literal. DATETIME columns accept
+  RFC3339 timestamps for Go time.Time round trips. An ALTER TABLE ADD COLUMN
+  backfills prior rows with the default. Duplicate names return an error
+  containing `duplicate column`.
+- The Go driver's parameter-free Exec accepts a sequence of ordinary
+  CREATE TABLE and CREATE INDEX statements. It parses the complete batch
+  first and wraps it in a transaction in autocommit mode. Inside an existing
+  transaction the caller controls rollback. Mixed DDL and DML batches are
+  rejected. The single-statement parser remains strict.
+- Inspect defaults with PRAGMA table_info and filters with PRAGMA index_list
+  and sqlite_schema. Table-level tuple constraints use internal indexes.
+  SQL aggregates support GROUP_CONCAT(DISTINCT value). ORDER BY ... COLLATE
+  NOCASE folds ASCII letters only.
+- Native BLOB columns require bytes or a blob literal such as `X'5b5d'`.
+  Declare a sequence explicitly for stable insertion order. Do not rely on
+  SQLite's hidden rowid or PRAGMA write settings.
+  These SQL features do not convert SQLite database files.
+
+### Correlated queries and plans
+
+```sql
+CREATE UNIQUE INDEX current_event ON events(tenant, token)
+    WHERE external_id IS NULL AND token != '';
+EXPLAIN QUERY PLAN SELECT seq FROM events
+    WHERE tenant = 'east' AND token = 'request-1'
+      AND external_id IS NULL AND token != '';
+SELECT e.seq,
+       (SELECT COUNT(*) FROM events p
+        WHERE p.tenant = e.tenant AND p.seq < e.seq) AS earlier
+FROM events e;
+```
+
+Use explicit outer aliases in scalar, EXISTS and IN subqueries. A local
+alias shadows an outer alias and bare column names stay local. Correlated
+results are never reused for another outer row.
+
+`EXPLAIN QUERY PLAN` accepts SELECT, INSERT, UPDATE and DELETE without
+executing the statement. It returns `id`, `parent`, `notused` and `detail`.
+The statement root has parent 0. Its children describe tinySQL operations
+in plan order. Text and plan shape are engine-specific. `EXPLAIN ANALYZE`
+still executes the statement.
+
+Run `go test -race ./driver -run '^TestCompatibility'` for duplicate writes,
+rollback, concurrent creation, catalog recovery and file reopen coverage.
 
 ## Ordered UPSERT targets
 

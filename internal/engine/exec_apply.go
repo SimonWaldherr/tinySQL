@@ -9,10 +9,11 @@ import (
 )
 
 type applyRowScope struct {
-	row          Row
-	parent       *applyRowScope
-	lookupSelect *Select
-	lookupRows   []Row
+	qualifiedOnly bool // ordinary correlated subqueries require an explicit qualifier
+	row           Row
+	parent        *applyRowScope
+	lookupSelect  *Select
+	lookupRows    []Row
 }
 
 func lookupApplyColumn(env ExecEnv, key string) (any, bool) {
@@ -29,6 +30,9 @@ func lookupApplyColumn(env ExecEnv, key string) (any, bool) {
 		}
 	}
 	for scope := env.applyOuter; scope != nil; scope = scope.parent {
+		if dot < 0 && scope.qualifiedOnly {
+			continue
+		}
 		if value, ok := scope.row[key]; ok {
 			return value, true
 		}

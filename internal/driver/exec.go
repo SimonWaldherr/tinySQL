@@ -46,7 +46,38 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	if err != nil {
 		return nil, err
 	}
+	if len(args) == 0 && strings.Contains(sqlStr, ";") {
+		p := engine.NewParser(sqlStr)
+		if word, _ := p.LeadingKeywords(); word == "CREATE" {
+			if batch, err := p.ParseSchemaBatch(); err == nil && len(batch) > 1 {
+				return c.execSchemaBatch(ctx, batch)
+			}
+		}
+	}
 	return c.execSQL(ctx, sqlStr)
+}
+
+// Publish all objects together in autocommit. In an explicit transaction
+// transaction control remains entirely with the caller.
+func (c *conn) execSchemaBatch(ctx context.Context, batch []engine.Statement) (driver.Result, error) {
+	own := !c.inTx
+	if own {
+		if _, err := c.BeginTx(ctx, driver.TxOptions{}); err != nil {
+			return nil, err
+		}
+		defer c.discardOpenTx()
+	}
+	for _, stmt := range batch {
+		if _, err := c.execStatement(ctx, stmt); err != nil {
+			return nil, err
+		}
+	}
+	if own {
+		if err := c.commitTx(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return driver.RowsAffected(0), nil
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
@@ -672,7 +703,7 @@ func (c *conn) execStatement(ctx context.Context, st engine.Statement) (driver.R
 		if err != nil {
 			return nil, err
 		}
-		// An ordinary INSERT keeps its existing count from the VALUES list.
+		// Conflict handling and INSERT SELECT need the executed count.
 		// Cached commands report their actual staged, flushed, or discarded rows.
 		switch s := st.(type) {
 		case *engine.Insert:
@@ -685,6 +716,9 @@ func (c *conn) execStatement(ctx context.Context, st engine.Statement) (driver.R
 					return driver.RowsAffected(count), nil
 				}
 				return insertResult{id: rs.Insert.LastID, affected: count}, nil
+			}
+			if rs != nil {
+				return driver.RowsAffected(int64(rs.InsertCount())), nil
 			}
 			return driver.RowsAffected(int64(len(s.Rows))), nil
 		case *engine.FlushInserts:

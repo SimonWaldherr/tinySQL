@@ -1421,7 +1421,7 @@ func (t *Table) AddColumn(col Column) error {
 	}
 	positions, auto := t.columnIndex()
 	if _, exists := positions[key]; exists {
-		return fmt.Errorf("column %q already exists on table %q", col.Name, t.Name)
+		return fmt.Errorf("duplicate column name: column %q already exists on table %q", col.Name, t.Name)
 	}
 	// A shared block would keep a deleted row's BLOBs, vectors or JSON
 	// alive as long as any neighbour survives. Allocate those rows singly.
@@ -1474,7 +1474,12 @@ func (t *Table) RenameColumn(from, to string) error {
 		return fmt.Errorf("unknown column %q on table %q", from, t.Name)
 	}
 	if existing, exists := positions[toKey]; exists && existing != columnIdx {
-		return fmt.Errorf("column %q already exists on table %q", to, t.Name)
+		return fmt.Errorf("duplicate column name: column %q already exists on table %q", to, t.Name)
+	}
+	for _, idx := range t.Indexes {
+		if idx.PredicateUses(t, from) {
+			return fmt.Errorf("drop partial index %q before renaming column %q used in its predicate", idx.Name, from)
+		}
 	}
 	t.prepareSchemaEdit(positions, auto, false)
 	t.Cols[columnIdx].Name = to

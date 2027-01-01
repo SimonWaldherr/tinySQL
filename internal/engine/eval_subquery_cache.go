@@ -80,6 +80,25 @@ func releaseSubqueryResultCache(c *subqueryResultCache) {
 	subqueryCachePool.Put(c)
 }
 
+// Keep correlation bindings on the execution stack, never on a shared AST.
+// APPLY already implements lexical shadowing and excludes outer names from
+// SELECT *. Only qualified references may cross a scalar subquery boundary.
+func subqueryScope(env ExecEnv, node Expr, sel *Select, row Row) ExecEnv {
+	if len(row) == 0 {
+		return env
+	}
+	if env.subqueryCache != nil && env.triggerRow == nil {
+		if !env.subqueryCache.entry(node, sel).correlated {
+			return env
+		}
+	} else if !isSelectCorrelated(sel) {
+		return env
+	}
+	env.applyOuter = &applyRowScope{row: row, parent: env.applyOuter, qualifiedOnly: true}
+	env.cteRowCache = nil
+	return env
+}
+
 // evalCachedSubquery runs sel -- the SELECT owned by node, an *ExistsExpr or
 // *SubqueryExpr -- and returns its ResultSet, executing it only once per
 // statement execution for nodes proven safe to cache and re-executing on

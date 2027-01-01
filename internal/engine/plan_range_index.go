@@ -299,7 +299,10 @@ func sortedIndexNames(table *storage.Table) []string {
 }
 
 func appendIndexNames(names []string, table *storage.Table) []string {
-	for name := range table.Indexes {
+	for name, idx := range table.Indexes {
+		if idx.Filter != storage.IndexAll {
+			continue
+		}
 		names = append(names, name)
 	}
 	// Deterministic index choice for a given shape, matching selectSecondaryIndex.

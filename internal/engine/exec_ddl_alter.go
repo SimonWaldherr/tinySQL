@@ -15,6 +15,27 @@ func executeAlterTable(env ExecEnv, s *AlterTable) (*ResultSet, error) {
 	}
 
 	if s.AddColumn != nil {
+		if _, err := t.ColIndex(s.AddColumn.Name); err == nil {
+			return nil, fmt.Errorf("duplicate column name: column %q already exists on table %q", s.AddColumn.Name, t.Name)
+		}
+		var fill any
+		if len(t.Rows) > 0 {
+			if s.AddColumn.HasDefault {
+				fill, err = coerceColumnDefault(env, *s.AddColumn)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if fill == nil && s.AddColumn.NotNull {
+				return nil, fmt.Errorf("cannot add NOT NULL column %q without a non-null default", s.AddColumn.Name)
+			}
+			if fill != nil && (s.AddColumn.Constraint == storage.Unique || s.AddColumn.Constraint == storage.PrimaryKey) && len(t.Rows) > 1 {
+				return nil, fmt.Errorf("default violates uniqueness of %q", s.AddColumn.Name)
+			}
+			if fill != nil && s.AddColumn.ForeignKey != nil {
+				return nil, fmt.Errorf("cannot backfill a foreign key with a non-null default")
+			}
+		}
 		if s.AddColumn.Constraint == storage.PrimaryKey && len(compositePrimaryKey(t)) != 0 {
 			return nil, fmt.Errorf("multiple PRIMARY KEY declarations")
 		}
@@ -28,7 +49,7 @@ func executeAlterTable(env ExecEnv, s *AlterTable) (*ResultSet, error) {
 			rowBuf := make([]any, len(nextCols))
 			for _, row := range t.Rows {
 				copy(rowBuf, row)
-				rowBuf[len(nextCols)-1] = nil
+				rowBuf[len(nextCols)-1] = fill
 				if err := validateCheckConstraints(env, tmpTable, rowBuf); err != nil {
 					return nil, err
 				}
@@ -41,6 +62,11 @@ func executeAlterTable(env ExecEnv, s *AlterTable) (*ResultSet, error) {
 		// mutates anything, and backfills existing rows. See its doc comment.
 		if err := t.AddColumn(*s.AddColumn); err != nil {
 			return nil, err
+		}
+		if fill != nil {
+			for _, row := range t.Rows {
+				row[len(row)-1] = storage.CloneRowCell(fill)
+			}
 		}
 		if len(s.AddChecks) > 0 {
 			t.CheckConstraints = append(t.CheckConstraints, s.AddChecks...)

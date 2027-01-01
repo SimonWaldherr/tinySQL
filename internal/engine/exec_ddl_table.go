@@ -11,6 +11,7 @@ import (
 // A table-local index persists both the tuple and its declared order. The
 // NUL prefix separates it from ordinary SQL identifiers. Like other constraint
 // indexes it has no catalog entry, so DROP INDEX cannot remove it.
+const compositeUniquePrefix = "\x00unique_"
 const compositePrimaryIndex = "\x00primary_key"
 
 func compositePrimaryKey(t *storage.Table) []string {
@@ -54,6 +55,11 @@ func executeCreateTable(env ExecEnv, s *CreateTable) (*ResultSet, error) {
 		t.CheckConstraints = storage.CloneCheckConstraints(s.CheckConstraints)
 		if len(s.CompositePrimaryKey) != 0 {
 			if err := t.CreateSecondaryIndex(compositePrimaryIndex, s.CompositePrimaryKey, true); err != nil {
+				return nil, err
+			}
+		}
+		for i, key := range s.CompositeUnique {
+			if err := t.CreateSecondaryIndex(fmt.Sprintf("%s%d", compositeUniquePrefix, i), key, true); err != nil {
 				return nil, err
 			}
 		}
@@ -135,7 +141,7 @@ func executeCreateIndex(env ExecEnv, s *CreateIndex) (*ResultSet, error) {
 		}
 	}
 	schema, name := splitObjectName(s.Name)
-	if strings.EqualFold(name, compositePrimaryIndex) {
+	if strings.HasPrefix(name, "\x00") {
 		return nil, fmt.Errorf("reserved index name %q", name)
 	}
 	if _, exists := env.db.Catalog().GetIndexForTenant(env.tenant, schema, name); exists {
@@ -153,10 +159,18 @@ func executeCreateIndex(env ExecEnv, s *CreateIndex) (*ResultSet, error) {
 			return nil, err
 		}
 	}
-	if err := t.CreateSecondaryIndex(name, s.Columns, s.Unique); err != nil {
+	if s.Filter != storage.IndexAll && env.db.StorageMode() == storage.ModePagedIndex {
+		return nil, fmt.Errorf("partial indexes are not supported by paged_index")
+	}
+	if err := t.CreateFilteredIndex(name, s.Columns, s.Unique, s.Filter, s.Predicate); err != nil {
 		return nil, err
 	}
-	if err := env.db.Catalog().RegisterIndexForTenant(env.tenant, &storage.CatalogIndex{Tenant: env.tenant, Schema: schema, Name: name, Table: s.Table, Columns: append([]string(nil), s.Columns...), Unique: s.Unique, CreatedAt: time.Now()}); err != nil {
+	entry := &storage.CatalogIndex{
+		Tenant: env.tenant, Schema: schema, Name: name, Table: s.Table,
+		Columns: append([]string(nil), s.Columns...), Unique: s.Unique,
+		Filter: s.Filter, Predicate: s.Predicate, Directions: s.Directions, CreatedAt: time.Now(),
+	}
+	if err := env.db.Catalog().RegisterIndexForTenant(env.tenant, entry); err != nil {
 		t.DropSecondaryIndex(name)
 		return nil, err
 	}

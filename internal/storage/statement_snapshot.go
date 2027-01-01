@@ -683,8 +683,8 @@ func removeAppendedIndexEntries(table *Table, rowCount int) {
 		// the whole statement.
 		fast := idx.hydrateForWrite()
 		for i, row := range appended {
-			key, err := table.indexKey(idx.Columns, row)
-			if err != nil {
+			key, err := table.secondaryKey(nil, idx, row, false)
+			if err != nil || key == nil {
 				// The row was never actually indexed under a key that no
 				// longer resolves (e.g. a column dropped mid-rollback is not
 				// a real scenario here, but indexKey's contract already

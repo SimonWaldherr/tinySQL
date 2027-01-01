@@ -491,7 +491,7 @@ func (p *Parser) parseRequiredAlias(asMsg, missingMsg string) (string, error) {
 
 func (p *Parser) parseOptionalAlias(defaultAlias, asMsg string) (string, error) {
 	alias := defaultAlias
-	if p.startsUnpivot() {
+	if p.startsUnpivot() || p.startsInnerJoin() {
 		return alias, nil
 	}
 	if p.cur.Typ == tKeyword && p.cur.Val == "AS" {
@@ -509,8 +509,14 @@ func (p *Parser) parseOptionalAlias(defaultAlias, asMsg string) (string, error) 
 	return alias, nil
 }
 
+func (p *Parser) startsInnerJoin() bool {
+	return p.contextualWord(p.cur, "INNER") && p.peek.Typ == tKeyword && p.peek.Val == "JOIN"
+}
 func (p *Parser) parseJoinClauses(sel *Select) error {
-	for p.cur.Typ == tKeyword {
+	for p.cur.Typ == tKeyword || p.startsInnerJoin() {
+		if p.startsInnerJoin() {
+			p.next()
+		}
 		var joinType JoinType
 		switch p.cur.Val {
 		case "JOIN":
@@ -661,7 +667,15 @@ func (p *Parser) parseOrderByClause(sel *Select) error {
 					return err
 				}
 			}
-			item, err := p.parseOrderDirection(OrderItem{Col: col})
+			item := OrderItem{Col: col}
+			if p.constraintWord() == "COLLATE" {
+				p.next()
+				if !strings.EqualFold(p.parseIdentLike(), "NOCASE") {
+					return p.errf("ORDER BY supports only COLLATE NOCASE")
+				}
+				item.NoCase = true
+			}
+			item, err := p.parseOrderDirection(item)
 			if err != nil {
 				return err
 			}

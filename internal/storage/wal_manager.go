@@ -311,7 +311,7 @@ func (w *WALManager) Close() error {
 		err = w.writer.Flush()
 	}
 	if w.file != nil {
-		err = errors.Join(err, syncWALFile(w.file, w.syncMode), w.file.Close())
+		err = errors.Join(err, w.bytes.syncFile(w.file, w.syncMode), w.file.Close())
 	}
 	w.closed = true
 	w.file = nil
@@ -334,7 +334,7 @@ func (w *WALManager) flushSync() error {
 		}
 	}
 	if w.file != nil {
-		if err := syncWALFile(w.file, w.syncMode); err != nil {
+		if err := w.bytes.syncFile(w.file, w.syncMode); err != nil {
 			return err
 		}
 	}
@@ -607,11 +607,30 @@ func (c *countingReader) ReadByte() (byte, error) {
 // countingWriter tracks the number of bytes written through it. Used to
 // bound WAL file growth without stat() calls on the hot path.
 type countingWriter struct {
-	w io.Writer
-	n int64
+	w      io.Writer
+	n      int64
+	synced bool
+}
+
+// Both WALs flush their buffer through this writer under the WAL lock.
+// Only a successful barrier covers the current contents. Every rotation
+// installs a fresh writer, including after a checkpoint truncates the log.
+func (c *countingWriter) syncFile(file *os.File, mode WALSyncMode) error {
+	if c == nil || c.w != file {
+		return syncWALFile(file, mode)
+	}
+	if c.synced {
+		return nil
+	}
+	if err := syncWALFile(file, mode); err != nil {
+		return err
+	}
+	c.synced = true
+	return nil
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
+	c.synced = false
 	n, err := c.w.Write(p)
 	c.n += int64(n)
 	return n, err

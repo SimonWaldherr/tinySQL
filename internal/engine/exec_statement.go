@@ -155,15 +155,6 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 		detachStreamSnapshotsForWrite(db, tenant, stmt)
 	}
 
-	// walBefore is the pre-image WALManager logging diffs against. It is taken
-	// for every mutating statement, not just DML, so that CREATE/DROP/ALTER
-	// TABLE are logged too — a schema change that never reaches the log is
-	// replayed onto a database that no longer has the table.
-	var walBefore *storage.DB
-	if !readOnly && db.StatementWAL() != nil {
-		walBefore = db.MetaSnapshot()
-	}
-
 	var plan *dmlPlan
 	var singleInsert *singleInsertExecution
 	if !readOnly {
@@ -218,6 +209,11 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 		}
 	}
 
+	var basicWAL basicWALSnapshot
+	if !readOnly {
+		basicWAL.capture(db, plan)
+	}
+
 	var appendOnlySnapshot storage.StatementSnapshot
 	var snapshot *storage.StatementSnapshot
 	switch {
@@ -251,7 +247,7 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 			recordAudit(ctx, db, tenant, auditStmt, snapshotErr)
 			return nil, snapshotErr
 		}
-	case walBefore != nil:
+	case basicWAL.wal != nil:
 		// A statement that will be written to the WAL needs a rollback point
 		// even when it is not DML: if the log append fails, the change must not
 		// remain in memory, or this process would keep serving a table that
@@ -325,7 +321,7 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 		env.sequenceCursor = output.cursor
 	}
 	var columnarHandled bool
-	if columns != nil {
+	if columns != nil && !hasNoCaseOrder(stmt.(*Select).OrderBy) {
 		selectStmt := stmt.(*Select)
 		columnarHandled, err = executeSimpleColumnarSelect(env, selectStmt, columns)
 		if !columnarHandled && err == nil {
@@ -347,8 +343,8 @@ func executeStatementGuarded(ctx context.Context, db *storage.DB, tenant string,
 	if err == nil {
 		err = statementWAL.commit()
 	}
-	if err == nil {
-		err = maybeLogToWALManager(db, walBefore)
+	if err == nil && basicWAL.wal != nil {
+		err = basicWAL.logChanges(db, tenant, stmt)
 	}
 	if err == nil && flush != nil {
 		db.DiscardStagedInserts(tenant, flush.Table, stageOwner)
@@ -479,6 +475,7 @@ type dmlPlan struct {
 	// A triggerless single-row UPSERT can append or replace one row. The
 	// conflict handler records the old row once it knows which was chosen.
 	singleUpsertSnapshot *storage.StatementSnapshot
+	unchangedUpsert      bool
 
 	// Checking tenantFK can load schemas from a persistent backend.
 	// tenantFKKnown is false when the statement shape never asks for it.

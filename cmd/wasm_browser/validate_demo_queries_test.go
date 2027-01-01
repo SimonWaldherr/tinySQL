@@ -81,10 +81,10 @@ var demoQueries = map[string]string{
 	"having_clause":   "SELECT u.name, COUNT(o.id) AS order_count, SUM(o.amount) AS total_spent FROM users u JOIN orders o ON u.id = o.user_id GROUP BY u.id, u.name HAVING COUNT(o.id) > 1 ORDER BY order_count DESC",
 
 	// Subqueries & Advanced
-	"subquery_avg": "SELECT id, user_id, amount, status FROM orders WHERE amount > (SELECT AVG(amount) FROM orders WHERE status = 'PAID') ORDER BY amount DESC",
-	"in_subquery":  "SELECT name, email FROM users WHERE active = TRUE AND id IN (SELECT DISTINCT user_id FROM orders WHERE status = 'PAID') ORDER BY name",
-	// "exists_clause":     "SELECT u.name, u.email FROM users u WHERE EXISTS (SELECT 1 FROM events e WHERE e.user_id = u.id) ORDER BY u.name", // NOT SUPPORTED YET
-	// "correlated_subquery": "SELECT u.name, o.id, o.amount, o.status FROM users u JOIN orders o ON u.id = o.user_id WHERE o.id = (SELECT MIN(id) FROM orders o2 WHERE o2.user_id = u.id) ORDER BY o.amount DESC", // SUBQUERY IN WHERE NOT SUPPORTED
+	"subquery_avg":        "SELECT id, user_id, amount, status FROM orders WHERE amount > (SELECT AVG(amount) FROM orders WHERE status = 'PAID') ORDER BY amount DESC",
+	"in_subquery":         "SELECT name, email FROM users WHERE active = TRUE AND id IN (SELECT DISTINCT user_id FROM orders WHERE status = 'PAID') ORDER BY name",
+	"exists_clause":       "SELECT u.name, u.email FROM users u WHERE EXISTS (SELECT 1 FROM events e WHERE e.user_id = u.id) ORDER BY u.name",
+	"correlated_subquery": "SELECT u.name, o.id, o.amount, o.status FROM users u JOIN orders o ON u.id = o.user_id WHERE o.id = (SELECT MIN(id) FROM orders o2 WHERE o2.user_id = u.id) ORDER BY o.amount DESC",
 
 	// Filtering & Conditions
 	"null_handling": "SELECT name, CASE WHEN email IS NULL THEN 'Keine Email' ELSE email END AS email_status, active FROM users WHERE email IS NULL OR email = '' ORDER BY name",
@@ -170,10 +170,10 @@ func TestProblematicQueries(t *testing.T) {
 			reason:      "Scalar subquery in WHERE should work",
 		},
 		{
-			name:        "EXISTS clause",
-			sql:         "SELECT name FROM users u WHERE EXISTS (SELECT 1 FROM events e WHERE e.user_id = u.id)",
-			expectError: true, // EXISTS not supported yet
-			reason:      "EXISTS clause not implemented",
+			name:      "EXISTS clause",
+			sql:       "SELECT name FROM users u WHERE EXISTS (SELECT 1 FROM events e WHERE e.user_id = u.id) ORDER BY u.name",
+			wantNames: []string{"Alice", "Bob"},
+			reason:    "EXISTS should resolve the current outer user",
 		},
 		{
 			name:        "IN with subquery",

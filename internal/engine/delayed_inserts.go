@@ -27,6 +27,7 @@ type delayedInsertPayload struct {
 	Schema              []storage.Column
 	Values              [][]any
 	OnConflictDoNothing bool
+	Ignore              bool
 }
 
 func init() {
@@ -136,7 +137,7 @@ func enqueueDelayedInsert(pc ProcedureContext, args []any) (*ResultSet, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := delayedInsertPayload{Version: 1, Table: insert.Table, Columns: insert.Cols, Schema: target.Cols, OnConflictDoNothing: insert.OnConflictDoNothing}
+	p := delayedInsertPayload{Version: 1, Table: insert.Table, Columns: insert.Cols, Schema: target.Cols, OnConflictDoNothing: insert.OnConflictDoNothing, Ignore: insert.Ignore}
 	rows := insertRowSource{values: insert.Rows}
 	if insert.Select != nil {
 		rs, err := pc.Execute(insert.Select)
@@ -267,7 +268,7 @@ func flushDelayedInserts(pc ProcedureContext, args []any) (*ResultSet, error) {
 		if !reflect.DeepEqual(target.Cols, p.Schema) {
 			return nil, fmt.Errorf("delayed insert %v: target schema changed", job[0])
 		}
-		insert := &Insert{Table: p.Table, Cols: p.Columns, OnConflictDoNothing: p.OnConflictDoNothing}
+		insert := &Insert{Table: p.Table, Cols: p.Columns, OnConflictDoNothing: p.OnConflictDoNothing, Ignore: p.Ignore}
 		for _, values := range p.Values {
 			row := make([]Expr, len(values))
 			for i, v := range values {

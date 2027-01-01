@@ -165,7 +165,7 @@ func selectLiteralIndexRows(ctx context.Context, table *storage.Table, pos int, 
 	}
 	var idx *storage.SecondaryIndex
 	for _, candidate := range table.Indexes {
-		if candidate == nil || len(candidate.Columns) != 1 {
+		if candidate == nil || candidate.Filter != storage.IndexAll || len(candidate.Columns) != 1 {
 			continue
 		}
 		if col, err := table.ColIndex(candidate.Columns[0]); err == nil && col == pos &&

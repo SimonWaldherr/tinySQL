@@ -42,11 +42,11 @@ func evalExpr(env ExecEnv, e Expr, row Row) (any, error) {
 	case *BetweenExpr:
 		return evalBetween(env, ex, row)
 	case *ExistsExpr:
-		return evalExistsExpr(env, ex)
+		return evalExistsExpr(subqueryScope(env, ex, ex.Select, row), ex)
 	case *CaseExpr:
 		return evalCaseExpr(env, ex, row)
 	case *SubqueryExpr:
-		return evalSubqueryExpr(env, ex)
+		return evalSubqueryExpr(subqueryScope(env, ex, ex.Select, row), ex)
 	}
 	return nil, fmt.Errorf("unknown expression")
 }
@@ -175,7 +175,7 @@ func evalIn(env ExecEnv, ex *InExpr, row Row) (any, error) {
 	}
 	if ex.Subquery && len(ex.Values) == 1 {
 		if subquery, ok := ex.Values[0].(*SubqueryExpr); ok {
-			return evalInSubquery(env, val, ex, subquery)
+			return evalInSubquery(subqueryScope(env, ex, subquery.Select, row), val, ex, subquery)
 		}
 	}
 	if val == nil {

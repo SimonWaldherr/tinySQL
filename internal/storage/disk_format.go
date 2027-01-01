@@ -20,18 +20,19 @@ import (
 )
 
 type diskColumn struct {
-	Name          string
-	Type          ColType
-	DeclaredType  string
-	StrictJSON    bool
-	AutoIncrement bool
-	Affinity      SQLiteAffinity
-	NotNull       bool
-	HasDefault    bool
-	DefaultValue  any
-	Constraint    ConstraintType
-	ForeignKey    *ForeignKeyRef
-	PointerTable  string
+	Name             string
+	Type             ColType
+	DeclaredType     string
+	StrictJSON       bool
+	AutoIncrement    bool
+	Affinity         SQLiteAffinity
+	NotNull          bool
+	DefaultTimestamp bool
+	HasDefault       bool
+	DefaultValue     any
+	Constraint       ConstraintType
+	ForeignKey       *ForeignKeyRef
+	PointerTable     string
 }
 
 type diskBSONCell struct {

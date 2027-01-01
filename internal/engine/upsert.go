@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -67,7 +69,7 @@ func prepareInsertOnConflict(env ExecEnv, s *Insert, t *storage.Table, prep *pre
 }
 
 func (prep *preparedOnConflict) prepare(t *storage.Table, oc *OnConflictClause) error {
-	target, err := resolveConflictTarget(t, oc.TargetCols)
+	target, err := resolveConflictTarget(t, oc.TargetCols, oc.TargetFilter, oc.TargetPredicate)
 	if err != nil {
 		return err
 	}
@@ -134,11 +136,11 @@ func upsertExcludedColumn(t *storage.Table, expr Expr) (int, bool) {
 	return pos, err == nil && column == strings.ToLower(t.Cols[pos].Name)
 }
 
-func resolveConflictTarget(t *storage.Table, targetCols []string) (conflictTarget, error) {
+func resolveConflictTarget(t *storage.Table, targetCols []string, filter storage.IndexFilter, predicate string) (conflictTarget, error) {
 	if len(targetCols) == 0 {
 		return conflictTarget{constraintCol: -1}, nil
 	}
-	if len(targetCols) == 1 {
+	if filter == storage.IndexAll && len(targetCols) == 1 {
 		colIdx, err := t.ColIndex(targetCols[0])
 		if err != nil {
 			return conflictTarget{}, fmt.Errorf("ON CONFLICT column %q does not exist in table %q", targetCols[0], t.Name)
@@ -150,7 +152,7 @@ func resolveConflictTarget(t *storage.Table, targetCols []string) (conflictTarge
 	}
 	// Match against a unique secondary index on the exact target columns (in order).
 	for _, idx := range t.Indexes {
-		if idx == nil || !idx.Unique || len(idx.Columns) != len(targetCols) {
+		if idx == nil || idx.Filter != filter || !idx.Unique || len(idx.Columns) != len(targetCols) {
 			continue
 		}
 		match := true
@@ -160,7 +162,7 @@ func resolveConflictTarget(t *storage.Table, targetCols []string) (conflictTarge
 				break
 			}
 		}
-		if match {
+		if match && sameIndexPredicate(idx.Predicate, predicate) {
 			colIndices := make([]int, len(idx.Columns))
 			for i, col := range idx.Columns {
 				pos, err := t.ColIndex(col)
@@ -199,10 +201,18 @@ func (p *preparedOnConflict) findConflictRow(t *storage.Table, row []any, compac
 	}
 	if p.target.secIndex != nil {
 		idx := p.target.secIndex
+		if idx.Filter == storage.IndexExpression {
+			if ok, err := idx.MatchesPredicate(t, row); err != nil || !ok {
+				return -1, false, err
+			}
+		}
 		keyVals := make([]any, len(idx.Columns))
 		for i, pos := range p.target.colIndices {
 			if pos < 0 || pos >= len(row) || isNull(row[pos]) {
 				return -1, false, nil // SQL NULLs never conflict in UNIQUE indexes
+			}
+			if i == 0 && idx.Filter != storage.IndexExpression && !idx.Filter.Includes(row[pos]) {
+				return -1, false, nil
 			}
 			keyVals[i] = row[pos]
 		}
@@ -266,6 +276,13 @@ func upsertTouchesSecondaryIndex(t *storage.Table, changedCols []int) bool {
 	for _, index := range t.Indexes {
 		if index == nil || len(index.Columns) == 0 {
 			return true
+		}
+		if index.Filter == storage.IndexExpression {
+			for _, col := range changedCols {
+				if index.PredicateUses(t, t.Cols[col].Name) {
+					return true
+				}
+			}
 		}
 		for _, column := range index.Columns {
 			col, err := t.ColIndex(column)
@@ -368,6 +385,17 @@ func applyOnConflictUpdate(
 			return false, nil, err
 		}
 	}
+	// A matched row still counts for RETURNING and RowsAffected. Only skip
+	// storage when the statement cannot fire triggers, cascade, or advance
+	// a sequence. Run all validation above even for an identical assignment.
+	// A transaction shadow also needs its write set for conflict detection.
+	if compactUpsert && !env.db.IsShadow() && t.AutoIncrementIndex() < 0 && unchangedAssignments(before, nextRow, changedCols) {
+		plan.unchangedUpsert = true
+		if len(s.Returning) != 0 {
+			return true, buildTableRow(keys, before), nil
+		}
+		return true, nil, nil
+	}
 	var oldRowMap, newRowMap Row
 	if beforeUpdateRunner != nil || afterUpdateRunner != nil {
 		oldRowMap = buildTableRow(keys, before)
@@ -423,4 +451,33 @@ func applyOnConflictUpdate(
 		return true, newRowMap, nil
 	}
 	return true, nil, nil
+}
+
+// SQL equality can coerce types or ignore differences in representation.
+// Unknown types take the normal write path.
+func unchangedAssignments(before, after []any, columns []int) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	for _, col := range columns {
+		switch v := before[col].(type) {
+		case nil, int, int64, string, bool:
+			if before[col] != after[col] {
+				return false
+			}
+		case float64:
+			w, ok := after[col].(float64)
+			if !ok || math.Float64bits(v) != math.Float64bits(w) {
+				return false
+			}
+		case []byte:
+			w, ok := after[col].([]byte)
+			if !ok || (v == nil) != (w == nil) || !bytes.Equal(v, w) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }

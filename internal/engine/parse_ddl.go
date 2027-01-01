@@ -486,12 +486,20 @@ func (p *Parser) parseCreateIndex() (Statement, error) {
 	}
 
 	var columns []string
+	var directions []byte
 	for {
 		col := p.parseIdentLike()
 		if col == "" {
 			return nil, p.errf("expected column name")
 		}
 		columns = append(columns, col)
+		// Physical keys are canonical. ORDER BY is evaluated independently
+		// and must never assume that a reverse scan satisfies mixed directions.
+		directions = append(directions, 'A')
+		if p.cur.Typ == tKeyword && (p.cur.Val == "ASC" || p.cur.Val == "DESC") {
+			directions[len(directions)-1] = p.cur.Val[0]
+			p.next()
+		}
 
 		if p.cur.Typ == tSymbol && p.cur.Val == "," {
 			p.next()
@@ -503,7 +511,13 @@ func (p *Parser) parseCreateIndex() (Statement, error) {
 		break
 	}
 
+	filter, predicate, err := p.parseIndexFilter(columns)
+	if err != nil {
+		return nil, err
+	}
 	return &CreateIndex{
+		Directions: string(directions),
+		Filter:     filter, Predicate: predicate,
 		Name:        indexName,
 		Table:       tableName,
 		Columns:     columns,

@@ -252,7 +252,15 @@ func (s *server) persistNow() error {
 		return nil
 	}
 	if s.autosave && s.filePath != "" {
-		if err := storage.SaveToFile(s.db, s.filePath); err != nil {
+		// LoadFromFile attaches a WAL when reopening a snapshot. Only the
+		// manager can publish its checkpoint together with the replay watermark.
+		var err error
+		if wal := s.db.WAL(); wal != nil {
+			err = wal.Checkpoint(s.db)
+		} else {
+			err = storage.SaveToFile(s.db, s.filePath)
+		}
+		if err != nil {
 			return fmt.Errorf("tinysql: autosave to %s failed: %w", s.filePath, err)
 		}
 	}

@@ -23,6 +23,35 @@ func (p *Parser) ParseStatement() (Statement, error) {
 	return stmt, nil
 }
 
+// ParseSchemaBatch preflights a parameter-free sequence of CREATE TABLE
+// and CREATE INDEX statements. Do not relax ParseStatement for queries,
+// prepared statements, data changes or transaction control.
+func (p *Parser) ParseSchemaBatch() ([]Statement, error) {
+	var stmts []Statement
+	for p.cur.Typ != tEOF {
+		stmt, err := p.parseStatement()
+		if err != nil {
+			return nil, err
+		}
+		switch s := stmt.(type) {
+		case *CreateTable:
+			if s.AsSelect != nil || s.VirtualTable {
+				return nil, p.errf("schema batch requires ordinary tables")
+			}
+		case *CreateIndex:
+		default:
+			return nil, p.errf("schema batch requires CREATE TABLE or CREATE INDEX")
+		}
+		stmts = append(stmts, stmt)
+		if p.cur.Typ != tEOF {
+			if err := p.expectSymbol(";"); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return stmts, nil
+}
+
 // parseStatement parses one statement prefix without requiring EOF. It is
 // used for individual statements inside CREATE TRIGGER ... BEGIN ... END;
 // public callers must use ParseStatement above.
@@ -114,8 +143,14 @@ func (p *Parser) parseCallProcedure() (Statement, error) {
 
 func (p *Parser) parseExplain() (Statement, error) {
 	p.next()
+	queryPlan := false
+	if (p.cur.Typ == tIdent || p.cur.Typ == tKeyword) && strings.EqualFold(p.cur.Val, "QUERY") && strings.EqualFold(p.peek.Val, "PLAN") {
+		p.next()
+		p.next()
+		queryPlan = true
+	}
 	analyze := false
-	if (p.cur.Typ == tKeyword || p.cur.Typ == tIdent) && upper(p.cur.Val) == "ANALYZE" {
+	if !queryPlan && (p.cur.Typ == tKeyword || p.cur.Typ == tIdent) && upper(p.cur.Val) == "ANALYZE" {
 		analyze = true
 		p.next()
 	}
@@ -123,7 +158,14 @@ func (p *Parser) parseExplain() (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Explain{Statement: stmt, Analyze: analyze}, nil
+	if queryPlan {
+		switch stmt.(type) {
+		case *Select, *Insert, *Update, *Delete:
+		default:
+			return nil, p.errf("EXPLAIN QUERY PLAN expects SELECT or DML")
+		}
+	}
+	return &Explain{Statement: stmt, Analyze: analyze, QueryPlan: queryPlan}, nil
 }
 
 func (p *Parser) parseAnalyze() (Statement, error) {

@@ -4,7 +4,15 @@ package engine
 //nolint:gocyclo // INSERT parsing covers column lists and multi-row value sets.
 func (p *Parser) parseInsert() (Statement, error) {
 	p.next()
-	cached := p.contextualWord(p.cur, "CACHED")
+	ignore := p.cur.Typ == tKeyword && p.cur.Val == "OR"
+	if ignore {
+		p.next()
+		if !p.contextualWord(p.cur, "IGNORE") && !(p.cur.Typ == tKeyword && p.cur.Val == "IGNORE") {
+			return nil, p.errf("expected IGNORE after OR")
+		}
+		p.next()
+	}
+	cached := !ignore && p.contextualWord(p.cur, "CACHED")
 	if cached {
 		p.next()
 	}
@@ -67,11 +75,14 @@ func (p *Parser) parseInsert() (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
+	if ignore && (onConflict != nil || onConflictDoNothing) {
+		return nil, p.errf("OR IGNORE cannot be combined with ON CONFLICT")
+	}
 	returning, err := p.parseReturningClause()
 	if err != nil {
 		return nil, err
 	}
-	return &Insert{Table: tname, Cols: cols, Rows: rows, DefaultValues: defaultValues, Select: selectSource, Cached: cached, OnConflictDoNothing: onConflictDoNothing, OnConflict: onConflict, Returning: returning}, nil
+	return &Insert{Ignore: ignore, Table: tname, Cols: cols, Rows: rows, DefaultValues: defaultValues, Select: selectSource, Cached: cached, OnConflictDoNothing: ignore || onConflictDoNothing, OnConflict: onConflict, Returning: returning}, nil
 }
 
 func (p *Parser) parseInsertBufferCommand(preposition string) (Statement, error) {
@@ -136,12 +147,16 @@ func (p *Parser) parseConflictClause() (*OnConflictClause, error) {
 			break
 		}
 	}
+	filter, predicate, err := p.parseIndexFilter(targetCols)
+	if err != nil {
+		return nil, err
+	}
 	if err := p.expectKeyword("DO"); err != nil {
 		return nil, err
 	}
 	if p.cur.Typ == tKeyword && p.cur.Val == "NOTHING" {
 		p.next()
-		return &OnConflictClause{TargetCols: targetCols, DoNothing: true}, nil
+		return &OnConflictClause{TargetFilter: filter, TargetPredicate: predicate, TargetCols: targetCols, DoNothing: true}, nil
 	}
 	if p.cur.Typ != tKeyword || p.cur.Val != "UPDATE" {
 		return nil, p.errf("expected NOTHING or UPDATE after ON CONFLICT DO")
@@ -182,7 +197,7 @@ func (p *Parser) parseConflictClause() (*OnConflictClause, error) {
 		}
 		where = e
 	}
-	return &OnConflictClause{TargetCols: targetCols, DoUpdate: sets, Where: where}, nil
+	return &OnConflictClause{TargetFilter: filter, TargetPredicate: predicate, TargetCols: targetCols, DoUpdate: sets, Where: where}, nil
 }
 
 func (p *Parser) parseInsertValueRows() ([][]Expr, error) {

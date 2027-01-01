@@ -195,7 +195,9 @@ func (c *conn) commitTxApply(ctx context.Context, oldDB, newDB *storage.DB) (wal
 	if catalogChanged {
 		oldDB.AdoptCatalog(newDB.Catalog())
 	}
-	return wal, needCheckpoint, nil
+	// The basic WAL carries table changes, not named catalog objects.
+	// Keep CREATE INDEX metadata recoverable with the table it belongs to.
+	return wal, needCheckpoint || catalogChanged, nil
 }
 
 func (c *conn) detectTxConflicts(current *storage.DB, changes []storage.WALChange) error {

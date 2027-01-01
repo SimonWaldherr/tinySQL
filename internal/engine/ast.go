@@ -142,6 +142,7 @@ type CallProcedure struct {
 
 // Explain represents an EXPLAIN statement around another statement.
 type Explain struct {
+	QueryPlan bool
 	Statement Statement
 	Analyze   bool
 }
@@ -163,6 +164,7 @@ type Pragma struct {
 // CreateTable represents a CREATE TABLE statement.
 type CreateTable struct {
 	CompositePrimaryKey []string
+	CompositeUnique     [][]string
 	Name                string
 	Cols                []storage.Column
 	CheckConstraints    []storage.CheckConstraint
@@ -182,6 +184,9 @@ type DropTable struct {
 
 // CreateIndex represents a CREATE INDEX statement.
 type CreateIndex struct {
+	Directions  string
+	Filter      storage.IndexFilter
+	Predicate   string
 	Name        string
 	Table       string
 	Columns     []string
@@ -312,11 +317,13 @@ type AlterTable struct {
 
 // OnConflictClause represents ON CONFLICT [(target...)] DO NOTHING | DO UPDATE SET ... [WHERE ...].
 type OnConflictClause struct {
-	TargetCols []string
-	DoNothing  bool
-	DoUpdate   map[string]Expr
-	Where      Expr
-	Next       *OnConflictClause // tested only if this target did not conflict
+	TargetFilter    storage.IndexFilter
+	TargetPredicate string
+	TargetCols      []string
+	DoNothing       bool
+	DoUpdate        map[string]Expr
+	Where           Expr
+	Next            *OnConflictClause // tested only if this target did not conflict
 }
 
 // Permissions, triggers and rollback must account for every possible action.
@@ -331,6 +338,7 @@ func (oc *OnConflictClause) canUpdate() bool {
 
 // Insert represents an INSERT statement.
 type Insert struct {
+	Ignore              bool // SQLite OR IGNORE also skips NOT NULL and CHECK violations.
 	DefaultValues       bool // INSERT INTO t DEFAULT VALUES
 	Table               string
 	Cols                []string
@@ -547,9 +555,10 @@ type SelectItem struct {
 
 // OrderItem specifies ordering column and direction.
 type OrderItem struct {
-	Col   string
-	Desc  bool
-	Nulls NullOrder
+	NoCase bool
+	Col    string
+	Desc   bool
+	Nulls  NullOrder
 }
 
 // NullOrder is independent of direction. The zero value preserves the

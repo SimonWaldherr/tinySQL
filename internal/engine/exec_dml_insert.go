@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -329,17 +330,16 @@ func executeInsertAllColumns(env ExecEnv, s *Insert, t *storage.Table, rows *ins
 		if err := assignAutoIncrement(t, row); err != nil {
 			return nil, err
 		}
-		if s.OnConflictDoNothing {
-			if err := validateInsertNonUniqueConstraints(env, t, row, constrainedCols, fks); err != nil {
+		if s.OnConflictDoNothing || onConflictPrep != nil {
+			skip, err := validateInsertNonUniqueConstraints(env, t, row, constrainedCols, fks, s.Ignore)
+			if err != nil {
 				return nil, err
 			}
-			if insertConflictsUniqueConstraint(t, row) {
+			if skip || s.OnConflictDoNothing && insertConflictsUniqueConstraint(t, row) {
 				continue
 			}
-		} else if onConflictPrep != nil {
-			if err := validateInsertNonUniqueConstraints(env, t, row, constrainedCols, fks); err != nil {
-				return nil, err
-			}
+		}
+		if onConflictPrep != nil {
 			action, conflictRowID, err := onConflictPrep.firstConflict(t, row, compactUpsert)
 			if err != nil {
 				return nil, err
@@ -490,9 +490,9 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 		if hasDefaults {
 			var err error
 			if defaults != nil {
-				err = applyInsertDefaults(row, t.Cols, defaults)
+				err = applyInsertDefaults(env, row, t.Cols, defaults)
 			} else {
-				err = applyColumnDefaults(row, t.Cols)
+				err = applyColumnDefaults(env, row, t.Cols)
 			}
 			if err != nil {
 				return nil, err
@@ -508,17 +508,16 @@ func executeInsertSpecificColumns(env ExecEnv, s *Insert, t *storage.Table, rows
 		if err := assignAutoIncrement(t, row); err != nil {
 			return nil, err
 		}
-		if s.OnConflictDoNothing {
-			if err := validateInsertNonUniqueConstraints(env, t, row, constrainedCols, fks); err != nil {
+		if s.OnConflictDoNothing || onConflictPrep != nil {
+			skip, err := validateInsertNonUniqueConstraints(env, t, row, constrainedCols, fks, s.Ignore)
+			if err != nil {
 				return nil, err
 			}
-			if insertConflictsUniqueConstraint(t, row) {
+			if skip || s.OnConflictDoNothing && insertConflictsUniqueConstraint(t, row) {
 				continue
 			}
-		} else if onConflictPrep != nil {
-			if err := validateInsertNonUniqueConstraints(env, t, row, constrainedCols, fks); err != nil {
-				return nil, err
-			}
+		}
+		if onConflictPrep != nil {
 			action, conflictRowID, err := onConflictPrep.firstConflict(t, row, compactUpsert)
 			if err != nil {
 				return nil, err
@@ -655,7 +654,8 @@ func (rows *insertRowSource) finishInsert(env ExecEnv, s *Insert, t *storage.Tab
 	if err := wal.commit(); err != nil {
 		return nil, err
 	}
-	if inserted > 0 || updated > 0 {
+	plan := env.planFor(s)
+	if inserted > 0 || (updated > 0 && (plan == nil || !plan.unchangedUpsert)) {
 		if inserted > 0 && updated == 0 {
 			tryFastPathAppend(env, s.Table, t, inserted)
 			t.MarkDirtyFrom(len(t.Rows) - inserted)
@@ -676,11 +676,15 @@ func (rows *insertRowSource) finishInsert(env ExecEnv, s *Insert, t *storage.Tab
 			return nil, err
 		}
 	}
-	if t.AutoIncrementIndex() >= 0 {
+	if t.AutoIncrementIndex() >= 0 || s.OnConflictDoNothing || s.OnConflict != nil || s.Select != nil || len(s.Returning) != 0 {
 		if result == nil {
 			result = &ResultSet{}
 		}
-		result.Insert = &InsertResult{LastID: rows.lastID, Inserted: inserted, Updated: updated}
+		if t.AutoIncrementIndex() >= 0 {
+			result.Insert = &InsertResult{LastID: rows.lastID, Inserted: inserted, Updated: updated}
+		} else {
+			result.insertCount = inserted + updated
+		}
 	}
 	return result, nil
 }
@@ -698,33 +702,43 @@ func insertConflictsUniqueConstraint(t *storage.Table, row []any) bool {
 			return true
 		}
 	}
-	return t.CheckSecondaryIndexConstraints(row, -1) != nil
+	// Non-conflict failures fall through to normal validation, which
+	// propagates the error and rolls back the statement.
+	_, duplicate := t.CheckSecondaryIndexConstraints(row, -1).(storage.UniqueIndexViolation)
+	return duplicate
 }
 
 // validateInsertNonUniqueConstraints checks errors that ON CONFLICT cannot
 // suppress before looking for a duplicate key. The normal full validator still
 // runs for rows that will be inserted, preserving its established error order.
-func validateInsertNonUniqueConstraints(env ExecEnv, t *storage.Table, row []any, constrainedCols []int, fks *fkTargetCache) error {
+func validateInsertNonUniqueConstraints(env ExecEnv, t *storage.Table, row []any, constrainedCols []int, fks *fkTargetCache, ignore bool) (bool, error) {
 	for _, colIdx := range constrainedCols {
 		col := t.Cols[colIdx]
 		if colIdx >= len(row) {
-			return fmt.Errorf("row missing constrained column %q", col.Name)
+			return false, fmt.Errorf("row missing constrained column %q", col.Name)
+		}
+		if ignore && (col.NotNull || col.Constraint == storage.PrimaryKey) && isNull(row[colIdx]) {
+			return true, nil
 		}
 		if col.NotNull && isNull(row[colIdx]) {
-			return fmt.Errorf("NOT NULL column %q cannot be NULL", col.Name)
+			return false, fmt.Errorf("NOT NULL column %q cannot be NULL", col.Name)
 		}
 		switch col.Constraint {
 		case storage.PrimaryKey:
 			if isNull(row[colIdx]) {
-				return fmt.Errorf("PRIMARY KEY column %q cannot be NULL", col.Name)
+				return false, fmt.Errorf("PRIMARY KEY column %q cannot be NULL", col.Name)
 			}
 		case storage.ForeignKey:
 			if err := validateOneRowConstraint(env, t, row, -1, colIdx, fks); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
-	return validateCheckConstraints(env, t, row)
+	err := validateCheckConstraints(env, t, row)
+	if _, violation := err.(checkViolation); ignore && violation {
+		return true, nil
+	}
+	return false, err
 }
 
 // tryFastPathAppend opportunistically hands the rows this INSERT statement
@@ -805,12 +819,12 @@ func constrainedColumnIndicesInto(cols []storage.Column, dst []int) []int {
 	return idx
 }
 
-func applyColumnDefaults(row []any, cols []storage.Column) error {
+func applyColumnDefaults(env ExecEnv, row []any, cols []storage.Column) error {
 	for i, col := range cols {
 		if !col.HasDefault {
 			continue
 		}
-		cv, err := coerceColumnDefault(col)
+		cv, err := coerceColumnDefault(env, col)
 		if err != nil {
 			return err
 		}
@@ -847,12 +861,12 @@ func planInsertDefaults(cols []storage.Column) []insertColumnDefault {
 // lazy so row-shape errors, cancellation and default failures keep their order.
 // Both the input and the result must be primitive to be reused. Mutable defaults
 // and custom conversions retain their per-row ownership and behavior.
-func applyInsertDefaults(row []any, cols []storage.Column, defaults []insertColumnDefault) error {
+func applyInsertDefaults(env ExecEnv, row []any, cols []storage.Column, defaults []insertColumnDefault) error {
 	for i := range defaults {
 		entry := &defaults[i]
 		if !entry.cached {
 			col := cols[entry.col]
-			value, err := coerceColumnDefault(col)
+			value, err := coerceColumnDefault(env, col)
 			if err != nil {
 				return err
 			}
@@ -867,8 +881,16 @@ func applyInsertDefaults(row []any, cols []storage.Column, defaults []insertColu
 	return nil
 }
 
-func coerceColumnDefault(col storage.Column) (any, error) {
+func coerceColumnDefault(env ExecEnv, col storage.Column) (any, error) {
 	value := col.DefaultValue
+	if col.DefaultTimestamp {
+		now := envNow(env).UTC().Truncate(time.Second)
+		if col.Type == storage.DateTimeType || col.Type == storage.TimestampType {
+			value = now
+		} else {
+			value = now.Format(time.DateTime)
+		}
+	}
 	if blob, ok := value.([]byte); ok {
 		value = append([]byte(nil), blob...)
 	}
