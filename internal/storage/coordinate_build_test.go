@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -91,26 +92,33 @@ func TestPagedCoordinateBatches(t *testing.T) {
 }
 
 func TestIntegerIndexBulkBuild(t *testing.T) {
+	t.Run("compact", func(t *testing.T) { checkIntegerIndexBuild(t, false) })
+	t.Run("wide", func(t *testing.T) { checkIntegerIndexBuild(t, true) })
+}
+
+func checkIntegerIndexBuild(t *testing.T, wide bool) {
 	const n = 4096
 	table := NewTable("points", []Column{{Name: "z"}, {Name: "x"}, {Name: "y"}}, false)
 	for i := range n {
 		table.Rows = append(table.Rows, []any{14, int64(i % 2), i * 73 % n})
 	}
-	table.Rows[0][2] = int64(math.MinInt64)
-	table.Rows[1][2] = int64(math.MaxInt64)
+	if wide {
+		table.Rows[0][2] = int64(math.MinInt64)
+		table.Rows[1][2] = int64(math.MaxInt64)
+	}
 	cols := []string{"z", "x", "y"}
 	if err := table.CreateSecondaryIndex("coords", cols, true); err != nil {
 		t.Fatal(err)
 	}
 	idx := table.Indexes["coords"]
-	if idx.fast != nil || idx.packed == nil || idx.Len() != n {
+	if idx.fast != nil || idx.packed == nil || (idx.packed.codes == nil) != wide || idx.Len() != n {
 		t.Fatal("expected sorted unique entries")
 	}
 	for i := range n {
-		e := idx.coldEntry(i)
+		e := idx.coldEntry(i, nil)
 		if len(e.RowIDs) != 1 || cap(e.RowIDs) != 1 || cap(e.Key) != len(e.Key) ||
 			!bytes.Equal(e.Key, CanonicalIndexKey(table.Rows[e.RowIDs[0]])) ||
-			i > 0 && bytes.Compare(idx.coldEntry(i-1).Key, e.Key) >= 0 {
+			i > 0 && bytes.Compare(idx.coldEntry(i-1, nil).Key, e.Key) >= 0 {
 			t.Fatalf("invalid entry %d", i)
 		}
 	}
@@ -118,7 +126,7 @@ func TestIntegerIndexBulkBuild(t *testing.T) {
 	exported := idx.clone()
 	exported.materialize()
 	exported.Entries[0].Key[0] ^= 255
-	if bytes.Equal(exported.Entries[0].Key, idx.coldEntry(0).Key) {
+	if bytes.Equal(exported.Entries[0].Key, idx.coldEntry(0, nil).Key) {
 		t.Fatal("materialization aliases packed keys")
 	}
 	updated := []any{14, 4, 50}
@@ -141,7 +149,7 @@ func TestIntegerIndexBulkBuild(t *testing.T) {
 			if desc {
 				pos = n/2 - 1 - j
 			}
-			if id != snapshot.coldEntry(pos).RowIDs[0] {
+			if id != snapshot.coldEntry(pos, nil).RowIDs[0] {
 				t.Fatalf("descending=%t: wrong positions %v", desc, ids)
 			}
 		}
@@ -156,5 +164,35 @@ func TestIntegerIndexBulkBuild(t *testing.T) {
 	table.Rows[n-1] = []any{14, 4, nil}
 	if err := table.CreateSecondaryIndex("mixed", cols, true); err != nil || table.Indexes["mixed"].fast == nil {
 		t.Fatalf("generic fallback: %v", err)
+	}
+}
+
+func TestPackedIntegerWidths(t *testing.T) {
+	for _, tc := range []struct {
+		lo, hi int64
+		want   any
+	}{
+		{-128, 127, integerCodes[uint8](nil)},
+		{-128, 128, integerCodes[uint16](nil)},
+		{-32768, 32768, integerCodes[uint32](nil)},
+		{math.MinInt64, math.MaxInt64, integerCodes[uint64](nil)},
+	} {
+		table := &Table{Rows: [][]any{{14, tc.hi}, {14, tc.lo}, {14, 0}}}
+		idx := &SecondaryIndex{Name: "coords"}
+		p, err := table.buildIntegerEntries(idx, []int{0, 1})
+		if err != nil || p == nil {
+			t.Fatalf("build: %v", err)
+		}
+		if reflect.TypeOf(p.codes) != reflect.TypeOf(tc.want) {
+			t.Fatalf("got %T, want %T", p.codes, tc.want)
+		}
+		idx.packed = p
+		entries := idx.copyColdEntries()
+		for i, id := range []int{1, 2, 0} {
+			key := CanonicalIndexKey(table.Rows[id])
+			if !bytes.Equal(entries[i].Key, key) || !slices.Equal(idx.lookup(key), []int{id}) {
+				t.Fatalf("%T: incorrect key for row %d", p.codes, id)
+			}
+		}
 	}
 }

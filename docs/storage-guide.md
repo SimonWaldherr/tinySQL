@@ -293,30 +293,31 @@ One ordered tinySQL build took 4.30 s, the other two took 214–215 ms.
 | File, ordered unique index | 249 ms / 32.1 MiB | 215 ms / 22.1 MiB | 635 ms / 31.8 MiB |
 | File, shuffled strips, unique index | 1,162 ms / 32.9 MiB | 295 ms / 22.2 MiB | 1,013 ms / 31.4 MiB |
 
-For resident databases, the same benchmark now stores canonical keys in
-one byte array and sorts an array of row positions. A three-column integer
-index uses 39 bytes of key and 8 bytes of row position per row on arm64.
-Snapshots share the immutable arrays. The first indexed write builds a
-private mutable index. Literal inserts also reuse boxed integers from 256
-through 4095 across rows.
+For eligible resident unique integer indexes, tinySQL stores offsets
+from each column minimum. Constant columns take zero bits. The combined
+width selects an 8-, 16-, 32- or 64-bit unsigned Go slice. Wider keys
+retain the canonical byte representation. Snapshots share the immutable
+arrays until the first indexed write builds a private mutable index.
 
-A separate run of the resident benchmark used the same host and settings
-with the benchmark applied to baseline `8de2a72`. Each column is the median
-of three fresh processes. RSS before indexing is the peak during the load.
-The overall peak includes both the table and index.
+`BenchmarkGISResidentIndex` loads one million permuted coordinates and
+times only `CREATE UNIQUE INDEX coords ON points(z,x,y)`. Each cell is
+the median of three fresh processes on the same host with the settings
+above. The overall process peak includes the load. The baseline uses
+the same catalog and search helpers with the previous key layout.
 
 | Resident database | CREATE UNIQUE INDEX | Load peak RSS | Overall peak RSS |
 |---|---:|---:|---:|
-| tinySQL at `8de2a72` | 229 ms | 175.2 MiB | 244.9 MiB |
-| tinySQL with packed keys | 165 ms | 182.9 MiB | 227.9 MiB |
-| SQLite | 757 ms | 47.4 MiB | 71.4 MiB |
+| tinySQL, canonical keys | 188.2 ms | 192.7 MiB | 230.3 MiB |
+| tinySQL, column offsets | 104.6 ms | 184.3 MiB | 196.1 MiB |
+| SQLite | 745.9 ms | 47.4 MiB | 71.5 MiB |
 
-The load peak rose in this run. After index creation and a forced GC,
-tinySQL's live Go heap fell from 196.5 to 145.6 MiB. The benchmark
-samples this after timing and recording peak RSS. Use RSS to compare
-engines because the Go heap omits SQLite's native allocations. The index
-build itself allocated 44.8 MiB across 20 allocations in tinySQL, down
-from 91.6 MiB across 7,834 allocations.
+Here the zoom is constant and each coordinate needs ten bits. A key uses
+4 bytes instead of 39, plus an unchanged 8-byte row position on arm64.
+Index build allocations fell from 44.8 to 11.5 MiB. After a forced GC,
+tinySQL's live Go heap fell from 145.6 to 112.2 MiB. Use RSS to compare
+engines because the Go heap omits SQLite's native allocations. The load
+alone already exceeds SQLite's overall peak. Variation in load RSS
+precedes index creation and cannot be attributed to key compression.
 
 The file benchmark builds a fresh database of one million rows with four
 integer columns. Both engines have an 8 KiB page size and a 6 MiB page

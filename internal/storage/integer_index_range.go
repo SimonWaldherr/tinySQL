@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"slices"
-	"sort"
 )
 
 // IntegerIndexRange covers an exact equality prefix and the next integer
@@ -65,9 +64,10 @@ func (idx *SecondaryIndex) visitBefore(end []byte, visit func([]byte, []int, boo
 		return
 	}
 	defer idx.mu.RUnlock()
-	pos := sort.Search(idx.coldLen(), func(i int) bool { return bytes.Compare(idx.coldEntry(i).Key, end) >= 0 })
+	pos, _ := idx.coldSearch(end)
+	scratch := idx.coldKeyBuffer()
 	for i := pos - 1; i >= 0; i-- {
-		e := idx.coldEntry(i)
+		e := idx.coldEntry(i, scratch)
 		if !visit(e.Key, e.RowIDs, false) {
 			break
 		}

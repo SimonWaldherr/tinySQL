@@ -7,6 +7,7 @@ package storage
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -14,7 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -118,8 +119,8 @@ func rbacToDisk(r *rbacState) *diskRBAC {
 		cp.Grants = append([]Grant(nil), role.Grants...)
 		out.Roles = append(out.Roles, cp)
 	}
-	sort.Slice(out.Users, func(i, j int) bool { return out.Users[i].Name < out.Users[j].Name })
-	sort.Slice(out.Roles, func(i, j int) bool { return out.Roles[i].Name < out.Roles[j].Name })
+	slices.SortFunc(out.Users, func(a, b CatalogUser) int { return cmp.Compare(a.Name, b.Name) })
+	slices.SortFunc(out.Roles, func(a, b CatalogRole) int { return cmp.Compare(a.Name, b.Name) })
 	return out
 }
 
@@ -144,6 +145,19 @@ func diskToRBAC(d *diskRBAC) *rbacState {
 	return r
 }
 
+// Copy the records into a single backing array while retaining the pointer
+// slice used by the disk format. Callers must detach nested mutable fields.
+func copyCatalogRecords[T any](src map[string]*T) []*T {
+	records := make([]T, len(src))
+	out := make([]*T, 0, len(src))
+	for _, v := range src {
+		i := len(out)
+		records[i] = *v
+		out = append(out, &records[i])
+	}
+	return out
+}
+
 func catalogToDisk(c *CatalogManager) diskCatalog {
 	if c == nil {
 		return diskCatalog{Columns: make(map[string][]CatalogColumn), NextRun: 1}
@@ -152,64 +166,38 @@ func catalogToDisk(c *CatalogManager) diskCatalog {
 	defer c.mu.RUnlock()
 
 	dc := diskCatalog{
-		Tables:       make([]*CatalogTable, 0, len(c.tables)),
+		Tables:       copyCatalogRecords(c.tables),
 		Columns:      make(map[string][]CatalogColumn, len(c.columns)),
-		Views:        make([]*CatalogView, 0, len(c.views)),
-		MViews:       make([]*CatalogMaterializedView, 0, len(c.mviews)),
+		Views:        copyCatalogRecords(c.views),
+		MViews:       copyCatalogRecords(c.mviews),
 		Dependencies: make([]CatalogDependency, 0),
-		Indexes:      make([]*CatalogIndex, 0, len(c.indexes)),
-		Funcs:        make([]*CatalogFunction, 0, len(c.funcs)),
-		Jobs:         make([]*CatalogJob, 0, len(c.jobs)),
+		Indexes:      copyCatalogRecords(c.indexes),
+		Funcs:        copyCatalogRecords(c.funcs),
+		Jobs:         copyCatalogRecords(c.jobs),
 		JobRuns:      make([]*CatalogJobHistory, 0, len(c.jobRuns)),
 		NextRun:      c.nextRun,
-		Triggers:     make([]*CatalogTrigger, 0, len(c.triggers)),
+		Triggers:     copyCatalogRecords(c.triggers),
 	}
 	if dc.NextRun == 0 {
 		dc.NextRun = 1
-	}
-	for _, t := range c.tables {
-		cp := *t
-		dc.Tables = append(dc.Tables, &cp)
 	}
 	for k, cols := range c.columns {
 		cp := make([]CatalogColumn, len(cols))
 		copy(cp, cols)
 		dc.Columns[k] = cp
 	}
-	for _, v := range c.views {
-		cp := *v
-		dc.Views = append(dc.Views, &cp)
-	}
-	for _, mv := range c.mviews {
-		cp := *mv
-		dc.MViews = append(dc.MViews, &cp)
-	}
 	for _, deps := range c.dependencies {
 		dc.Dependencies = append(dc.Dependencies, deps...)
 	}
-	for _, idx := range c.indexes {
-		cp := *idx
-		cp.Columns = append([]string(nil), idx.Columns...)
-		dc.Indexes = append(dc.Indexes, &cp)
+	for _, idx := range dc.Indexes {
+		idx.Columns = append([]string(nil), idx.Columns...)
 	}
-	for _, f := range c.funcs {
-		cp := *f
-		if f.ArgTypes != nil {
-			cp.ArgTypes = append([]string(nil), f.ArgTypes...)
-		}
-		dc.Funcs = append(dc.Funcs, &cp)
-	}
-	for _, j := range c.jobs {
-		cp := *j
-		dc.Jobs = append(dc.Jobs, &cp)
+	for _, f := range dc.Funcs {
+		f.ArgTypes = append([]string(nil), f.ArgTypes...)
 	}
 	for _, run := range c.jobRuns {
 		cp := *run
 		dc.JobRuns = append(dc.JobRuns, &cp)
-	}
-	for _, t := range c.triggers {
-		cp := *t
-		dc.Triggers = append(dc.Triggers, &cp)
 	}
 	dc.RBAC = rbacToDisk(c.rbac)
 	sortDiskCatalog(&dc)
@@ -223,58 +211,32 @@ func catalogToDisk(c *CatalogManager) diskCatalog {
 // transaction really changed the catalog) and makes checkpoint files differ
 // byte-for-byte between runs of the same data.
 func sortDiskCatalog(dc *diskCatalog) {
-	sort.Slice(dc.Tables, func(i, j int) bool {
-		if dc.Tables[i].Schema != dc.Tables[j].Schema {
-			return dc.Tables[i].Schema < dc.Tables[j].Schema
-		}
-		return dc.Tables[i].Name < dc.Tables[j].Name
+	slices.SortFunc(dc.Tables, func(a, b *CatalogTable) int {
+		return cmp.Or(cmp.Compare(a.Schema, b.Schema), cmp.Compare(a.Name, b.Name))
 	})
-	sort.Slice(dc.Views, func(i, j int) bool {
-		if dc.Views[i].Schema != dc.Views[j].Schema {
-			return dc.Views[i].Schema < dc.Views[j].Schema
-		}
-		return dc.Views[i].Name < dc.Views[j].Name
+	slices.SortFunc(dc.Views, func(a, b *CatalogView) int {
+		return cmp.Or(cmp.Compare(a.Schema, b.Schema), cmp.Compare(a.Name, b.Name))
 	})
-	sort.Slice(dc.MViews, func(i, j int) bool {
-		if dc.MViews[i].Schema != dc.MViews[j].Schema {
-			return dc.MViews[i].Schema < dc.MViews[j].Schema
-		}
-		return dc.MViews[i].Name < dc.MViews[j].Name
+	slices.SortFunc(dc.MViews, func(a, b *CatalogMaterializedView) int {
+		return cmp.Or(cmp.Compare(a.Schema, b.Schema), cmp.Compare(a.Name, b.Name))
 	})
-	sort.Slice(dc.Dependencies, func(i, j int) bool {
-		a, b := dc.Dependencies[i], dc.Dependencies[j]
-		if a.Schema != b.Schema {
-			return a.Schema < b.Schema
-		}
-		if a.ObjectName != b.ObjectName {
-			return a.ObjectName < b.ObjectName
-		}
-		if a.DependsOnSchema != b.DependsOnSchema {
-			return a.DependsOnSchema < b.DependsOnSchema
-		}
-		if a.DependsOnName != b.DependsOnName {
-			return a.DependsOnName < b.DependsOnName
-		}
-		return a.DependencyType < b.DependencyType
+	slices.SortFunc(dc.Dependencies, func(a, b CatalogDependency) int {
+		return cmp.Or(
+			cmp.Compare(a.Schema, b.Schema),
+			cmp.Compare(a.ObjectName, b.ObjectName),
+			cmp.Compare(a.DependsOnSchema, b.DependsOnSchema),
+			cmp.Compare(a.DependsOnName, b.DependsOnName),
+			cmp.Compare(a.DependencyType, b.DependencyType),
+		)
 	})
-	sort.Slice(dc.Indexes, func(i, j int) bool {
-		a, b := dc.Indexes[i], dc.Indexes[j]
-		if a.Tenant != b.Tenant {
-			return a.Tenant < b.Tenant
-		}
-		if a.Schema != b.Schema {
-			return a.Schema < b.Schema
-		}
-		return a.Name < b.Name
+	slices.SortFunc(dc.Indexes, func(a, b *CatalogIndex) int {
+		return cmp.Or(cmp.Compare(a.Tenant, b.Tenant), cmp.Compare(a.Schema, b.Schema), cmp.Compare(a.Name, b.Name))
 	})
-	sort.Slice(dc.Funcs, func(i, j int) bool {
-		if dc.Funcs[i].Schema != dc.Funcs[j].Schema {
-			return dc.Funcs[i].Schema < dc.Funcs[j].Schema
-		}
-		return dc.Funcs[i].Name < dc.Funcs[j].Name
+	slices.SortFunc(dc.Funcs, func(a, b *CatalogFunction) int {
+		return cmp.Or(cmp.Compare(a.Schema, b.Schema), cmp.Compare(a.Name, b.Name))
 	})
-	sort.Slice(dc.Jobs, func(i, j int) bool { return dc.Jobs[i].Name < dc.Jobs[j].Name })
-	sort.Slice(dc.Triggers, func(i, j int) bool { return dc.Triggers[i].Name < dc.Triggers[j].Name })
+	slices.SortFunc(dc.Jobs, func(a, b *CatalogJob) int { return cmp.Compare(a.Name, b.Name) })
+	slices.SortFunc(dc.Triggers, func(a, b *CatalogTrigger) int { return cmp.Compare(a.Name, b.Name) })
 }
 
 // CatalogSnapshot is an opaque, comparable copy of a catalog's contents. It

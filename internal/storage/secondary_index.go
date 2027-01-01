@@ -204,9 +204,10 @@ func (idx *SecondaryIndex) visitRange(start []byte, visit func([]byte, []int, bo
 		return
 	}
 	defer idx.mu.RUnlock()
-	pos := sort.Search(idx.coldLen(), func(i int) bool { return bytes.Compare(idx.coldEntry(i).Key, start) >= 0 })
+	pos, _ := idx.coldSearch(start)
+	scratch := idx.coldKeyBuffer()
 	for ; pos < idx.coldLen(); pos++ {
-		entry := idx.coldEntry(pos)
+		entry := idx.coldEntry(pos, scratch)
 		if !visit(entry.Key, entry.RowIDs, false) {
 			return
 		}
@@ -627,9 +628,11 @@ func (t *Table) LookupColdSecondaryIndexPoint(idx *SecondaryIndex, values []any)
 
 // lookupPersisted expects the caller to hold idx.mu and have checked idx.fast.
 func (idx *SecondaryIndex) lookupPersisted(key []byte) []int {
-	i := sort.Search(idx.coldLen(), func(i int) bool { return bytes.Compare(idx.coldEntry(i).Key, key) >= 0 })
-	if i < idx.coldLen() && bytes.Equal(idx.coldEntry(i).Key, key) {
-		return idx.coldEntry(i).RowIDs
+	if i, found := idx.coldSearch(key); found {
+		if p := idx.packed; p != nil {
+			return p.ids[i : i+1 : i+1]
+		}
+		return idx.Entries[i].RowIDs
 	}
 	return nil
 }
