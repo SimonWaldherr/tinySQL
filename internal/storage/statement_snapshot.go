@@ -783,6 +783,7 @@ func rebuildRollbackIndexes(table *Table) {
 	}
 	for idx, fast := range rebuilt {
 		idx.mu.Lock()
+		idx.packed = nil
 		idx.fast = fast
 		idx.shared = false
 		idx.Entries = nil

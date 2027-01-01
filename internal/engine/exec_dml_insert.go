@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/SimonWaldherr/tinySQL/internal/storage"
 )
@@ -145,6 +146,17 @@ func storedScalarLiteral(column *storage.Column, value any) bool {
 	return false
 }
 
+// Reuse immutable interface values for repeated coordinates and category
+// codes beyond the runtime's small integer cache. Keep the table bounded
+// and allocate it only when a matching literal reaches an INT column.
+var commonInsertInts = sync.OnceValue(func() []any {
+	values := make([]any, 4096-256)
+	for i := range values {
+		values[i] = i + 256
+	}
+	return values
+})
+
 func evalInsertColumnValue(env *ExecEnv, expr Expr, column *storage.Column, adoptBlob bool) (any, error) {
 	var value any
 	var err error
@@ -152,6 +164,9 @@ func evalInsertColumnValue(env *ExecEnv, expr Expr, column *storage.Column, adop
 	if literal, ok := expr.(*Literal); ok {
 		value = literal.Val
 		if storedScalarLiteral(column, value) {
+			if n, ok := value.(int); ok && n >= 256 && n < 4096 {
+				return commonInsertInts()[n-256], nil
+			}
 			return value, nil
 		}
 		if literal.ownsBlob && adoptBlob && isNativeBlobColumn(*column) {

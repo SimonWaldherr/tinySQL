@@ -103,15 +103,23 @@ func TestIntegerIndexBulkBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	idx := table.Indexes["coords"]
-	if idx.fast != nil || len(idx.Entries) != n {
+	if idx.fast != nil || idx.packed == nil || idx.Len() != n {
 		t.Fatal("expected sorted unique entries")
 	}
-	for i, e := range idx.Entries {
+	for i := range n {
+		e := idx.coldEntry(i)
 		if len(e.RowIDs) != 1 || cap(e.RowIDs) != 1 || cap(e.Key) != len(e.Key) ||
 			!bytes.Equal(e.Key, CanonicalIndexKey(table.Rows[e.RowIDs[0]])) ||
-			i > 0 && bytes.Compare(idx.Entries[i-1].Key, e.Key) >= 0 {
+			i > 0 && bytes.Compare(idx.coldEntry(i-1).Key, e.Key) >= 0 {
 			t.Fatalf("invalid entry %d", i)
 		}
+	}
+	snapshot := idx.borrow()
+	exported := idx.clone()
+	exported.materialize()
+	exported.Entries[0].Key[0] ^= 255
+	if bytes.Equal(exported.Entries[0].Key, idx.coldEntry(0).Key) {
+		t.Fatal("materialization aliases packed keys")
 	}
 	updated := []any{14, 4, 50}
 	old := table.Rows[3]
@@ -119,6 +127,25 @@ func TestIntegerIndexBulkBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	table.Rows[3] = updated
+	if !slices.Equal(snapshot.lookup(CanonicalIndexKey(old)), []int{3}) || snapshot.Len() != n {
+		t.Fatal("write changed borrowed snapshot")
+	}
+	for _, desc := range []bool{false, true} {
+		r := IntegerIndexRange{Index: snapshot, Prefix: []any{14, 0}, Min: math.MinInt64, Max: math.MaxInt64}
+		ids, err := r.Page(t.Context(), desc, 0, 3)
+		if err != nil || len(ids) != 3 {
+			t.Fatalf("range %v: %v", ids, err)
+		}
+		for j, id := range ids {
+			pos := j
+			if desc {
+				pos = n/2 - 1 - j
+			}
+			if id != snapshot.coldEntry(pos).RowIDs[0] {
+				t.Fatalf("descending=%t: wrong positions %v", desc, ids)
+			}
+		}
+	}
 	if idx.fast == nil || idx.Entries != nil || !slices.Equal(idx.lookup(CanonicalIndexKey(updated)), []int{3}) || len(idx.lookup(CanonicalIndexKey(old))) != 0 {
 		t.Fatal("mutation did not replace the sorted image")
 	}

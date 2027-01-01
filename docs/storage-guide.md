@@ -292,14 +292,31 @@ One ordered tinySQL build took 4.30 s, the other two took 214–215 ms.
 | File, no index | 127 ms / 31.3 MiB | 122 ms / 21.6 MiB | 313 ms / 31.4 MiB |
 | File, ordered unique index | 249 ms / 32.1 MiB | 215 ms / 22.1 MiB | 635 ms / 31.8 MiB |
 | File, shuffled strips, unique index | 1,162 ms / 32.9 MiB | 295 ms / 22.2 MiB | 1,013 ms / 31.4 MiB |
-| Resident table, separate SQL index build | 398 ms / 280.4 MiB | 222 ms / 261.5 MiB | 723 ms / 71.8 MiB |
 
-SQLite used less RAM in the resident test. Before index creation the
-processes had already peaked at 199.2 MiB for tinySQL and 47.6 MiB for
-SQLite. During index creation tinySQL allocated 91.6 MiB on the Go heap
-in 7,834 allocations, down from 143.4 MiB in about 2.5 million allocations.
-These cumulative allocations and the peak resident set measure different
-things. RSS includes the runtime and memory outside the Go heap.
+For resident databases, the same benchmark now stores canonical keys in
+one byte array and sorts an array of row positions. A three-column integer
+index uses 39 bytes of key and 8 bytes of row position per row on arm64.
+Snapshots share the immutable arrays. The first indexed write builds a
+private mutable index. Literal inserts also reuse boxed integers from 256
+through 4095 across rows.
+
+A separate run of the resident benchmark used the same host and settings
+with the benchmark applied to baseline `8de2a72`. Each column is the median
+of three fresh processes. RSS before indexing is the peak during the load.
+The overall peak includes both the table and index.
+
+| Resident database | CREATE UNIQUE INDEX | Load peak RSS | Overall peak RSS |
+|---|---:|---:|---:|
+| tinySQL at `8de2a72` | 229 ms | 175.2 MiB | 244.9 MiB |
+| tinySQL with packed keys | 165 ms | 182.9 MiB | 227.9 MiB |
+| SQLite | 757 ms | 47.4 MiB | 71.4 MiB |
+
+The load peak rose in this run. After index creation and a forced GC,
+tinySQL's live Go heap fell from 196.5 to 145.6 MiB. The benchmark
+samples this after timing and recording peak RSS. Use RSS to compare
+engines because the Go heap omits SQLite's native allocations. The index
+build itself allocated 44.8 MiB across 20 allocations in tinySQL, down
+from 91.6 MiB across 7,834 allocations.
 
 The file benchmark builds a fresh database of one million rows with four
 integer columns. Both engines have an 8 KiB page size and a 6 MiB page

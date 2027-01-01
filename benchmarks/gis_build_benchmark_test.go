@@ -2,6 +2,7 @@ package benchmarks
 
 import (
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -153,6 +154,12 @@ func BenchmarkGISResidentIndex(b *testing.B) {
 			if peak := benchmarkPeakRSSBytes(); peak > 0 {
 				b.ReportMetric(float64(peak)/(1<<20), "peak-MiB")
 			}
+			// Sample only after recording time and peak RSS. The live Go
+			// heap excludes native allocations made by SQLite.
+			runtime.GC()
+			var stats runtime.MemStats
+			runtime.ReadMemStats(&stats)
+			b.ReportMetric(float64(stats.HeapAlloc)/(1<<20), "live-Go-MiB")
 			var got int
 			checkRSS(b, db.QueryRow("SELECT id FROM points WHERE z=14 AND x=771 AND y=301").Scan(&got))
 			if got != 771301 {

@@ -65,9 +65,9 @@ func (idx *SecondaryIndex) visitBefore(end []byte, visit func([]byte, []int, boo
 		return
 	}
 	defer idx.mu.RUnlock()
-	pos := sort.Search(len(idx.Entries), func(i int) bool { return bytes.Compare(idx.Entries[i].Key, end) >= 0 })
+	pos := sort.Search(idx.coldLen(), func(i int) bool { return bytes.Compare(idx.coldEntry(i).Key, end) >= 0 })
 	for i := pos - 1; i >= 0; i-- {
-		e := &idx.Entries[i]
+		e := idx.coldEntry(i)
 		if !visit(e.Key, e.RowIDs, false) {
 			break
 		}

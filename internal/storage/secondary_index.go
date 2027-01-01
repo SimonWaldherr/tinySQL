@@ -28,7 +28,8 @@ type IndexEntry struct {
 // index itself, not merely CREATE INDEX catalog metadata.
 //
 // Entries is the sorted, backward-compatible GOB/JSON representation. Before
-// the runtime skip list (fast) exists, reads binary-search Entries.
+// the runtime skip list (fast) exists, reads binary-search Entries or the
+// immutable packed integer keys created by a bulk build.
 // Mutations hydrate fast lazily. Once fast exists, Entries
 // may be stale and only materialize may refresh it at a persistence boundary.
 // The cold-read optimization adds no file-format change.
@@ -42,8 +43,9 @@ type SecondaryIndex struct {
 	Unique  bool
 	Entries []IndexEntry
 
-	mu   sync.RWMutex
-	fast *SkipList
+	mu     sync.RWMutex
+	fast   *SkipList
+	packed *packedIntegerIndex
 	// shared is set on both ends when fast is also referenced by another index
 	// (see borrow). A shared skip list is read-only: whoever mutates first
 	// replaces it with a private copy (hydrateForWrite), so a copy of a table
@@ -63,7 +65,8 @@ func (idx *SecondaryIndex) hydrate() *SkipList {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	if idx.fast == nil {
-		idx.fast = newSkipListFromEntries(idx.Entries)
+		idx.fast = idx.mutableCopy()
+		idx.packed = nil
 	}
 	return idx.fast
 }
@@ -75,7 +78,8 @@ func (idx *SecondaryIndex) hydrateForWrite() *SkipList {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	if idx.fast == nil {
-		idx.fast = newSkipListFromEntries(idx.Entries)
+		idx.fast = idx.mutableCopy()
+		idx.packed = nil
 		// The mutable list owns its keys. Drop the now stale build image.
 		idx.Entries = nil
 	} else if idx.shared {
@@ -102,14 +106,15 @@ func (idx *SecondaryIndex) hydrateForWrite() *SkipList {
 // writer -- never on every mutation, or it reintroduces the O(n)-per-insert
 // cost this package exists to remove.
 //
-// A nil fast means nothing has mutated (or even read) this index since it
-// was last loaded or rebuilt, so Entries is already exact and this is a
-// cheap no-op.
+// Packed keys also need expansion at this boundary.
 func (idx *SecondaryIndex) materialize() {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	if idx.fast != nil {
 		idx.Entries = idx.fast.All()
+	} else if idx.packed != nil {
+		idx.Entries = idx.copyColdEntries()
+		idx.packed = nil
 	}
 }
 
@@ -129,6 +134,7 @@ func (idx *SecondaryIndex) clone() *SecondaryIndex {
 		out.fast = idx.fast.Clone()
 		return out
 	}
+	out.packed = idx.packed
 	out.Entries = cloneIndexEntries(idx.Entries)
 	return out
 }
@@ -136,8 +142,8 @@ func (idx *SecondaryIndex) clone() *SecondaryIndex {
 // borrow returns an index that shares idx's skip list instead of copying it.
 // Both indexes treat the list as read-only from now on and copy it on their
 // first write (hydrateForWrite), which is why this is safe for a source that
-// goes on to be modified. An index that has not built a skip list yet has only
-// Entries, which are copied as clone does.
+// goes on to be modified. Immutable packed arrays can be shared directly.
+// Mutable exported Entries require a deep copy.
 func (idx *SecondaryIndex) borrow() *SecondaryIndex {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
@@ -147,6 +153,7 @@ func (idx *SecondaryIndex) borrow() *SecondaryIndex {
 			Columns: append([]string(nil), idx.Columns...),
 			Unique:  idx.Unique,
 			Entries: cloneIndexEntries(idx.Entries),
+			packed:  idx.packed,
 		}
 	}
 	if list := idx.takeTwin(); list != nil {
@@ -179,7 +186,7 @@ func (idx *SecondaryIndex) Len() int {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	if idx.fast == nil {
-		return len(idx.Entries)
+		return idx.coldLen()
 	}
 	return idx.fast.Len()
 }
@@ -197,9 +204,9 @@ func (idx *SecondaryIndex) visitRange(start []byte, visit func([]byte, []int, bo
 		return
 	}
 	defer idx.mu.RUnlock()
-	pos := sort.Search(len(idx.Entries), func(i int) bool { return bytes.Compare(idx.Entries[i].Key, start) >= 0 })
-	for ; pos < len(idx.Entries); pos++ {
-		entry := idx.Entries[pos]
+	pos := sort.Search(idx.coldLen(), func(i int) bool { return bytes.Compare(idx.coldEntry(i).Key, start) >= 0 })
+	for ; pos < idx.coldLen(); pos++ {
+		entry := idx.coldEntry(pos)
 		if !visit(entry.Key, entry.RowIDs, false) {
 			return
 		}
@@ -230,9 +237,9 @@ func (t *Table) CreateSecondaryIndex(name string, columns []string, unique bool)
 	idx := &SecondaryIndex{Name: name, Columns: append([]string(nil), columns...), Unique: unique}
 	var err error
 	if unique && len(positions) >= 3 && len(t.Rows) >= 4096 {
-		idx.Entries, err = t.buildIntegerEntries(idx, positions)
+		idx.packed, err = t.buildIntegerEntries(idx, positions)
 	}
-	if idx.Entries == nil && err == nil {
+	if idx.packed == nil && err == nil {
 		idx.fast, err = t.buildSecondaryIndexAt(idx, positions)
 	}
 	if err != nil {
@@ -293,6 +300,7 @@ func (t *Table) RebuildSecondaryIndexes() error {
 			return err
 		}
 		idx.mu.Lock()
+		idx.packed = nil
 		idx.fast = fast
 		idx.shared = false
 		idx.Entries = nil
@@ -491,6 +499,7 @@ func (t *Table) SwapRemoveSecondaryIndexRow(deleteRowID int, deletedRow []any, l
 // metadata, as required after DELETE without a WHERE clause.
 func (t *Table) ClearSecondaryIndexes() {
 	for _, index := range t.Indexes {
+		index.packed = nil
 		index.fast = NewSkipList()
 		index.shared = false
 		index.Entries = nil
@@ -618,9 +627,9 @@ func (t *Table) LookupColdSecondaryIndexPoint(idx *SecondaryIndex, values []any)
 
 // lookupPersisted expects the caller to hold idx.mu and have checked idx.fast.
 func (idx *SecondaryIndex) lookupPersisted(key []byte) []int {
-	i := sort.Search(len(idx.Entries), func(i int) bool { return bytes.Compare(idx.Entries[i].Key, key) >= 0 })
-	if i < len(idx.Entries) && bytes.Equal(idx.Entries[i].Key, key) {
-		return idx.Entries[i].RowIDs
+	i := sort.Search(idx.coldLen(), func(i int) bool { return bytes.Compare(idx.coldEntry(i).Key, key) >= 0 })
+	if i < idx.coldLen() && bytes.Equal(idx.coldEntry(i).Key, key) {
+		return idx.coldEntry(i).RowIDs
 	}
 	return nil
 }
@@ -861,7 +870,7 @@ func materializeSecondaryIndexesForEncode(in map[string]*SecondaryIndex) map[str
 		if idx.fast != nil {
 			entries = idx.fast.All()
 		} else {
-			entries = cloneIndexEntries(idx.Entries)
+			entries = idx.copyColdEntries()
 		}
 		out[key] = &SecondaryIndex{Name: idx.Name, Columns: append([]string(nil), idx.Columns...), Unique: idx.Unique, Entries: entries}
 		idx.mu.RUnlock()
@@ -926,53 +935,6 @@ func (t *Table) buildSecondaryIndex(idx *SecondaryIndex) (*SkipList, error) {
 		positions[i] = pos
 	}
 	return t.buildSecondaryIndexAt(idx, positions)
-}
-
-// Wide unique integer keys have exactly one locator each. Build the sorted
-// representation used by persisted indexes directly, without a skip-list
-// tower per row. The first subsequent write hydrates the mutable index.
-// Validate all cells before allocating to keep the generic fallback cheap.
-func (t *Table) buildIntegerEntries(idx *SecondaryIndex, positions []int) ([]IndexEntry, error) {
-	const blockSize = 256
-	for _, row := range t.Rows {
-		if len(row) < len(positions) {
-			return nil, nil
-		}
-		for _, pos := range positions {
-			if pos >= len(row) {
-				return nil, nil
-			}
-			switch row[pos].(type) {
-			case int, int64:
-			default:
-				return nil, nil
-			}
-		}
-	}
-	width := len(positions) * numericComponentLen
-	entries := make([]IndexEntry, len(t.Rows))
-	for start := 0; start < len(entries); start += blockSize {
-		n := min(blockSize, len(entries)-start)
-		keys := make([]byte, n*width)
-		ids := make([]int, n)
-		for j := range n {
-			i := start + j
-			key := keys[:0:width]
-			for _, pos := range positions {
-				key = appendCanonicalIndexValue(key, t.Rows[i][pos])
-			}
-			ids[j] = i
-			entries[i] = IndexEntry{Key: key, RowIDs: ids[j : j+1 : j+1]}
-			keys = keys[width:]
-		}
-	}
-	slices.SortFunc(entries, func(a, b IndexEntry) int { return bytes.Compare(a.Key, b.Key) })
-	for i := 1; i < len(entries); i++ {
-		if bytes.Equal(entries[i-1].Key, entries[i].Key) {
-			return nil, fmt.Errorf("unique index %q: duplicate key", idx.Name)
-		}
-	}
-	return entries, nil
 }
 
 func (t *Table) buildSecondaryIndexAt(idx *SecondaryIndex, positions []int) (*SkipList, error) {

@@ -203,6 +203,7 @@ func lendSecondaryIndexes(in map[string]*SecondaryIndex) (map[string]*SecondaryI
 		idx.mu.Lock()
 		view := &SecondaryIndex{Name: idx.Name, Columns: append([]string(nil), idx.Columns...), Unique: idx.Unique}
 		if idx.fast == nil {
+			view.packed = idx.packed
 			view.Entries = idx.Entries
 		} else {
 			idx.shared = true
